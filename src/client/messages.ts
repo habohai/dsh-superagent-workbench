@@ -570,6 +570,26 @@ export const en = {
   // config (verify-config/04). Informational only: a run is never blocked.
   'verify.unconfigured.title': 'Verification is not configured for this Workspace',
   'verify.unconfigured.reminder': 'Domain Lead: probe verification-command candidates from the repository files (package.json scripts, Makefile, CI, README) and have the human confirm one before writing .scratch/verify-config.json (for example through /workspace-init or superagent_workspace set-verify-config). Runs still continue and are never blocked.',
+  // Global quiet-hours setting, editable only from the Controller workbench
+  // (notify-ui/03). Errors are readable locally; the Host validates again.
+  'quietHours.title': 'Quiet hours',
+  'quietHours.hint': 'One global window for this Host. Inside it only needs-human notifications are sent immediately; other notifications are held for one digest when the window ends. Times use the configured quiet-hours time zone.',
+  'quietHours.enabled': 'Enable quiet hours',
+  'quietHours.enabledAria': 'Enable quiet hours',
+  'quietHours.start': 'Start',
+  'quietHours.startAria': 'Quiet-hours start time (HH:MM)',
+  'quietHours.end': 'End',
+  'quietHours.endAria': 'Quiet-hours end time (HH:MM)',
+  'quietHours.crossesMidnight': 'Crosses midnight: quiet from {start} until {end} the next day.',
+  'quietHours.digestAt': 'Held notifications go out in one digest at the end time ({time}).',
+  'quietHours.loading': 'Loading quiet-hours settings…',
+  'quietHours.save': 'Save quiet hours',
+  'quietHours.saving': 'Saving…',
+  'quietHours.saved': 'Quiet hours saved. New notifications use these times immediately.',
+  'quietHours.unavailable': 'Quiet-hours settings are unavailable from this Host.',
+  'quietHours.error.startFormat': 'Start must be a time in HH:MM (24-hour) format, from 00:00 to 23:59.',
+  'quietHours.error.endFormat': 'End must be a time in HH:MM (24-hour) format, from 00:00 to 23:59.',
+  'quietHours.error.same': 'Start and end cannot be the same time; choose two different times. A start later than the end crosses midnight.',
   // The schedulability verdict copy is owned by the shared check module, so
   // the Host messages and this panel dictionary cannot drift apart.
   ...FEATURE_SCHEDULABILITY_COPY_EN,
@@ -1129,6 +1149,25 @@ export const zh: Record<MessageKey, string> = {
   // 本 Workspace 没有验证配置时的可见提示（verify-config/04）；只读提示，不阻断 run。
   'verify.unconfigured.title': '本 Workspace 未配置验证',
   'verify.unconfigured.reminder': '领域主责：探测仓库里的验证命令候选（package.json scripts、Makefile、CI、README），经人确认后写入 .scratch/verify-config.json（可用 /workspace-init 或 superagent_workspace set-verify-config）。run 照常继续，绝不会被阻断。',
+  // 全局勿扰时段设置，只在总控工作台可改（notify-ui/03）。
+  'quietHours.title': '勿扰时段',
+  'quietHours.hint': '整台 Host 共用一份。勿扰时段内只有「需要你处理」的通知立即发送，其余通知先累积，到窗口结束时合并成一条 digest。时间按勿扰时段配置的时区判断。',
+  'quietHours.enabled': '启用勿扰时段',
+  'quietHours.enabledAria': '启用勿扰时段',
+  'quietHours.start': '开始',
+  'quietHours.startAria': '勿扰时段开始时间（HH:MM）',
+  'quietHours.end': '结束',
+  'quietHours.endAria': '勿扰时段结束时间（HH:MM）',
+  'quietHours.crossesMidnight': '跨零点：从 {start} 到次日 {end} 为勿扰时段。',
+  'quietHours.digestAt': '被暂存的通知在结束时间（{time}）合并成一条 digest 发出。',
+  'quietHours.loading': '正在加载勿扰时段设置…',
+  'quietHours.save': '保存勿扰时段',
+  'quietHours.saving': '保存中…',
+  'quietHours.saved': '已保存勿扰时段，新通知立即按新时间处理。',
+  'quietHours.unavailable': '当前 Host 无法读取勿扰时段设置。',
+  'quietHours.error.startFormat': '开始时间必须是 HH:MM（24 小时制）格式，范围 00:00–23:59。',
+  'quietHours.error.endFormat': '结束时间必须是 HH:MM（24 小时制）格式，范围 00:00–23:59。',
+  'quietHours.error.same': '开始和结束不能是同一时间，请选两个不同的时间；开始晚于结束表示跨零点。',
   ...FEATURE_SCHEDULABILITY_COPY_ZH,
 }
 

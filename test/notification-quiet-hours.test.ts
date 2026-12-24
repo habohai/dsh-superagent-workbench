@@ -1,28 +1,43 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
+import { parseWorkspaceCommandInput, registerWorkspaceCommand } from '../src/command.js'
 import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
 import type { MemoryConversationDirectory } from '../src/conversation-directory.js'
 import type { NotifyEvent } from '../src/notification-events.js'
 import {
+  applyQuietHoursSettings,
   assessQuietHours,
+  DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS,
   isQuietHoursMinute,
   nextDigestAtMs,
   normalizeClockTime,
   normalizeQuietHoursConfig,
   parseClockTime,
   quietHoursAllowsKind,
+  QuietHoursSettingsError,
   resolveQuietHours,
+  validateQuietHoursSettings,
 } from '../src/notification-quiet-hours.js'
 import { createNotificationPolicy, normalizeNotifyConfig } from '../src/notification-policy.js'
 import type { NotificationPolicy, NotifyConfigInput } from '../src/notification-policy.js'
 import { createNotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
-import { dedupeKey, NotificationStore, subscribe } from '../src/notification-store.js'
+import {
+  dedupeKey,
+  NotificationQuietHoursStore,
+  notificationQuietHoursPath,
+  NotificationStore,
+  subscribe,
+} from '../src/notification-store.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
+import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const FEATURE = 'demo'
 
@@ -65,6 +80,7 @@ interface Harness {
   store: NotificationStore
   directory: MemoryConversationDirectory
   policy: NotificationPolicy
+  quietHoursStore: NotificationQuietHoursStore
   sent: NotifyTransportMessage[]
   warnings: string[]
   clock: number
@@ -105,11 +121,13 @@ async function harness(options: { config?: NotifyConfigInput; clock?: number } =
     language: 'en',
     warn: message => warnings.push(message),
   })
+  const quietHoursStore = new NotificationQuietHoursStore(join(root, 'notification-quiet-hours.json'))
   const policy = createNotificationPolicy({
     store,
     operations,
     sender,
     config: options.config,
+    quietHoursStore,
     now: () => state.clock,
     warn: message => warnings.push(message),
   })
@@ -119,6 +137,7 @@ async function harness(options: { config?: NotifyConfigInput; clock?: number } =
     store,
     directory,
     policy,
+    quietHoursStore,
     sent,
     warnings,
     get clock() {
@@ -655,4 +674,334 @@ test('normalizeNotifyConfig fills quiet hours without disturbing its sibling sec
   assert.equal(config.quietHours.digestAt, '08:00')
   assert.equal(config.quietHours.timeZone, 'Asia/Shanghai')
   assert.deepEqual(config.quietHours.perChat, {})
+})
+
+/* ------------------------------------------------------------------ */
+/* The writable global quiet-hours setting (notify-ui/03)              */
+/* ------------------------------------------------------------------ */
+
+test('validateQuietHoursSettings validates HH:MM and accepts a cross-midnight window', () => {
+  assert.deepEqual(validateQuietHoursSettings({ enabled: true, start: '22:00', end: '08:00' }), {
+    enabled: true, start: '22:00', end: '08:00',
+  }, '22:00 to 08:00 is a valid window that crosses midnight')
+  assert.deepEqual(validateQuietHoursSettings({ enabled: false, start: '8:00', end: '06:30' }), {
+    enabled: false, start: '08:00', end: '06:30',
+  }, 'a one-digit hour is accepted and padded to HH:MM')
+  assert.deepEqual(validateQuietHoursSettings({ enabled: true, start: '01:00', end: '06:00' }), {
+    enabled: true, start: '01:00', end: '06:00',
+  }, 'a same-day window is valid too')
+
+  for (const [start, end] of [
+    ['24:00', '08:00'],
+    ['22:00', '08:60'],
+    ['2200', '08:00'],
+    ['22:00', '8'],
+    ['', '08:00'],
+  ] as const) {
+    assert.throws(
+      () => validateQuietHoursSettings({ enabled: true, start, end }),
+      (error: unknown) => error instanceof QuietHoursSettingsError && /HH:MM/u.test(error.message),
+      `start ${JSON.stringify(start)} / end ${JSON.stringify(end)} is not a valid HH:MM time`,
+    )
+  }
+  assert.throws(
+    () => validateQuietHoursSettings({ enabled: true, start: '08:00', end: '08:00' }),
+    /both 08:00.*choose two different times.*crosses midnight/su,
+    'start == end would be an empty window, refused with a readable reason',
+  )
+  assert.throws(
+    () => validateQuietHoursSettings({ enabled: 'yes', start: '22:00', end: '08:00' }),
+    /enabled/u,
+  )
+  assert.throws(() => validateQuietHoursSettings(null), /object with enabled/u)
+  assert.throws(() => validateQuietHoursSettings([]), /object with enabled/u)
+})
+
+test('the saved setting overrides enabled/start/end and sets digestAt to end while Config values stay', () => {
+  const config = normalizeQuietHoursConfig({
+    enabled: true,
+    start: '21:00',
+    end: '07:00',
+    allow: [],
+    timeZone: 'UTC',
+    perChat: { 'oc-chat': { enabled: false, start: '23:00', end: '06:00' } },
+    digestAt: '06:00',
+  })
+  const effective = applyQuietHoursSettings(config, { enabled: true, start: '22:00', end: '08:00' })
+  assert.equal(effective.enabled, true)
+  assert.equal(effective.start, '22:00')
+  assert.equal(effective.end, '08:00')
+  assert.equal(effective.digestAt, '08:00', 'digestAt follows the saved end by default')
+  assert.deepEqual(effective.allow, [], 'allow stays the Config value')
+  assert.equal(effective.timeZone, 'UTC', 'timeZone stays the Config value')
+  assert.deepEqual(effective.perChat, config.perChat, 'perChat stays the Config value')
+  assert.equal(resolveQuietHours(effective, 'oc-chat').enabled, false, 'the per-chat override still applies')
+  assert.equal(resolveQuietHours(effective, 'oc-other').start, '22:00', 'an uncovered chat uses the saved start')
+
+  const off = applyQuietHoursSettings(config, { enabled: false, start: '22:00', end: '08:00' })
+  assert.equal(off.enabled, false)
+  assert.equal(off.digestAt, '08:00')
+})
+
+test('NotificationQuietHoursStore persists the plugin-data setting and reports a malformed file readably', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notification-quiet-hours-store-'))
+  try {
+    const file = join(root, 'notification-quiet-hours.json')
+    const store = new NotificationQuietHoursStore(file)
+    assert.equal(await store.read(), undefined, 'a missing file means no saved setting yet')
+
+    const saved = await store.save({ enabled: false, start: '23:15', end: '05:45' })
+    assert.deepEqual(saved, { enabled: false, start: '23:15', end: '05:45' })
+    assert.deepEqual(await store.read(), saved)
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), saved, 'the file holds only enabled, start and end')
+
+    await assert.rejects(
+      () => store.save({ enabled: true, start: '25:00', end: '08:00' }),
+      /HH:MM/u,
+      'an invalid save is refused before the file is touched',
+    )
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), saved, 'the last good setting survives a refused save')
+
+    await writeFile(file, '{not json', 'utf8')
+    await assert.rejects(() => store.read(), /not valid JSON/u)
+    await writeFile(file, JSON.stringify({ enabled: true, start: '08:00', end: '08:00' }), 'utf8')
+    await assert.rejects(() => store.read(), /two different times/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a saved quiet-hours setting is used by the next submit without restarting the policy', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe(CHAT)
+    h.setNow(AT_2330)
+    // 23:30 is outside 01:00–05:00, so a completed event takes the normal
+    // coalescing window instead of becoming a quiet-hours entry.
+    await h.quietHoursStore.save({ enabled: true, start: '01:00', end: '05:00' })
+    const submitted = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'saved-day-1', ['demo/01']))
+    assert.equal(submitted.outcome, 'buffered')
+    let pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0]?.reason, 'coalesce-window')
+
+    h.setNow(AT_2330 + 11 * 60_000)
+    const tick = await h.policy.tick()
+    assert.equal(tick.sent.length, 1, 'the window expires eleven minutes later and the message goes out')
+
+    // Saving the default night window back makes the next event wait for the
+    // morning digest, still without rebuilding the policy.
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '08:00' })
+    const second = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'saved-night-2', ['demo/02']))
+    assert.equal(second.outcome, 'buffered')
+    pending = await h.pending()
+    const night = pending.find(entry => entry.event?.stateVersion === 'saved-night-2')
+    assert.equal(night?.reason, 'quiet-hours')
+    assert.equal(night?.dueAt, new Date(AT_0800).toISOString())
+
+    // Turning quiet hours off is picked up by the next submit as well.
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const third = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'saved-off-3', ['demo/03']))
+    assert.equal(third.outcome, 'buffered')
+    pending = await h.pending()
+    assert.equal(pending.find(entry => entry.event?.stateVersion === 'saved-off-3')?.reason, 'coalesce-window')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a tick re-reads the saved quiet-hours window before sending due entries', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe(CHAT)
+    h.setNow(AT_2330)
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'tick-quiet-1', ['demo/01']))
+    assert.equal((await h.pending())[0]?.reason, 'quiet-hours')
+
+    // At 08:01 the default window would release the digest, but the saved
+    // setting now ends at 09:00: the same tick must keep it waiting.
+    h.setNow(AT_0801)
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const deferred = await h.policy.tick()
+    assert.equal(deferred.sent.length + deferred.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+    let pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0]?.reason, 'quiet-hours')
+    assert.equal(
+      pending[0]?.dueAt,
+      new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString(),
+      'the saved end is the new digest time',
+    )
+
+    h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
+    const released = await h.policy.tick()
+    assert.equal(released.digests.length, 1)
+    assert.equal(released.sent.length, 0)
+    assert.equal(h.sent.length, 1)
+    pending = await h.pending()
+    assert.equal(pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+interface QuietHoursCommandFixture {
+  settingsFile: string
+  controllerAgent: Agent
+  domainLeadAgent: Agent
+  runAs(agent: Agent, rawInput: string): Promise<{ kind: string; text: string }>
+  cleanup(): Promise<void>
+}
+
+/**
+ * The real `superagent-workspace` command handler over a temporary DSH home
+ * with the durable controller identity and one Domain Lead workspace.
+ */
+async function quietHoursCommandFixture(label: string): Promise<QuietHoursCommandFixture> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  process.env.DSH_HOME = home
+  const controllerSessionId = `quiet-controller-${label}`
+  const domainLeadSessionId = `quiet-domain-lead-${label}`
+  await mkdir(dirname(portfolioControllerStatePath()), { recursive: true })
+  await writeFile(portfolioControllerStatePath(), `${JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  })}\n`, 'utf8')
+  const workspaceOperations = {
+    async list() {
+      return {
+        workspaces: [{
+          root: join(home, 'workspace'),
+          planningSessionId: domainLeadSessionId,
+        }],
+      }
+    },
+  } as unknown as WorkspaceOperations
+
+  let handler: ((invocation: unknown) => Promise<{ kind: string; text?: string }>) | undefined
+  const commandCtx = {
+    logger: { warn() {} },
+    reflect: { get: () => undefined },
+    commands: {
+      register(spec: { handler: (invocation: unknown) => Promise<{ kind: string; text?: string }> }) {
+        handler = spec.handler
+        return () => {}
+      },
+    },
+  } as unknown as Context
+  // Only the quiet-hours branch runs for these requests; the other operation
+  // handles are never reached.
+  registerWorkspaceCommand(
+    commandCtx,
+    workspaceOperations,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  )
+
+  const agentOf = (id: string): Agent => ({
+    id,
+    session: { header: { id, origin: 'normal' } },
+  }) as unknown as Agent
+  const controllerAgent = agentOf(controllerSessionId)
+  const domainLeadAgent = agentOf(domainLeadSessionId)
+  return {
+    settingsFile: notificationQuietHoursPath(),
+    controllerAgent,
+    domainLeadAgent,
+    async runAs(agent, rawInput) {
+      assert.ok(handler, 'the workspace command registered a handler')
+      const result = await handler({ rawInput, agent, signal: new AbortController().signal })
+      return { kind: result.kind, text: result.text ?? '' }
+    },
+    async cleanup() {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      await rm(home, { recursive: true, force: true })
+    },
+  }
+}
+
+test('the panel quiet-hours command is controller-only and persists the plugin-data setting', async () => {
+  const f = await quietHoursCommandFixture('quiet-hours-command')
+  try {
+    const initial = await f.runAs(f.controllerAgent, JSON.stringify({ action: 'notify-quiet-hours' }))
+    assert.equal(initial.kind, 'success', initial.text)
+    const read = JSON.parse(initial.text) as { settings: unknown; digestAt: string; stored: boolean }
+    assert.deepEqual(read.settings, { ...DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS }, 'defaults are 22:00–08:00, enabled')
+    assert.equal(read.digestAt, '08:00')
+    assert.equal(read.stored, false)
+
+    const saved = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set',
+      enabled: true,
+      start: '22:00',
+      end: '08:00',
+    }))
+    assert.equal(saved.kind, 'success', saved.text)
+    const savedBody = JSON.parse(saved.text) as { settings: unknown; digestAt: string; stored: boolean }
+    assert.deepEqual(savedBody.settings, { enabled: true, start: '22:00', end: '08:00' })
+    assert.equal(savedBody.digestAt, '08:00')
+    assert.equal(savedBody.stored, true)
+    assert.match(f.settingsFile, /notification-quiet-hours\.json$/u)
+    assert.deepEqual(JSON.parse(await readFile(f.settingsFile, 'utf8')), savedBody.settings)
+
+    const readBack = await f.runAs(f.controllerAgent, JSON.stringify({ action: 'notify-quiet-hours' }))
+    assert.equal(readBack.kind, 'success', readBack.text)
+    const readBackBody = JSON.parse(readBack.text) as { settings: unknown; stored: boolean }
+    assert.deepEqual(readBackBody.settings, savedBody.settings)
+    assert.equal(readBackBody.stored, true)
+
+    for (const [start, end] of [['25:00', '08:00'], ['22:00', '08:60'], ['2200', '08:00']] as const) {
+      const invalid = await f.runAs(f.controllerAgent, JSON.stringify({
+        action: 'notify-quiet-hours-set', enabled: true, start, end,
+      }))
+      assert.equal(invalid.kind, 'error', `${start}–${end} must be refused`)
+      assert.match(invalid.text, /HH:MM/u)
+    }
+    const same = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: true, start: '08:00', end: '08:00',
+    }))
+    assert.equal(same.kind, 'error')
+    assert.match(same.text, /two different times/u)
+
+    const deniedRead = await f.runAs(f.domainLeadAgent, JSON.stringify({ action: 'notify-quiet-hours' }))
+    assert.equal(deniedRead.kind, 'error')
+    assert.match(deniedRead.text, /not-main-session/u)
+    const deniedWrite = await f.runAs(f.domainLeadAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: false, start: '23:00', end: '07:00',
+    }))
+    assert.equal(deniedWrite.kind, 'error')
+    assert.match(deniedWrite.text, /not-main-session/u)
+    assert.deepEqual(
+      JSON.parse(await readFile(f.settingsFile, 'utf8')),
+      savedBody.settings,
+      'a refused Domain Lead write leaves the stored setting unchanged',
+    )
+
+    assert.throws(
+      () => parseWorkspaceCommandInput(JSON.stringify({
+        action: 'notify-quiet-hours-set', enabled: true, start: '22:00',
+      })),
+      /requires enabled, start and end/u,
+    )
+    assert.throws(
+      () => parseWorkspaceCommandInput(JSON.stringify({ action: 'notify-quiet-hours', enabled: true })),
+      /accepts no request fields/u,
+    )
+    assert.throws(
+      () => parseWorkspaceCommandInput(JSON.stringify({ action: 'list', enabled: true })),
+      /enabled is only supported for notify-quiet-hours-set/u,
+    )
+    assert.equal(
+      parseWorkspaceCommandInput(JSON.stringify({ action: 'notify-quiet-hours' })).action,
+      'notify-quiet-hours',
+    )
+  } finally {
+    await f.cleanup()
+  }
 })

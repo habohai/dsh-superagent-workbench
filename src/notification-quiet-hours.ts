@@ -87,7 +87,90 @@ export interface QuietHoursAssessment {
   digestAtMs: number
 }
 
-/** Cache one `Intl` formatter per time zone; ticks are frequent. */
+/**
+ * The one global, writable quiet-hours setting (`notification-quiet-hours.json`
+ * in the plugin data directory). It holds only the three fields the Controller
+ * workbench may edit; `allow`, `timeZone` and `perChat` stay Config values.
+ */
+export interface NotificationQuietHoursSettings {
+  /** Global switch: false uses the daytime rules for every chat. */
+  enabled: boolean
+  /** Local start time (`HH:MM`), inclusive. */
+  start: string
+  /** Local end time (`HH:MM`), exclusive; `start > end` crosses midnight. */
+  end: string
+}
+
+/** Defaults shown before a setting has ever been saved (22:00–08:00). */
+export const DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS: Readonly<NotificationQuietHoursSettings> = {
+  enabled: true,
+  start: DEFAULT_NOTIFY_QUIET_HOURS_START,
+  end: DEFAULT_NOTIFY_QUIET_HOURS_END,
+}
+
+/** A readable refusal for a malformed writable quiet-hours setting. */
+export class QuietHoursSettingsError extends Error {
+  /** Stable machine code the Host command and tests can match. */
+  readonly code = 'notify-quiet-hours-invalid'
+
+  /** @param message - human-readable reason. */
+  constructor(message: string) {
+    super(message)
+    this.name = 'QuietHoursSettingsError'
+  }
+}
+
+/**
+ * Validate and canonicalize the writable global quiet-hours setting.
+ *
+ * `start` and `end` must be 24-hour `HH:MM` clock times (a one-digit hour is
+ * accepted and padded). A start later than the end is the valid cross-midnight
+ * window (22:00–08:00). `start === end` is rejected: it would be an empty
+ * window, so a human saving "enabled" would silently get no quiet hours.
+ * @param value - the parsed `notification-quiet-hours.json` object or a
+ *   hand-built save request.
+ * @returns the canonical `enabled` / `start` / `end` setting.
+ */
+export function validateQuietHoursSettings(value: unknown): NotificationQuietHoursSettings {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new QuietHoursSettingsError(
+      'The quiet-hours setting must be an object with enabled, start and end.',
+    )
+  }
+  const record = value as Record<string, unknown>
+  if (typeof record.enabled !== 'boolean') {
+    throw new QuietHoursSettingsError('The quiet-hours enabled value must be true or false.')
+  }
+  const start = validateQuietHoursClock(record.start, 'start')
+  const end = validateQuietHoursClock(record.end, 'end')
+  if (start === end) {
+    throw new QuietHoursSettingsError(
+      `The quiet-hours start and end are both ${start}; choose two different times. `
+        + 'A start later than the end is a valid window that crosses midnight.',
+    )
+  }
+  return { enabled: record.enabled, start, end }
+}
+
+/**
+ * Validate one `HH:MM` field and return its canonical two-digit form.
+ * @param value - candidate clock string.
+ * @param field - which field is being read, for the readable error.
+ */
+function validateQuietHoursClock(value: unknown, field: 'start' | 'end'): string {
+  const parsed = typeof value === 'string' ? parseClockTime(value) : undefined
+  if (parsed === undefined) {
+    throw new QuietHoursSettingsError(
+      `The quiet-hours ${field} ${JSON.stringify(value)} is not a valid HH:MM time; `
+        + 'use a 24-hour clock from 00:00 to 23:59 (for example 22:00).',
+    )
+  }
+  return formatClockTime(parsed)
+}
+
+/**
+ * Cache one `Intl` formatter per time zone; ticks are frequent.
+ */
 const formatters = new Map<string, Intl.DateTimeFormat>()
 
 /**
@@ -246,6 +329,29 @@ export function normalizeQuietHoursConfig(
     digestAt: normalizeClockTime(config?.digestAt, end),
     timeZone: normalizeTimeZone(config?.timeZone),
     perChat,
+  }
+}
+
+/**
+ * Overlay the saved global setting on the Config quiet hours.
+ *
+ * Only the three editable fields are replaced. `digestAt` follows the new
+ * `end` (the spec's "defaults to end"), while `allow`, `timeZone` and
+ * `perChat` keep the values from Config. The caller decides whether a setting
+ * was saved at all (no file keeps the Config quiet hours untouched).
+ * @param config - the Config-derived quiet-hours block.
+ * @param settings - the saved global setting.
+ */
+export function applyQuietHoursSettings(
+  config: NotificationQuietHoursConfig,
+  settings: NotificationQuietHoursSettings,
+): NotificationQuietHoursConfig {
+  return {
+    ...config,
+    enabled: settings.enabled,
+    start: settings.start,
+    end: settings.end,
+    digestAt: settings.end,
   }
 }
 
