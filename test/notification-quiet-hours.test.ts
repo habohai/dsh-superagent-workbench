@@ -33,6 +33,7 @@ import {
   NotificationQuietHoursStore,
   notificationQuietHoursPath,
   NotificationStore,
+  setWorkspaceSwitch,
   subscribe,
 } from '../src/notification-store.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
@@ -147,14 +148,17 @@ async function harness(options: { config?: NotifyConfigInput; clock?: number } =
       state.clock = milliseconds
     },
     subscribe: async (chat, feature = FEATURE) => {
-      await store.run(current => subscribe(current, {
-        chatId: chat.chatId,
-        threadId: chat.threadId,
-        workspace,
-        feature,
-        by: 'human',
-        at: new Date(state.clock).toISOString(),
-      }))
+      await store.run((current) => {
+        setWorkspaceSwitch(current, { workspace, enabled: true })
+        subscribe(current, {
+          chatId: chat.chatId,
+          threadId: chat.threadId,
+          workspace,
+          feature,
+          by: 'human',
+          at: new Date(state.clock).toISOString(),
+        })
+      })
     },
     pending: async () => (await store.read()).pending,
     close: async () => {
@@ -995,7 +999,7 @@ test('the panel quiet-hours command is controller-only and persists the plugin-d
     )
     assert.throws(
       () => parseWorkspaceCommandInput(JSON.stringify({ action: 'list', enabled: true })),
-      /enabled is only supported for notify-quiet-hours-set/u,
+      /enabled is only supported for notify-workspace or notify-quiet-hours-set/u,
     )
     assert.equal(
       parseWorkspaceCommandInput(JSON.stringify({ action: 'notify-quiet-hours' })).action,

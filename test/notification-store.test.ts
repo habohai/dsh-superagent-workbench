@@ -7,17 +7,25 @@ import {
   NotificationError,
   NotificationStore,
   NOTIFY_EVENT_KINDS,
+  NOTIFY_FEATURE_SWITCH_DEFAULT,
+  NOTIFY_WORKSPACE_SWITCH_DEFAULT,
   clearFeatureNotifications,
   dedupeKey,
   emptyNotificationState,
+  featureSwitchEnabled,
   findSubscription,
-  matchingSubscriptions,
+  matchingNotificationTargets,
+  notificationEnabled,
   notificationMarkSent,
   notificationNeedsSend,
   notificationStatePath,
+  notificationTargets,
   parseDedupeKey,
+  setFeatureSwitch,
+  setWorkspaceSwitch,
   subscribe,
   unsubscribe,
+  workspaceSwitchEnabled,
 } from '../src/notification-store.js'
 import type { NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
 
@@ -82,6 +90,8 @@ test('the state file lives in the plugin data directory and an empty state is de
   assert.deepEqual(emptyNotificationState(), {
     version: 1,
     subscriptions: [],
+    workspaceSwitches: [],
+    featureSwitches: [],
     lastSent: {},
     bucket: {},
     pending: [],
@@ -92,7 +102,43 @@ test('the state file lives in the plugin data directory and an empty state is de
   })
 })
 
-test('notifications.json persists the four spec sections and two consecutive writes lose nothing', async () => {
+test('the workspace switch defaults off, feature switches default on, and effective = workspace AND feature', () => {
+  const state = emptyNotificationState()
+  assert.equal(NOTIFY_WORKSPACE_SWITCH_DEFAULT, false)
+  assert.equal(NOTIFY_FEATURE_SWITCH_DEFAULT, true)
+  assert.equal(workspaceSwitchEnabled(state, WORKSPACE), false)
+  assert.equal(featureSwitchEnabled(state, WORKSPACE, 'brand-new-feature'), true,
+    'a new feature with no stored switch is on by default')
+  assert.equal(notificationEnabled(state, WORKSPACE, 'brand-new-feature'), false,
+    'the default-off workspace switch keeps a default-on feature suppressed')
+
+  subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+  assert.equal(notificationNeedsSend(state, key(), 'v1'), false,
+    'a subscription record alone does not turn notifications on')
+
+  setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true, chatId: CHAT, threadId: 'om_topic' })
+  assert.equal(notificationEnabled(state, WORKSPACE, 'demo'), true)
+  assert.equal(notificationEnabled(state, WORKSPACE, 'brand-new-feature'), true,
+    'with the workspace switch on, every feature (including a new one) is on by default')
+  assert.equal(notificationNeedsSend(state, key(), 'v1'), true)
+
+  setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'demo', enabled: false })
+  assert.equal(featureSwitchEnabled(state, WORKSPACE, 'demo'), false)
+  assert.equal(notificationEnabled(state, WORKSPACE, 'demo'), false)
+  assert.equal(notificationNeedsSend(state, key(), 'v1'), false,
+    'a feature switch off suppresses even with the workspace switch on')
+  assert.equal(notificationTargets(state, WORKSPACE, 'demo').length, 0)
+  assert.equal(notificationEnabled(state, WORKSPACE, 'brand-new-feature'), true,
+    'another feature keeps its own default-on switch')
+
+  setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'demo', enabled: true })
+  setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: false })
+  assert.equal(notificationEnabled(state, WORKSPACE, 'demo'), false)
+  assert.equal(notificationNeedsSend(state, key(), 'v1'), false,
+    'turning the workspace switch off suppresses every feature')
+})
+
+test('notifications.json persists every state section and two consecutive writes lose nothing', async () => {
   await withStateFile(async (file, store) => {
     await store.run(state => subscribe(state, {
       chatId: CHAT,
@@ -104,7 +150,17 @@ test('notifications.json persists the four spec sections and two consecutive wri
     }))
     const first = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
     assert.equal(first.version, 1)
-    assert.deepEqual(Object.keys(first).sort(), ['bucket', 'lastSent', 'pending', 'subscriptions', 'version'])
+    assert.deepEqual(Object.keys(first).sort(), [
+      'bucket',
+      'featureSwitches',
+      'lastSent',
+      'pending',
+      'subscriptions',
+      'version',
+      'workspaceSwitches',
+    ])
+    assert.deepEqual(first.workspaceSwitches, [])
+    assert.deepEqual(first.featureSwitches, [])
     assert.equal((first.subscriptions as unknown[]).length, 1)
     assert.deepEqual(first.lastSent, {})
     assert.deepEqual(first.bucket, {})
@@ -128,6 +184,27 @@ test('notifications.json persists the four spec sections and two consecutive wri
     const second = await store.read()
     assert.deepEqual(second.subscriptions.map(subscription => subscription.feature).sort(), ['alpha', 'beta'])
     assert.deepEqual(second.subscriptions.find(entry => entry.feature === 'alpha')?.threadId, 'om_topic')
+  })
+})
+
+test('workspace and feature switches persist across reads and keep their targets', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run((state) => {
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true, chatId: CHAT, threadId: 'om_topic' })
+      setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'alpha', enabled: false })
+    })
+    const reloaded = await new NotificationStore(store.path()).read()
+    const workspaceSwitch = reloaded.workspaceSwitches.find(entry => entry.workspace === WORKSPACE)
+    assert.deepEqual(workspaceSwitch, {
+      workspace: WORKSPACE,
+      enabled: true,
+      chatId: CHAT,
+      threadId: 'om_topic',
+    })
+    assert.deepEqual(reloaded.featureSwitches, [{ workspace: WORKSPACE, feature: 'alpha', enabled: false }])
+    assert.equal(workspaceSwitchEnabled(reloaded, WORKSPACE), true)
+    assert.equal(featureSwitchEnabled(reloaded, WORKSPACE, 'alpha'), false)
+    assert.equal(featureSwitchEnabled(reloaded, WORKSPACE, 'never-written'), true)
   })
 })
 
@@ -278,6 +355,7 @@ test('the same state version is suppressed, a changed version re-enables, and bo
       by: 'human',
       at: NOW,
     }))
+    await store.run(state => setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true }))
     const workspaceKey = key()
     assert.equal(notificationNeedsSend((await store.read()), workspaceKey, 'run-1'), true,
       'a subscribed event with a fresh version needs a send')
@@ -304,13 +382,16 @@ test('the same state version is suppressed, a changed version re-enables, and bo
 
 test('a full history of sent versions keeps the latest and does not grow per event kind', async () => {
   await withStateFile(async (_file, store) => {
-    await store.run(state => subscribe(state, {
-      chatId: CHAT,
-      workspace: WORKSPACE,
-      feature: 'demo',
-      by: 'human',
-      at: NOW,
-    }))
+    await store.run((state) => {
+      subscribe(state, {
+        chatId: CHAT,
+        workspace: WORKSPACE,
+        feature: 'demo',
+        by: 'human',
+        at: NOW,
+      })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+    })
     await store.run(async (state) => {
       for (const eventKind of NOTIFY_EVENT_KINDS) {
         notificationMarkSent(state, key({ eventKind }), `version:${eventKind}`)
@@ -342,13 +423,16 @@ test('the dedupe key is the spec four-tuple and ignores the thread', () => {
 
 test('run.orchestrator-failed is a recognised kind with its own dedupe slot', async () => {
   await withStateFile(async (_file, store) => {
-    await store.run(state => subscribe(state, {
-      chatId: CHAT,
-      workspace: WORKSPACE,
-      feature: 'demo',
-      by: 'human',
-      at: NOW,
-    }))
+    await store.run((state) => {
+      subscribe(state, {
+        chatId: CHAT,
+        workspace: WORKSPACE,
+        feature: 'demo',
+        by: 'human',
+        at: NOW,
+      })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+    })
     const version = 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'
     await store.run((state) => {
       notificationMarkSent(state, key({ eventKind: 'run.failed' }), 'failed:01-first:4')
@@ -371,15 +455,40 @@ test('run.orchestrator-failed is a recognised kind with its own dedupe slot', as
   })
 })
 
-test('matching subscriptions may be selected by chat and feature regardless of thread', () => {
+test('matching targets are selected by chat and feature regardless of thread, but only when both switches are on', () => {
   const state = emptyNotificationState()
   subscribe(state, { chatId: CHAT, threadId: 'om_one', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
   subscribe(state, { chatId: CHAT, threadId: 'om_two', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
   subscribe(state, { chatId: 'oc_other', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
   subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'other', by: 'human', at: NOW })
-  assert.equal(matchingSubscriptions(state, key()).length, 2, 'a key without a thread matches every thread of the chat')
-  assert.equal(matchingSubscriptions(state, key({ threadId: 'om_two' })).length, 1)
-  assert.equal(matchingSubscriptions(state, key({ feature: 'missing' })).length, 0)
+  assert.equal(matchingNotificationTargets(state, key()).length, 0,
+    'the default-off workspace switch hides every target')
+  setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+  assert.equal(matchingNotificationTargets(state, key()).length, 1,
+    'one chat is one target, so its several threads are not several recipients')
+  assert.equal(matchingNotificationTargets(state, key({ threadId: 'om_one' })).length, 1,
+    'the first target of the chat is the one delivery uses')
+  assert.equal(matchingNotificationTargets(state, key({ threadId: 'om_two' })).length, 0,
+    'a later thread of the same chat is deduped out')
+  assert.equal(matchingNotificationTargets(state, key({ feature: 'missing' })).length, 0)
+  setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'demo', enabled: false })
+  assert.equal(matchingNotificationTargets(state, key()).length, 0,
+    'a feature switch off hides its targets even with the workspace switch on')
+})
+
+test('a workspace switch target reaches a default-on feature without any subscription record', () => {
+  const state = emptyNotificationState()
+  setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true, chatId: 'oc_workspace_target', threadId: 'om_topic' })
+  const targets = notificationTargets(state, WORKSPACE, 'brand-new-feature')
+  assert.deepEqual(targets, [{
+    chatId: 'oc_workspace_target',
+    threadId: 'om_topic',
+    workspace: WORKSPACE,
+    feature: 'brand-new-feature',
+  }])
+  assert.equal(notificationNeedsSend(state, key({ chatId: 'oc_workspace_target', threadId: 'om_topic', feature: 'brand-new-feature' }), 'v1'), true)
+  setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'brand-new-feature', enabled: false })
+  assert.deepEqual(notificationTargets(state, WORKSPACE, 'brand-new-feature'), [])
 })
 
 test('an empty state version is refused instead of suppressing or resending blindly', () => {
@@ -416,7 +525,7 @@ test('a sorted snapshot of the state is stable across reads', async () => {
   })
 })
 
-test('clearFeatureNotifications drops every chat/thread subscription and pending entry of one feature only', async () => {
+test('clearFeatureNotifications drops the feature\'s targets, pending entries and switch override only', async () => {
   await withStateFile(async (_file, store) => {
     await store.run((state) => {
       subscribe(state, { chatId: CHAT, threadId: 'om_one', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
@@ -424,7 +533,12 @@ test('clearFeatureNotifications drops every chat/thread subscription and pending
       subscribe(state, { chatId: 'oc_other_chat', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
       subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'other', by: 'human', at: NOW })
       subscribe(state, { chatId: CHAT, workspace: '/workspace/other', feature: 'demo', by: 'human', at: NOW })
-      assert.equal(notificationMarkSent(state, key(), 'version-1'), true)
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+      setWorkspaceSwitch(state, { workspace: '/workspace/other', enabled: true })
+      setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'demo', enabled: false })
+      setFeatureSwitch(state, { workspace: WORKSPACE, feature: 'other', enabled: false })
+      setFeatureSwitch(state, { workspace: '/workspace/other', feature: 'demo', enabled: false })
+      state.lastSent[dedupeKey(key())] = 'version-1'
       state.bucket[CHAT] = { tokens: 3, updatedAt: NOW }
       state.pending.push(
         pending('demo', { threadId: 'om_one' }),
@@ -455,6 +569,13 @@ test('clearFeatureNotifications drops every chat/thread subscription and pending
     )
     assert.equal(state.lastSent[dedupeKey(key())], 'version-1', 'the dedupe memory is left alone')
     assert.deepEqual(state.bucket[CHAT], { tokens: 3, updatedAt: NOW }, 'the per-chat bucket is left alone')
+    assert.deepEqual(
+      state.featureSwitches.map(entry => `${entry.workspace}/${entry.feature}`).sort(),
+      [`${WORKSPACE}/other`, '/workspace/other/demo'].sort(),
+      'the archived feature switch override is dropped; other features and workspaces keep theirs',
+    )
+    assert.equal(workspaceSwitchEnabled(state, WORKSPACE), true,
+      'the workspace master switch is left alone')
 
     const again = await store.run(state => clearFeatureNotifications(state, WORKSPACE, 'demo'))
     assert.deepEqual(again.removedSubscriptions, [])

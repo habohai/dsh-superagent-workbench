@@ -39,7 +39,7 @@ import { NotificationQuietHoursStore } from './notification-store.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，读取 / 开关 feature 的飞书通知订阅，或设置全局勿扰时段"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，读取 / 开关 feature 的飞书通知订阅开关或 workspace 的通知总开关，或设置全局勿扰时段"
 
 type WorkspaceAction =
   | 'list'
@@ -68,6 +68,7 @@ type WorkspaceAction =
   | 'notify-status'
   | 'notify-on'
   | 'notify-off'
+  | 'notify-workspace'
   | 'notify-quiet-hours'
   | 'notify-quiet-hours-set'
 
@@ -98,6 +99,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'notify-status',
   'notify-on',
   'notify-off',
+  'notify-workspace',
   'notify-quiet-hours',
   'notify-quiet-hours-set',
 ]
@@ -105,6 +107,9 @@ const ACTIONS: readonly WorkspaceAction[] = [
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
 
 const NOTIFY_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['notify-status', 'notify-on', 'notify-off'])
+
+/** The panel-only workspace master switch action; it never takes a feature. */
+const NOTIFY_WORKSPACE_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['notify-workspace'])
 
 const QUIET_HOURS_ACTIONS: ReadonlySet<WorkspaceAction> = new Set([
   'notify-quiet-hours',
@@ -443,6 +448,18 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       || requestId !== undefined || repairStatus !== undefined || resolution !== undefined) {
       throw requestError(`${typedAction} accepts only workspace, feature, chatId and threadId.`)
     }
+  } else if (NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
+    if (workspace === undefined) throw requestError(`workspace is required for ${typedAction}.`)
+    if (quietHoursEnabled === undefined) {
+      throw requestError('notify-workspace requires enabled: true or false.')
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || feature !== undefined || task !== undefined || answer !== undefined
+      || reason !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || requestId !== undefined || repairStatus !== undefined || resolution !== undefined) {
+      throw requestError('notify-workspace accepts only workspace, enabled, chatId and threadId.')
+    }
   } else if (QUIET_HOURS_ACTIONS.has(typedAction)) {
     // The global quiet-hours setting is not tied to a Workspace: the role
     // check in executeQuietHoursCommand admits only the Portfolio Controller.
@@ -482,14 +499,14 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   if (workspace !== undefined && typedAction !== 'answer-task'
     && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket'
-    && !NOTIFY_ACTIONS.has(typedAction)) {
+    && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
     throw requestError(`workspace is only supported for answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
   }
-  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
-    throw requestError(`chatId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
+  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
+    throw requestError(`chatId is only supported for notify-status, notify-on, notify-off or notify-workspace, not ${typedAction}.`)
   }
-  if (threadId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
-    throw requestError(`threadId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
+  if (threadId !== undefined && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
+    throw requestError(`threadId is only supported for notify-status, notify-on, notify-off or notify-workspace, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
     throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
@@ -530,8 +547,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (resolution !== undefined && typedAction !== 'settle-repair-request') {
     throw requestError(`resolution is only supported for settle-repair-request, not ${typedAction}.`)
   }
-  if (quietHoursEnabled !== undefined && typedAction !== 'notify-quiet-hours-set') {
-    throw requestError(`enabled is only supported for notify-quiet-hours-set, not ${typedAction}.`)
+  if (quietHoursEnabled !== undefined
+    && typedAction !== 'notify-quiet-hours-set'
+    && typedAction !== 'notify-workspace') {
+    throw requestError(`enabled is only supported for notify-workspace or notify-quiet-hours-set, not ${typedAction}.`)
   }
   if (quietHoursStart !== undefined && typedAction !== 'notify-quiet-hours-set') {
     throw requestError(`start is only supported for notify-quiet-hours-set, not ${typedAction}.`)
@@ -738,6 +757,7 @@ async function executeRequest(
     case 'notify-status':
     case 'notify-on':
     case 'notify-off':
+    case 'notify-workspace':
       return await executeNotifyCommand({ ctx, operations, agent, request })
     case 'notify-quiet-hours':
     case 'notify-quiet-hours-set':
@@ -787,6 +807,18 @@ async function executeNotifyCommand(input: {
     ? undefined
     : { chatId: request.chatId, ...(request.threadId === undefined ? {} : { threadId: request.threadId }) }
   const sessionId = String(agent.id)
+  if (request.action === 'notify-workspace') {
+    return await notify.setWorkspaceSwitch({
+      sessionId,
+      workspace,
+      enabled: request.enabled === true,
+      by: 'human',
+      ...(conversation === undefined ? {} : { conversation }),
+      ...(agent.session.header.origin === undefined
+        ? {}
+        : { callerOrigin: agent.session.header.origin }),
+    })
+  }
   if (request.action === 'notify-on') {
     return await notify.on({
       sessionId,
@@ -859,7 +891,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), read / change a feature\'s Feishu notification subscription, or set the global quiet-hours window', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), read / change a feature\'s Feishu notification switch or a Workspace\'s notification master switch, or set the global quiet-hours window', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

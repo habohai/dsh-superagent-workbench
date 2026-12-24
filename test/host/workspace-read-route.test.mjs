@@ -1180,6 +1180,10 @@ test('the read route serves notify-status and notify-quiet-hours with the comman
   assert.equal(controllerStatus.value.bound, false, 'no gateway binding exists in this Host home')
   assert.equal(typeof controllerStatus.value.unboundReason?.message, 'string')
   assert.deepEqual(controllerStatus.value.subscriptions, [])
+  assert.equal(controllerStatus.value.workspaceSwitch, false, 'the read returns the default-off workspace switch')
+  assert.deepEqual(controllerStatus.value.featureSwitches, [
+    { feature: 'alpha', enabled: true, effective: false },
+  ], 'the read returns each default-on feature switch and its AND-gated effective value')
 
   // Domain Lead: its own Workspace only; another Workspace and other roles are refused.
   const leadOwn = await readRoute({

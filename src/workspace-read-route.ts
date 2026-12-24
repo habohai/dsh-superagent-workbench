@@ -549,8 +549,11 @@ export interface PanelNotifyReadInput {
 /**
  * Run the read-only `notify-status` query the panel command and the read
  * route share. It resolves the controller's gateway-bot p2p target through the
- * same `NotifyOperations` instance and writes nothing. The Workspace admission
- * is the command's durable-role check.
+ * same `NotifyOperations` instance and writes nothing. The payload reports the
+ * workspace-level master switch, every feature switch with its effective
+ * value, the recorded delivery targets, the target conversation and any
+ * unbound reason. The Workspace admission is the command's durable-role
+ * check.
  * @param ctx - Host context carrying the notification operations service.
  * @param operations - shared Workspace operations (the durable list).
  * @param agent - the acting Agent.

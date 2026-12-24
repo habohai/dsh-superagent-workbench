@@ -17,7 +17,7 @@ import type { NotificationPolicy } from '../src/notification-policy.js'
 import { renderCoalescedNotification, renderDigestNotification } from '../src/notification-render.js'
 import { createNotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, subscribe } from '../src/notification-store.js'
+import { NotificationStore, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
 import type { NotificationBucket } from '../src/notification-store.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
 
@@ -93,14 +93,17 @@ async function harness(options: { config?: NotifyConfigInput } = {}): Promise<Ha
       clock = milliseconds
     },
     subscribe: async (feature = FEATURE) => {
-      await store.run(state => subscribe(state, {
-        chatId: CHAT,
-        threadId: THREAD,
-        workspace,
-        feature,
-        by: 'human',
-        at: new Date(NOW).toISOString(),
-      }))
+      await store.run((state) => {
+        setWorkspaceSwitch(state, { workspace, enabled: true })
+        subscribe(state, {
+          chatId: CHAT,
+          threadId: THREAD,
+          workspace,
+          feature,
+          by: 'human',
+          at: new Date(NOW).toISOString(),
+        })
+      })
     },
     close: async () => {
       await rm(root, { recursive: true, force: true })
@@ -390,6 +393,37 @@ test('a Config-overridden bucket capacity folds the next message earlier', async
     await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(h.sent.length, 3, 'the third message is one digest, not one more per-event send')
     assert.match(h.sent[2].text, /three-ticket/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the policy judges by the workspace switch AND the feature switch, not by a subscription record', async () => {
+  const h = await harness()
+  try {
+    await h.store.run(state => subscribe(state, {
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace: h.workspace,
+      feature: FEATURE,
+      by: 'human',
+      at: new Date(NOW).toISOString(),
+    }))
+    const offByDefault = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(offByDefault.outcome, 'suppressed',
+      'a subscription record alone does not turn notifications on')
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    await h.store.run(state => setWorkspaceSwitch(state, { workspace: h.workspace, enabled: true }))
+    const enabled = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(enabled.outcome, 'buffered', 'workspace switch on and the default-on feature switch allow delivery')
+    assert.equal(enabled.buffered, 1)
+
+    await h.store.run(state => setFeatureSwitch(state, { workspace: h.workspace, feature: FEATURE, enabled: false }))
+    const offFeature = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '02-second', 'needs-human:02-second@blocked#1'))
+    assert.equal(offFeature.outcome, 'suppressed', 'a feature switch off suppresses even with the workspace switch on')
+    assert.equal((await h.store.read()).pending.length, 1, 'no new pending entry for the switched-off feature')
   } finally {
     await h.close()
   }
