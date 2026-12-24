@@ -371,6 +371,7 @@ export const en = {
   'error.unexpectedOverview': 'Unexpected response from the Workspace overview operation.',
   'error.unexpectedStatus': 'Unexpected response from the initialization status operation.',
   'error.unexpectedNeedYou': 'Unexpected response from the need-you operation.',
+  'error.unexpectedNotifyStatus': 'Unexpected response from the notification status operation.',
   'error.needYouAuthorizationNoWorkspace': 'The authorization row has no Workspace root, so its run authority cannot be granted.',
   'error.unexpectedController': 'Unexpected response from the Portfolio Controller session operation.',
   'error.unexpectedClaim': 'Unexpected response from the initialization claim operation.',
@@ -570,6 +571,23 @@ export const en = {
   // config (verify-config/04). Informational only: a run is never blocked.
   'verify.unconfigured.title': 'Verification is not configured for this Workspace',
   'verify.unconfigured.reminder': 'Domain Lead: probe verification-command candidates from the repository files (package.json scripts, Makefile, CI, README) and have the human confirm one before writing .scratch/verify-config.json (for example through /workspace-init or superagent_workspace set-verify-config). Runs still continue and are never blocked.',
+  // Feishu notification subscriptions for both workbenches. The state,
+  // target and unbound / ambiguous reason are Host facts (notify-status); the
+  // switch sends the 01 notify-on / notify-off panel command.
+  'notify.title': 'Feishu notifications',
+  'notify.hint': 'One switch per feature. New subscriptions notify the Portfolio Controller Session\'s gateway-bot p2p chat.',
+  'notify.label': 'Feishu notifications',
+  'notify.on': 'On',
+  'notify.off': 'Off',
+  'notify.state.on': 'Subscribed',
+  'notify.state.off': 'Not subscribed',
+  'notify.toggleAria': 'Toggle Feishu notifications for {feature}',
+  'notify.saving': 'Saving…',
+  'notify.loading': 'Loading notification state…',
+  'notify.empty': 'This Workspace has no features with notification settings.',
+  'notify.target': 'Target conversation: {target}',
+  'notify.thread': 'thread {threadId}',
+  'notify.readError': 'Could not read the notification state: {message}',
   // The schedulability verdict copy is owned by the shared check module, so
   // the Host messages and this panel dictionary cannot drift apart.
   ...FEATURE_SCHEDULABILITY_COPY_EN,
@@ -933,6 +951,7 @@ export const zh: Record<MessageKey, string> = {
   'error.unexpectedOverview': 'Workspace 概览操作返回了意外响应。',
   'error.unexpectedStatus': '初始化状态操作返回了意外响应。',
   'error.unexpectedNeedYou': '待你处理读取返回了意外响应。',
+  'error.unexpectedNotifyStatus': '通知状态读取返回了无法识别的结果。',
   'error.needYouAuthorizationNoWorkspace': '这条授权行没有 Workspace 根路径，无法为它授予 run 权限。',
   'error.unexpectedController': '总控会话操作返回了意外响应。',
   'error.unexpectedClaim': '初始化提示领取操作返回了意外响应。',
@@ -1129,6 +1148,22 @@ export const zh: Record<MessageKey, string> = {
   // 本 Workspace 没有验证配置时的可见提示（verify-config/04）；只读提示，不阻断 run。
   'verify.unconfigured.title': '本 Workspace 未配置验证',
   'verify.unconfigured.reminder': '领域主责：探测仓库里的验证命令候选（package.json scripts、Makefile、CI、README），经人确认后写入 .scratch/verify-config.json（可用 /workspace-init 或 superagent_workspace set-verify-config）。run 照常继续，绝不会被阻断。',
+  // 两个工作台的飞书通知订阅：状态 / 目标 / 未绑定原因都是 notify-status 的
+  // Host 事实；开关发送 01 的 notify-on / notify-off 面板命令。
+  'notify.title': '飞书通知',
+  'notify.hint': '每个 feature 一个开关；新订阅通知发送到总控会话绑定的网关机器人私聊（p2p）。',
+  'notify.label': '飞书通知',
+  'notify.on': '开',
+  'notify.off': '关',
+  'notify.state.on': '已订阅',
+  'notify.state.off': '未订阅',
+  'notify.toggleAria': '切换 {feature} 的飞书通知',
+  'notify.saving': '保存中…',
+  'notify.loading': '正在读取通知状态…',
+  'notify.empty': '这个 Workspace 没有可设置通知的 feature。',
+  'notify.target': '目标会话：{target}',
+  'notify.thread': '话题 {threadId}',
+  'notify.readError': '读取通知状态失败：{message}',
   ...FEATURE_SCHEDULABILITY_COPY_ZH,
 }
 

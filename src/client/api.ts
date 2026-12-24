@@ -587,6 +587,55 @@ export function readNeedYou(value: unknown): NeedYouResult {
   )
 }
 
+function isNotifyConversationView(value: unknown): value is NotifyConversationView {
+  if (!isJsonRecord(value)) return false
+  if (typeof value.chatId !== 'string' || value.chatId === '') return false
+  return value.threadId === undefined || (typeof value.threadId === 'string' && value.threadId !== '')
+}
+
+function isNotifySubscriptionView(value: unknown): value is NotifySubscriptionView {
+  if (!isJsonRecord(value)) return false
+  return typeof value.chatId === 'string' && value.chatId !== ''
+    && typeof value.workspace === 'string' && typeof value.feature === 'string' && value.feature !== ''
+    && (value.threadId === undefined || typeof value.threadId === 'string')
+}
+
+function isNotifyTargetView(value: unknown): value is NotifyTargetView {
+  if (!isJsonRecord(value)) return false
+  return isNotifyConversationView(value.conversation)
+    && (value.sessionId === undefined || typeof value.sessionId === 'string')
+}
+
+function isNotifyUnboundReasonView(value: unknown): value is NotifyUnboundReasonView {
+  if (!isJsonRecord(value)) return false
+  return typeof value.code === 'string' && typeof value.kind === 'string'
+    && typeof value.message === 'string' && value.message !== ''
+    && (value.candidates === undefined
+      || (Array.isArray(value.candidates) && value.candidates.every(item => typeof item === 'string')))
+}
+
+/**
+ * Read the notify-status shape from one command result. The state / target /
+ * unbound reason come verbatim from the Host's 01 read command; the Client
+ * never resolves a conversation or derives a binding itself.
+ * @param value - parsed command result.
+ * @returns the current subscription state and its controller p2p target.
+ */
+export function readNotifyStatus(value: unknown): NotifyStatusResult {
+  if (isJsonRecord(value) && value.action === 'status'
+    && typeof value.workspace === 'string' && value.workspace !== ''
+    && (value.feature === undefined || typeof value.feature === 'string')
+    && Array.isArray(value.subscriptions) && value.subscriptions.every(isNotifySubscriptionView)
+    && typeof value.bound === 'boolean'
+    && (value.bound ? isNotifyTargetView(value.target) : isNotifyUnboundReasonView(value.unboundReason))) {
+    return value as unknown as NotifyStatusResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the notification status operation.',
+    'unexpectedNotifyStatus',
+  )
+}
+
 /**
  * Read the controller-session shape from one command result.
  * @param value - parsed command result.
@@ -627,6 +676,52 @@ export function readPlanningRequirementRun(value: unknown): PlanningRequirementR
   )
 }
 
+/** A conversation the notification target resolves to (a gateway-bot p2p chat). */
+export interface NotifyConversationView {
+  chatId: string
+  threadId?: string
+}
+
+/** The controller Session and its single p2p conversation notifications go to. */
+export interface NotifyTargetView {
+  sessionId?: string
+  conversation: NotifyConversationView
+}
+
+/** Why no notification target resolves; the Host sends readable, localized copy. */
+export interface NotifyUnboundReasonView {
+  code: string
+  kind: string
+  message: string
+  sessionId?: string
+  candidates?: string[]
+}
+
+/** One stored feature subscription, as the notify-status read returns it. */
+export interface NotifySubscriptionView {
+  chatId: string
+  threadId?: string
+  workspace: string
+  feature: string
+  by?: string
+  at?: string
+}
+
+/** Result of the panel's read-only notify-status command. */
+export interface NotifyStatusResult {
+  action: 'status'
+  workspace: string
+  feature?: string
+  subscriptions: NotifySubscriptionView[]
+  /** True when one conversation can be written to right now. */
+  bound: boolean
+  /** The resolved target; present when `bound` is true. */
+  target?: NotifyTargetView
+  /** Why no target resolves; present when `bound` is false. */
+  unboundReason?: NotifyUnboundReasonView
+  message?: string
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -652,6 +747,9 @@ export interface WorkspaceRequest {
     | 'finalise-ticket'
     | 'cancel-ticket'
     | 'settle-repair-request'
+    | 'notify-status'
+    | 'notify-on'
+    | 'notify-off'
   path?: string
   title?: string
   takeover?: boolean
@@ -692,6 +790,10 @@ export interface WorkspaceRequest {
   status?: 'accepted' | 'rejected'
   /** Non-empty resolution note recorded with the settlement. */
   resolution?: string
+  /** Explicit conversation for notify-on / notify-off when the controller has several p2p bindings. */
+  chatId?: string
+  /** Optional thread/topic inside chatId for the notify actions. */
+  threadId?: string
 }
 
 /** The 定稿 Workspace request of one draft ticket. */
@@ -723,6 +825,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedOverview'
   | 'unexpectedStatus'
   | 'unexpectedNeedYou'
+  | 'unexpectedNotifyStatus'
   | 'unexpectedController'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
