@@ -29,6 +29,7 @@ import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
 import type { NotifyEventKind } from './notification-store.js'
+import { agentModelOptions } from './agent-model.js'
 import { FEISHU_SEND_TOOL_NAME } from './notification-transport.js'
 import type { NotificationWarn } from './notification-send.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
@@ -350,7 +351,7 @@ export interface SubagentNotificationSummaryDeps {
   parent: (facts: NotificationSummaryFacts) => Agent | undefined | Promise<Agent | undefined>
   /** Working directory of the helper; defaults to the event Workspace. */
   cwd?: (facts: NotificationSummaryFacts) => string
-  /** Optional provider/model route the Host considers cheap. */
+  /** Optional explicit route the Host considers cheap; when absent the parent's current model is carried explicitly. */
   agentOptions?: AgentOptions
   /** Readable warning sink for launch/consumption problems. */
   warn?: NotificationWarn
@@ -375,6 +376,9 @@ export function createSubagentNotificationSummaryRunner(
       }
       const childId = SessionId(randomUUID())
       const policyId = String(childId)
+      // Carry the parent's current model explicitly; the configured cheap route
+      // still wins when a deployment names one.
+      const agentOptions = deps.agentOptions ?? agentModelOptions(parent)
       deps.policies.registerReadOnlyReviewer(policyId, NOTIFICATION_SUMMARY_ALLOWED_TOOLS)
       let activation: SubagentActivation
       try {
@@ -388,7 +392,7 @@ export function createSubagentNotificationSummaryRunner(
           prompt: [{ type: 'text', text: request.prompt }] as ContentBlock[],
           outputSchema: NOTIFICATION_SUMMARY_JSON_SCHEMA,
           delivery: 'caller',
-          ...(deps.agentOptions === undefined ? {} : { agentOptions: deps.agentOptions }),
+          ...(agentOptions === undefined ? {} : { agentOptions }),
         })
       } catch (error) {
         deps.policies.discardReadOnlyReviewer(policyId)

@@ -21,6 +21,7 @@ import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { agentModelOptions } from './agent-model.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type {
   FinalReviewRecord,
@@ -1725,6 +1726,7 @@ export function createFinalReviewOperations(
         const prompt = auxiliaryPrompt(root, feature, readiness.finalised, focus)
         policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
         const signal = input.signal ?? new AbortController().signal
+        const reviewerModel = agentModelOptions(input.agent)
         let activation
         try {
           activation = await ctx.subagents.startActivation({
@@ -1737,6 +1739,7 @@ export function createFinalReviewOperations(
             prompt: [{ type: 'text', text: prompt }] as ContentBlock[],
             outputSchema: AUXILIARY_REVIEW_JSON_SCHEMA,
             delivery: 'caller',
+            ...(reviewerModel === undefined ? {} : { agentOptions: reviewerModel }),
           })
         } catch (error) {
           policies.discardReadOnlyReviewer(reviewerSessionId)

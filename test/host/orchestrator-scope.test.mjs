@@ -5,15 +5,26 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
-import { deferred, runPlan } from './helpers/workspace-run-script.mjs'
 import {
+  deferred,
+  emitText,
+  emitToolCall,
+  runPlan,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+import {
+  REVIEW_TOOL,
   RUN_TOOL,
   TASK_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
   freshDir,
+  followupUser,
   grantModule,
   host,
+  lastToolMessageText,
+  messageText,
   nextProvider,
   orchestratorModule,
   registerAdapter,
@@ -355,4 +366,121 @@ test('a ghost running ticket is blocked through an internal principal when the o
     false,
     'the internal principal is released after the correction',
   )
+})
+
+test('a fixed orchestrator whose in-memory scope was dropped syncs the controller current model before the next delegate', async () => {
+  const provider = nextProvider('scope-model-sync')
+  const standbyGate = deferred()
+  const startedGrants = new Set()
+  const reviewedGrants = new Set()
+  let activeGrantId = ''
+  const workerCalls = []
+  const worker = scriptedWorker()
+  const director = {
+    worker: async function* (options) {
+      workerCalls.push(options)
+      yield* worker(options)
+    },
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (grantId === undefined) {
+        await standbyGate.promise
+        yield* emitText('standing by for a run grant')
+        return
+      }
+      if (!startedGrants.has(grantId)) {
+        startedGrants.add(grantId)
+        activeGrantId = grantId
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!reviewedGrants.has(grantId) && lastToolMessageText(options).includes('waiting-review')) {
+        reviewedGrants.add(grantId)
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The fixed orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      yield* emitText(`SUPERAGENT_REPORT completed\nRun completed under grant ${activeGrantId}.`)
+    },
+  }
+  const { orchestratorCalls } = registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-scope-model', ['repo-a'], provider)
+  const draft = ticketBody('01', 'Build widget').replace('**Execution:** pending', '**Execution:** draft')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', draft)
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed?.sessionId)
+  const orchestratorId = fixed.sessionId
+  standbyGate.resolve()
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the finalisation standby turn to settle')
+  assert.ok(orchestratorCalls.length > 0)
+  assert.equal(orchestratorCalls[0].model, 'fake-model')
+
+  // The next delegate must work from the durable grant/run state alone, not
+  // from any in-memory orchestrator scope. The cold model sync therefore has
+  // to use the subagent service and restore the role for the new grant.
+  orchestratorModule.orchestratorScopes.release(orchestratorId)
+  assert.equal(orchestratorModule.orchestratorScopes.has(orchestratorId), false)
+
+  controller.model.select({ provider, model: 'fake-model-next' })
+  const callsBeforeSwitch = orchestratorCalls.length
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.equal(value.orchestrator, orchestratorId)
+  assert.equal(orchestratorModule.orchestratorScopes.has(orchestratorId), true,
+    'the delegate re-registers the orchestrator scope for the new grant')
+  assert.equal(orchestratorModule.orchestratorScopes.get(orchestratorId).grantId, value.grantId)
+  assert.equal(orchestratorModule.orchestratorScopes.get(orchestratorId).plan.length, 1,
+    'the restored scope carries the delegated Task Packet plan, not an empty fallback')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed' && record?.grantId === value.grantId
+  }, 'the scope-restored model-switch run to complete')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[value.grantId]?.status === 'revoked',
+    'the new grant to be revoked at the terminal run')
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the fixed orchestrator to settle')
+
+  const events = (await ctx.sessionQuery.readSession(orchestratorId)).events
+  assert.equal(events.filter(event => event.type === 'model/selection').at(-1).data.model, 'fake-model-next',
+    'the dropped-scope fixed orchestrator records the controller current model')
+  assert.equal(
+    orchestratorCalls.slice(callsBeforeSwitch).every(call => call.model === 'fake-model-next'),
+    true,
+  )
+  assert.equal(workerCalls.length, 1)
+  assert.equal(workerCalls[0].model, 'fake-model-next',
+    'the Worker inherits the synchronised orchestrator model after the scope restore')
+  const workerHeaders = (await ctx.sessionQuery.readSession(workerCalls[0].sessionId)).events
+    .filter(event => event.type === 'request/header')
+  assert.ok(workerHeaders.length > 0)
+  assert.equal(workerHeaders.at(-1).data.header.config.model, 'fake-model-next')
 })

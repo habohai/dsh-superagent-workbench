@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
@@ -36,6 +36,7 @@ import {
   renderOrchestratorReport,
 } from '../orchestrator.js'
 import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
+import { agentModelOptions, sameModelSelection } from '../agent-model.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
 import { isPortfolioControllerSession } from '../portfolio-controller.js'
 import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
@@ -966,6 +967,51 @@ export function createOrchestratorOperations(
     }
   }
 
+  /**
+   * Bring the fixed orchestrator's next model step onto the caller's current
+   * model before continuing it. A live Agent records the selection directly;
+   * a cold one uses the subagent service's maintenance restore, which validates
+   * the route and never changes the user's default model. An already identical
+   * selection is left untouched so repeated delegates do not append another
+   * `model/selection` event.
+   * @param controller - live Portfolio Controller delegating the run.
+   * @param orchestratorId - the feature's fixed orchestrator Session.
+   * @param selection - the controller's current model choice, when it names one.
+   * @param signal - cancellation for the maintenance restore.
+   */
+  async function syncFixedOrchestratorModel(
+    controller: Agent,
+    orchestratorId: SessionId,
+    selection: Readonly<ModelSelection> | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (selection === undefined) return
+    const live = ctx.agents.get(orchestratorId)
+    if (live !== undefined) {
+      if (sameModelSelection(live.model.current(), selection)) return
+      live.model.select(selection)
+      return
+    }
+    // Read the cold child's folded next choice before restoring it for
+    // maintenance: a matching selection needs no write at all.
+    try {
+      const observation = await ctx.sessionQuery.observeSession(orchestratorId)
+      try {
+        if (sameModelSelection(observation.projections?.values.modelSelection?.next ?? undefined, selection)) return
+      } finally {
+        observation[Symbol.dispose]()
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the fixed orchestrator %s model before syncing it failed: %o', orchestratorId, error)
+    }
+    await ctx.subagents.selectModel(
+      orchestratorId,
+      selection,
+      { kind: 'ancestor', agent: controller },
+      signal,
+    )
+  }
+
   async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
     input.signal?.throwIfAborted()
     const agent = input.agent
@@ -1046,6 +1092,8 @@ export function createOrchestratorOperations(
       sessionId: String(SessionId(randomUUID())),
     })
     const orchestratorId = fixed.record.sessionId
+    const controllerModel = agent.model.current()
+    const controllerModelOptions = agentModelOptions(agent)
     const issued = await issueControllerGrant(agent, root, feature, orchestratorId)
     const name = await pinFixedOrchestratorName({
       workspace: root,
@@ -1091,8 +1139,6 @@ export function createOrchestratorOperations(
       startedAt: new Date().toISOString(),
       started: false,
     }
-    orchestratorScopes.register(scope)
-
     const prompt = [{
       type: 'text',
       text: orchestratorPrompt({
@@ -1137,7 +1183,24 @@ export function createOrchestratorOperations(
       })
     }
 
+    if (materialised) {
+      // Reuse: carry the controller's current model onto the existing fixed
+      // Session before the new grant prompt can wake its next model step.
+      try {
+        await syncFixedOrchestratorModel(
+          agent,
+          SessionId(orchestratorId),
+          controllerModel,
+          input.signal ?? new AbortController().signal,
+        )
+      } catch (error) {
+        return await failOrchestratorLaunch(error)
+      }
+      orchestratorScopes.register(scope)
+    }
+
     if (!materialised) {
+      orchestratorScopes.register(scope)
       // First materialisation of this feature's fixed orchestrator (the
       // on-demand fallback: no first-finalisation hook ran for this feature):
       // spawn the Session with the reserved id, as the controller's child.
@@ -1157,6 +1220,7 @@ export function createOrchestratorOperations(
           cwd: orchestratorWorkingDirectory(root, feature),
           prompt,
           delivery: 'caller',
+          ...(controllerModelOptions === undefined ? {} : { agentOptions: controllerModelOptions }),
           ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
         })
       } catch (error) {

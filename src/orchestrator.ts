@@ -32,6 +32,7 @@ import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { agentModelOptions } from './agent-model.js'
 import { orchestratorActivationLabel } from './subagent-labels.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
@@ -1142,6 +1143,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
     startedAt: new Date().toISOString(),
     started: false,
   })
+  const modelOptions = agentModelOptions(parent)
   let activation
   try {
     activation = await ctx.subagents.startActivation({
@@ -1154,6 +1156,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
       cwd: orchestratorWorkingDirectory(workspace, feature),
       prompt: [{ type: 'text', text: fixedOrchestratorStandbyPrompt({ workspace, feature }) }],
       delivery: 'caller',
+      ...(modelOptions === undefined ? {} : { agentOptions: modelOptions }),
       ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
     })
   } catch (error) {
