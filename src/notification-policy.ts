@@ -125,6 +125,19 @@ export interface NotificationPolicy {
   /** Submit several events in order; each gets the same window / bucket rules. */
   submitAll(events: readonly NotifyEvent[]): Promise<NotificationPolicySubmitResult[]>
   /**
+   * Drop buffered `deferred` needs-human snapshots of one feature whose state
+   * version is no longer current. Called by the observer after a fresh
+   * observation: finalising the last draft (or changing its state) must stop
+   * the waiting event from being sent from an already-buffered snapshot.
+   * @param input - the feature and the deferred needs-human versions still current.
+   * @returns how many pending entries were removed.
+   */
+  retractDeferred(input: {
+    workspace: string
+    feature: string
+    keep: readonly string[]
+  }): Promise<number>
+  /**
    * Evaluate due windows and refill buckets. It never starts a timer; the Host
    * calls this from its existing tick.
    * @param input - optional clock override for deterministic callers.
@@ -707,6 +720,23 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     })
   }
 
+  const retractDeferred: NotificationPolicy['retractDeferred'] = async (input) => {
+    return await exclusive(async () => {
+      const keep = new Set(input.keep)
+      return await deps.store.run((state) => {
+        const before = state.pending.length
+        state.pending = state.pending.filter(entry => !(
+          entry.workspace === input.workspace
+          && entry.feature === input.feature
+          && entry.eventKind === 'run.needs-human'
+          && entry.event?.deferred === true
+          && !keep.has(entry.stateVersion)
+        ))
+        return before - state.pending.length
+      })
+    })
+  }
+
   const tick: NotificationPolicy['tick'] = async (input = {}) => {
     const nowMs = input.now ?? now()
     return exclusive(async () => {
@@ -756,6 +786,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       for (const event of events) results.push(await submit(event))
       return results
     },
+    retractDeferred,
     tick,
   }
 }

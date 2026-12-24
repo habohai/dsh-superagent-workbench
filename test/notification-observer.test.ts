@@ -584,3 +584,64 @@ test('review findings and draft tickets wait for the morning digest in quiet hou
     await h.close()
   }
 })
+
+test('finalising a draft before the window expires retracts its buffered deferred needs-human notification', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].deferred, true)
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    // The human finalises the draft before the ten-minute window is due.
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
+    ]
+    const after = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(after.events, [], 'a finalised draft no longer produces a needs-human event')
+    assert.equal((await h.store.read()).pending.length, 0, 'the buffered snapshot is retracted')
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 0)
+    assert.equal(h.sent.length, 0, 'the finalised draft notification is never sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a changed draft replaces its buffered deferred needs-human snapshot with the new version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    const firstVersion = first.events[0].stateVersion
+
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up (revised)', execution: 'draft' }),
+    ]
+    const changed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(changed.events.length, 1)
+    assert.notEqual(changed.events[0].stateVersion, firstVersion)
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1, 'the stale snapshot is replaced, not kept beside the new one')
+    assert.equal(pending[0].stateVersion, changed.events[0].stateVersion)
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /Draft follow-up \(revised\)/u)
+  } finally {
+    await h.close()
+  }
+})
