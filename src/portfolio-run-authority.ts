@@ -223,6 +223,45 @@ export function revokePortfolioRunAuthority(
   return record
 }
 
+/** Input for the archive consequence on the one run authority record. */
+export interface RemovePortfolioRunAuthorityScopeItemInput {
+  /** Canonical Workspace root named by the selected scope. */
+  workspace: string
+  /** Feature directory name named by the selected scope. */
+  feature: string
+  /** Injectable clock for tests and deterministic callers. */
+  now?: number
+}
+
+/**
+ * Remove one `(workspace, feature)` pair from a selected run-authority scope.
+ *
+ * Archiving a feature calls this after the archive is durable. Only a
+ * `selected` scope can name a pair: an `all` scope keeps covering every
+ * feature and is never rewritten into a selected list. The record's `id`,
+ * `grantedBy`, `grantedAt` and `status` stay exactly as they are; only the
+ * selected items and `updatedAt` move. Removing the last pair leaves the
+ * stored selected scope with an empty `items` list, so the record stays active
+ * and an unarchive does not put the pair back: it has to be granted again.
+ * @param state - state to update in place.
+ * @param input - the pair to drop and an optional clock.
+ * @returns true when a selected pair was removed; false when nothing changed.
+ */
+export function removePortfolioRunAuthorityScopeItem(
+  state: PortfolioRunAuthorityState,
+  input: RemovePortfolioRunAuthorityScopeItemInput,
+): boolean {
+  const record = state.authority
+  if (record === undefined || record.scope.kind !== 'selected') return false
+  const items = record.scope.items.filter(item => (
+    item.workspace !== input.workspace || item.feature !== input.feature
+  ))
+  if (items.length === record.scope.items.length) return false
+  record.scope = { kind: 'selected', items }
+  record.updatedAt = new Date(input.now ?? Date.now()).toISOString()
+  return true
+}
+
 /**
  * Whether an active run authority covers one pair.
  * Matching is exact on the canonical Workspace root recorded by the grant

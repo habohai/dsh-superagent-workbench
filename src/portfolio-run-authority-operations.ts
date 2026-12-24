@@ -45,6 +45,7 @@ import {
   describePortfolioRunAuthorityScope,
   grantPortfolioRunAuthority,
   normalizePortfolioRunAuthorityScope,
+  removePortfolioRunAuthorityScopeItem,
   revokePortfolioRunAuthority,
 } from './portfolio-run-authority.js'
 import type {
@@ -675,6 +676,35 @@ function sameAuthorityScope(
   if (left.kind === 'all' || right.kind === 'all') return left.kind === right.kind
   if (left.items.length !== right.items.length) return false
   return left.items.every(item => right.items.some(other => sameAuthorityItem(item, other)))
+}
+
+/**
+ * Drop one archived feature's `(workspace, feature)` pair from a selected
+ * run-authority scope.
+ *
+ * This is the archive path's consequence, not a grant / revoke entry point:
+ * `WorkspaceOperations.archiveFeature` calls it after the feature is durably
+ * archived (the archive itself is already a Domain Lead action), so it takes
+ * no human command record. A `selected` scope loses only that pair and keeps
+ * the record's id / grantedBy / grantedAt / status untouched; an `all` scope is
+ * left as it is. Removing the last pair leaves a selected scope with an empty
+ * items list and an active record, and an unarchive never adds the pair back:
+ * the human has to grant it again. A record that does not name this pair is
+ * not rewritten at all.
+ * @param store - the shared run-authority store.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when a selected pair was removed.
+ */
+export async function removeArchivedFeatureFromPortfolioRunAuthority(
+  store: Pick<PortfolioRunAuthorityStore, 'read' | 'run'>,
+  workspace: string,
+  feature: string,
+): Promise<boolean> {
+  const current = (await store.read()).authority
+  if (current === undefined || current.scope.kind !== 'selected') return false
+  if (!current.scope.items.some(item => item.workspace === workspace && item.feature === feature)) return false
+  return await store.run(async state => removePortfolioRunAuthorityScopeItem(state, { workspace, feature }))
 }
 
 /**

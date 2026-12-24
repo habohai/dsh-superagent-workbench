@@ -181,3 +181,14 @@
 2. **只读 route。** `GET /superagent-workbench/api/read?action=controller-session` 复用 live Agent 解析（不创建 Agent；非 live 返回 `session-not-live`），只接受 `sessionId` / `action` 字段（带 `path` 被拒），有记录返回 payload，没有记录返回 `null`；成功读取不产生 `command/run`，未认证请求仍由 WebServer 的必需 admission 拒绝。
 3. **消费方。** Client 的 `runWorkspaceRequest` 在 transport 可用时先走只读 route，命中就用 `readControllerSession` 校验 `sessionId` 打开；读到 `null` 才回退 `superagent-workspace controller-session` ensure（写）。导航不可用提示不变，详见 `docs/detail/client.md` 的 portfolio-control/12 记录。
 4. **测试。** `test/host/workspace-read-route.test.mjs` 覆盖只读 action 的 payload / `null` / 不写 store / 无命令记录 / 非 live 与未认证拒绝；两个 Client 测试覆盖已存在不调用 `commands.execute`、缺失仍走命令以及畸形 `sessionId` 被 `readControllerSession` 拒绝。
+
+
+#### 决策记录：归档成功时从总控 run 权限的 selected scope 移除该 feature（portfolio-run-authority/05）
+
+2026-12-24 「总控 run 权限」的「生效 · 范围」仍列出已归档的 notify-ui / run-wait-dock / agent-robustness，`portfolio-run-authority.json` 的 `scope.items` 在归档后也仍保留它们：归档只封存 feature 内容，从未触碰 run 权限记录。本票让成功的归档（首次与幂等重归档）成为清理 selected scope 的写路径；Client 再按 `authorityOptions.archived` 做显示兜底（见 `docs/detail/client.md` 的同名记录）。上面「已完成 / 进行中 / empty pair 不自动清、范围只在勾选 / grant 时改变」的规则对**未归档** feature 继续成立；归档是唯一例外。
+
+1. **记录模型 helper。** `portfolio-run-authority.ts` 新增 `removePortfolioRunAuthorityScopeItem(state, { workspace, feature, now? })`：只在 `scope.kind === 'selected'` 时按精确 `(workspace, feature)` 移除 pair，`scope` 写回 `{ kind: 'selected', items }`（允许空数组），只更新 `updatedAt`；`id` / `grantedBy` / `grantedAt` / `status` 与 `scope.kind === 'all'` 都不动；pair 不在 scope 或没有记录时返回 `false` 且不写。
+2. **归档写路径。** `portfolio-run-authority-operations.ts` 导出 `removeArchivedFeatureFromPortfolioRunAuthority(store, workspace, feature)`，由 `WorkspaceOperations.archiveFeature` 在 `.archive.json` 写稳之后调用（首次归档与 marker 已存在的幂等重归档两条成功路径都调用；否则旧数据 / 半途操作留下的 pair 无法被重归档清掉）。它不检查 human-only 命令记录：触发它的是已获授权的 Domain Lead 归档动作本身，不是 grant / revoke，也不新增 grant / revoke 入口。`WorkspaceOperations` 经共享的 `PortfolioRunAuthorityStore` 串行写；只有记录里确实有该 pair 时才写，避免为不存在或 `all` 的记录创建 / 改写文件。清理失败只在归档结果 `message` 追加可读说明并 `ctx.logger.warn`，不把已经落盘的归档当失败。
+3. **空 selected scope 与 unarchive。** 移除最后一个 pair 后记录保持 `active`，`scope` 是 `items: []` 的 selected（不是 revoke）。`unarchiveFeature` 不写权限记录，所以撤销归档不会恢复授权：该 pair 不在 scope 里，需要人重新 grant；自动调度也因此不会再枚举它。
+4. **存量。** 修复时把现存 `portfolio-run-authority.json` 里的已归档 scope item 一次性清掉：清理后文件里不再有 notify-ui / run-wait-dock / agent-robustness 的条目；若记录是 `scope.kind === 'all'` 则按契约原样保留（`all` 没有可删的 item）。
+5. **测试。** `test/portfolio-run-authority.test.ts` 覆盖 helper：selected 精确移除、`all` 完全不动、`grantedBy` / `grantedAt` / `status` / `id` 不动、最后一项允许为空且不撤销、缺失 pair / 缺失记录不写；`test/portfolio-run-authority-operations.test.ts` 覆盖经 store 的归档后果与 human revoke 的衔接；`test/host/feature-archive.test.mjs` 在真实 Host 上覆盖首次归档、幂等重归档清 stale pair、`all` 不动与 unarchive 不恢复；`test/host/portfolio-run-authority.test.mjs` 覆盖同样路径的权威记录 / 空 scope 行为；Client 显示过滤见 `test/client-authority.test.ts`。

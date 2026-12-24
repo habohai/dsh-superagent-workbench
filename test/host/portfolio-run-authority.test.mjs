@@ -110,6 +110,60 @@ async function seedReadyFeature(workspace, feature) {
   await writeFile(join(directory, 'issues', '01-build-widget.md'), ticketBody('01', 'Build widget'), 'utf8')
 }
 
+/** A ticket whose Execution is done, so its feature can reach stage `done`. */
+function doneTicket(number, title) {
+  return `# ${number}: ${title}
+
+**What to build:** ${title}.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** none
+`
+}
+
+/** Write the current passing overall review that lets a done feature be archived. */
+async function writeHostPassReview(workspace, feature, taskId) {
+  const statePath = join(host.home, 'data', STATE_DIR, 'reviews.json')
+  await mkdir(join(host.home, 'data', STATE_DIR), { recursive: true })
+  let state = { version: 1, reviews: {} }
+  try {
+    state = JSON.parse(await readFile(statePath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  state.reviews[`${workspace}\u0000${feature}`] = {
+    workspace,
+    feature,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: [taskId],
+    cycle: 1,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+    file: `.scratch/${feature}/reviews/main-controller.md`,
+    referenceTaskId: taskId,
+    requestFingerprint: 'fp',
+  }
+  await writeFile(statePath, `${JSON.stringify(state)}\n`, 'utf8')
+}
+
+/** Seed a done feature with a current pass review, ready for archive-feature. */
+async function seedDoneFeature(workspace, feature) {
+  const directory = join(workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
+  await writeFile(join(directory, 'issues', '01-build-widget.md'), doneTicket('01', 'Build widget'), 'utf8')
+  await writeHostPassReview(workspace, feature, `${feature}/01`)
+}
+
 async function ensureController() {
   if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
   const anchorBase = await freshDir('authority-anchor')
@@ -823,4 +877,67 @@ test('the human-only authority command grants and revokes, and a model grant is 
   assert.equal(errorCode(refused), 'batch-item-not-authorized')
   assert.match(refused.text, /revoked/u)
   assert.equal(await runRecord(target.workspace, 'entry-b'), undefined, 'the revoked pair never started a run')
+})
+
+
+test('archive-feature clears the selected run-authority pair and unarchive never restores it', async () => {
+  const target = await createBoundWorkspace('authority-archive-scope')
+  const feature = 'archivable'
+  const kept = 'kept-in-scope'
+  await seedDoneFeature(target.workspace, feature)
+  await seedDoneFeature(target.workspace, kept)
+
+  const granted = await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature },
+      { workspace: target.workspace, feature: kept },
+    ],
+  }, 'human:owner')
+
+  const archived = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature,
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.match(
+    archived.result.value.message,
+    /Removed the archived feature from the Portfolio Controller run authority's selected scope/u,
+  )
+
+  let authority = (await readAuthorityFile()).authority
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: kept }],
+  }, 'the archived pair leaves the selected scope; the other pair stays')
+  assert.equal(authority.id, granted.id, 'the grant id is untouched')
+  assert.equal(authority.grantedBy, 'human:owner', 'grantedBy is untouched')
+  assert.equal(authority.grantedAt, granted.grantedAt, 'grantedAt is untouched')
+  assert.equal(authority.status, 'active', 'status is untouched')
+
+  // Unarchive restores the files, never the authorization.
+  const restored = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature,
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  authority = (await readAuthorityFile()).authority
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: kept }],
+  }, 'unarchiving leaves the pair out of scope; it must be granted again')
+
+  // An all-features scope is never rewritten by the archive consequence.
+  await grantAuthority({ kind: 'all' }, 'human:owner')
+  const allBefore = (await readAuthorityFile()).authority
+  const archivedAgain = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature,
+  })
+  assert.equal(archivedAgain.isError, false, archivedAgain.text)
+  assert.equal(archivedAgain.result.value.archived, true)
+  assert.deepEqual(await readAuthorityFile().then(state => state.authority), allBefore,
+    'an all scope, its grant facts, updatedAt and status stay byte-for-byte the same')
 })
