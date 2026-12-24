@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -193,8 +193,10 @@ test('superagent_status and the read route state action return the same projecti
   const projected = viaTool.result.value
   assert.deepEqual(
     Object.keys(projected).sort(),
-    ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'],
+    ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'],
   )
+  assert.deepEqual(projected.retro, { lastRetroAt: null, doneSince: 0 },
+    'the status read carries the retro read model; no feature is done in this fixture')
   // The fixture has no .scratch/verify-config.json and the default profile
   // verify.repos is empty: the state says so and carries the DL reminder.
   assert.equal(projected.verify?.status, 'unconfigured')
@@ -771,5 +773,79 @@ test('the hygiene count rides on the status read and the detail entry names the 
     assert.equal(sends.length, sendCountBefore, 'fixing the anomalies sends nothing either')
   } finally {
     disposeGateway()
+  }
+})
+
+
+test('status and hygiene carry the Workspace retro read model and the due hint follows the ledger cursor', async () => {
+  const base = await freshDir('retro-route')
+  const root = join(base, 'feat-retro')
+  const agent = await createBoundLead(base, 'retro-route-agent', root, 'Retro Workspace')
+  const canonical = await realpath(root)
+  await writeFeature(root, 'done-feature', [
+    { number: '01', title: 'Done task', execution: 'done' },
+  ])
+
+  const dataDirectory = join(host.home, 'data', STATE_DIR)
+  const reviewsPath = join(dataDirectory, 'reviews.json')
+  await mkdir(dataDirectory, { recursive: true })
+  let reviews = { version: 1, reviews: {} }
+  try {
+    reviews = JSON.parse(await readFile(reviewsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  reviews.reviews[`${canonical}\u0000done-feature`] = {
+    workspace: canonical,
+    feature: 'done-feature',
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['done-feature/01'],
+    cycle: 1,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+    file: '.scratch/done-feature/reviews/main-controller.md',
+    referenceTaskId: 'done-feature/01',
+    requestFingerprint: 'fp-retro',
+  }
+  await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+
+  const retroPath = join(dataDirectory, 'retro.json')
+  const retroBefore = await readFileOrNull(retroPath)
+  try {
+    // No ledger file: the defaults count every done feature and the hint is on.
+    const before = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(before.isError, false, before.text)
+    assert.deepEqual(before.result.value.retro.lastRetroAt, null)
+    assert.equal(before.result.value.retro.doneSince, 1)
+    assert.equal(before.result.value.retro.hint,
+      'Since the last retro, 1 feature became done; you can run /workspace-retro.')
+
+    const detail = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.equal(detail.isError, false, detail.text)
+    assert.deepEqual(detail.result.value.retro, before.result.value.retro,
+      'the hygiene detail carries the same retro object')
+    assert.equal(detail.result.value.count, before.result.value.hygiene.count,
+      'hygiene.count still counts the same six groups')
+
+    // The cursor at the latest doneAt leaves N=0: the model stays, the hint goes.
+    await writeFile(retroPath, `${JSON.stringify({
+      version: 1,
+      lastRetroAt: '2026-12-20T00:00:00.000Z',
+      candidates: [],
+    })}\n`, 'utf8')
+    const after = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(after.isError, false, after.text)
+    assert.equal(after.result.value.retro.lastRetroAt, '2026-12-20T00:00:00.000Z')
+    assert.equal(after.result.value.retro.doneSince, 0)
+    assert.equal(after.result.value.retro.hint, undefined)
+    const detailAfter = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.deepEqual(detailAfter.result.value.retro, after.result.value.retro)
+  } finally {
+    if (retroBefore === null) await rm(retroPath, { force: true })
+    else await writeFile(retroPath, retroBefore, 'utf8')
   }
 })

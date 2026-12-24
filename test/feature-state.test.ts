@@ -42,6 +42,7 @@ import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { VerificationConfig } from '../src/config.js'
 import { workspaceStatePath } from '../src/workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
+import { retroDueHint } from '../src/retro-ledger.js'
 import type { WorkspaceRunRecord, WorkspaceRunStatus } from '../src/workspace-run.js'
 
 function taskView(overrides: Partial<TaskView> = {}): TaskView {
@@ -1522,5 +1523,113 @@ test('the profile verify fallback is read from the Host context fiber when no de
     assert.equal(state.verify?.status, 'configured')
     assert.equal(state.verify?.source, 'profile')
     assert.equal(state.verify?.unconfigured, false)
+  })
+})
+
+
+test('the Workspace retro read model counts features whose stage turned done after the ledger cursor', async () => {
+  await withHome('feature-state-retro-read', async (root, home) => {
+    await writeFeature(root, 'done-after', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'done-before', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'pending-feature', [{ number: '01' }])
+    await writeFeature(root, 'archived-done', [{ number: '01', execution: 'done' }])
+    await writeFeatureArchiveMarker(root, 'archived-done', { archivedBy: 'planning-session' })
+
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    const review = (feature: string, recordedAt: string): Record<string, unknown> => ({
+      workspace: root,
+      feature,
+      reviewer: 'main-controller',
+      reviewerKind: 'main-controller',
+      verdict: 'pass',
+      summary: 'Looks good.',
+      findings: [],
+      findingTaskIds: [],
+      reviewedTaskIds: [`${feature}/01`],
+      cycle: 1,
+      recordedAt,
+      file: `.scratch/${feature}/reviews/main-controller.md`,
+      referenceTaskId: `${feature}/01`,
+      requestFingerprint: 'fp',
+    })
+    await writeFile(
+      join(data, 'reviews.json'),
+      `${JSON.stringify({
+        version: 1,
+        reviews: {
+          [finalReviewStateKey(root, 'done-after')]: review('done-after', '2026-12-20T00:00:00.000Z'),
+          [finalReviewStateKey(root, 'done-before')]: review('done-before', '2026-12-10T00:00:00.000Z'),
+          [finalReviewStateKey(root, 'archived-done')]: review('archived-done', '2026-12-20T00:00:00.000Z'),
+        },
+      })}\n`,
+      'utf8',
+    )
+
+    const { agent, reader } = makeFixture(root)
+    // No ledger file at all: the defaults mean "no retro yet", so every active
+    // done feature is due. Archived features stay outside the working set.
+    const plan = await readWorkspace(reader, agent, root)
+    assert.deepEqual(plan.archived.map(feature => feature.feature), ['archived-done'])
+    assert.equal(plan.retro?.lastRetroAt, null)
+    assert.equal(plan.retro?.doneSince, 2)
+    assert.equal(plan.retro?.hint, retroDueHint(2, 'en'))
+    assert.equal(plan.features.find(feature => feature.feature === 'done-after')?.stage, 'done')
+    assert.equal(plan.features.find(feature => feature.feature === 'pending-feature')?.stage, 'ready')
+
+    // The hygiene detail is the same derivation and carries the same retro object.
+    const detail = await reader.hygiene({ agent, workspace: root })
+    assert.deepEqual(detail.retro, plan.retro)
+    assert.equal(detail.count, plan.hygiene.count, 'the six-group count is unchanged')
+
+    const ledgerPath = join(data, 'retro.json')
+    await writeFile(ledgerPath, `${JSON.stringify({
+      version: 1,
+      lastRetroAt: '2026-12-15T00:00:00.000Z',
+      candidates: [],
+    })}\n`, 'utf8')
+    const afterCursor = await readWorkspace(reader, agent, root)
+    assert.equal(afterCursor.retro?.lastRetroAt, '2026-12-15T00:00:00.000Z')
+    assert.equal(afterCursor.retro?.doneSince, 1, 'only the feature done after the cursor is due')
+    assert.equal(afterCursor.retro?.hint, retroDueHint(1, 'en'))
+    assert.match(afterCursor.retro?.hint ?? '', /\/workspace-retro/)
+
+    // A cursor at (or after) the latest doneAt leaves nothing due, and the
+    // hint disappears completely.
+    const ledgerBeforeLatestRead = await readFile(ledgerPath, 'utf8')
+    await writeFile(ledgerPath, `${JSON.stringify({
+      version: 1,
+      lastRetroAt: '2026-12-20T00:00:00.000Z',
+      candidates: [],
+    })}\n`, 'utf8')
+    const atLatest = await readWorkspace(reader, agent, root)
+    assert.equal(atLatest.retro?.hint, undefined)
+    assert.deepEqual(atLatest.retro, {
+      lastRetroAt: '2026-12-20T00:00:00.000Z',
+      doneSince: 0,
+    })
+    const detailAtLatest = await reader.hygiene({ agent, workspace: root })
+    assert.deepEqual(detailAtLatest.retro, atLatest.retro)
+    assert.notEqual(ledgerBeforeLatestRead, await readFile(ledgerPath, 'utf8'))
+
+    await writeFile(ledgerPath, '{ not json', 'utf8')
+    await assert.rejects(
+      () => readWorkspace(reader, agent, root),
+      /not valid JSON|retro ledger|retro\.json/i,
+      'an invalid ledger surfaces instead of silently counting as due',
+    )
+  })
+})
+
+test('the retro read model does not count a feature that is only unreviewed', async () => {
+  await withHome('feature-state-retro-unreviewed', async (root, home) => {
+    await writeFeature(root, 'done-ticket', [{ number: '01', execution: 'done' }])
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.features[0]?.stage, 'unreviewed')
+    assert.equal(state.retro?.hint, undefined)
+    assert.deepEqual(state.retro, { lastRetroAt: null, doneSince: 0 })
+    assert.equal(await readFile(join(home, 'data', 'dsh-superagent-workbench', 'retro.json'), 'utf8')
+      .catch(() => 'missing'), 'missing')
   })
 })

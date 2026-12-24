@@ -79,6 +79,19 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.ok(status, 'the status tool is registered')
     assert.match(status.description, /verify/, 'the Chinese status description names the verify visibility')
     assert.match(status.description, /未配置/, 'the Chinese status description carries the unconfigured copy')
+    assert.match(status.description, /retro/, 'the Chinese status description names the retro read model')
+    assert.match(status.description, /doneSince/, 'the Chinese status description names the due count')
+    assert.match(status.description, /\/workspace-retro/, 'the Chinese status description carries the retro hint wording')
+
+    const hygiene = tools.find(tool => tool.name === 'superagent_hygiene')
+    assert.ok(hygiene, 'the hygiene tool is registered')
+    assert.match(hygiene.description, /retro/, 'the Chinese hygiene description names the retro read model')
+    assert.match(hygiene.description, /doneSince/, 'the Chinese hygiene description names the due count')
+
+    const review = tools.find(tool => tool.name === 'superagent_review')
+    assert.ok(review, 'the review tool is registered')
+    assert.match(review.description, /retro/, 'the Chinese review description names the retro hint')
+    assert.match(review.description, /\/workspace-retro/, 'the Chinese review description carries the retro hint wording')
 
     const task = tools.find(tool => tool.name === 'superagent_task')
     assert.equal(task.name, 'superagent_task')
@@ -156,6 +169,18 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     const status = host.ctx.tools.get('superagent_status')
     assert.match(status.description, /verify/, 'the English status description names the verify visibility')
     assert.match(status.description, /unconfigured/, 'the English status description carries the unconfigured copy')
+    assert.match(status.description, /retro/, 'the English status description names the retro read model')
+    assert.match(status.description, /doneSince/, 'the English status description names the due count')
+
+    const hygiene = host.ctx.tools.get('superagent_hygiene')
+    assert.ok(hygiene, 'the hygiene tool is registered')
+    assert.match(hygiene.description, /retro/, 'the English hygiene description names the retro read model')
+    assert.match(hygiene.description, /doneSince/, 'the English hygiene description names the due count')
+
+    const review = host.ctx.tools.get('superagent_review')
+    assert.ok(review, 'the review tool is registered')
+    assert.match(review.description, /retro/, 'the English review description names the retro hint')
+    assert.match(review.description, /\/workspace-retro/, 'the English review description carries the retro hint wording')
     const task = host.ctx.tools.get('superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'))
     assert.ok(task.parameters.properties.action.enum.includes('retry'),

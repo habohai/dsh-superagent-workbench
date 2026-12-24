@@ -327,3 +327,8 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 - **缺验收仍可读**：没有任何可接受的验收标题或空条目时，派生仍以 `missing-acceptance` 等新一轮，错误文案同时点名 `## 验收`、`## Acceptance` 与 `**验收**`，不静默丢弃验收标准。
 - **票面规范**：`workspace-to-tickets` skill 的票模板写明验收必须使用 `## 验收` 二级标题（新票不写 `**验收**` 粗体段；`## Acceptance` 与旧票的 `**验收**` 仍可被自动 plan 读取）。
 - **测试**：`test/scheduling-wake.test.ts` 覆盖 `## 验收`、`## Acceptance`、`**验收**` 三种写法派生同一个 `acceptance`、`**验收**` 票被 `absorbTicketFrontier` 当场派发，以及不支持的标题得到可读的 `missing-acceptance`；`test/host/host-i18n.test.mjs` 校验注册的 `workspace-to-tickets` skill 文案写明 `## 验收` 二级标题。
+
+### workspace-retro 的读状态提示（workspace-retro/01）
+
+- feature-state 的 Workspace 投影新增只读 `retro: { lastRetroAt, doneSince, hint? }`（定义与台账形状见 [任务与工作流](tasks.md) 的 workspace-retro/01 决策记录）：`superagent_status` 与 `superagent_hygiene` 的返回里都带同一对象，`doneSince` 是上次 retro 之后 stage 变 `done` 的 feature 数（无 `lastRetroAt` 时按全部未归档 `done` feature 计），`hint` 仅在 `doneSince > 0` 时给出。它只读既有记录与 `retro.json`，不写文件、不发消息、不加定时器，也不新增 `need_you` 行；`hygiene.count` 的六组口径不变。
+- `superagent_review status` 的 `nextActions` 复用同一次 Workspace 投影的 `retro.hint`：N>0 时多一句「自上次 retro 后 N 个 feature done，可 /workspace-retro」（en 同义句），N=0（游标等于最新 `recordedAt` 或更晚）时没有这句；提示由 `src/retro-ledger.ts` 的同一 `retroDueHint(count, language)` 生成，`record` 结果的 closeout 也共用。整体 review 的 pass 把 feature 推到 `done` 时 `recordedAt` 就是它变 done 的时间，本次读即可看到提示。

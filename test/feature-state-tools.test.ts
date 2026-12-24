@@ -19,7 +19,7 @@ import type { FeatureStateReader } from '../src/feature-state-tools.js'
 import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
 import { parseWorkspaceCommandInput } from '../src/command.js'
 import { createFeatureStateOperations } from '../src/feature-state.js'
-import type { FeatureState, WorkspaceFeatureState } from '../src/feature-state.js'
+import type { FeatureState, HygieneSweepDetail, WorkspaceFeatureState } from '../src/feature-state.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import { createWorkspaceOperations } from '../src/workspace-operations.js'
 import { WorkspaceStore, workspaceStatePath } from '../src/workspace-store.js'
@@ -211,7 +211,7 @@ test('the tool returns the whole Workspace projection by default and one feature
     const states = createFeatureStateOperations(ctx, { tasks })
 
     const whole = await definition.execute({}, exec) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
     assert.deepEqual(whole.hygiene, { count: 0 }, 'the status read carries only the hygiene count')
     assert.deepEqual(whole.archived, [])
     assert.equal(whole.workspace, canonical)
@@ -378,7 +378,7 @@ test('archive-feature compacts a done feature into cold storage for a bound Doma
     assert.equal(one.stage, 'done')
     assert.deepEqual(one.flags, ['archived'])
     const whole = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
     assert.deepEqual(whole.features.map(feature => feature.feature), ['ready-feature'])
     assert.deepEqual(whole.archived.map(feature => feature.feature), ['done-feature'])
     assert.equal(whole.archived[0]?.stage, 'done')
@@ -630,5 +630,91 @@ test('superagent_hygiene is the on-demand detail of the same count and writes no
     assert.deepEqual(await detail.execute({}, exec), value)
     assert.deepEqual(await status.execute({}, exec), whole)
     assert.deepEqual(await snapshotTree(root), before, 'neither entry wrote a file')
+  })
+})
+
+
+test('superagent_status and superagent_hygiene carry the same retro read model and hint', async () => {
+  await withHome('feature-state-retro-tool', async (root, home) => {
+    await writeFeature(root, 'done-feature', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'pending-feature', [{ number: '01' }])
+    const { definition, hygieneDefinition, agent, canonical } = await fixture(root)
+    const exec = execFor(agent)
+
+    await writeFile(finalReviewStatePath(), `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [finalReviewStateKey(canonical, 'done-feature')]: {
+          workspace: canonical,
+          feature: 'done-feature',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'pass',
+          summary: 'Looks good.',
+          findings: [],
+          findingTaskIds: [],
+          reviewedTaskIds: ['done-feature/01'],
+          cycle: 1,
+          recordedAt: '2026-12-20T00:00:00.000Z',
+          file: '.scratch/done-feature/reviews/main-controller.md',
+          referenceTaskId: 'done-feature/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`, 'utf8')
+
+    // No ledger file yet: all done features are due and the hint is present.
+    const whole = await definition.execute({}, exec) as WorkspaceFeatureState
+    assert.equal(whole.retro?.lastRetroAt, null)
+    assert.equal(whole.retro?.doneSince, 1)
+    assert.equal(whole.retro?.hint,
+      'Since the last retro, 1 feature became done; you can run /workspace-retro.')
+
+    const hygiene = await hygieneDefinition.execute({}, exec) as HygieneSweepDetail
+    assert.deepEqual(hygiene.retro, whole.retro,
+      'the hygiene detail carries the same retro object as the status read')
+    assert.deepEqual(Object.keys(hygiene.groups).sort(), [
+      'danglingReferences',
+      'shouldArchive',
+      'specOverBudget',
+      'ticketOverBudget',
+      'unconvertedCandidates',
+      'zombieTickets',
+    ], 'hygiene.count still counts the same six groups')
+    assert.deepEqual(validateJsonSchemaValue(definition.output.schema, whole), [])
+    assert.deepEqual(validateJsonSchemaValue(hygieneDefinition.output.schema, hygiene), [])
+
+    // The cursor at the latest doneAt leaves N=0: the object stays on both
+    // read entries, the hint sentence disappears from both.
+    await writeFile(
+      join(home, 'data', 'dsh-superagent-workbench', 'retro.json'),
+      `${JSON.stringify({
+        version: 1,
+        lastRetroAt: '2026-12-20T00:00:00.000Z',
+        candidates: [],
+      })}\n`,
+      'utf8',
+    )
+    const atLatest = await definition.execute({}, exec) as WorkspaceFeatureState
+    assert.deepEqual(atLatest.retro, {
+      lastRetroAt: '2026-12-20T00:00:00.000Z',
+      doneSince: 0,
+    })
+    const hygieneAtLatest = await hygieneDefinition.execute({}, exec) as HygieneSweepDetail
+    assert.deepEqual(hygieneAtLatest.retro, atLatest.retro)
+
+    // A cursor before the doneAt counts the feature again.
+    await writeFile(
+      join(home, 'data', 'dsh-superagent-workbench', 'retro.json'),
+      `${JSON.stringify({
+        version: 1,
+        lastRetroAt: '2026-12-01T00:00:00.000Z',
+        candidates: [],
+      })}\n`,
+      'utf8',
+    )
+    const dueAgain = await definition.execute({}, exec) as WorkspaceFeatureState
+    assert.equal(dueAgain.retro?.doneSince, 1)
+    assert.equal(dueAgain.retro?.hint, whole.retro?.hint)
   })
 })

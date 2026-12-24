@@ -51,8 +51,11 @@ import type {
   HygieneSweepResult,
   HygieneSweepTicketFact,
 } from './hygiene-sweep.js'
+import { hostLanguage } from './host-language.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
 import { RepairRequestStore, checkCandidates } from './repair-requests.js'
+import { RetroLedgerStore, retroReadModel } from './retro-ledger.js'
+import type { RetroDoneFeatureFact, WorkspaceRetroRead } from './retro-ledger.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import { TaskOperationError, normalizeTaskFeature, partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
@@ -489,6 +492,14 @@ export interface WorkspaceFeatureState {
    * object stays open so a newer Host may add a field.
    */
   hygiene: WorkspaceHygieneCount
+  /**
+   * The Workspace retro read model: the ledger cursor plus how many features
+   * turned `done` after it, and the one localized hint sentence when that
+   * count is positive. Additive/optional so an older Host response and a test
+   * fixture stay valid; this Host always fills it. It is a read only — no
+   * message, timer, `need_you` row or file write is created for it.
+   */
+  retro?: WorkspaceRetroRead
 }
 
 /** The count the Workspace status read carries. */
@@ -569,6 +580,20 @@ export interface FeatureStateDependencies {
     /** Plugin profile verify fallback; absent means no profile fallback. */
     profile?: VerificationConfig
   }
+  /**
+   * Retro ledger reader; defaults to the plugin-owned `retro.json` store.
+   * Tests inject a ledger instead of writing the real DSH home.
+   */
+  retro?: Pick<RetroLedgerStore, 'read'>
+}
+
+/**
+ * The on-demand hygiene detail read: the same six-group sweep plus the
+ * Workspace retro read model, so the detail entry carries the same
+ * `retro` object the status read does.
+ */
+export interface HygieneSweepDetail extends HygieneSweepResult {
+  retro: WorkspaceRetroRead
 }
 
 /** The projection entry points used by tools and the panel read route. */
@@ -582,7 +607,7 @@ export interface FeatureStateOperations {
    * read's `hygiene.count` is this result's `count`, from the same single
    * derivation, so fixing one anomaly moves both together.
    */
-  hygiene(input: HygieneSweepQuery): Promise<HygieneSweepResult>
+  hygiene(input: HygieneSweepQuery): Promise<HygieneSweepDetail>
   /**
    * Whether this Workspace has any verification configured (Workspace file or
    * profile fallback), from the same read the Workspace state exposes.
@@ -672,6 +697,8 @@ interface DerivedFeature {
   state: FeatureState
   tasks: TaskView[]
   run?: WorkspaceRunRecord
+  /** The feature's current overall-review record, when any. */
+  review?: FinalReviewRecord
   dependency?: FeatureDependencyStatus
   /** Whole `spec.md` content, absent when the feature has no live spec. */
   specContent?: string
@@ -681,6 +708,8 @@ interface DerivedFeature {
 interface WorkspaceDerivation {
   state: WorkspaceFeatureState
   sweep: HygieneSweepResult
+  /** The same retro read model the state carries, for the hygiene detail. */
+  retro: WorkspaceRetroRead
 }
 
 /**
@@ -703,6 +732,7 @@ export function createFeatureStateOperations(
   const repairs = deps.repairs ?? new RepairRequestStore()
   const controller = deps.controller ?? new PortfolioControllerStore()
   const workspaces = deps.workspaces ?? new WorkspaceStore()
+  const retroStore = deps.retro ?? new RetroLedgerStore()
   // The profile verify fallback: an injected one wins (tests), otherwise the
   // plugin's own effective Config.verify on the active Host context.
   const profileVerify = deps.verify !== undefined ? deps.verify.profile : profileVerifyConfigOf(ctx)
@@ -839,6 +869,7 @@ export function createFeatureStateOperations(
       state,
       tasks,
       ...(run === undefined ? {} : { run }),
+      ...(review === undefined ? {} : { review }),
       ...(dependency === undefined ? {} : { dependency }),
       ...(specContent === undefined ? {} : { specContent }),
     }
@@ -917,13 +948,22 @@ export function createFeatureStateOperations(
     input: WorkspaceFeatureStateQuery,
     zombieDaysOverride?: number,
   ): Promise<WorkspaceDerivation> {
-    const [runState, reviewState, repairState, controllerState, workspaceState, verify] = await Promise.all([
+    const [
+      runState,
+      reviewState,
+      repairState,
+      controllerState,
+      workspaceState,
+      verify,
+      retroLedger,
+    ] = await Promise.all([
       runs.read(),
       reviews.read(),
       repairs.read(),
       controller.read(),
       workspaces.read(),
       verifyVisibility(input.workspace),
+      retroStore.read(),
     ])
     const zombieDays = resolveZombieDays(zombieDaysOverride)
     const names = await listFeatureNames(input.workspace)
@@ -931,6 +971,9 @@ export function createFeatureStateOperations(
     const archived: FeatureState[] = []
     const sessionFacts: FeatureSessionsInput[] = []
     const hygieneFacts: HygieneSweepFeatureFact[] = []
+    // The retro due count reads the same derived stage (and the current pass
+    // review's recordedAt that made it done) this pass already computed.
+    const retroFacts: RetroDoneFeatureFact[] = []
     for (const name of names) {
       const derived = await deriveOne(
         input.agent,
@@ -951,6 +994,11 @@ export function createFeatureStateOperations(
         continue
       }
       features.push(derived.state)
+      retroFacts.push({
+        feature: name,
+        stage: derived.state.stage,
+        ...(derived.review === undefined ? {} : { doneAt: derived.review.recordedAt }),
+      })
       sessionFacts.push({
         feature: name,
         tasks: derived.tasks,
@@ -958,6 +1006,11 @@ export function createFeatureStateOperations(
       })
       hygieneFacts.push(await hygieneFeatureFact(input.workspace, derived))
     }
+    const retro = retroReadModel({
+      lastRetroAt: retroLedger.lastRetroAt ?? null,
+      features: retroFacts,
+      language: hostLanguage(ctx),
+    })
     const record = workspaceState.workspaces[input.workspace]
       ?? Object.values(workspaceState.workspaces).find(candidate => candidate.root === input.workspace)
     const sessions = deriveWorkspaceSessions({
@@ -966,7 +1019,7 @@ export function createFeatureStateOperations(
         : { controllerSessionId: controllerState.controller.sessionId }),
       ...(record?.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
       features: sessionFacts,
-      sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
+      sessionStatus: sessionId => ctx.agents?.get(sessionId as Agent['id'])?.status,
     })
     // One sweep feeds both entries: the status read keeps only the count, the
     // detail entry returns these same groups. No message, timer or file write
@@ -981,8 +1034,17 @@ export function createFeatureStateOperations(
       zombieDays,
     })
     return {
-      state: { workspace: input.workspace, features, archived, sessions, verify, hygiene: { count: sweep.count } },
+      state: {
+        workspace: input.workspace,
+        features,
+        archived,
+        sessions,
+        verify,
+        hygiene: { count: sweep.count },
+        retro,
+      },
       sweep,
+      retro,
     }
   }
 
@@ -1012,7 +1074,10 @@ export function createFeatureStateOperations(
     },
 
     async hygiene(input) {
-      return (await deriveWorkspace(input, input.zombieDays)).sweep
+      const derivation = await deriveWorkspace(input, input.zombieDays)
+      // The detail read keeps the sweep's six groups and count exactly as the
+      // pure sweep returned them; it only adds the Workspace retro read model.
+      return { ...derivation.sweep, retro: derivation.retro }
     },
 
     async verify(input) {

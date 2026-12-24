@@ -273,6 +273,10 @@ const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
   assert.equal(closeout.result.value.review.reviewer, 'aux-review')
   assert.equal(closeout.result.value.review.reviewerKind, 'auxiliary-read-only')
   assert.equal(closeout.result.value.allDone, true)
+  assert.ok(
+    closeout.result.value.closeout.nextActions.some(action => action.includes('/workspace-retro')),
+    'the status nextActions carry the retro due hint for the done feature',
+  )
 })
 
 test('the Host refuses completion without a pass overall review and wakes an orchestrator that final-replies right after start', async () => {
