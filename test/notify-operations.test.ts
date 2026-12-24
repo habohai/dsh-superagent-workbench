@@ -18,16 +18,18 @@ import type {
   ConversationDirectory,
   MemoryConversationDirectory,
 } from '../src/conversation-directory.js'
-import { createNotifyOperations, NotifyOperationError } from '../src/notify-operations.js'
+import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME, NotifyOperationError } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, notificationStatePath } from '../src/notification-store.js'
-import type { NotificationKey } from '../src/notification-store.js'
+import { NotificationStore, notificationStatePath, subscribe } from '../src/notification-store.js'
+import type { NotificationKey, PendingNotification } from '../src/notification-store.js'
 import {
   NOTIFY_TOOL_ACTIONS,
   NOTIFY_TOOL_NAME,
   registerNotifyTools,
 } from '../src/notification-tools.js'
 import { createWorkspaceOperations } from '../src/workspace-operations.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+import { readPanelNotifyStatus } from '../src/workspace-read-route.js'
 import { WorkspaceStore, workspaceStatePath } from '../src/workspace-store.js'
 
 const SESSION = 'main-session'
@@ -54,6 +56,7 @@ async function harness(
   options: {
     language?: 'zh' | 'en'
     bindings?: readonly ConversationBinding[]
+    controllerSessionId?: string | (() => string | undefined | Promise<string | undefined>)
   } = {},
 ): Promise<Harness & { close: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), 'notify-operations-'))
@@ -71,6 +74,7 @@ async function harness(
     directory,
     language: options.language ?? 'en',
     now: () => NOW_MS,
+    ...(options.controllerSessionId === undefined ? {} : { controllerSessionId: options.controllerSessionId }),
   })
   return {
     directory,
@@ -236,6 +240,60 @@ test('on refuses an unknown feature and lists the available ones', async () => {
       feature: '../escape',
       by: 'human',
     }), error => refusalCode(error) === 'notify-invalid-request')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('status refuses an unknown feature with a readable feature-not-found reason and writes nothing', async () => {
+  const fixture = await harness()
+  try {
+    await assert.rejects(fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: 'missing-feature',
+    }), (error: unknown) => {
+      assert.ok(error instanceof NotifyOperationError)
+      assert.equal(error.code, 'notify-feature-not-found')
+      assert.equal(error.details.feature, 'missing-feature')
+      assert.equal(error.details.workspace, fixture.workspace)
+      assert.deepEqual(error.details.available, ['demo', 'other'])
+      assert.match(error.message, /Feature "missing-feature" was not found/)
+      assert.match(error.message, /no \.scratch\/missing-feature directory/)
+      assert.match(error.message, /Existing features: demo, other/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false, 'a refused status read wrote no state')
+
+    // An existing feature with no subscription still reads as a successful,
+    // empty status: only the unknown-feature read path changed.
+    const existing = await fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(existing.action, 'status')
+    assert.deepEqual(existing.subscriptions, [])
+    assert.match(existing.message, /Subscriptions: none/)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('status localizes the unknown-feature reason to Chinese', async () => {
+  const fixture = await harness({ language: 'zh' })
+  try {
+    await assert.rejects(fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: 'missing-feature',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-feature-not-found')
+      assert.match((error as Error).message, /未找到 feature "missing-feature"/)
+      assert.match((error as Error).message, /现有 feature：demo、other/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false)
   } finally {
     await fixture.close()
   }
@@ -537,6 +595,171 @@ test('messages and refusals follow the Host language (zh / en)', async () => {
 })
 
 /* ------------------------------------------------------------------ */
+/* The target conversation is the controller Session's p2p binding     */
+/* ------------------------------------------------------------------ */
+
+test('the subscription target is the controller Session\'s binding, not the calling Session\'s', async () => {
+  const controller = 'controller-session'
+  const domainLead = 'domain-lead-session'
+  const fixture = await harness({
+    bindings: [{ conversation: { chatId: CHAT, threadId: THREAD }, sessionId: controller }],
+    controllerSessionId: controller,
+  })
+  try {
+    assert.deepEqual(await fixture.directory.listBySession(domainLead), [],
+      'the Domain Lead Session has no conversation binding of its own')
+
+    const status = await fixture.operations.status({ sessionId: domainLead, workspace: fixture.workspace })
+    assert.equal(status.bound, true)
+    assert.deepEqual(status.target, {
+      sessionId: controller,
+      conversation: { chatId: CHAT, threadId: THREAD },
+    })
+    assert.equal(status.unboundReason, undefined)
+    assert.match(status.message, /Portfolio Controller Session controller-session/)
+
+    const result = await fixture.operations.on({
+      sessionId: domainLead,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    })
+    assert.equal(result.created, true)
+    assert.equal(result.subscription.chatId, CHAT)
+    assert.equal(result.subscription.threadId, THREAD)
+    assert.equal(result.subscription.by, 'human')
+    assert.deepEqual((await fixture.subscriptions()).subscriptions, [result.subscription])
+
+    const off = await fixture.operations.off({
+      sessionId: domainLead,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(off.removed.length, 1)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('an unconfigured controller reports an unbound reason and on writes no subscription', async () => {
+  const fixture = await harness({ bindings: [], controllerSessionId: () => undefined })
+  try {
+    const status = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(status.bound, false)
+    assert.equal(status.target, undefined)
+    assert.equal(status.unboundReason?.kind, 'controller-unconfigured')
+    assert.equal(status.unboundReason?.code, 'notify-conversation-unbound')
+    assert.match(status.unboundReason?.message ?? '', /Portfolio Controller Session is not configured/)
+    assert.match(status.message, /Target: unbound/)
+
+    await assert.rejects(fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-unbound')
+      assert.equal((error as NotifyOperationError).details.kind, 'controller-unconfigured')
+      assert.match((error as Error).message, /not configured/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false, 'an unconfigured controller writes nothing')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('a throwing controller reader degrades to the readable unconfigured reason', async () => {
+  const fixture = await harness({
+    bindings: [{ conversation: { chatId: CHAT, threadId: THREAD }, sessionId: SESSION }],
+    controllerSessionId: () => { throw new Error('portfolio-controller.json is unreadable') },
+  })
+  try {
+    const status = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(status.bound, false)
+    assert.equal(status.unboundReason?.kind, 'controller-unconfigured')
+    await assert.rejects(fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    }), error => refusalCode(error) === 'notify-conversation-unbound')
+    assert.equal(await exists(fixture.file), false)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('several controller p2p bindings are ambiguous in status, list candidates and on writes nothing', async () => {
+  const controller = 'controller-session'
+  const fixture = await harness({
+    bindings: [
+      { conversation: { chatId: 'oc_first' }, sessionId: controller },
+      { conversation: { chatId: 'oc_second' }, sessionId: controller },
+    ],
+    controllerSessionId: controller,
+  })
+  try {
+    const status = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(status.bound, false)
+    assert.equal(status.target, undefined)
+    assert.equal(status.unboundReason?.kind, 'conversation-ambiguous')
+    assert.equal(status.unboundReason?.code, 'notify-conversation-ambiguous')
+    assert.deepEqual(status.unboundReason?.candidates, ['chat oc_first', 'chat oc_second'])
+
+    await assert.rejects(fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-ambiguous')
+      assert.deepEqual((error as NotifyOperationError).details.conversations, ['chat oc_first', 'chat oc_second'])
+      assert.match((error as Error).message, /chat oc_first/)
+      assert.match((error as Error).message, /chat oc_second/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false, 'an ambiguous target writes nothing')
+
+    const selected = await fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+      conversation: { chatId: 'oc_second' },
+    })
+    assert.equal(selected.subscription.chatId, 'oc_second')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('an explicit conversation outside the controller bindings is refused by name', async () => {
+  const controller = 'controller-session'
+  const fixture = await harness({
+    bindings: [{ conversation: { chatId: CHAT, threadId: THREAD }, sessionId: controller }],
+    controllerSessionId: controller,
+  })
+  try {
+    await assert.rejects(fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+      conversation: { chatId: 'oc_not_the_controller_chat' },
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-unbound')
+      assert.match((error as Error).message, /not bound to Session controller-session/)
+      assert.match((error as Error).message, /chat oc_demo_chat thread om_demo_topic/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false)
+  } finally {
+    await fixture.close()
+  }
+})
+
+/* ------------------------------------------------------------------ */
 /* The model-facing tool                                               */
 /* ------------------------------------------------------------------ */
 
@@ -563,7 +786,13 @@ interface ToolFixture {
   notifications: NotificationStore
 }
 
-async function toolFixture(root: string, options: { origin?: 'subagent' } = {}): Promise<ToolFixture> {
+async function toolFixture(root: string, options: {
+  origin?: 'subagent'
+  callerSessionId?: string
+  controllerSessionId?: string
+} = {}): Promise<ToolFixture> {
+  const callerSessionId = options.callerSessionId ?? SESSION
+  const controllerSessionId = options.controllerSessionId ?? callerSessionId
   const canonical = await realpath(root)
   await mkdir(join(canonical, '.scratch', FEATURE), { recursive: true })
   await mkdir(dirname(workspaceStatePath()), { recursive: true })
@@ -575,7 +804,7 @@ async function toolFixture(root: string, options: { origin?: 'subagent' } = {}):
         title: 'notify tool test',
         initEligible: false,
         origin: 'imported',
-        planningSessionId: SESSION,
+        planningSessionId: callerSessionId,
         createdAt: '2026-12-21T00:00:00.000Z',
         updatedAt: '2026-12-21T00:00:00.000Z',
       },
@@ -602,7 +831,7 @@ async function toolFixture(root: string, options: { origin?: 'subagent' } = {}):
   } as unknown as Context
   const directory = createMemoryConversationDirectory([{
     conversation: { chatId: CHAT, threadId: THREAD },
-    sessionId: SESSION,
+    sessionId: controllerSessionId,
   }])
   const notifications = new NotificationStore()
   registerNotifyTools(ctx, {
@@ -611,6 +840,7 @@ async function toolFixture(root: string, options: { origin?: 'subagent' } = {}):
       directory,
       language: 'en',
       now: () => NOW_MS,
+      ...(options.controllerSessionId === undefined ? {} : { controllerSessionId: options.controllerSessionId }),
     }),
     workspace: createWorkspaceOperations(ctx, new WorkspaceStore()),
     language: 'en',
@@ -618,10 +848,10 @@ async function toolFixture(root: string, options: { origin?: 'subagent' } = {}):
   const definition = definitions.get(NOTIFY_TOOL_NAME)
   assert.ok(definition !== undefined, 'superagent_notify was registered')
   const agent = {
-    id: SESSION,
+    id: callerSessionId,
     session: {
       header: {
-        id: SESSION,
+        id: callerSessionId,
         ...(options.origin === undefined ? {} : { origin: options.origin }),
       },
     },
@@ -683,6 +913,110 @@ test('superagent_notify on writes the subscription and status reads it back', as
     assert.equal(off.removed, 1)
     const state = await fixture.notifications.read()
     assert.deepEqual(state.subscriptions, [])
+  })
+})
+
+test('superagent_notify on from a Domain Lead Session resolves the controller\'s p2p binding', async () => {
+  await withHome('notify-tool-domain-lead', async (root) => {
+    const fixture = await toolFixture(root, {
+      callerSessionId: 'domain-lead-session',
+      controllerSessionId: 'controller-session',
+    })
+    const exec = execFor(fixture.agent)
+    assert.deepEqual(await fixture.directory.listBySession('domain-lead-session'), [],
+      'the Domain Lead Session has no binding of its own')
+    const on = await fixture.definition.execute({ action: 'on', feature: FEATURE, by: 'human' }, exec) as {
+      action: string
+      message: string
+      subscription?: { chatId?: string; by?: string }
+    }
+    assert.equal(on.action, 'on')
+    assert.match(on.message, /Notifications are on/)
+    assert.equal(on.subscription?.chatId, CHAT)
+    assert.equal(on.subscription?.by, 'human')
+
+    const status = await fixture.definition.execute({ action: 'status' }, exec) as {
+      bound?: boolean
+      target?: { sessionId?: string; conversation?: { chatId?: string; threadId?: string } }
+      unboundReason?: unknown
+      subscriptions: Array<{ chatId?: string; feature?: string }>
+    }
+    assert.equal(status.bound, true)
+    assert.deepEqual(status.target, {
+      sessionId: 'controller-session',
+      conversation: { chatId: CHAT, threadId: THREAD },
+    })
+    assert.equal(status.unboundReason, undefined)
+    assert.deepEqual(status.subscriptions.map(subscription => subscription.chatId), [CHAT])
+    assert.equal(status.subscriptions[0]?.feature, FEATURE)
+  })
+})
+
+test('superagent_notify status reports the controller unbound reason to a Domain Lead', async () => {
+  await withHome('notify-tool-domain-lead-unbound', async (root) => {
+    const fixture = await toolFixture(root, {
+      callerSessionId: 'domain-lead-session',
+      controllerSessionId: 'controller-session',
+    })
+    fixture.directory.unbind({ chatId: CHAT, threadId: THREAD })
+    const exec = execFor(fixture.agent)
+    const status = await fixture.definition.execute({ action: 'status' }, exec) as {
+      bound?: boolean
+      target?: unknown
+      unboundReason?: { code?: string; kind?: string; message?: string; sessionId?: string }
+    }
+    assert.equal(status.bound, false)
+    assert.equal(status.target, undefined)
+    assert.equal(status.unboundReason?.code, 'notify-conversation-unbound')
+    assert.equal(status.unboundReason?.kind, 'conversation-unbound')
+    assert.equal(status.unboundReason?.sessionId, 'controller-session')
+    assert.match(status.unboundReason?.message ?? '', /Portfolio Controller Session controller-session/)
+    assert.match(status.unboundReason?.message ?? '', /not bound to any conversation/)
+
+    await assert.rejects(
+      fixture.definition.execute({ action: 'on', feature: FEATURE, by: 'human' }, exec),
+      (error: unknown) => {
+        assert.ok(error instanceof NotifyOperationError)
+        assert.equal(error.code, 'notify-conversation-unbound')
+        assert.match(error.message, /controller-session/)
+        return true
+      },
+    )
+    assert.equal(await exists(notificationStatePath()), false, 'an unbound controller writes no subscription')
+  })
+})
+
+test('superagent_notify status refuses an unknown feature with a readable reason and writes nothing', async () => {
+  await withHome('notify-tool-status-missing-feature', async (root) => {
+    const fixture = await toolFixture(root)
+    const exec = execFor(fixture.agent)
+    await assert.rejects(
+      fixture.definition.execute({ action: 'status', feature: 'missing-feature' }, exec),
+      (error: unknown) => {
+        assert.ok(error instanceof NotifyOperationError)
+        assert.equal(error.code, 'notify-feature-not-found')
+        assert.equal(error.details.feature, 'missing-feature')
+        assert.equal(error.details.workspace, fixture.workspace)
+        assert.deepEqual(error.details.available, [FEATURE])
+        assert.match(error.message, /Feature "missing-feature" was not found/)
+        assert.match(error.message, /no \.scratch\/missing-feature directory/)
+        assert.match(error.message, new RegExp(`Existing features: ${FEATURE}`))
+        return true
+      },
+    )
+    assert.equal(await exists(notificationStatePath()), false, 'a refused status read wrote no state')
+
+    // The same tool still reads an existing feature with nothing subscribed.
+    const existing = await fixture.definition.execute({ action: 'status', feature: FEATURE }, exec) as {
+      action: string
+      feature?: string
+      subscriptions: unknown[]
+      message: string
+    }
+    assert.equal(existing.action, 'status')
+    assert.equal(existing.feature, FEATURE)
+    assert.deepEqual(existing.subscriptions, [])
+    assert.match(existing.message, /Subscriptions: none/)
   })
 })
 
@@ -1125,4 +1459,91 @@ test('the gateway directory reads the default state dir and portfolio-controller
     assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), true)
     assert.deepEqual(await directory.listBySession('other-session'), [])
   })
+})
+
+function pendingNotification(workspace: string, feature: string, chatId: string): PendingNotification {
+  return {
+    chatId,
+    workspace,
+    feature,
+    eventKind: 'run.completed',
+    stateVersion: 'version-1',
+    createdAt: NOW,
+    dueAt: NOW,
+  }
+}
+
+test('clearFeature removes every subscription and pending entry of the archived feature only', async () => {
+  const fixture = await harness({ bindings: [] })
+  try {
+    const otherWorkspace = '/workspace/notify-other'
+    await fixture.store.run((state) => {
+      subscribe(state, { chatId: CHAT, threadId: THREAD, workspace: fixture.workspace, feature: FEATURE, by: 'human', at: NOW })
+      subscribe(state, { chatId: 'oc_second_chat', workspace: fixture.workspace, feature: FEATURE, by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: fixture.workspace, feature: 'other', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: otherWorkspace, feature: FEATURE, by: 'human', at: NOW })
+      state.pending.push(
+        pendingNotification(fixture.workspace, FEATURE, CHAT),
+        pendingNotification(fixture.workspace, FEATURE, 'oc_second_chat'),
+        pendingNotification(fixture.workspace, 'other', CHAT),
+        pendingNotification(otherWorkspace, FEATURE, CHAT),
+      )
+    })
+
+    const cleared = await fixture.operations.clearFeature({
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(cleared.workspace, fixture.workspace)
+    assert.equal(cleared.feature, FEATURE)
+    assert.equal(cleared.removedSubscriptions.length, 2, 'all chats / threads of the feature are removed')
+    assert.equal(cleared.removedPending, 2, 'all pending entries of the feature are dropped')
+
+    const state = await fixture.store.read()
+    assert.deepEqual(
+      state.subscriptions.map(subscription => `${subscription.workspace}/${subscription.feature}/${subscription.chatId}`).sort(),
+      [`${fixture.workspace}/other/${CHAT}`, `${otherWorkspace}/${FEATURE}/${CHAT}`].sort(),
+      'another feature and another workspace keep their subscriptions',
+    )
+    assert.deepEqual(
+      state.pending.map(entry => `${entry.workspace}/${entry.feature}/${entry.chatId}`).sort(),
+      [`${fixture.workspace}/other/${CHAT}`, `${otherWorkspace}/${FEATURE}/${CHAT}`].sort(),
+      'another feature and another workspace keep their pending entries',
+    )
+
+    const again = await fixture.operations.clearFeature({
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.deepEqual(again.removedSubscriptions, [])
+    assert.equal(again.removedPending, 0, 'a second clear is an idempotent zero-count no-op')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('the read-route notify-status helper returns the operation payload unchanged and writes nothing', async () => {
+  const fixture = await harness()
+  try {
+    const root = await realpath(fixture.workspace)
+    const sessionId = SESSION
+    // The shared read helper authorizes a Domain Lead through the same durable
+    // Workspace record the command uses (the bound Workspace is its own).
+    const workspaceOperations = {
+      list: async () => ({ workspaces: [{ root, planningSessionId: sessionId }] }),
+    } as unknown as WorkspaceOperations
+    const ctx = {
+      get: (name: string) =>
+        name === NOTIFY_OPERATIONS_SERVICE_NAME ? fixture.operations : undefined,
+    } as unknown as Context
+    const agent = { id: sessionId } as unknown as Agent
+
+    const before = await fixture.subscriptions()
+    const viaRead = await readPanelNotifyStatus(ctx, workspaceOperations, agent, { workspace: root })
+    const direct = await fixture.operations.status({ sessionId, workspace: root })
+    assert.deepEqual(viaRead, direct, 'the read route wrapper returns the same notify-status JSON')
+    assert.deepEqual(await fixture.subscriptions(), before, 'the read helper writes no notification state')
+  } finally {
+    await fixture.close()
+  }
 })

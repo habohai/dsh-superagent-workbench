@@ -54,6 +54,8 @@ import {
 import type { FixedOrchestratorRecord } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import { WorkspaceStore } from './workspace-store.js'
+import { NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
+import type { NotifyOperations } from './notify-operations.js'
 import { workspacesBoundToSession } from './domain-lead-binding.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
@@ -199,6 +201,16 @@ export interface FeatureArchiveSessionResult {
   failures: FeatureArchiveSessionFailure[]
 }
 
+/** What a successful feature archive closed in the notification state. */
+export interface FeatureArchiveNotificationCleanup {
+  /** Subscriptions removed for this (workspace, feature); every chat / thread counted. */
+  removedSubscriptions: number
+  /** Pending notification entries dropped for this (workspace, feature). */
+  removedPending: number
+  /** Present when the cleanup failed; the feature archive itself still succeeded. */
+  error?: string
+}
+
 /** Result of archiving or restoring one feature. */
 export interface FeatureArchiveResult {
   workspace: WorkspaceSummary
@@ -211,6 +223,8 @@ export interface FeatureArchiveResult {
   archivedBy?: string
   /** Host Session archive facts; absent when the feature had no associated Session. */
   sessionArchive?: FeatureArchiveSessionResult
+  /** Notification cleanup done by a successful archive; absent when nothing was removed. */
+  notificationCleanup?: FeatureArchiveNotificationCleanup
   message: string
 }
 
@@ -1117,6 +1131,52 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
     }
     return { sessionIds: [...sessionIds], appliedSessionIds, failures }
+  }
+
+  /**
+   * Look up the shared notification operations lazily and close one archived
+   * feature's subscriptions. The workspace domain is registered before the
+   * notification runtime, so the lookup happens at archive time. A missing
+   * service or a failed notification write is reported in the result but never
+   * turns the already durable feature archive into a failure.
+   */
+  async function closeArchivedFeatureNotifications(
+    root: string,
+    feature: string,
+  ): Promise<FeatureArchiveNotificationCleanup | undefined> {
+    const candidate: unknown = typeof ctx.get === 'function'
+      ? ctx.get(NOTIFY_OPERATIONS_SERVICE_NAME)
+      : undefined
+    const operations = candidate === null || candidate === undefined
+      ? undefined
+      : candidate as Pick<NotifyOperations, 'clearFeature'>
+    try {
+      return await clearArchivedFeatureNotifications(operations, root, feature)
+    } catch (error) {
+      ctx.logger.warn(
+        'superagent: clearing notification subscriptions for archived feature %s failed: %o',
+        feature, error,
+      )
+      return { removedSubscriptions: 0, removedPending: 0, error: failureMessage(error) }
+    }
+  }
+
+  /** One readable sentence describing the notification cleanup of an archive. */
+  function featureNotificationCleanupNote(
+    cleanup: FeatureArchiveNotificationCleanup | undefined,
+  ): string {
+    if (cleanup === undefined) return ''
+    const parts: string[] = []
+    if (cleanup.removedSubscriptions > 0) {
+      parts.push(`Closed ${cleanup.removedSubscriptions} Feishu notification subscription(s) for this feature.`)
+    }
+    if (cleanup.removedPending > 0) {
+      parts.push(`Cleared ${cleanup.removedPending} pending notification(s) for this feature.`)
+    }
+    if (cleanup.error !== undefined) {
+      parts.push(`The notification subscriptions could not be cleared: ${cleanup.error}.`)
+    }
+    return parts.join(' ')
   }
 
   /**
@@ -2042,6 +2102,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         })
         const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
         const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
+        const notificationCleanup = await closeArchivedFeatureNotifications(root, feature)
+        const notificationNote = featureNotificationCleanupNote(notificationCleanup)
         return {
           workspace: binding.workspace,
           feature,
@@ -2049,9 +2111,11 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           ...(existing.archivedAt === undefined ? {} : { archivedAt: existing.archivedAt }),
           ...(existing.archivedBy === undefined ? {} : { archivedBy: existing.archivedBy }),
           ...(sessionIds.length === 0 ? {} : { sessionArchive }),
+          ...(notificationCleanup === undefined ? {} : { notificationCleanup }),
           message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker, `
             + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`
-            + (sessionNote === '' ? '' : ` ${sessionNote}`),
+            + (sessionNote === '' ? '' : ` ${sessionNote}`)
+            + (notificationNote === '' ? '' : ` ${notificationNote}`),
         }
       }
 
@@ -2131,6 +2195,10 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       // existing feature archive already succeeded.
       const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
       const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
+      // The feature is durably archived at this point; close its notification
+      // subscriptions and pending entries so nothing still targets it.
+      const notificationCleanup = await closeArchivedFeatureNotifications(root, feature)
+      const notificationNote = featureNotificationCleanupNote(notificationCleanup)
       const movedParts = [
         ...(moved.spec ? ['spec.md'] : []),
         ...(moved.issues ? ['issues/'] : []),
@@ -2142,13 +2210,15 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         archivedAt: marker.archivedAt,
         archivedBy: marker.archivedBy,
         ...(sessionIds.length === 0 ? {} : { sessionArchive }),
+        ...(notificationCleanup === undefined ? {} : { notificationCleanup }),
         message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
           + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
           + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
           + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
           + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
           + 'The archived content is cold storage: full reads skip it, search still finds it.'
-          + (sessionNote === '' ? '' : ` ${sessionNote}`),
+          + (sessionNote === '' ? '' : ` ${sessionNote}`)
+          + (notificationNote === '' ? '' : ` ${notificationNote}`),
       }
     },
 
@@ -2322,6 +2392,33 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     },
   }
   return operations
+}
+
+/**
+ * Close one archived feature's notification subscriptions through the shared
+ * notification operations service the plugin exposes. `archiveFeature` is the
+ * one path behind both the `superagent_workspace archive-feature` tool and the
+ * panel command, so both close the same state. A missing service (a stripped
+ * test context, or a Host without the notification runtime) is a no-op;
+ * `undefined` is returned when nothing was removed so the caller omits the
+ * result field.
+ * @param operations - the shared notification operations, when available.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the removed counts, or undefined when nothing was removed.
+ */
+export async function clearArchivedFeatureNotifications(
+  operations: Pick<NotifyOperations, 'clearFeature'> | undefined,
+  workspace: string,
+  feature: string,
+): Promise<FeatureArchiveNotificationCleanup | undefined> {
+  if (operations === undefined) return undefined
+  const cleared = await operations.clearFeature({ workspace, feature })
+  if (cleared.removedSubscriptions.length === 0 && cleared.removedPending === 0) return undefined
+  return {
+    removedSubscriptions: cleared.removedSubscriptions.length,
+    removedPending: cleared.removedPending,
+  }
 }
 
 /**

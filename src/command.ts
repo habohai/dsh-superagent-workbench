@@ -23,15 +23,23 @@ import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { RepositoryAddError } from './repository-add.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
-import { readPanelNeedYou } from './workspace-read-route.js'
+import {
+  authorizePanelNotifyWorkspace,
+  notificationOperationsFor,
+  readPanelNeedYou,
+  readPanelNotifyStatus,
+  readPanelQuietHours,
+  requirePanelQuietHoursController,
+} from './workspace-read-route.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import type { SettleRepairRequestFromPanelInput } from './repair-command.js'
+import { NotificationQuietHoursStore } from './notification-store.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，读取 / 开关 feature 的飞书通知订阅，或设置全局勿扰时段"
 
 type WorkspaceAction =
   | 'list'
@@ -47,6 +55,8 @@ type WorkspaceAction =
   | 'init-select'
   | 'need-you'
   | 'answer-task'
+  | 'finalise-ticket'
+  | 'cancel-ticket'
   | 'controller-session'
   | 'add-repositories'
   | 'migrate'
@@ -55,6 +65,11 @@ type WorkspaceAction =
   | 'archive-feature'
   | 'unarchive-feature'
   | 'settle-repair-request'
+  | 'notify-status'
+  | 'notify-on'
+  | 'notify-off'
+  | 'notify-quiet-hours'
+  | 'notify-quiet-hours-set'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -70,6 +85,8 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-select',
   'need-you',
   'answer-task',
+  'finalise-ticket',
+  'cancel-ticket',
   'controller-session',
   'add-repositories',
   'migrate',
@@ -78,9 +95,21 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'archive-feature',
   'unarchive-feature',
   'settle-repair-request',
+  'notify-status',
+  'notify-on',
+  'notify-off',
+  'notify-quiet-hours',
+  'notify-quiet-hours-set',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
+
+const NOTIFY_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['notify-status', 'notify-on', 'notify-off'])
+
+const QUIET_HOURS_ACTIONS: ReadonlySet<WorkspaceAction> = new Set([
+  'notify-quiet-hours',
+  'notify-quiet-hours-set',
+])
 
 interface WorkspaceCommandRequest {
   action: WorkspaceAction
@@ -106,8 +135,20 @@ interface WorkspaceCommandRequest {
   task?: string
   /** The human answer text for the answer-task action. */
   answer?: string
-  /** Explicit Workspace root for an answer-task sent by the controller. */
+  /** The mandatory cancellation reason for the cancel-ticket action. */
+  reason?: string
+  /** Explicit Workspace root for an answer-task, finalise-ticket or cancel-ticket sent by the controller. */
   workspace?: string
+  /** Explicit conversation for notify-on / notify-off when the controller has several p2p bindings. */
+  chatId?: string
+  /** Optional thread/topic inside chatId for the notify actions. */
+  threadId?: string
+  /** Global quiet-hours switch for notify-quiet-hours-set. */
+  enabled?: boolean
+  /** Local HH:MM start time for notify-quiet-hours-set. */
+  start?: string
+  /** Local HH:MM end time for notify-quiet-hours-set. */
+  end?: string
   /** Repair-request id for settle-repair-request (the need-you row's id). */
   requestId?: string
   /** accepted (approve) or rejected (reject) for settle-repair-request. */
@@ -181,7 +222,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
-    'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'workspace', 'requestId', 'status', 'resolution',
+    'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'reason', 'workspace', 'requestId', 'status',
+    'resolution', 'chatId', 'threadId', 'enabled', 'start', 'end',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -243,9 +285,38 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (task !== undefined && (typeof task !== 'string' || task.trim() === '' || task.length > 200)) {
     throw requestError('task must be a non-empty string of at most 200 characters.')
   }
+  const chatId = record.chatId
+  if (chatId !== undefined && (typeof chatId !== 'string' || chatId.trim() === '' || chatId.length > 500)) {
+    throw requestError('chatId must be a non-empty string of at most 500 characters.')
+  }
+  const threadId = record.threadId
+  if (threadId !== undefined && (typeof threadId !== 'string' || threadId.trim() === '' || threadId.length > 500)) {
+    throw requestError('threadId must be a non-empty string of at most 500 characters.')
+  }
+  if (threadId !== undefined && chatId === undefined) {
+    throw requestError('threadId requires chatId.')
+  }
+  const quietHoursEnabled = record.enabled
+  if (quietHoursEnabled !== undefined && typeof quietHoursEnabled !== 'boolean') {
+    throw requestError('enabled must be a boolean for notify-quiet-hours-set.')
+  }
+  const quietHoursStart = record.start
+  if (quietHoursStart !== undefined
+    && (typeof quietHoursStart !== 'string' || quietHoursStart.length > 40)) {
+    throw requestError('start must be an HH:MM time string for notify-quiet-hours-set.')
+  }
+  const quietHoursEnd = record.end
+  if (quietHoursEnd !== undefined
+    && (typeof quietHoursEnd !== 'string' || quietHoursEnd.length > 40)) {
+    throw requestError('end must be an HH:MM time string for notify-quiet-hours-set.')
+  }
   const answer = record.answer
   if (answer !== undefined && (typeof answer !== 'string' || answer.length > 20000)) {
     throw requestError('answer must be a string of at most 20000 characters.')
+  }
+  const reason = record.reason
+  if (reason !== undefined && (typeof reason !== 'string' || reason.length > 4000)) {
+    throw requestError('reason must be a string of at most 4000 characters.')
   }
   const workspace = record.workspace
   if (workspace !== undefined
@@ -327,6 +398,29 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined) {
       throw requestError('answer-task accepts only feature, task, answer, and workspace.')
     }
+  } else if (typedAction === 'finalise-ticket') {
+    if (feature === undefined) throw requestError('feature is required for finalise-ticket.')
+    if (task === undefined) throw requestError('task is required for finalise-ticket.')
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || answer !== undefined || requestId !== undefined || repairStatus !== undefined
+      || resolution !== undefined || reason !== undefined) {
+      throw requestError('finalise-ticket accepts only feature, task, and workspace.')
+    }
+  } else if (typedAction === 'cancel-ticket') {
+    if (feature === undefined) throw requestError('feature is required for cancel-ticket.')
+    if (task === undefined) throw requestError('task is required for cancel-ticket.')
+    if (reason === undefined || reason.trim() === '') {
+      throw requestError('reason is required for cancel-ticket and must be a non-empty string.')
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || answer !== undefined || requestId !== undefined || repairStatus !== undefined
+      || resolution !== undefined) {
+      throw requestError('cancel-ticket accepts only feature, task, reason and workspace.')
+    }
   } else if (typedAction === 'settle-repair-request') {
     if (requestId === undefined) throw requestError('requestId is required for settle-repair-request.')
     if (repairStatus === undefined) throw requestError('status is required for settle-repair-request.')
@@ -336,6 +430,29 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       || repo !== undefined || feature !== undefined || target !== undefined || confirmed !== undefined
       || approvalToken !== undefined) {
       throw requestError('settle-repair-request accepts only requestId, status and resolution.')
+    }
+  } else if (NOTIFY_ACTIONS.has(typedAction)) {
+    if (workspace === undefined) throw requestError(`workspace is required for ${typedAction}.`)
+    if (typedAction !== 'notify-status' && feature === undefined) {
+      throw requestError(`feature is required for ${typedAction}.`)
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || task !== undefined || answer !== undefined || reason !== undefined
+      || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || requestId !== undefined || repairStatus !== undefined || resolution !== undefined) {
+      throw requestError(`${typedAction} accepts only workspace, feature, chatId and threadId.`)
+    }
+  } else if (QUIET_HOURS_ACTIONS.has(typedAction)) {
+    // The global quiet-hours setting is not tied to a Workspace: the role
+    // check in executeQuietHoursCommand admits only the Portfolio Controller.
+    if (path !== undefined) throw requestError(`path is not supported for ${typedAction}.`)
+    if (typedAction === 'notify-quiet-hours-set') {
+      if (quietHoursEnabled === undefined || quietHoursStart === undefined || quietHoursEnd === undefined) {
+        throw requestError('notify-quiet-hours-set requires enabled, start and end.')
+      }
+    } else if (quietHoursEnabled !== undefined || quietHoursStart !== undefined || quietHoursEnd !== undefined) {
+      throw requestError('notify-quiet-hours accepts no request fields.')
     }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
@@ -347,17 +464,32 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     && typedAction !== 'run-requirement'
     && typedAction !== 'archive-feature'
     && typedAction !== 'unarchive-feature'
-    && typedAction !== 'answer-task') {
-    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature or answer-task, not ${typedAction}.`)
+    && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket'
+    && typedAction !== 'cancel-ticket'
+    && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature, answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
   }
-  if (task !== undefined && typedAction !== 'answer-task') {
-    throw requestError(`task is only supported for answer-task, not ${typedAction}.`)
+  if (task !== undefined && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket') {
+    throw requestError(`task is only supported for answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
   }
   if (answer !== undefined && typedAction !== 'answer-task') {
     throw requestError(`answer is only supported for answer-task, not ${typedAction}.`)
   }
-  if (workspace !== undefined && typedAction !== 'answer-task') {
-    throw requestError(`workspace is only supported for answer-task, not ${typedAction}.`)
+  if (reason !== undefined && typedAction !== 'cancel-ticket') {
+    throw requestError(`reason is only supported for cancel-ticket, not ${typedAction}.`)
+  }
+  if (workspace !== undefined && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket'
+    && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`workspace is only supported for answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
+  }
+  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`chatId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
+  }
+  if (threadId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`threadId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
     throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
@@ -398,6 +530,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (resolution !== undefined && typedAction !== 'settle-repair-request') {
     throw requestError(`resolution is only supported for settle-repair-request, not ${typedAction}.`)
   }
+  if (quietHoursEnabled !== undefined && typedAction !== 'notify-quiet-hours-set') {
+    throw requestError(`enabled is only supported for notify-quiet-hours-set, not ${typedAction}.`)
+  }
+  if (quietHoursStart !== undefined && typedAction !== 'notify-quiet-hours-set') {
+    throw requestError(`start is only supported for notify-quiet-hours-set, not ${typedAction}.`)
+  }
+  if (quietHoursEnd !== undefined && typedAction !== 'notify-quiet-hours-set') {
+    throw requestError(`end is only supported for notify-quiet-hours-set, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
@@ -414,10 +555,16 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(feature === undefined ? {} : { feature }),
     ...(task === undefined ? {} : { task }),
     ...(answer === undefined ? {} : { answer }),
+    ...(reason === undefined ? {} : { reason }),
     ...(workspace === undefined ? {} : { workspace }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(repairStatus === undefined ? {} : { status: repairStatus }),
     ...(resolution === undefined ? {} : { resolution }),
+    ...(chatId === undefined ? {} : { chatId }),
+    ...(threadId === undefined ? {} : { threadId }),
+    ...(quietHoursEnabled === undefined ? {} : { enabled: quietHoursEnabled }),
+    ...(quietHoursStart === undefined ? {} : { start: quietHoursStart }),
+    ...(quietHoursEnd === undefined ? {} : { end: quietHoursEnd }),
   }
 }
 
@@ -517,6 +664,31 @@ async function executeRequest(
         ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
         signal,
       })
+    case 'finalise-ticket':
+      // The draft group's 定稿 button: the exact TaskOperations.setExecution
+      // path behind `superagent_task set_execution`; draft -> pending is the
+      // only transition it adds, and a Host refusal is returned verbatim so
+      // the row can show it inline.
+      return await taskOperations.setExecution({
+        agent,
+        feature: request.feature ?? '',
+        task: request.task ?? '',
+        state: 'pending',
+        ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+        signal,
+      })
+    case 'cancel-ticket':
+      // The draft group's 取消 button: the exact TaskOperations.cancel path
+      // behind `superagent_task cancel`, including its non-empty-reason rule
+      // and prerequisite-dropped cascade.
+      return await taskOperations.cancel({
+        agent,
+        feature: request.feature ?? '',
+        task: request.task ?? '',
+        reason: request.reason ?? '',
+        ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+        signal,
+      })
     case 'controller-session':
       return await controller.ensure({ agent, signal })
     case 'add-repositories':
@@ -563,6 +735,13 @@ async function executeRequest(
         ...(request.path === undefined ? {} : { path: request.path }),
         signal,
       })
+    case 'notify-status':
+    case 'notify-on':
+    case 'notify-off':
+      return await executeNotifyCommand({ ctx, operations, agent, request })
+    case 'notify-quiet-hours':
+    case 'notify-quiet-hours-set':
+      return await executeQuietHoursCommand({ operations, agent, request })
     case 'settle-repair-request': {
       // The panel's approve / reject control: the same settle write as the
       // superagent_repair settle action. It is a session command, so it is
@@ -576,6 +755,86 @@ async function executeRequest(
         resolution: request.resolution ?? '',
       })
     }
+  }
+}
+
+/**
+ * Run one panel notification command. The action is a session command, so the
+ * Host records the human source itself (`by: 'human'`) and the Client never
+ * supplies it; the target conversation always comes from the controller's
+ * gateway-bot p2p binding inside `NotifyOperations`.
+ */
+async function executeNotifyCommand(input: {
+  ctx: Context
+  operations: WorkspaceOperations
+  agent: Agent
+  request: WorkspaceCommandRequest
+}): Promise<unknown> {
+  const { ctx, operations, agent, request } = input
+  if (request.action === 'notify-status') {
+    // The read payload is shared with the read route so both entries return
+    // the same JSON structure and use the same durable-role admission.
+    return await readPanelNotifyStatus(ctx, operations, agent, {
+      workspace: request.workspace ?? '',
+      ...(request.feature === undefined ? {} : { feature: request.feature }),
+      ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
+      ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
+    })
+  }
+  const notify = notificationOperationsFor(ctx)
+  const workspace = await authorizePanelNotifyWorkspace(operations, agent, request.workspace)
+  const conversation = request.chatId === undefined
+    ? undefined
+    : { chatId: request.chatId, ...(request.threadId === undefined ? {} : { threadId: request.threadId }) }
+  const sessionId = String(agent.id)
+  if (request.action === 'notify-on') {
+    return await notify.on({
+      sessionId,
+      workspace,
+      feature: request.feature ?? '',
+      by: 'human',
+      ...(conversation === undefined ? {} : { conversation }),
+    })
+  }
+  return await notify.off({
+    sessionId,
+    workspace,
+    feature: request.feature ?? '',
+    ...(conversation === undefined ? {} : { conversation }),
+  })
+}
+
+/**
+ * Run one panel quiet-hours command (notify-ui/03). The setting is global and
+ * lives in the plugin data directory, not in any Workspace or profile Config.
+ * @param input - shared Workspace operations, the acting Agent and the request.
+ * @returns the stored setting plus its `digestAt` (= end) for the form.
+ */
+async function executeQuietHoursCommand(input: {
+  operations: WorkspaceOperations
+  agent: Agent
+  request: WorkspaceCommandRequest
+}): Promise<unknown> {
+  const { operations, agent, request } = input
+  if (request.action === 'notify-quiet-hours') {
+    // The read payload and the controller-only admission are shared with the
+    // read route; the write below stays a session command.
+    return await readPanelQuietHours(operations, agent)
+  }
+  await requirePanelQuietHoursController(operations, agent)
+  const store = new NotificationQuietHoursStore()
+  const settings = await store.save({
+    enabled: request.enabled,
+    start: request.start,
+    end: request.end,
+  })
+  return {
+    action: 'quiet-hours-set',
+    settings,
+    digestAt: settings.end,
+    stored: true,
+    message: `Quiet hours saved: ${settings.enabled ? 'enabled' : 'disabled'}, `
+      + `${settings.start}–${settings.end}; the next notification submit or tick uses them immediately.`,
   }
 }
 
@@ -600,7 +859,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), read / change a feature\'s Feishu notification subscription, or set the global quiet-hours window', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

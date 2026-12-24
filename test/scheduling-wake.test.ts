@@ -170,8 +170,13 @@ test('notifySchedulingWake only records while a live run of the same key is regi
     notifySchedulingWake({ workspace: '/ws', feature: 'demo', task: 'demo/07', change: 'ticket-finalised' })
 
     let record = await store.readRecord(schedulingWakeKey('/ws', 'demo'))
-    for (let attempt = 0; attempt < 20 && (record?.revision ?? 0) < 2; attempt += 1) {
-      await new Promise<void>(resolve => setImmediate(resolve))
+    // The two notifySchedulingWake writes are fire-and-forget filesystem
+    // operations: a fixed number of setImmediate turns is not a time bound
+    // under load. Poll against a wall-clock deadline instead of asserting on
+    // how many event-loop turns the fs I/O happened to take.
+    const deadline = Date.now() + 5_000
+    while ((record?.revision ?? 0) < 2 && Date.now() < deadline) {
+      await new Promise<void>(resolve => setTimeout(resolve, 5))
       record = await store.readRecord(schedulingWakeKey('/ws', 'demo'))
     }
     assert.equal(record?.revision, 2, 'both writes reached the one record')

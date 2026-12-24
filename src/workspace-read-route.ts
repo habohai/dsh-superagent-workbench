@@ -4,9 +4,15 @@
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
  * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`,
- * `state` and `authority` reads, resolves the live Agent from the request's
- * current Session id, and calls the same Workspace/Init/Task operations the panel session
- * command uses. `state` is the same feature-state projection the
+ * `state`, `authority`, `notify-status` and `notify-quiet-hours` reads,
+ * resolves the live Agent from the request's current Session id, and calls the
+ * same Workspace/Init/Task/notification operations the panel session command
+ * uses. `notify-status` carries the same explicit Workspace, optional feature
+ * and optional conversation fields as the command and the same role
+ * admission: the controller may read every registered Workspace, a Domain
+ * Lead only its bound one and other roles are refused. `notify-quiet-hours`
+ * is the controller-only read of the global setting. `state` is the same
+ * feature-state projection the
  * `superagent_status` tool returns; both call `createFeatureStateReader`
  * (which wraps the one `feature-state.ts` derivation) and neither entry
  * writes. `activity` is the Session panel's run activity read: it copies that
@@ -23,6 +29,7 @@
  * reads have no command fallback).
  */
 
+import { realpath } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createGitRunner } from './git-runner.js'
@@ -58,6 +65,10 @@ import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import { needYouOwner, needYouRowHint } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
+import { NOTIFY_OPERATIONS_SERVICE_NAME, NotifyOperationError } from './notify-operations.js'
+import type { NotifyOperations } from './notify-operations.js'
+import { DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS } from './notification-quiet-hours.js'
+import { NotificationQuietHoursStore } from './notification-store.js'
 
 /**
  * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
@@ -122,7 +133,7 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (url.pathname !== WORKSPACE_PANEL_READ_PATH) {
     throw invalidRequest('Unknown Superagent Workbench read route.')
   }
-  const allowed = new Set(['sessionId', 'action', 'path'])
+  const allowed = new Set(['sessionId', 'action', 'path', 'workspace', 'feature', 'chatId', 'threadId'])
   for (const key of new Set(url.searchParams.keys())) {
     if (!allowed.has(key)) throw invalidRequest(`Unsupported read query field ${JSON.stringify(key)}.`)
     if (url.searchParams.getAll(key).length > 1) {
@@ -141,6 +152,25 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (path !== null && (path === '' || path.length > MAX_PATH_LENGTH)) {
     throw invalidRequest('path must be a non-empty string of at most 4096 characters.')
   }
+  const workspace = url.searchParams.get('workspace')
+  if (workspace !== null && (workspace.trim() === '' || workspace.length > MAX_PATH_LENGTH)) {
+    throw invalidRequest('workspace must be a non-empty string of at most 4096 characters.')
+  }
+  const feature = url.searchParams.get('feature')
+  if (feature !== null && (feature.trim() === '' || feature.length > 200)) {
+    throw invalidRequest('feature must be a non-empty string of at most 200 characters.')
+  }
+  const chatId = url.searchParams.get('chatId')
+  if (chatId !== null && (chatId.trim() === '' || chatId.length > 500)) {
+    throw invalidRequest('chatId must be a non-empty string of at most 500 characters.')
+  }
+  const threadId = url.searchParams.get('threadId')
+  if (threadId !== null && (threadId.trim() === '' || threadId.length > 500)) {
+    throw invalidRequest('threadId must be a non-empty string of at most 500 characters.')
+  }
+  if (threadId !== null && chatId === null) {
+    throw invalidRequest('threadId requires chatId.')
+  }
   if (action === 'overview' && path !== null) {
     throw invalidRequest('The overview read accepts no path.')
   }
@@ -158,6 +188,32 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   }
   if (action === 'authority' && path !== null) {
     throw invalidRequest('The authority read accepts no path.')
+  }
+  if (action === 'notify-status') {
+    // The same explicit Workspace + optional feature / conversation grammar
+    // as the notify-status command. Authorization happens in the handler so
+    // the controller / Domain Lead decision reuses the command's durable-role
+    // admission instead of trusting the query.
+    if (path !== null) throw invalidRequest('The notify-status read accepts no path.')
+    if (workspace === null) throw invalidRequest('workspace is required for notify-status.')
+    return {
+      sessionId,
+      action,
+      workspace,
+      ...(feature === null ? {} : { feature }),
+      ...(chatId === null ? {} : { chatId }),
+      ...(threadId === null ? {} : { threadId }),
+    }
+  }
+  if (action === 'notify-quiet-hours') {
+    if (path !== null) throw invalidRequest('path is not supported for notify-quiet-hours.')
+    if (workspace !== null || feature !== null || chatId !== null || threadId !== null) {
+      throw invalidRequest('notify-quiet-hours accepts no request fields.')
+    }
+    return { sessionId, action }
+  }
+  if (workspace !== null || feature !== null || chatId !== null || threadId !== null) {
+    throw invalidRequest(`The ${action} read accepts no workspace, feature, chatId, or threadId.`)
   }
   return {
     sessionId,
@@ -392,6 +448,161 @@ export async function readPanelNeedYou(
   return { workspace: '', tasks: [] }
 }
 
+/**
+ * Host service lookup for the notification operations installed after the
+ * domain registrations. Both the command and the read route resolve the same
+ * `superagentNotifyOperations` service lazily, so they read one state and one
+ * conversation directory.
+ * @param ctx - Host context.
+ * @returns the notification operations service.
+ */
+export function notificationOperationsFor(ctx: Context): NotifyOperations {
+  const candidate: unknown = typeof ctx.get === 'function' ? ctx.get(NOTIFY_OPERATIONS_SERVICE_NAME) : undefined
+  if (candidate === undefined || candidate === null) {
+    throw new WorkspaceOperationError('invalid-request', 'Notification operations are not available in this Host.')
+  }
+  return candidate as NotifyOperations
+}
+
+/**
+ * Authorize and canonicalize the Workspace a notify read names.
+ *
+ * This is the command's admission, shared by the read route: the durable role
+ * decides. The Portfolio Controller may read every known Workspace, a Domain
+ * Lead only the one Workspace it is bound to, and orchestrator, Worker and
+ * unknown Sessions are refused. The explicit Workspace must exist on disk and
+ * be a registered record.
+ * @param operations - shared Workspace operations (the durable list).
+ * @param agent - the acting Agent of the command or read request.
+ * @param requested - the explicit Workspace root from the request.
+ * @returns the canonical Workspace root the request may read.
+ */
+export async function authorizePanelNotifyWorkspace(
+  operations: WorkspaceOperations,
+  agent: Agent,
+  requested: string | undefined,
+): Promise<string> {
+  const value = typeof requested === 'string' ? requested.trim() : ''
+  if (value === '') {
+    throw invalidRequest('workspace is required for a notify action: name the Workspace root to read or change.')
+  }
+  let root: string
+  try {
+    root = await realpath(value)
+  } catch {
+    throw new WorkspaceOperationError(
+      'workspace-not-found',
+      `workspace-not-found: Workspace directory does not exist: ${value}`,
+    )
+  }
+  const listing = await operations.list()
+  const record = listing.workspaces.find(candidate => candidate.root === root)
+  if (record === undefined) {
+    throw new WorkspaceOperationError(
+      'workspace-not-found',
+      `workspace-not-found: ${root} is not a Superagent Workspace known to this plugin.`,
+    )
+  }
+  const sessionId = String(agent.id)
+  const context = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
+  const allowed = context.role === 'controller'
+    || (context.role === 'domain-lead' && uniqueBoundWorkspace(listing.workspaces, sessionId)?.root === record.root)
+  if (!allowed) {
+    throw new WorkspaceOperationError(
+      'not-main-session',
+      `not-main-session: Session ${sessionId} is neither the Portfolio Controller nor the Domain Lead bound to Workspace ${record.root}; it cannot read or change that Workspace's notification subscriptions.`,
+    )
+  }
+  return record.root
+}
+
+/**
+ * Only the durable Portfolio Controller Session may read or change the global
+ * quiet-hours setting. Shared by the command and the read route.
+ * @param operations - shared Workspace operations (the durable list).
+ * @param agent - the acting Agent of the command or read request.
+ */
+export async function requirePanelQuietHoursController(
+  operations: WorkspaceOperations,
+  agent: Agent,
+): Promise<void> {
+  const sessionId = String(agent.id)
+  const listing = await operations.list()
+  const context = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
+  if (context.role !== 'controller') {
+    throw new WorkspaceOperationError(
+      'not-main-session',
+      `not-main-session: Session ${sessionId} is not the Portfolio Controller; only the Controller `
+        + 'workbench can read or change the global quiet-hours setting.',
+    )
+  }
+}
+
+/** Request fields the read route's `notify-status` action shares with the command. */
+export interface PanelNotifyReadInput {
+  workspace: string
+  feature?: string
+  chatId?: string
+  threadId?: string
+}
+
+/**
+ * Run the read-only `notify-status` query the panel command and the read
+ * route share. It resolves the controller's gateway-bot p2p target through the
+ * same `NotifyOperations` instance and writes nothing. The Workspace admission
+ * is the command's durable-role check.
+ * @param ctx - Host context carrying the notification operations service.
+ * @param operations - shared Workspace operations (the durable list).
+ * @param agent - the acting Agent.
+ * @param input - explicit Workspace, optional feature filter and conversation.
+ * @returns the notify-status JSON payload.
+ */
+export async function readPanelNotifyStatus(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  agent: Agent,
+  input: PanelNotifyReadInput,
+): Promise<unknown> {
+  const notify = notificationOperationsFor(ctx)
+  const workspace = await authorizePanelNotifyWorkspace(operations, agent, input.workspace)
+  const conversation = input.chatId === undefined
+    ? undefined
+    : { chatId: input.chatId, ...(input.threadId === undefined ? {} : { threadId: input.threadId }) }
+  return await notify.status({
+    sessionId: String(agent.id),
+    workspace,
+    ...(input.feature === undefined ? {} : { feature: input.feature }),
+    ...(conversation === undefined ? {} : { conversation }),
+  })
+}
+
+/**
+ * Read the global quiet-hours setting for the Controller workbench. This is
+ * the command's read payload shared with the read route (same defaults and
+ * messages), and it admits only the durable Portfolio Controller.
+ * @param operations - shared Workspace operations (the durable list).
+ * @param agent - the acting Agent.
+ * @returns the `{ action: 'quiet-hours', settings, digestAt, stored, message }` payload.
+ */
+export async function readPanelQuietHours(
+  operations: WorkspaceOperations,
+  agent: Agent,
+): Promise<unknown> {
+  await requirePanelQuietHoursController(operations, agent)
+  const store = new NotificationQuietHoursStore()
+  const stored = await store.read()
+  const settings = stored ?? { ...DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS }
+  return {
+    action: 'quiet-hours',
+    settings,
+    digestAt: settings.end,
+    stored: stored !== undefined,
+    message: stored === undefined
+      ? 'No quiet-hours setting has been saved; the defaults are enabled, 22:00–08:00.'
+      : 'The global quiet-hours setting is stored in the plugin data directory.',
+  }
+}
+
 async function executeRead(
   ctx: Context,
   operations: WorkspaceOperations,
@@ -455,6 +666,22 @@ async function executeRead(
     // status and all scope options, Domain Lead only its own Workspace plus
     // the read-only summary projected onto that Workspace.
     return await readPanelAuthority(operations, authority, agent, query.sessionId, signal)
+  }
+  if (query.action === 'notify-status') {
+    // The panel notification read: same explicit Workspace admission and the
+    // same `NotifyOperations.status` payload as the command, so a read never
+    // needs a session command (and leaves no command/run timeline records).
+    return await readPanelNotifyStatus(ctx, operations, agent, {
+      workspace: query.workspace ?? '',
+      ...(query.feature === undefined ? {} : { feature: query.feature }),
+      ...(query.chatId === undefined ? {} : { chatId: query.chatId }),
+      ...(query.threadId === undefined ? {} : { threadId: query.threadId }),
+    })
+  }
+  if (query.action === 'notify-quiet-hours') {
+    // The controller-only read of the global quiet-hours setting: the same
+    // payload and durable-role admission as the command.
+    return await readPanelQuietHours(operations, agent)
   }
   return await initOperations.status({
     agent,
@@ -530,6 +757,9 @@ export async function handleWorkspaceReadRequest(
   } catch (error) {
     if (error instanceof WorkspaceOperationError) {
       return errorResponse(statusForCode(error.code), error.code, error.message)
+    }
+    if (error instanceof NotifyOperationError) {
+      return errorResponse(400, error.code, error.message)
     }
     return errorResponse(
       500,

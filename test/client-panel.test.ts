@@ -391,6 +391,7 @@ function installDom() {
     document: globals.document,
     HTMLElement: globals.HTMLElement,
     HTMLInputElement: globals.HTMLInputElement,
+    HTMLTextAreaElement: globals.HTMLTextAreaElement,
     Event: globals.Event,
     MouseEvent: globals.MouseEvent,
     Node: globals.Node,
@@ -400,6 +401,7 @@ function installDom() {
   globals.document = dom.window.document
   globals.HTMLElement = dom.window.HTMLElement
   globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.HTMLTextAreaElement = dom.window.HTMLTextAreaElement
   globals.Event = dom.window.Event
   globals.MouseEvent = dom.window.MouseEvent
   globals.Node = dom.window.Node
@@ -434,6 +436,35 @@ async function click(button: HTMLButtonElement) {
     button.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
   })
   await settle()
+}
+
+/** Type into a controlled textarea through React's input listener. */
+async function typeIntoTextarea(element: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLTextAreaElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLTextAreaElement value setter exists')
+  await act(async () => {
+    setter.call(element, value)
+    element.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+  })
+}
+
+type TicketBoardCommandOutcome = { error: string } | { value: unknown }
+
+interface TicketBoardCommandOptions {
+  /**
+   * Inspect, mutate the board fixture for, fail, or answer one
+   * /superagent-workspace request. Return `{ error }` to make the Host answer
+   * with that readable error, `{ value }` for a custom success payload, or
+   * undefined for the default success payload.
+   */
+  onCommand?: (request: Record<string, unknown>) =>
+    Promise<TicketBoardCommandOutcome | void> | TicketBoardCommandOutcome | void
+  /**
+   * Answer a read-route URL before the default authority fixture. Return
+   * undefined to leave the read unanswered (the fixture's 404 keeps the
+   * command fallback), or a value/status to serve it on the read route.
+   */
+  onRead?: (url: URL) => { value: unknown; status?: number } | undefined
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1226,15 +1257,21 @@ async function withTicketBoard(
     container: HTMLElement
     messages: ClientModule['messages']
     rerender: (t: Translator) => Promise<void>
+    requests: Record<string, unknown>[]
   }) => Promise<void>,
+  options: TicketBoardCommandOptions = {},
 ): Promise<void> {
+  const requests: Record<string, unknown>[] = []
   const fetch: PanelFetch = async (input: string) => {
-    const action = new URL(input).searchParams.get('action') ?? ''
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
     const json = (value: unknown, status = 200) => ({
       ok: status >= 200 && status < 300,
       status,
       text: async () => JSON.stringify(value),
     })
+    const read = options.onRead?.(url)
+    if (read !== undefined) return json(read.value, read.status ?? 200)
     if (action !== 'authority') return json({}, 404)
     if (role === 'controller') {
       return json({
@@ -1263,7 +1300,21 @@ async function withTicketBoard(
     remote: {
       commands: {
         async execute(_agentId: string, line: string) {
-          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as Record<string, unknown>
+          requests.push(request)
+          const outcome = options.onCommand === undefined ? undefined : await options.onCommand(request)
+          if (outcome !== undefined) {
+            if ('error' in outcome) {
+              return {
+                ok: true,
+                value: { commandId: 'cmd', result: { kind: 'error', text: outcome.error } },
+              }
+            }
+            return {
+              ok: true,
+              value: { commandId: 'cmd', result: { kind: 'success', text: JSON.stringify(outcome.value) } },
+            }
+          }
           const root = workspaces[0]?.root ?? '/w/board'
           const value = request.action === 'need-you'
             ? { workspace: root, tasks: [] }
@@ -1294,7 +1345,7 @@ async function withTicketBoard(
   }
   try {
     await rerender(boardTranslator(mod.messages.zh))
-    await run({ container, messages: mod.messages, rerender })
+    await run({ container, messages: mod.messages, rerender, requests })
   } finally {
     await act(async () => {
       root.unmount()
@@ -1410,6 +1461,194 @@ test('the ticket board renders no empty draft group, and a draft-only feature st
   })
 })
 
+test('draft row actions send real commands: 定稿 sends finalise-ticket and the ticket leaves the draft group; 调整 shows the file path', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, messages, rerender, requests }) => {
+      const row = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/06"]')
+      assert.ok(row, 'the draft row renders')
+      const actions = row.querySelector<HTMLElement>('[data-ticket-draft-actions="demo/06"]')
+      assert.ok(actions, 'the draft row carries its three operations')
+      assert.equal(actions.querySelectorAll('button').length, 3)
+      const labelOf = (selector: string): string => (
+        actions.querySelector<HTMLButtonElement>(selector)?.textContent?.trim() ?? ''
+      )
+      assert.equal(labelOf('[data-ticket-draft-finalise="demo/06"]'), '定稿')
+      assert.equal(labelOf('[data-ticket-draft-adjust="demo/06"]'), '调整')
+      assert.equal(labelOf('[data-ticket-draft-cancel="demo/06"]'), '取消')
+
+      assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 starts collapsed')
+      await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]') as HTMLButtonElement)
+      const path = actions.querySelector<HTMLElement>('[data-ticket-draft-path="demo/06"]')
+      assert.ok(path, '调整 shows the ticket file path')
+      assert.equal(path.textContent?.trim(), '.scratch/demo/issues/06-*.md')
+      assert.equal(
+        actions.querySelector('[data-ticket-draft-adjust-hint="demo/06"]')?.textContent,
+        messages.zh['ticketDraft.adjustHint'],
+      )
+      await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]') as HTMLButtonElement)
+      assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 toggles the path closed')
+
+      // English labels come from the same dictionary keys.
+      await rerender(boardTranslator(messages.en))
+      const afterSwitch = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/06"]')
+      assert.ok(afterSwitch)
+      assert.equal(
+        afterSwitch.querySelector('[data-ticket-draft-finalise="demo/06"]')?.textContent?.trim(),
+        'Finalise',
+      )
+      assert.equal(afterSwitch.querySelector('[data-ticket-draft-adjust="demo/06"]')?.textContent?.trim(), 'Adjust')
+      assert.equal(afterSwitch.querySelector('[data-ticket-draft-cancel="demo/06"]')?.textContent?.trim(), 'Cancel')
+
+      await click(afterSwitch.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement)
+      await settle()
+      const finaliseRequests = requests.filter(request => request.action === 'finalise-ticket')
+      assert.equal(finaliseRequests.length, 1, '定稿 sent exactly one Workspace command')
+      assert.deepEqual(finaliseRequests[0], {
+        action: 'finalise-ticket',
+        feature: 'demo',
+        task: 'demo/06',
+        workspace: '/w/board',
+      })
+      assert.equal(
+        container.querySelector('[data-ticket-stage-row="demo/06"]'),
+        null,
+        'the finalised ticket leaves the draft group after the authority re-read',
+      )
+      assert.equal(
+        container.querySelector('[data-ticket-stage-group="draft"]'),
+        null,
+        'no draft ticket is left, so no empty draft group is rendered',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'finalise-ticket') {
+          const task = feature.tasks?.[0]
+          assert.ok(task)
+          task.execution = 'pending'
+          task.stage = 'idle'
+        }
+      },
+    },
+  )
+})
+
+test('draft row 取消 requires an inline reason, sends cancel-ticket with it, and the dropped ticket enters the 已取消 group', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'controller',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, messages, requests }) => {
+      const cancelRequests = () => requests.filter(request => request.action === 'cancel-ticket')
+      await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]') as HTMLButtonElement)
+      const form = container.querySelector<HTMLElement>('[data-ticket-draft-cancel-form="demo/06"]')
+      assert.ok(form, '取消 opens the inline reason form')
+      const textarea = form.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+      assert.ok(textarea, 'the form carries the reason textarea')
+
+      await click(form.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(cancelRequests().length, 0, 'a blank reason never sends a command')
+      assert.equal(
+        container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+        messages.zh['ticketDraft.cancelReasonRequired'],
+        'the inline refusal names the missing reason',
+      )
+
+      await typeIntoTextarea(textarea, '   ')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(cancelRequests().length, 0, 'a whitespace-only reason never sends a command')
+      assert.ok(container.querySelector('[data-ticket-draft-error="demo/06"]'))
+
+      await typeIntoTextarea(textarea, 'Not needed any more')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      await settle()
+      assert.equal(cancelRequests().length, 1, 'the filled reason sends exactly one command')
+      assert.deepEqual(cancelRequests()[0], {
+        action: 'cancel-ticket',
+        feature: 'demo',
+        task: 'demo/06',
+        reason: 'Not needed any more',
+        workspace: '/w/board',
+      })
+      const droppedGroup = container.querySelector<HTMLElement>('[data-ticket-stage-group="dropped"]')
+      assert.ok(droppedGroup, 'the 已取消 group renders')
+      assert.ok(
+        droppedGroup.querySelector('[data-ticket-stage-row="demo/06"]'),
+        'the dropped ticket entered the 已取消 group',
+      )
+      assert.equal(
+        container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-row="demo/06"]'),
+        null,
+        'the cancelled ticket left the draft group',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'cancel-ticket') {
+          const task = feature.tasks?.[0]
+          assert.ok(task)
+          task.execution = 'dropped'
+          task.stage = 'ended'
+        }
+      },
+    },
+  )
+})
+
+test('a Host failure on a draft ticket operation is shown inline in the ticket board and the row stays', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, requests }) => {
+      await click(container.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement)
+      assert.equal(requests.filter(request => request.action === 'finalise-ticket').length, 1)
+      const error = container.querySelector('[data-ticket-draft-error="demo/06"]')
+      assert.ok(error, 'the Host error is shown inline, not swallowed')
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.equal(error.textContent, 'Task demo/06 is not draft and cannot be finalised.')
+      assert.ok(container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-row="demo/06"]'))
+      assert.equal(
+        (container.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement | null)?.disabled,
+        false,
+        'the control is enabled again after the Host error',
+      )
+
+      await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]') as HTMLButtonElement)
+      const textarea = container.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+      assert.ok(textarea)
+      await typeIntoTextarea(textarea, 'Drop it')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(requests.filter(request => request.action === 'cancel-ticket').length, 1)
+      assert.equal(
+        container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+        'Task demo/06 could not be cancelled right now.',
+        'the 取消 Host error is shown in the same inline slot',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'finalise-ticket') {
+          return { error: 'Task demo/06 is not draft and cannot be finalised.' }
+        }
+        if (request.action === 'cancel-ticket') {
+          return { error: 'Task demo/06 could not be cancelled right now.' }
+        }
+        return undefined
+      },
+    },
+  )
+})
+
 test('an unconfigured Workspace renders the verification notice with zh and en copy plus the Domain Lead reminder', async () => {
   const workspace: BoardWorkspaceOption = {
     ...boardWorkspace('/w/unconfigured', 'No Verify', [boardFeature('demo', [])]),
@@ -1510,4 +1749,623 @@ test('the controller shows the verification notice only for the unconfigured Wor
     assert.deepEqual(notices.map(node => node.getAttribute('data-verify-unconfigured')), ['/w/unconfigured'])
     assert.equal(container.querySelectorAll('[data-verify-unconfigured-title]').length, 1)
   })
+})
+
+interface NotifyFixtureSubscription {
+  chatId: string
+  threadId?: string
+  workspace: string
+  feature: string
+}
+
+interface NotifyFixtureWorkspace {
+  bound: boolean
+  targetChatId?: string
+  targetThreadId?: string
+  unboundReason?: { code?: string; kind?: string; message: string; candidates?: string[] }
+  subscriptions: NotifyFixtureSubscription[]
+}
+
+/** The notify-status success shape for one fixture Workspace. */
+function notifyFixtureStatus(
+  workspace: string,
+  fixture: NotifyFixtureWorkspace,
+): Record<string, unknown> {
+  return {
+    action: 'status',
+    workspace,
+    subscriptions: fixture.subscriptions.map(subscription => ({
+      ...subscription,
+      by: 'human',
+      at: '2026-12-24T00:00:00.000Z',
+    })),
+    lastSent: [],
+    bound: fixture.bound,
+    ...(fixture.bound
+      ? {
+        target: {
+          sessionId: 'controller-session',
+          conversation: {
+            chatId: fixture.targetChatId ?? 'oc_controller',
+            ...(fixture.targetThreadId === undefined ? {} : { threadId: fixture.targetThreadId }),
+          },
+        },
+      }
+      : {
+        unboundReason: {
+          code: fixture.unboundReason?.code ?? 'notify-conversation-unbound',
+          kind: fixture.unboundReason?.kind ?? 'conversation-unbound',
+          message: fixture.unboundReason?.message ?? 'The controller has no notification target.',
+          sessionId: 'controller-session',
+          ...(fixture.unboundReason?.candidates === undefined
+            ? {}
+            : { candidates: fixture.unboundReason.candidates }),
+        },
+      }),
+    message: 'notification state',
+  }
+}
+
+/**
+ * A tiny in-memory Host for the three 01 notify actions: status answers the
+ * fixture, on / off mutate its subscriptions, and an unbound Workspace refuses
+ * the write with the same readable reason its status carries.
+ */
+function notifyCommandHandler(fixtures: Record<string, NotifyFixtureWorkspace>) {
+  return (request: Record<string, unknown>):
+    | { value: unknown }
+    | { error: string }
+    | undefined => {
+    const workspace = typeof request.workspace === 'string' ? request.workspace : ''
+    const fixture = fixtures[workspace]
+    if (fixture === undefined) return undefined
+    if (request.action === 'notify-status') {
+      return { value: notifyFixtureStatus(workspace, fixture) }
+    }
+    if (request.action === 'notify-on') {
+      if (!fixture.bound) return { error: fixture.unboundReason?.message ?? 'No notification target.' }
+      const feature = String(request.feature)
+      fixture.subscriptions = fixture.subscriptions.filter(subscription => subscription.feature !== feature)
+      fixture.subscriptions.push({
+        chatId: fixture.targetChatId ?? 'oc_controller',
+        ...(fixture.targetThreadId === undefined ? {} : { threadId: fixture.targetThreadId }),
+        workspace,
+        feature,
+      })
+      return { value: { action: 'on', created: true, workspace, feature, message: 'on' } }
+    }
+    if (request.action === 'notify-off') {
+      const feature = String(request.feature)
+      fixture.subscriptions = fixture.subscriptions.filter(subscription => subscription.feature !== feature)
+      return { value: { action: 'off', removed: [], workspace, feature, message: 'off' } }
+    }
+    return undefined
+  }
+}
+
+test('the controller workbench shows a Feishu notification toggle, state and target for every Workspace feature and refreshes after on/off', async () => {
+  const workspaces = [
+    boardWorkspace('/w/alpha', 'Alpha', [boardFeature('alpha-one', []), boardFeature('alpha-two', [])]),
+    boardWorkspace('/w/beta', 'Beta', [boardFeature('beta-one', [])]),
+  ]
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/alpha': {
+      bound: true,
+      targetChatId: 'oc_controller',
+      subscriptions: [
+        { chatId: 'oc_controller', threadId: 'topic-1', workspace: '/w/alpha', feature: 'alpha-one' },
+      ],
+    },
+    '/w/beta': { bound: true, targetChatId: 'oc_controller', subscriptions: [] },
+  }
+  await withTicketBoard(
+    'controller',
+    workspaces,
+    async ({ container, messages, requests }) => {
+      await settle()
+      const row = (feature: string) => {
+        const found = container.querySelector<HTMLElement>(`[data-notify-row="${feature}"]`)
+        assert.ok(found, `the ${feature} notification row renders`)
+        return found
+      }
+      const toggle = (feature: string) => row(feature)
+        .querySelector<HTMLButtonElement>('[data-notify-toggle]') as HTMLButtonElement
+      const state = (feature: string) => row(feature).querySelector('[data-notify-state]')
+
+      assert.equal(container.querySelectorAll('[data-notify-workspace]').length, 2)
+      assert.deepEqual(
+        Array.from(container.querySelectorAll('[data-notify-row]'))
+          .map(node => node.getAttribute('data-notify-row')),
+        ['alpha-one', 'alpha-two', 'beta-one'],
+        'the controller sees every feature of every Workspace',
+      )
+      assert.equal(row('alpha-one').getAttribute('data-notify-enabled'), 'true')
+      assert.equal(state('alpha-one')?.getAttribute('data-notify-state'), 'on')
+      assert.equal(state('alpha-one')?.textContent?.trim(), messages.zh['notify.state.on'])
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'the subscribed feature shows its controller p2p target conversation',
+      )
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /topic-1/,
+        'the target display keeps the thread of a thread-scoped subscription',
+      )
+      assert.equal(row('alpha-two').getAttribute('data-notify-enabled'), 'false')
+      assert.equal(state('alpha-two')?.getAttribute('data-notify-state'), 'off')
+      assert.equal(state('alpha-two')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.match(
+        row('alpha-two').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'an unsubscribed feature still shows the target conversation it would write',
+      )
+      assert.deepEqual(
+        [...new Set(requests.filter(request => request.action === 'notify-status')
+          .map(request => request.workspace))].sort(),
+        ['/w/alpha', '/w/beta'],
+        'the initial read asks notify-status once per visible Workspace',
+      )
+
+      const beforeOn = requests.length
+      await click(toggle('alpha-two'))
+      await settle()
+      const onRequests = requests.slice(beforeOn)
+      assert.deepEqual(
+        onRequests.find(request => request.action === 'notify-on'),
+        { action: 'notify-on', workspace: '/w/alpha', feature: 'alpha-two' },
+      )
+      assert.ok(
+        onRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/alpha'),
+        'the state is re-read from notify-status after the on write',
+      )
+      assert.equal(row('alpha-two').getAttribute('data-notify-enabled'), 'true')
+      assert.equal(state('alpha-two')?.textContent?.trim(), messages.zh['notify.state.on'])
+      assert.match(row('alpha-two').textContent ?? '', /oc_controller/)
+
+      const beforeOff = requests.length
+      await click(toggle('alpha-one'))
+      await settle()
+      const offRequests = requests.slice(beforeOff)
+      assert.deepEqual(
+        offRequests.find(request => request.action === 'notify-off'),
+        { action: 'notify-off', workspace: '/w/alpha', feature: 'alpha-one' },
+      )
+      assert.ok(
+        offRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/alpha'),
+        'the state is re-read from notify-status after the off write',
+      )
+      assert.equal(row('alpha-one').getAttribute('data-notify-enabled'), 'false')
+      assert.equal(state('alpha-one')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'the target stays visible after turning notifications off',
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('the domain-lead workbench shows only its own Workspace features with toggle, state and target', async () => {
+  const own = boardWorkspace('/w/own', 'Own workspace', [
+    boardFeature('own-one', []),
+    boardFeature('own-two', []),
+  ])
+  const other = boardWorkspace('/w/other', 'Other workspace', [boardFeature('other-one', [])])
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/own': {
+      bound: true,
+      targetChatId: 'oc_own',
+      subscriptions: [{ chatId: 'oc_own', workspace: '/w/own', feature: 'own-one' }],
+    },
+    '/w/other': {
+      bound: true,
+      targetChatId: 'oc_other',
+      subscriptions: [{ chatId: 'oc_other', workspace: '/w/other', feature: 'other-one' }],
+    },
+  }
+  await withTicketBoard(
+    'domain-lead',
+    [own, other],
+    async ({ container, messages, requests }) => {
+      await settle()
+      assert.equal(container.querySelectorAll('[data-notify-workspace]').length, 1)
+      assert.ok(container.querySelector('[data-notify-workspace="/w/own"]'))
+      assert.equal(container.querySelector('[data-notify-workspace="/w/other"]'), null)
+      assert.equal(container.querySelector('[data-notify-row="other-one"]'), null)
+      assert.deepEqual(
+        Array.from(container.querySelectorAll('[data-notify-row]'))
+          .map(node => node.getAttribute('data-notify-row')),
+        ['own-one', 'own-two'],
+        'only the Domain Lead\'s own Workspace features are listed',
+      )
+      const row = container.querySelector<HTMLElement>('[data-notify-row="own-one"]')
+      assert.ok(row)
+      assert.equal(row.getAttribute('data-notify-enabled'), 'true')
+      assert.equal(
+        row.querySelector('[data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.on'],
+      )
+      assert.match(row.querySelector('[data-notify-target]')?.textContent ?? '', /oc_own/)
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"]')?.querySelector('[data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.off'],
+      )
+      assert.ok(
+        requests.filter(request => request.action === 'notify-status')
+          .every(request => request.workspace === '/w/own'),
+        'the Domain Lead only reads its own Workspace notification state',
+      )
+
+      const before = requests.length
+      await click(
+        container.querySelector('[data-notify-row="own-two"] [data-notify-toggle]') as HTMLButtonElement,
+      )
+      await settle()
+      const ownRequests = requests.slice(before)
+      assert.deepEqual(
+        ownRequests.find(request => request.action === 'notify-on'),
+        { action: 'notify-on', workspace: '/w/own', feature: 'own-two' },
+      )
+      assert.ok(ownRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/own'))
+      assert.ok(ownRequests.every(request => request.workspace === '/w/own'))
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"]')?.getAttribute('data-notify-enabled'),
+        'true',
+      )
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"] [data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.on'],
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('unbound and multiple p2p notification targets show the readable Host reason, and a refused toggle shows its error', async () => {
+  const workspaces = [
+    boardWorkspace('/w/unbound', 'Unbound', [boardFeature('unbound-feature', [])]),
+    boardWorkspace('/w/many', 'Many', [boardFeature('many-feature', [])]),
+  ]
+  const unboundMessage = 'The Portfolio Controller Session is not bound to any gateway-bot p2p chat, so notifications cannot be enabled.'
+  const ambiguousMessage = 'The Portfolio Controller Session is bound to several gateway-bot p2p conversations (chat a, chat b); name chatId (and threadId) to choose the one to notify.'
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/unbound': {
+      bound: false,
+      unboundReason: { message: unboundMessage },
+      subscriptions: [],
+    },
+    '/w/many': {
+      bound: false,
+      unboundReason: {
+        code: 'notify-conversation-ambiguous',
+        kind: 'conversation-ambiguous',
+        message: ambiguousMessage,
+        candidates: ['chat a', 'chat b'],
+      },
+      subscriptions: [],
+    },
+  }
+  await withTicketBoard(
+    'controller',
+    workspaces,
+    async ({ container, messages, requests }) => {
+      await settle()
+      const unboundRow = container.querySelector<HTMLElement>('[data-notify-row="unbound-feature"]')
+      const manyRow = container.querySelector<HTMLElement>('[data-notify-row="many-feature"]')
+      assert.ok(unboundRow)
+      assert.ok(manyRow)
+      assert.equal(unboundRow.querySelector('[data-notify-unbound]')?.textContent?.trim(), unboundMessage)
+      assert.equal(manyRow.querySelector('[data-notify-unbound]')?.textContent?.trim(), ambiguousMessage)
+      assert.match(manyRow.textContent ?? '', /chat a/)
+      assert.match(manyRow.textContent ?? '', /chat b/)
+      assert.equal(unboundRow.querySelector('[data-notify-state]')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.equal(unboundRow.querySelector('[data-notify-target]'), null)
+
+      await click(unboundRow.querySelector('[data-notify-toggle]') as HTMLButtonElement)
+      await settle()
+      const error = unboundRow.querySelector('[data-notify-error]')
+      assert.ok(error, 'a refused toggle shows the Host reason instead of a dead click')
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.equal(error.textContent?.trim(), unboundMessage)
+      assert.equal(
+        (unboundRow.querySelector('[data-notify-toggle]') as HTMLButtonElement).disabled,
+        false,
+        'the switch is usable again after the refusal',
+      )
+      assert.equal(
+        requests.filter(request => request.action === 'notify-status' && request.workspace === '/w/unbound').length,
+        1,
+        'a refused write does not pretend a new state was written',
+      )
+      assert.match(
+        unboundRow.querySelector('[data-notify-unbound]')?.textContent ?? '',
+        /not bound/,
+        'the readable unbound reason stays visible beside the refused switch',
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('a failed notification status read shows a readable error in the section', async () => {
+  const workspace = boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])
+  await withTicketBoard(
+    'controller',
+    [workspace],
+    async ({ container, messages }) => {
+      await settle()
+      const error = container.querySelector('[data-notify-read-error="/w/board"]')
+      assert.ok(error)
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.match(error.textContent ?? '', /notify-host-down/)
+      assert.equal(container.querySelector('[data-notify-toggle]'), null)
+      assert.equal(messages.zh['notify.readError'].includes('{message}'), true)
+    },
+    {
+      onCommand: request => request.action === 'notify-status'
+        ? { error: 'notify-host-down: notification state is unavailable.' }
+        : undefined,
+    },
+  )
+})
+
+test('the controller workbench edits the global quiet-hours setting while the Domain Lead sees no form', async () => {
+  let stored = { enabled: true, start: '22:00', end: '08:00' }
+  let hostFailure: string | undefined
+  const quietRequests: Record<string, unknown>[] = []
+  const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
+    if (request.action === 'notify-quiet-hours') {
+      quietRequests.push(request)
+      return {
+        value: { action: 'quiet-hours', settings: { ...stored }, digestAt: stored.end, stored: true },
+      }
+    }
+    if (request.action === 'notify-quiet-hours-set') {
+      quietRequests.push(request)
+      if (hostFailure !== undefined) return { error: hostFailure }
+      stored = {
+        enabled: request.enabled as boolean,
+        start: request.start as string,
+        end: request.end as string,
+      }
+      return {
+        value: { action: 'quiet-hours-set', settings: { ...stored }, digestAt: stored.end, stored: true },
+      }
+    }
+    return undefined
+  }
+
+  await withTicketBoard(
+    'controller',
+    [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
+    async ({ container, messages, rerender }) => {
+      const section = () => {
+        const node = container.querySelector<HTMLElement>('[data-quiet-hours]')
+        assert.ok(node, 'the Controller workbench renders the quiet-hours section')
+        return node
+      }
+      const enabledInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-enabled]') as HTMLInputElement
+      const startInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-start]') as HTMLInputElement
+      const endInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-end]') as HTMLInputElement
+      const saveButton = () => section().querySelector<HTMLButtonElement>('[data-quiet-hours-save]') as HTMLButtonElement
+      const setRequests = () => quietRequests.filter(request => request.action === 'notify-quiet-hours-set')
+
+      assert.equal(messages.en['quietHours.title'], 'Quiet hours')
+      assert.match(messages.zh['quietHours.title'] ?? '', /勿扰时段/u)
+      assert.equal(enabledInput().checked, true)
+      assert.equal(startInput().value, '22:00')
+      assert.equal(endInput().value, '08:00')
+      assert.match(
+        section().querySelector('[data-quiet-hours-midnight]')?.textContent ?? '',
+        /22:00.*08:00/u,
+        'the default window is labelled as crossing midnight',
+      )
+      assert.match(
+        section().querySelector('[data-quiet-hours-digest]')?.textContent ?? '',
+        /08:00/u,
+        'the digest is shown at the end time',
+      )
+
+      // enabled off + a cross-midnight window through the form.
+      await click(enabledInput() as unknown as HTMLButtonElement)
+      assert.equal(enabledInput().checked, false, 'the checkbox is controlled by the form state')
+      await typeInto(startInput(), '22:30')
+      await typeInto(endInput(), '06:30')
+      await click(saveButton())
+      assert.equal(quietRequests[0]?.action, 'notify-quiet-hours')
+      assert.deepEqual(setRequests().at(-1), {
+        action: 'notify-quiet-hours-set',
+        enabled: false,
+        start: '22:30',
+        end: '06:30',
+      })
+      assert.equal(enabledInput().checked, false)
+      assert.equal(startInput().value, '22:30')
+      assert.equal(endInput().value, '06:30')
+      assert.match(section().querySelector('[data-quiet-hours-notice]')?.textContent ?? '', /已保存勿扰时段/u)
+      assert.equal(section().querySelector('[data-quiet-hours-error]'), null)
+
+      // A malformed start / end is refused locally with readable copy and no request.
+      const beforeInvalid = setRequests().length
+      await typeInto(startInput(), '25:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.startFormat'],
+      )
+      assert.equal(setRequests().length, beforeInvalid, 'an invalid start never reaches the Host')
+      await typeInto(startInput(), '22:00')
+      await typeInto(endInput(), '26:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.endFormat'],
+      )
+      assert.equal(setRequests().length, beforeInvalid, 'an invalid end never reaches the Host')
+
+      // start == end would be an empty window: readable error, no request.
+      await typeInto(endInput(), '22:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.same'],
+      )
+      assert.match(messages.zh['quietHours.error.same'] ?? '', /跨零点/u)
+      assert.equal(setRequests().length, beforeInvalid, 'start == end never reaches the Host')
+
+      // A Host refusal is shown verbatim and the form stays editable.
+      await typeInto(endInput(), '08:00')
+      hostFailure = 'The Host could not save the quiet-hours setting: disk full.'
+      await click(saveButton())
+      assert.equal(setRequests().length, beforeInvalid + 1)
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        hostFailure,
+      )
+      assert.equal(section().querySelector('[data-quiet-hours-notice]'), null)
+      assert.equal(endInput().value, '08:00')
+
+      // Retrying after the Host recovers saves and shows the notice.
+      hostFailure = undefined
+      await click(saveButton())
+      assert.match(section().querySelector('[data-quiet-hours-notice]')?.textContent ?? '', /已保存勿扰时段/u)
+      assert.equal(section().querySelector('[data-quiet-hours-error]'), null)
+
+      // The English copy is used when the locale changes.
+      await rerender(boardTranslator(messages.en))
+      const english = container.querySelector<HTMLElement>('[data-quiet-hours]')
+      assert.ok(english)
+      assert.match(english.textContent ?? '', /Quiet hours/u)
+      assert.equal(english.querySelector('[data-quiet-hours-start]')?.getAttribute('aria-label'), 'Quiet-hours start time (HH:MM)')
+    },
+    { onCommand },
+  )
+
+  // Domain Lead never sees the form and never asks for the setting.
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
+    async ({ container, requests }) => {
+      assert.equal(container.querySelector('[data-quiet-hours]'), null)
+      assert.equal(
+        requests.some(request => String(request.action).startsWith('notify-quiet-hours')),
+        false,
+        'the Domain Lead sends no quiet-hours command',
+      )
+    },
+  )
+})
+
+test('notification reads use the read route while notify writes and quiet-hours saves stay session commands', async () => {
+  const workspace = boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/board': { bound: true, targetChatId: 'oc_controller', subscriptions: [] },
+  }
+  let stored = { enabled: true, start: '22:00', end: '08:00' }
+  const readCalls: URL[] = []
+  const commandHandler = notifyCommandHandler(fixtures)
+  const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
+    if (request.action === 'notify-quiet-hours-set') {
+      stored = {
+        enabled: request.enabled as boolean,
+        start: request.start as string,
+        end: request.end as string,
+      }
+      return {
+        value: {
+          action: 'quiet-hours-set',
+          settings: { ...stored },
+          digestAt: stored.end,
+          stored: true,
+          message: 'saved',
+        },
+      }
+    }
+    return commandHandler(request)
+  }
+
+  await withTicketBoard(
+    'controller',
+    [workspace],
+    async ({ container, requests }) => {
+      await settle()
+      const readsOf = (action: string) => readCalls.filter(url => url.searchParams.get('action') === action)
+      const commandsOf = (action: string) => requests.filter(request => request.action === action)
+
+      // Initial reads: notify-status and notify-quiet-hours are served by the
+      // read route and never by commands (so no command/run timeline record).
+      assert.equal(commandsOf('notify-status').length, 0, 'the status read makes no command')
+      assert.equal(commandsOf('notify-quiet-hours').length, 0, 'the quiet-hours read makes no command')
+      const statusReads = readsOf('notify-status')
+      assert.equal(statusReads.length, 1)
+      assert.equal(statusReads[0]?.searchParams.get('sessionId'), 'session-1')
+      assert.equal(statusReads[0]?.searchParams.get('workspace'), '/w/board')
+      assert.equal(readsOf('notify-quiet-hours').length, 1)
+      const toggle = container.querySelector<HTMLButtonElement>('[data-notify-toggle]')
+      assert.ok(toggle, 'the notification switch rendered from the read-route status')
+      assert.equal(
+        container.querySelector('[data-notify-row="demo"]')?.getAttribute('data-notify-enabled'),
+        'false',
+      )
+
+      // A subscribe write stays on the session command; its status re-read
+      // goes back through the read route.
+      await click(toggle!)
+      await settle()
+      assert.equal(commandsOf('notify-on').length, 1, 'notify-on remains a session command')
+      assert.deepEqual(commandsOf('notify-on')[0], {
+        action: 'notify-on',
+        workspace: '/w/board',
+        feature: 'demo',
+      })
+      assert.equal(commandsOf('notify-status').length, 0, 'the post-write re-read is not a command')
+      assert.equal(readsOf('notify-status').length, 2, 'the post-write re-read uses the read route')
+      assert.equal(
+        container.querySelector('[data-notify-row="demo"]')?.getAttribute('data-notify-enabled'),
+        'true',
+      )
+
+      // A quiet-hours save stays a session command; the initial read remains a
+      // read-route call and there is no notify-quiet-hours command.
+      const start = container.querySelector<HTMLInputElement>('[data-quiet-hours-start]')
+      const end = container.querySelector<HTMLInputElement>('[data-quiet-hours-end]')
+      const save = container.querySelector<HTMLButtonElement>('[data-quiet-hours-save]')
+      assert.ok(start && end && save)
+      await typeInto(start!, '23:00')
+      await typeInto(end!, '07:00')
+      await click(save!)
+      assert.deepEqual(commandsOf('notify-quiet-hours-set')[0], {
+        action: 'notify-quiet-hours-set',
+        enabled: true,
+        start: '23:00',
+        end: '07:00',
+      })
+      assert.equal(commandsOf('notify-quiet-hours').length, 0, 'the quiet-hours read never falls back to a command')
+      assert.equal(readsOf('notify-quiet-hours').length, 1)
+    },
+    {
+      onRead: url => {
+        const action = url.searchParams.get('action')
+        if (action !== 'notify-status' && action !== 'notify-quiet-hours') return undefined
+        readCalls.push(url)
+        if (action === 'notify-status') {
+          const root = url.searchParams.get('workspace') ?? ''
+          const fixture = fixtures[root]
+          return fixture === undefined ? undefined : { value: notifyFixtureStatus(root, fixture) }
+        }
+        return {
+          value: {
+            action: 'quiet-hours',
+            settings: { ...stored },
+            digestAt: stored.end,
+            stored: true,
+            message: 'quiet hours',
+          },
+        }
+      },
+      onCommand,
+    },
+  )
 })

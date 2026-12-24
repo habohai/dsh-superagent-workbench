@@ -170,6 +170,19 @@ export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   },
 }
 
+/**
+ * rtk BASH_ENV hook settings (token-effectiveness/02).
+ *
+ * When enabled, apply writes the generated shell-function library under the
+ * plugin data directory and points the Host process's `BASH_ENV` at it, so
+ * every DSH bash child routes its rtk-supported commands through `rtk
+ * rewrite`. Turning it off leaves the Host environment untouched.
+ */
+export interface RtkConfig {
+  /** Install the rtk BASH_ENV hook on apply (default true). */
+  enabled: boolean
+}
+
 /** Deployment-facing settings for the Superagent Workbench plugin. */
 export interface Config {
   /** Formal Worker scheduling. */
@@ -207,6 +220,8 @@ export interface Config {
   verify: VerificationConfig
   /** Progress-notification coalescing, rate limiting and quiet hours (tickets 03/05). */
   notify: NotifyConfig
+  /** rtk rewrite hook installed through the Host process's BASH_ENV. */
+  rtk: RtkConfig
 }
 
 /** `HH:MM` in 24-hour local time. */
@@ -294,4 +309,7 @@ export const Config: z<Config> = z.object({
     }),
     quietHours: quietHoursSchema,
   }).default(DEFAULT_NOTIFY_CONFIG),
+  rtk: z.object({
+    enabled: z.boolean().default(true),
+  }).default({ enabled: true }),
 })

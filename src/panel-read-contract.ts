@@ -325,16 +325,42 @@ export function workspacePanelAuthorityDispatchRows(
 export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
 
 /** Read actions the route accepts. */
-export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity', 'authority', 'state'] as const
+export const WORKSPACE_PANEL_READ_ACTIONS = [
+  'overview',
+  'init-status',
+  'need-you',
+  'repositories',
+  'activity',
+  'authority',
+  'state',
+  'notify-status',
+  'notify-quiet-hours',
+] as const
 
 /** One read the panel may make through the remote route. */
 export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]
 
-/** Read request fields mirrored from the existing panel command grammar. */
+/**
+ * Read request fields mirrored from the existing panel command grammar.
+ *
+ * The notify actions reuse the same request fields the `notify-status` /
+ * `notify-quiet-hours` command actions accept: the explicit Workspace root,
+ * its optional feature filter and an optional explicit conversation. The
+ * read route grants the same Workspace / role admission as the command, so a
+ * Client cannot widen its scope by using the read channel.
+ */
 export interface WorkspacePanelReadRequest {
   action: WorkspacePanelReadAction
   /** Required for `init-status` only when targeting a Workspace other than the bound one. */
   path?: string
+  /** Explicit Workspace root for the notify reads; required for `notify-status`. */
+  workspace?: string
+  /** Optional feature filter for `notify-status`. */
+  feature?: string
+  /** Explicit conversation for `notify-status` when the controller has several p2p bindings. */
+  chatId?: string
+  /** Optional thread/topic inside `chatId` for `notify-status`. */
+  threadId?: string
 }
 
 /** Query fields the Host route accepts, including the acting Session id. */
@@ -366,6 +392,10 @@ export function workspacePanelReadUrl(
     `sessionId=${encodeURIComponent(sessionId)}`,
     `action=${encodeURIComponent(request.action)}`,
     ...(request.path === undefined ? [] : [`path=${encodeURIComponent(request.path)}`]),
+    ...(request.workspace === undefined ? [] : [`workspace=${encodeURIComponent(request.workspace)}`]),
+    ...(request.feature === undefined ? [] : [`feature=${encodeURIComponent(request.feature)}`]),
+    ...(request.chatId === undefined ? [] : [`chatId=${encodeURIComponent(request.chatId)}`]),
+    ...(request.threadId === undefined ? [] : [`threadId=${encodeURIComponent(request.threadId)}`]),
   ].join('&')
   return `${base}${WORKSPACE_PANEL_READ_PATH}?${query}`
 }

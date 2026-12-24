@@ -193,18 +193,25 @@ test('the activity read projects this Session\'s runs with the shared state proj
       at: queueStartedAt,
       requestId: 'request-integrate',
       phase: 'preparing',
+      kind: 'integrate',
+      task: '01',
       text: '[queue] integrate 01 → preparing · 0s elapsed',
     },
     {
       at: now,
       requestId: 'request-integrate',
       phase: 'verifying',
+      kind: 'integrate',
+      task: '01',
+      detail: 'pnpm check',
       text: '[queue] integrate 01 → verifying (pnpm check) · 7s elapsed',
     },
     {
       at: now,
       requestId: 'request-integrate',
       phase: 'verifying',
+      task: '01',
+      output: '✓ 512 tests passed',
       text: '[queue] 01 output: ✓ 512 tests passed · 7s elapsed',
     },
   ]
@@ -389,7 +396,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.deepEqual(
     demo.activity,
     progressActivity,
-    'the run record progress.activity reaches the panel read unchanged, including stage changes and output lines',
+    'the run record progress.activity reaches the panel read unchanged, including stage changes, output lines and their structured display fields',
   )
   assert.equal(demo.activity.length, 3)
 
@@ -502,7 +509,7 @@ test('the activity read keeps the read-route admission and rejects malformed que
 
   const unknownField = await readRoute({ sessionId: agent.id, action: 'activity', feature: 'demo' })
   assert.equal(unknownField.status, 400)
-  assert.match(unknownField.value.error.message, /Unsupported read query field/)
+  assert.match(unknownField.value.error.message, /activity read accepts no workspace, feature, chatId, or threadId/)
 
   const unbound = await newAgent('run-activity-unbound-agent', base)
   const unboundRoute = await readRoute({ sessionId: unbound.id, action: 'activity' })

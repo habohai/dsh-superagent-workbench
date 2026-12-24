@@ -344,7 +344,7 @@ test('the state read keeps the shared read-route admission and reports readable 
     feature: 'demo',
   })
   assert.equal(unknownField.status, 400)
-  assert.match(unknownField.value.error.message, /Unsupported read query field/)
+  assert.match(unknownField.value.error.message, /state read accepts no workspace, feature, chatId, or threadId/)
 
   // The state read uses the same bound-Workspace admission as need-you: a
   // Session whose working directory is not a Superagent Workspace is refused.

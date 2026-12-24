@@ -1127,3 +1127,134 @@ test('the read route and command fallback return a Domain Lead its open major re
   assert.equal(viaCommand.ok, true, viaCommand.text)
   assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same approval rows')
 })
+
+test('the read route serves notify-status and notify-quiet-hours with the command JSON and authorization', async () => {
+  const base = await freshDir('notify-read-route')
+  const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(stateDir, { recursive: true })
+  const controllerId = 'route-notify-controller'
+  await writeFile(join(stateDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerId, name: 'portfolio-controller' },
+  }), 'utf8')
+
+  const controller = await newAgent(controllerId, base)
+  const initiatorA = await newAgent('route-notify-lead-a', base)
+  const initiatorB = await newAgent('route-notify-lead-b', base)
+  const other = await newAgent('route-notify-other', base)
+  const createdA = await callTool(ctx, initiatorA, TOOL, {
+    action: 'create',
+    path: join(base, 'notify-a'),
+    title: 'Notify A',
+  })
+  assert.equal(createdA.isError, false, createdA.text)
+  const createdB = await callTool(ctx, initiatorB, TOOL, {
+    action: 'create',
+    path: join(base, 'notify-b'),
+    title: 'Notify B',
+  })
+  assert.equal(createdB.isError, false, createdB.text)
+  const leadA = await boundLead(createdA, 'route-notify-lead-a')
+  const leadB = await boundLead(createdB, 'route-notify-lead-b')
+  const rootA = await realpath(join(base, 'notify-a'))
+  const rootB = await realpath(join(base, 'notify-b'))
+  await mkdir(join(rootA, '.scratch', 'alpha'), { recursive: true })
+  await mkdir(join(rootB, '.scratch', 'beta'), { recursive: true })
+
+  const commandCount = async agent => (await agent.session.readEvents())
+    .filter(event => event.type === 'command/run').length
+  const roleAgents = [controller, leadA, leadB, other]
+  const before = await Promise.all(roleAgents.map(commandCount))
+
+  // Controller: every registered Workspace, through the read route.
+  const controllerStatus = await readRoute({
+    sessionId: controllerId,
+    action: 'notify-status',
+    workspace: rootA,
+    feature: 'alpha',
+  })
+  assert.equal(controllerStatus.status, 200, controllerStatus.text)
+  assert.equal(controllerStatus.value.action, 'status')
+  assert.equal(controllerStatus.value.workspace, rootA)
+  assert.equal(controllerStatus.value.feature, 'alpha')
+  assert.equal(controllerStatus.value.bound, false, 'no gateway binding exists in this Host home')
+  assert.equal(typeof controllerStatus.value.unboundReason?.message, 'string')
+  assert.deepEqual(controllerStatus.value.subscriptions, [])
+
+  // Domain Lead: its own Workspace only; another Workspace and other roles are refused.
+  const leadOwn = await readRoute({
+    sessionId: leadA.id,
+    action: 'notify-status',
+    workspace: rootA,
+    feature: 'alpha',
+  })
+  assert.equal(leadOwn.status, 200, leadOwn.text)
+  assert.deepEqual(leadOwn.value, controllerStatus.value, 'the read route returns the command notify-status JSON')
+  const leadBOwn = await readRoute({ sessionId: leadB.id, action: 'notify-status', workspace: rootB })
+  assert.equal(leadBOwn.status, 200, leadBOwn.text)
+  assert.equal(leadBOwn.value.workspace, rootB)
+  const leadOther = await readRoute({ sessionId: leadA.id, action: 'notify-status', workspace: rootB })
+  assert.equal(leadOther.status, 403, leadOther.text)
+  assert.equal(leadOther.value.error.code, 'not-main-session')
+  const otherStatus = await readRoute({ sessionId: other.id, action: 'notify-status', workspace: rootA })
+  assert.equal(otherStatus.status, 403, otherStatus.text)
+  assert.equal(otherStatus.value.error.code, 'not-main-session')
+
+  // Quiet hours: only the durable controller may read the global setting.
+  const quiet = await readRoute({ sessionId: controllerId, action: 'notify-quiet-hours' })
+  assert.equal(quiet.status, 200, quiet.text)
+  assert.equal(quiet.value.action, 'quiet-hours')
+  assert.deepEqual(quiet.value.settings, { enabled: true, start: '22:00', end: '08:00' })
+  assert.equal(quiet.value.digestAt, '08:00')
+  assert.equal(quiet.value.stored, false)
+  for (const agent of [leadA, other]) {
+    const refused = await readRoute({ sessionId: agent.id, action: 'notify-quiet-hours' })
+    assert.equal(refused.status, 403, refused.text)
+    assert.equal(refused.value.error.code, 'not-main-session')
+  }
+
+  // The query grammar mirrors the command: notify-status needs a Workspace,
+  // notify-quiet-hours takes no fields and neither read accepts a path.
+  const missingWorkspace = await readRoute({ sessionId: controllerId, action: 'notify-status' })
+  assert.equal(missingWorkspace.status, 400)
+  assert.match(missingWorkspace.value.error.message, /workspace is required for notify-status/)
+  const quietWithFields = await readRoute({
+    sessionId: controllerId,
+    action: 'notify-quiet-hours',
+    workspace: rootA,
+  })
+  assert.equal(quietWithFields.status, 400)
+  assert.match(quietWithFields.value.error.message, /notify-quiet-hours accepts no request fields/)
+  const statusWithPath = await readRoute({
+    sessionId: controllerId,
+    action: 'notify-status',
+    workspace: rootA,
+    path: rootA,
+  })
+  assert.equal(statusWithPath.status, 400)
+  assert.match(statusWithPath.value.error.message, /notify-status read accepts no path/)
+  const missingFeature = await readRoute({
+    sessionId: controllerId,
+    action: 'notify-status',
+    workspace: rootA,
+    feature: 'missing',
+  })
+  assert.equal(missingFeature.status, 400, missingFeature.text)
+  assert.equal(missingFeature.value.error.code, 'notify-feature-not-found')
+
+  const afterReads = await Promise.all(roleAgents.map(commandCount))
+  assert.deepEqual(afterReads, before, 'notify read-route calls add no command/run records')
+
+  // The command fallback returns the exact same JSON structures (it now calls
+  // the same shared notify helpers, so the comparison holds for the shape).
+  const commandStatus = await callPanel(ctx, leadA, {
+    action: 'notify-status',
+    workspace: rootA,
+    feature: 'alpha',
+  })
+  assert.equal(commandStatus.ok, true, commandStatus.text)
+  assert.deepEqual(commandStatus.value, leadOwn.value)
+  const commandQuiet = await callPanel(ctx, controller, { action: 'notify-quiet-hours' })
+  assert.equal(commandQuiet.ok, true, commandQuiet.text)
+  assert.deepEqual(commandQuiet.value, quiet.value)
+})

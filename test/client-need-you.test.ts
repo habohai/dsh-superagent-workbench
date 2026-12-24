@@ -589,7 +589,7 @@ test('a Workspace with no Domain Lead shows no dead button and points at the Wor
     assert.deepEqual(opened, [], 'nothing is opened and no Domain Lead is auto-created')
     assert.deepEqual(
       parsedRequests().map(request => request.action),
-      ['overview', 'need-you'],
+      ['overview', 'need-you', 'notify-quiet-hours'],
       'the panel only reads; it never creates a Domain Lead',
     )
   })

@@ -24,6 +24,7 @@ import {
   readInitSelect,
   readInitStatus,
   readNeedYou,
+  readNotifyStatus,
   readPortfolioAuthorityGrant,
   readPortfolioAuthorityRevoke,
   readWorkspaceDetectResult,
@@ -38,6 +39,8 @@ import type {
   NeedYouOwner,
   NeedYouResult,
   NeedYouTaskRow,
+  NotifyConversationView,
+  NotifyStatusResult,
   PortfolioAuthorityFeatureOption,
   PortfolioAuthorityItem,
   PortfolioAuthorityRequest,
@@ -54,7 +57,10 @@ import type {
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
 import {
+  TicketDraftActions,
   answerNeedYouTaskRequest,
+  cancelTicketRequest,
+  finaliseTicketRequest,
   needYouAnswerAvailable,
   needYouAnswerKey,
   needYouAnswerKeys,
@@ -460,9 +466,13 @@ function ticketWaitingOnText(task: FeatureStateTask, t: Translator): string {
  * @param props - the ticket rows and the translator.
  * @returns the board, or null when no ticket is working, waiting, dropped or draft.
  */
-function TicketStagesSection({ rows, t }: {
+function TicketStagesSection({ rows, t, onFinaliseDraft, onCancelDraft }: {
   rows: readonly TicketBoardRow[]
   t: Translator
+  /** Send the Host 定稿 command for one draft row. */
+  onFinaliseDraft: (row: TicketBoardRow) => Promise<void>
+  /** Send the Host 取消 command for one draft row with the typed reason. */
+  onCancelDraft: (row: TicketBoardRow, reason: string) => Promise<void>
 }): ReactNode {
   const working = rows.filter(row => row.task.stage === 'working')
   const waiting = rows.filter(row => row.task.stage === 'waiting')
@@ -550,6 +560,19 @@ function TicketStagesSection({ rows, t }: {
                     >
                       {ticketWaitingOnText(row.task, t)}
                     </div>
+                  )
+                  : null}
+                {row.task.execution === 'draft'
+                  ? (
+                    <TicketDraftActions
+                      ticketId={row.task.id}
+                      feature={row.feature}
+                      number={row.task.number}
+                      title={row.task.title}
+                      t={t}
+                      onFinalise={() => onFinaliseDraft(row)}
+                      onCancel={reason => onCancelDraft(row, reason)}
+                    />
                   )
                   : null}
               </div>
@@ -1214,6 +1237,408 @@ function VerifyConfigSection({ workspaces, loaded, t }: {
   )
 }
 
+/** One Workspace's notification state as the panel's notify-status read returned it. */
+interface NotifyWorkspaceState {
+  loading: boolean
+  read?: NotifyStatusResult
+  error?: PanelError
+}
+
+/** The notification state is keyed by Session so an old Session never leaks into the next. */
+interface NotifyPanelState {
+  sessionId: string
+  statuses: Record<string, NotifyWorkspaceState>
+}
+
+/** The row key of one (workspace, feature) notification toggle. */
+function notifyRowKey(workspace: string, feature: string): string {
+  return `${workspace}\u0000${feature}`
+}
+
+/**
+ * Render one conversation target verbatim: the gateway-bot p2p chat id and,
+ * when the binding targets a thread, its topic id.
+ * @param conversation - the Host-resolved target conversation.
+ * @param t - the active translator.
+ * @returns the target conversation label.
+ */
+function notifyTargetLabel(conversation: NotifyConversationView, t: Translator): string {
+  return conversation.threadId === undefined || conversation.threadId === ''
+    ? conversation.chatId
+    : `${conversation.chatId} · ${t('notify.thread', { threadId: conversation.threadId })}`
+}
+
+/**
+ * The Feishu notification subscription section of both workbenches.
+ *
+ * It lists the role-scoped Workspace options the panel already holds (the
+ * controller sees every Workspace, a Domain Lead only its own), so the rows
+ * never widen beyond what the Host returned. Every row is one feature with
+ * its on/off switch, current subscription state, target conversation and the
+ * Host's readable unbound / ambiguous reason. The toggle sends the 01 panel
+ * command; the parent re-reads notify-status afterwards.
+ * @param props - the role-visible Workspaces, their notify status and the toggle handler.
+ * @returns the notification section, or null before the role-scoped read lands.
+ */
+function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeError, onToggle, t }: {
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[]
+  loaded: boolean
+  statuses: Record<string, NotifyWorkspaceState>
+  busy: string | undefined
+  writeError: { key: string; error: PanelError } | undefined
+  onToggle: (workspace: string, feature: string, enabled: boolean) => void
+  t: Translator
+}): ReactNode {
+  if (!loaded || workspaces.length === 0) return null
+  return (
+    <section
+      data-notify-subscriptions
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('notify.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('notify.hint')}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {workspaces.map((workspace) => {
+          const state = statuses[workspace.root]
+          return (
+            <div key={workspace.root} data-notify-workspace={workspace.root}>
+              <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
+                {workspace.title}
+              </div>
+              {state?.error !== undefined
+                ? (
+                  <div
+                    role="alert"
+                    data-notify-read-error={workspace.root}
+                    style={{ color: danger, fontSize: 12, overflowWrap: 'anywhere' }}
+                  >
+                    {'key' in state.error
+                      ? t('notify.readError', { message: t(state.error.key, state.error.params) })
+                      : t('notify.readError', { message: state.error.text })}
+                  </div>
+                )
+                : state?.read === undefined
+                  ? (
+                    <div data-notify-loading style={{ color: labelSecondary, fontSize: 12 }}>
+                      {t('notify.loading')}
+                    </div>
+                  )
+                  : (
+                    workspace.features.length === 0
+                      ? (
+                        <div data-notify-empty style={{ color: labelSecondary, fontSize: 12 }}>
+                          {t('notify.empty')}
+                        </div>
+                      )
+                      : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                          {workspace.features.map((feature) => {
+                            const subscriptions = state.read!.subscriptions
+                              .filter(subscription => subscription.feature === feature)
+                            const enabled = subscriptions.length > 0
+                            const key = notifyRowKey(workspace.root, feature)
+                            const rowBusy = busy === key
+                            const targets = enabled
+                              ? subscriptions.map(subscription => notifyTargetLabel(subscription, t))
+                              : state.read!.bound && state.read!.target !== undefined
+                                ? [notifyTargetLabel(state.read!.target.conversation, t)]
+                                : []
+                            return (
+                              <div
+                                key={feature}
+                                data-notify-row={feature}
+                                data-notify-enabled={enabled ? 'true' : 'false'}
+                              >
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                                  <span style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>{feature}</span>
+                                  <span data-notify-state={enabled ? 'on' : 'off'} style={featureStateBadge}>
+                                    {t(enabled ? 'notify.state.on' : 'notify.state.off')}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={enabled}
+                                    aria-label={t('notify.toggleAria', { feature })}
+                                    data-notify-toggle={feature}
+                                    disabled={busy !== undefined}
+                                    onClick={() => { onToggle(workspace.root, feature, enabled) }}
+                                    style={enabled ? secondaryButton : quietButton}
+                                  >
+                                    {rowBusy
+                                      ? t('notify.saving')
+                                      : `${t('notify.label')} · ${t(enabled ? 'notify.on' : 'notify.off')}`}
+                                  </button>
+                                </div>
+                                {targets.map(target => (
+                                  <div
+                                    key={target}
+                                    data-notify-target
+                                    style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+                                  >
+                                    {t('notify.target', { target })}
+                                  </div>
+                                ))}
+                                {!state.read!.bound
+                                  ? (
+                                    <div
+                                      data-notify-unbound={feature}
+                                      style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+                                    >
+                                      {state.read!.unboundReason?.message ?? ''}
+                                    </div>
+                                  )
+                                  : null}
+                                {writeError?.key === key
+                                  ? (
+                                    <div
+                                      role="alert"
+                                      data-notify-error={feature}
+                                      style={{ color: danger, fontSize: 12, overflowWrap: 'anywhere' }}
+                                    >
+                                      {'key' in writeError.error
+                                        ? t(writeError.error.key, writeError.error.params)
+                                        : writeError.error.text}
+                                    </div>
+                                  )
+                                  : null}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )
+                  )}
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+/** Global quiet-hours setting as the Host returns it (notify-ui/03). */
+interface QuietHoursFormState {
+  enabled: boolean
+  start: string
+  end: string
+}
+
+/**
+ * Read the `notify-quiet-hours` command answer. An older Host (or one without
+ * the command) has no `settings` object, so the panel shows a readable
+ * unavailable note instead of inventing defaults over its state.
+ */
+function readQuietHoursSettings(value: unknown): QuietHoursFormState | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const settings = (value as { settings?: unknown }).settings
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) return undefined
+  const record = settings as Record<string, unknown>
+  if (typeof record.enabled !== 'boolean') return undefined
+  if (typeof record.start !== 'string' || typeof record.end !== 'string') return undefined
+  return { enabled: record.enabled, start: record.start, end: record.end }
+}
+
+/**
+ * Canonical `HH:MM` for a valid 24-hour clock string, else undefined. A
+ * one-digit hour is accepted (`8:00`) and padded, matching the Host validator.
+ */
+function quietHoursClock(value: string): string | undefined {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/u.exec(value.trim())
+  if (match === null) return undefined
+  return `${String(match[1]).padStart(2, '0')}:${match[2]}`
+}
+
+/**
+ * The Controller-only global quiet-hours form (notify-ui/03).
+ *
+ * Reads the saved setting with the `notify-quiet-hours` command and saves with
+ * `notify-quiet-hours-set` (`enabled` + `start` + `end`). Validation is local
+ * first (HH:MM format and start != end; a start later than the end crosses
+ * midnight and is valid); a Host refusal is shown verbatim. Saving takes
+ * effect on the next notification submit / tick, so no restart is needed.
+ * @param props - the controller Session, the panel command runner and translator.
+ * @returns the quiet-hours section.
+ */
+function QuietHoursSection({ sessionId, run, t }: {
+  sessionId: string
+  run: WorkspacePanelProps['run']
+  t: Translator
+}): ReactNode {
+  const [form, setForm] = useState<QuietHoursFormState | undefined>()
+  const [loaded, setLoaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<PanelError | undefined>()
+  const [notice, setNotice] = useState<string | undefined>()
+  const savingRef = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    setForm(undefined)
+    setLoaded(false)
+    setError(undefined)
+    setNotice(undefined)
+    void (async () => {
+      try {
+        const value = await run(sessionId, { action: 'notify-quiet-hours' })
+        if (!active) return
+        const settings = readQuietHoursSettings(value)
+        if (settings === undefined) setError({ key: 'quietHours.unavailable' })
+        else setForm(settings)
+      } catch (caught) {
+        if (active) setError(errorOf(caught))
+      } finally {
+        if (active) setLoaded(true)
+      }
+    })()
+    return () => { active = false }
+  }, [run, sessionId])
+
+  const save = async (): Promise<void> => {
+    if (savingRef.current || form === undefined) return
+    const start = quietHoursClock(form.start)
+    const end = quietHoursClock(form.end)
+    if (start === undefined) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.startFormat' })
+      return
+    }
+    if (end === undefined) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.endFormat' })
+      return
+    }
+    if (start === end) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.same' })
+      return
+    }
+    savingRef.current = true
+    setSaving(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      const value = await run(sessionId, {
+        action: 'notify-quiet-hours-set',
+        enabled: form.enabled,
+        start,
+        end,
+      })
+      const settings = readQuietHoursSettings(value)
+      if (settings === undefined) {
+        setError({ key: 'quietHours.unavailable' })
+      } else {
+        setForm(settings)
+        setNotice(t('quietHours.saved'))
+      }
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
+  }
+
+  const fieldStyle = { ...inputStyle, width: 96 }
+  const startPreview = form === undefined ? undefined : quietHoursClock(form.start)
+  const endPreview = form === undefined ? undefined : quietHoursClock(form.end)
+
+  return (
+    <section
+      data-quiet-hours
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('quietHours.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('quietHours.hint')}</div>
+      {!loaded
+        ? <div data-quiet-hours-loading style={{ color: labelSecondary, fontSize: 12 }}>{t('quietHours.loading')}</div>
+        : form === undefined
+          ? null
+          : (
+            <div data-quiet-hours-form>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8 }}>
+                <input
+                  type="checkbox"
+                  data-quiet-hours-enabled
+                  aria-label={t('quietHours.enabledAria')}
+                  checked={form.enabled}
+                  disabled={saving}
+                  onChange={(event) => {
+                    const enabled = event.target.checked
+                    setForm(current => current === undefined ? current : { ...current, enabled })
+                  }}
+                />
+                <span>{t('quietHours.enabled')}</span>
+              </label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'end', flexWrap: 'wrap', marginBottom: 6 }}>
+                <label style={{ fontSize: 12, color: labelSecondary }}>
+                  <div style={{ marginBottom: 2 }}>{t('quietHours.start')}</div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="22:00"
+                    data-quiet-hours-start
+                    aria-label={t('quietHours.startAria')}
+                    value={form.start}
+                    disabled={saving}
+                    onChange={(event) => {
+                      const start = event.target.value
+                      setForm(current => current === undefined ? current : { ...current, start })
+                    }}
+                    style={fieldStyle}
+                  />
+                </label>
+                <label style={{ fontSize: 12, color: labelSecondary }}>
+                  <div style={{ marginBottom: 2 }}>{t('quietHours.end')}</div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="08:00"
+                    data-quiet-hours-end
+                    aria-label={t('quietHours.endAria')}
+                    value={form.end}
+                    disabled={saving}
+                    onChange={(event) => {
+                      const end = event.target.value
+                      setForm(current => current === undefined ? current : { ...current, end })
+                    }}
+                    style={fieldStyle}
+                  />
+                </label>
+                <button
+                  type="button"
+                  data-quiet-hours-save
+                  disabled={saving}
+                  onClick={() => { void save() }}
+                  style={secondaryButton}
+                >
+                  {saving ? t('quietHours.saving') : t('quietHours.save')}
+                </button>
+              </div>
+              {startPreview !== undefined && endPreview !== undefined && startPreview > endPreview
+                ? (
+                  <div data-quiet-hours-midnight style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                    {t('quietHours.crossesMidnight', { start: startPreview, end: endPreview })}
+                  </div>
+                )
+                : null}
+              <div data-quiet-hours-digest style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                {t('quietHours.digestAt', { time: endPreview ?? form.end })}
+              </div>
+            </div>
+          )}
+      {error !== undefined
+        ? (
+          <div role="alert" data-quiet-hours-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
+            {'key' in error ? t(error.key, error.params) : error.text}
+          </div>
+        )
+        : null}
+      {notice !== undefined
+        ? <div data-quiet-hours-notice style={{ color: labelSecondary, fontSize: 12, marginTop: 4 }}>{notice}</div>
+        : null}
+    </section>
+  )
+}
+
 /** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
 interface NeedYouAnswerUiState {
   open: boolean
@@ -1388,6 +1813,12 @@ export function WorkspacePanel({
   const [archiveError, setArchiveError] = useState<
     { feature: string; action: 'archive' | 'restore'; message: string } | undefined
   >()
+  // The notify-status read of every role-visible Workspace, keyed by Session.
+  // The toggle sends the 01 notify-on / notify-off command and then re-reads.
+  const [notifyState, setNotifyState] = useState<NotifyPanelState | undefined>()
+  const [notifyBusy, setNotifyBusy] = useState<string | undefined>()
+  const [notifyWriteError, setNotifyWriteError] = useState<{ key: string; error: PanelError } | undefined>()
+  const notifyBusyRef = useRef(false)
   const [authorityStatus, setAuthorityStatus] = useState<PortfolioAuthorityStatusResult | undefined>()
   const [authorityOptions, setAuthorityOptions] = useState<PortfolioAuthorityWorkspaceOption[]>([])
   const [authorityMode, setAuthorityMode] = useState<'all' | 'selected'>('all')
@@ -1440,6 +1871,10 @@ export function WorkspacePanel({
     setNeedYouActionBusy(undefined)
     setNeedYouActionError(undefined)
     setNeedYouActionNotice(undefined)
+    setNotifyState(undefined)
+    setNotifyBusy(undefined)
+    setNotifyWriteError(undefined)
+    notifyBusyRef.current = false
   }, [sessionId])
 
   const resetForm = useCallback(() => {
@@ -1591,6 +2026,76 @@ export function WorkspacePanel({
     ? sessionRole.role
     : undefined
 
+  // The role-scoped Workspace options the notification section lists: every
+  // Workspace for the controller, only the bound one for a Domain Lead. The
+  // Host re-authorizes every notify command, so this is presentation scope.
+  const notifyWorkspaces: readonly PortfolioAuthorityWorkspaceOption[] = activeRole === 'controller'
+    ? authorityOptions
+    : activeRole === 'domain-lead' && requirementOption !== undefined
+      ? [requirementOption]
+      : []
+  const notifyStatuses = notifyState !== undefined && notifyState.sessionId === sessionId ? notifyState.statuses : {}
+  const notifyWorkspaceKey = notifyWorkspaces
+    .map(workspace => `${workspace.root}\u0000${workspace.features.join('\u0000')}`)
+    .join('\u0001')
+
+  /** Re-read one Workspace's notification state from the 01 notify-status command. */
+  const loadNotifyStatus = useCallback(async (workspace: string): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') return
+    const currentSession = sessionId
+    setNotifyState((current) => {
+      const previous = current?.sessionId === currentSession ? current.statuses : {}
+      return {
+        sessionId: currentSession,
+        statuses: {
+          ...previous,
+          [workspace]: { ...(previous[workspace] ?? { loading: false }), loading: true },
+        },
+      }
+    })
+    try {
+      const read = readNotifyStatus(await run(currentSession, { action: 'notify-status', workspace }))
+      setNotifyState((current) => {
+        const previous = current?.sessionId === currentSession ? current.statuses : {}
+        return { sessionId: currentSession, statuses: { ...previous, [workspace]: { loading: false, read } } }
+      })
+    } catch (caught) {
+      setNotifyState((current) => {
+        const previous = current?.sessionId === currentSession ? current.statuses : {}
+        return {
+          sessionId: currentSession,
+          statuses: { ...previous, [workspace]: { loading: false, error: errorOf(caught) } },
+        }
+      })
+    }
+  }, [run, sessionId])
+
+  useEffect(() => {
+    for (const workspace of notifyWorkspaces) void loadNotifyStatus(workspace.root)
+  }, [loadNotifyStatus, notifyWorkspaceKey])
+
+  /**
+   * Flip one feature's Feishu subscription through the 01 notify-on /
+   * notify-off command, then re-read the Workspace so state, target and the
+   * unbound reason always reflect what was written.
+   */
+  const toggleNotify = async (workspace: string, feature: string, enabled: boolean): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || notifyBusyRef.current) return
+    notifyBusyRef.current = true
+    const key = notifyRowKey(workspace, feature)
+    setNotifyBusy(key)
+    setNotifyWriteError(undefined)
+    try {
+      await run(sessionId, { action: enabled ? 'notify-off' : 'notify-on', workspace, feature })
+      await loadNotifyStatus(workspace)
+    } catch (caught) {
+      setNotifyWriteError({ key, error: errorOf(caught) })
+    } finally {
+      notifyBusyRef.current = false
+      setNotifyBusy(undefined)
+    }
+  }
+
   const loadAuthority = useCallback(async (role: PanelViewRole): Promise<WorkspacePanelAuthorityRead | undefined> => {
     // Only the controller and a Domain Lead display or read authority. The
     // orchestrator, Worker, other and legacy panels make not a single request.
@@ -1663,6 +2168,55 @@ export function WorkspacePanel({
     if (activeRole === undefined) return
     void loadAuthority(activeRole)
   }, [activeRole, loadAuthority])
+
+  /**
+   * Re-read the two projections the ticket board and the need-you list come
+   * from after a draft ticket's Host command changed the ticket: the authority
+   * read carries the board rows, the overview refresh carries need-you (a
+   * cancellation can cascade a dependent into it).
+   */
+  const reloadAfterDraftTicketChange = async (): Promise<void> => {
+    if (activeRole === 'controller' || activeRole === 'domain-lead') {
+      await loadAuthority(activeRole)
+    }
+    await refresh(true)
+  }
+
+  /**
+   * 定稿 one draft ticket through the `finalise-ticket` Workspace command —
+   * the same `TaskOperations.setExecution(..., 'pending')` path as
+   * `superagent_task set_execution`. A Host rejection is thrown back to the
+   * row, whose inline error shows the Host message.
+   */
+  const finaliseDraftTicket = async (row: TicketBoardRow): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to finalise a draft ticket.')
+    }
+    await run(sessionId, finaliseTicketRequest({
+      feature: row.feature,
+      task: row.task.id,
+      workspace: row.workspace,
+    }))
+    await reloadAfterDraftTicketChange()
+  }
+
+  /**
+   * 取消 one draft ticket through the `cancel-ticket` Workspace command — the
+   * same `TaskOperations.cancel` path as `superagent_task cancel`, including
+   * its mandatory reason and prerequisite-dropped cascade.
+   */
+  const cancelDraftTicket = async (row: TicketBoardRow, reason: string): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to cancel a draft ticket.')
+    }
+    await run(sessionId, cancelTicketRequest({
+      feature: row.feature,
+      task: row.task.id,
+      reason,
+      workspace: row.workspace,
+    }))
+    await reloadAfterDraftTicketChange()
+  }
 
   const loadRepositories = useCallback(async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '') {
@@ -2580,6 +3134,10 @@ export function WorkspacePanel({
         )
         : null}
 
+      {activeRole === 'controller' && sessionId !== undefined && sessionId !== ''
+        ? <QuietHoursSection sessionId={sessionId} run={run} t={t} />
+        : null}
+
       {activeRole === 'domain-lead' || activeRole === 'legacy'
         ? (
       <section
@@ -3079,7 +3637,12 @@ export function WorkspacePanel({
       {activeRole === 'controller' || activeRole === 'domain-lead' || activeRole === 'legacy'
         ? (
           <>
-      <TicketStagesSection rows={ticketRows} t={t} />
+      <TicketStagesSection
+        rows={ticketRows}
+        t={t}
+        onFinaliseDraft={finaliseDraftTicket}
+        onCancelDraft={cancelDraftTicket}
+      />
 
       {needYouError !== undefined
         ? (
@@ -4112,6 +4675,15 @@ export function WorkspacePanel({
                 ? authorityOptions
                 : requirementOption === undefined ? [] : [requirementOption]}
               loaded={authorityLoaded}
+              t={t}
+            />
+            <NotifySubscriptionSection
+              workspaces={notifyWorkspaces}
+              loaded={authorityLoaded}
+              statuses={notifyStatuses}
+              busy={notifyBusy}
+              writeError={notifyWriteError}
+              onToggle={(workspace, feature, enabled) => { void toggleNotify(workspace, feature, enabled) }}
               t={t}
             />
           </>
