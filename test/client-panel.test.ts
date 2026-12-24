@@ -450,12 +450,14 @@ async function typeIntoTextarea(element: HTMLTextAreaElement, value: string) {
 
 interface TicketBoardCommandOptions {
   /**
-   * Inspect, mutate the board fixture for, or fail one /superagent-workspace
-   * request. Return `{ error }` to make the Host answer with that readable
-   * error; return undefined for the default success payload.
+   * Inspect, mutate the board fixture for, answer with a custom success value,
+   * or fail one /superagent-workspace request. Return `{ error }` to make the
+   * Host answer with that readable error, `{ value }` for a custom success
+   * payload, or undefined for the default success payload.
    */
   onCommand?: (request: Record<string, unknown>) =>
-    Promise<{ error: string } | void> | { error: string } | void
+    Promise<{ error: string } | { value: unknown } | void>
+    | { error: string } | { value: unknown } | void
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1294,7 +1296,12 @@ async function withTicketBoard(
           if (outcome !== undefined) {
             return {
               ok: true,
-              value: { commandId: 'cmd', result: { kind: 'error', text: outcome.error } },
+              value: {
+                commandId: 'cmd',
+                result: 'error' in outcome
+                  ? { kind: 'error', text: outcome.error }
+                  : { kind: 'success', text: JSON.stringify(outcome.value) },
+              },
             }
           }
           const root = workspaces[0]?.root ?? '/w/board'
@@ -1731,4 +1738,364 @@ test('the controller shows the verification notice only for the unconfigured Wor
     assert.deepEqual(notices.map(node => node.getAttribute('data-verify-unconfigured')), ['/w/unconfigured'])
     assert.equal(container.querySelectorAll('[data-verify-unconfigured-title]').length, 1)
   })
+})
+
+interface NotifyFixtureSubscription {
+  chatId: string
+  threadId?: string
+  workspace: string
+  feature: string
+}
+
+interface NotifyFixtureWorkspace {
+  bound: boolean
+  targetChatId?: string
+  targetThreadId?: string
+  unboundReason?: { code?: string; kind?: string; message: string; candidates?: string[] }
+  subscriptions: NotifyFixtureSubscription[]
+}
+
+/** The notify-status success shape for one fixture Workspace. */
+function notifyFixtureStatus(
+  workspace: string,
+  fixture: NotifyFixtureWorkspace,
+): Record<string, unknown> {
+  return {
+    action: 'status',
+    workspace,
+    subscriptions: fixture.subscriptions.map(subscription => ({
+      ...subscription,
+      by: 'human',
+      at: '2026-12-24T00:00:00.000Z',
+    })),
+    lastSent: [],
+    bound: fixture.bound,
+    ...(fixture.bound
+      ? {
+        target: {
+          sessionId: 'controller-session',
+          conversation: {
+            chatId: fixture.targetChatId ?? 'oc_controller',
+            ...(fixture.targetThreadId === undefined ? {} : { threadId: fixture.targetThreadId }),
+          },
+        },
+      }
+      : {
+        unboundReason: {
+          code: fixture.unboundReason?.code ?? 'notify-conversation-unbound',
+          kind: fixture.unboundReason?.kind ?? 'conversation-unbound',
+          message: fixture.unboundReason?.message ?? 'The controller has no notification target.',
+          sessionId: 'controller-session',
+          ...(fixture.unboundReason?.candidates === undefined
+            ? {}
+            : { candidates: fixture.unboundReason.candidates }),
+        },
+      }),
+    message: 'notification state',
+  }
+}
+
+/**
+ * A tiny in-memory Host for the three 01 notify actions: status answers the
+ * fixture, on / off mutate its subscriptions, and an unbound Workspace refuses
+ * the write with the same readable reason its status carries.
+ */
+function notifyCommandHandler(fixtures: Record<string, NotifyFixtureWorkspace>) {
+  return (request: Record<string, unknown>):
+    | { value: unknown }
+    | { error: string }
+    | undefined => {
+    const workspace = typeof request.workspace === 'string' ? request.workspace : ''
+    const fixture = fixtures[workspace]
+    if (fixture === undefined) return undefined
+    if (request.action === 'notify-status') {
+      return { value: notifyFixtureStatus(workspace, fixture) }
+    }
+    if (request.action === 'notify-on') {
+      if (!fixture.bound) return { error: fixture.unboundReason?.message ?? 'No notification target.' }
+      const feature = String(request.feature)
+      fixture.subscriptions = fixture.subscriptions.filter(subscription => subscription.feature !== feature)
+      fixture.subscriptions.push({
+        chatId: fixture.targetChatId ?? 'oc_controller',
+        ...(fixture.targetThreadId === undefined ? {} : { threadId: fixture.targetThreadId }),
+        workspace,
+        feature,
+      })
+      return { value: { action: 'on', created: true, workspace, feature, message: 'on' } }
+    }
+    if (request.action === 'notify-off') {
+      const feature = String(request.feature)
+      fixture.subscriptions = fixture.subscriptions.filter(subscription => subscription.feature !== feature)
+      return { value: { action: 'off', removed: [], workspace, feature, message: 'off' } }
+    }
+    return undefined
+  }
+}
+
+test('the controller workbench shows a Feishu notification toggle, state and target for every Workspace feature and refreshes after on/off', async () => {
+  const workspaces = [
+    boardWorkspace('/w/alpha', 'Alpha', [boardFeature('alpha-one', []), boardFeature('alpha-two', [])]),
+    boardWorkspace('/w/beta', 'Beta', [boardFeature('beta-one', [])]),
+  ]
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/alpha': {
+      bound: true,
+      targetChatId: 'oc_controller',
+      subscriptions: [
+        { chatId: 'oc_controller', threadId: 'topic-1', workspace: '/w/alpha', feature: 'alpha-one' },
+      ],
+    },
+    '/w/beta': { bound: true, targetChatId: 'oc_controller', subscriptions: [] },
+  }
+  await withTicketBoard(
+    'controller',
+    workspaces,
+    async ({ container, messages, requests }) => {
+      await settle()
+      const row = (feature: string) => {
+        const found = container.querySelector<HTMLElement>(`[data-notify-row="${feature}"]`)
+        assert.ok(found, `the ${feature} notification row renders`)
+        return found
+      }
+      const toggle = (feature: string) => row(feature)
+        .querySelector<HTMLButtonElement>('[data-notify-toggle]') as HTMLButtonElement
+      const state = (feature: string) => row(feature).querySelector('[data-notify-state]')
+
+      assert.equal(container.querySelectorAll('[data-notify-workspace]').length, 2)
+      assert.deepEqual(
+        Array.from(container.querySelectorAll('[data-notify-row]'))
+          .map(node => node.getAttribute('data-notify-row')),
+        ['alpha-one', 'alpha-two', 'beta-one'],
+        'the controller sees every feature of every Workspace',
+      )
+      assert.equal(row('alpha-one').getAttribute('data-notify-enabled'), 'true')
+      assert.equal(state('alpha-one')?.getAttribute('data-notify-state'), 'on')
+      assert.equal(state('alpha-one')?.textContent?.trim(), messages.zh['notify.state.on'])
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'the subscribed feature shows its controller p2p target conversation',
+      )
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /topic-1/,
+        'the target display keeps the thread of a thread-scoped subscription',
+      )
+      assert.equal(row('alpha-two').getAttribute('data-notify-enabled'), 'false')
+      assert.equal(state('alpha-two')?.getAttribute('data-notify-state'), 'off')
+      assert.equal(state('alpha-two')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.match(
+        row('alpha-two').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'an unsubscribed feature still shows the target conversation it would write',
+      )
+      assert.deepEqual(
+        [...new Set(requests.filter(request => request.action === 'notify-status')
+          .map(request => request.workspace))].sort(),
+        ['/w/alpha', '/w/beta'],
+        'the initial read asks notify-status once per visible Workspace',
+      )
+
+      const beforeOn = requests.length
+      await click(toggle('alpha-two'))
+      await settle()
+      const onRequests = requests.slice(beforeOn)
+      assert.deepEqual(
+        onRequests.find(request => request.action === 'notify-on'),
+        { action: 'notify-on', workspace: '/w/alpha', feature: 'alpha-two' },
+      )
+      assert.ok(
+        onRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/alpha'),
+        'the state is re-read from notify-status after the on write',
+      )
+      assert.equal(row('alpha-two').getAttribute('data-notify-enabled'), 'true')
+      assert.equal(state('alpha-two')?.textContent?.trim(), messages.zh['notify.state.on'])
+      assert.match(row('alpha-two').textContent ?? '', /oc_controller/)
+
+      const beforeOff = requests.length
+      await click(toggle('alpha-one'))
+      await settle()
+      const offRequests = requests.slice(beforeOff)
+      assert.deepEqual(
+        offRequests.find(request => request.action === 'notify-off'),
+        { action: 'notify-off', workspace: '/w/alpha', feature: 'alpha-one' },
+      )
+      assert.ok(
+        offRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/alpha'),
+        'the state is re-read from notify-status after the off write',
+      )
+      assert.equal(row('alpha-one').getAttribute('data-notify-enabled'), 'false')
+      assert.equal(state('alpha-one')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.match(
+        row('alpha-one').querySelector('[data-notify-target]')?.textContent ?? '',
+        /oc_controller/,
+        'the target stays visible after turning notifications off',
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('the domain-lead workbench shows only its own Workspace features with toggle, state and target', async () => {
+  const own = boardWorkspace('/w/own', 'Own workspace', [
+    boardFeature('own-one', []),
+    boardFeature('own-two', []),
+  ])
+  const other = boardWorkspace('/w/other', 'Other workspace', [boardFeature('other-one', [])])
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/own': {
+      bound: true,
+      targetChatId: 'oc_own',
+      subscriptions: [{ chatId: 'oc_own', workspace: '/w/own', feature: 'own-one' }],
+    },
+    '/w/other': {
+      bound: true,
+      targetChatId: 'oc_other',
+      subscriptions: [{ chatId: 'oc_other', workspace: '/w/other', feature: 'other-one' }],
+    },
+  }
+  await withTicketBoard(
+    'domain-lead',
+    [own, other],
+    async ({ container, messages, requests }) => {
+      await settle()
+      assert.equal(container.querySelectorAll('[data-notify-workspace]').length, 1)
+      assert.ok(container.querySelector('[data-notify-workspace="/w/own"]'))
+      assert.equal(container.querySelector('[data-notify-workspace="/w/other"]'), null)
+      assert.equal(container.querySelector('[data-notify-row="other-one"]'), null)
+      assert.deepEqual(
+        Array.from(container.querySelectorAll('[data-notify-row]'))
+          .map(node => node.getAttribute('data-notify-row')),
+        ['own-one', 'own-two'],
+        'only the Domain Lead\'s own Workspace features are listed',
+      )
+      const row = container.querySelector<HTMLElement>('[data-notify-row="own-one"]')
+      assert.ok(row)
+      assert.equal(row.getAttribute('data-notify-enabled'), 'true')
+      assert.equal(
+        row.querySelector('[data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.on'],
+      )
+      assert.match(row.querySelector('[data-notify-target]')?.textContent ?? '', /oc_own/)
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"]')?.querySelector('[data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.off'],
+      )
+      assert.ok(
+        requests.filter(request => request.action === 'notify-status')
+          .every(request => request.workspace === '/w/own'),
+        'the Domain Lead only reads its own Workspace notification state',
+      )
+
+      const before = requests.length
+      await click(
+        container.querySelector('[data-notify-row="own-two"] [data-notify-toggle]') as HTMLButtonElement,
+      )
+      await settle()
+      const ownRequests = requests.slice(before)
+      assert.deepEqual(
+        ownRequests.find(request => request.action === 'notify-on'),
+        { action: 'notify-on', workspace: '/w/own', feature: 'own-two' },
+      )
+      assert.ok(ownRequests.some(request => request.action === 'notify-status' && request.workspace === '/w/own'))
+      assert.ok(ownRequests.every(request => request.workspace === '/w/own'))
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"]')?.getAttribute('data-notify-enabled'),
+        'true',
+      )
+      assert.equal(
+        container.querySelector('[data-notify-row="own-two"] [data-notify-state]')?.textContent?.trim(),
+        messages.zh['notify.state.on'],
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('unbound and multiple p2p notification targets show the readable Host reason, and a refused toggle shows its error', async () => {
+  const workspaces = [
+    boardWorkspace('/w/unbound', 'Unbound', [boardFeature('unbound-feature', [])]),
+    boardWorkspace('/w/many', 'Many', [boardFeature('many-feature', [])]),
+  ]
+  const unboundMessage = 'The Portfolio Controller Session is not bound to any gateway-bot p2p chat, so notifications cannot be enabled.'
+  const ambiguousMessage = 'The Portfolio Controller Session is bound to several gateway-bot p2p conversations (chat a, chat b); name chatId (and threadId) to choose the one to notify.'
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/unbound': {
+      bound: false,
+      unboundReason: { message: unboundMessage },
+      subscriptions: [],
+    },
+    '/w/many': {
+      bound: false,
+      unboundReason: {
+        code: 'notify-conversation-ambiguous',
+        kind: 'conversation-ambiguous',
+        message: ambiguousMessage,
+        candidates: ['chat a', 'chat b'],
+      },
+      subscriptions: [],
+    },
+  }
+  await withTicketBoard(
+    'controller',
+    workspaces,
+    async ({ container, messages, requests }) => {
+      await settle()
+      const unboundRow = container.querySelector<HTMLElement>('[data-notify-row="unbound-feature"]')
+      const manyRow = container.querySelector<HTMLElement>('[data-notify-row="many-feature"]')
+      assert.ok(unboundRow)
+      assert.ok(manyRow)
+      assert.equal(unboundRow.querySelector('[data-notify-unbound]')?.textContent?.trim(), unboundMessage)
+      assert.equal(manyRow.querySelector('[data-notify-unbound]')?.textContent?.trim(), ambiguousMessage)
+      assert.match(manyRow.textContent ?? '', /chat a/)
+      assert.match(manyRow.textContent ?? '', /chat b/)
+      assert.equal(unboundRow.querySelector('[data-notify-state]')?.textContent?.trim(), messages.zh['notify.state.off'])
+      assert.equal(unboundRow.querySelector('[data-notify-target]'), null)
+
+      await click(unboundRow.querySelector('[data-notify-toggle]') as HTMLButtonElement)
+      await settle()
+      const error = unboundRow.querySelector('[data-notify-error]')
+      assert.ok(error, 'a refused toggle shows the Host reason instead of a dead click')
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.equal(error.textContent?.trim(), unboundMessage)
+      assert.equal(
+        (unboundRow.querySelector('[data-notify-toggle]') as HTMLButtonElement).disabled,
+        false,
+        'the switch is usable again after the refusal',
+      )
+      assert.equal(
+        requests.filter(request => request.action === 'notify-status' && request.workspace === '/w/unbound').length,
+        1,
+        'a refused write does not pretend a new state was written',
+      )
+      assert.match(
+        unboundRow.querySelector('[data-notify-unbound]')?.textContent ?? '',
+        /not bound/,
+        'the readable unbound reason stays visible beside the refused switch',
+      )
+    },
+    { onCommand: notifyCommandHandler(fixtures) },
+  )
+})
+
+test('a failed notification status read shows a readable error in the section', async () => {
+  const workspace = boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])
+  await withTicketBoard(
+    'controller',
+    [workspace],
+    async ({ container, messages }) => {
+      await settle()
+      const error = container.querySelector('[data-notify-read-error="/w/board"]')
+      assert.ok(error)
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.match(error.textContent ?? '', /notify-host-down/)
+      assert.equal(container.querySelector('[data-notify-toggle]'), null)
+      assert.equal(messages.zh['notify.readError'].includes('{message}'), true)
+    },
+    {
+      onCommand: request => request.action === 'notify-status'
+        ? { error: 'notify-host-down: notification state is unavailable.' }
+        : undefined,
+    },
+  )
 })
