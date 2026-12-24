@@ -1270,6 +1270,90 @@ test('the expanded Runs body renders every localized progress.activity entry and
   unsubscribe()
 })
 
+test('the Runs progress block keeps the full list and localizes every queue phase', async () => {
+  const clock = createClock()
+  const at = (secondsAgo: number): string => iso(clock.now() - secondsAgo * 1_000)
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    { at: at(9), requestId: 'queue-1', phase: 'preparing', text: '[queue] worktree 04 → preparing (create task worktree) · 0s elapsed' },
+    { at: at(8), requestId: 'queue-1', phase: 'merging', task: '04', text: '[queue] integrate 04 → merging · 0s elapsed' },
+    { at: at(7), requestId: 'queue-1', phase: 'verifying', detail: 'pnpm check', text: '[queue] verify 04 → verifying (pnpm check) · 0s elapsed' },
+    { at: at(6), requestId: 'queue-1', phase: 'cleanup', task: '04', text: '[queue] closeout 04 → cleanup · 0s elapsed' },
+    { at: at(5), requestId: 'queue-1', phase: 'waiting', detail: 'waiting: verify-in-progress', text: '[queue] integrate 04 → waiting (waiting: verify-in-progress) · 0s elapsed' },
+    { at: at(4), requestId: 'queue-1', phase: 'done', task: '04', text: '[queue] integrate 04 → done · 0s elapsed' },
+    { at: at(3), requestId: 'queue-2', phase: 'queued', text: '[queue] integrate 05 is at queue position 2 (1 ahead) · 0s elapsed' },
+    { at: at(2), requestId: 'queue-1', phase: 'verifying', output: '✓ 10 passed', text: '[queue] 04 output: ✓ 10 passed · 0s elapsed' },
+    { at: at(1), requestId: 'queue-2', phase: 'unrecognized', text: 'unrecognized diagnostic line' },
+  ]
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
+  const harness = createClientContext(mod, 'en')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  for (const [language, title, phrases] of [
+    [
+      'en',
+      'Waiting progress',
+      [
+        'Preparing the worktree for 04',
+        'Merging 04',
+        'Verifying pnpm check',
+        'Cleaning up 04',
+        'Waiting for waiting: verify-in-progress',
+        'Finished 04',
+        'Queued at position 2 · 1 ahead',
+        'Verification output: ✓ 10 passed',
+        'Waiting for progress',
+      ],
+    ],
+    [
+      'zh',
+      '等待进度',
+      [
+        '正在准备 04 的 worktree',
+        '正在合并 04',
+        '正在验证 pnpm check',
+        '正在清理 04',
+        '正在等待 waiting: verify-in-progress',
+        '已完成 04',
+        '排队第 2 位 · 前面还有 1 个',
+        '验证输出：✓ 10 passed',
+        '等待进度',
+      ],
+    ],
+  ] as const) {
+    await renderContent(
+      harness,
+      { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages[language]) },
+      (container) => {
+        const section = container.querySelector('[data-run-activity-progress]')
+        const heading = container.querySelector('[data-run-activity-progress-title]')
+        assert.ok(section)
+        assert.ok(heading)
+        assert.equal(heading.textContent, title)
+        assert.equal(section.getAttribute('aria-label'), title)
+        assert.equal(/fallback|回退显示|未写入 Session 事件流/i.test(section.textContent ?? ''), false)
+        const entries = Array.from(container.querySelectorAll('[data-run-activity-progress-entry]'))
+        assert.equal(entries.length, activity.length, 'every recorded entry, across both requests, stays in the full list')
+        for (const [index, entry] of entries.entries()) {
+          const time = entry.querySelector('time')
+          assert.ok(time, 'each entry keeps its recorded time')
+          assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+          assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
+          assert.equal(entry.querySelector('[data-run-activity-progress-text]')?.textContent, phrases[index])
+        }
+        assert.equal(
+          /\[queue\]|0s elapsed|fallback|回退显示/.test(section.textContent ?? ''),
+          false,
+          'the Runs list never renders the recorded diagnostic text',
+        )
+      },
+    )
+  }
+  unsubscribe()
+})
+
 test('an inactive run has no built-in stop callback; a running run exposes the soft stop through superagent_run', async () => {
   const clock = createClock()
   const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
