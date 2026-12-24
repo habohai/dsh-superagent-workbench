@@ -774,3 +774,108 @@ test('a slot-waiting ticket renders on the waiting board with the readable slot 
     )
   })
 })
+
+
+test('the cannot-archive archive rows reuse the schedulability copy and only offer Go handle for rendered rows', async () => {
+  const mod = loadClient()
+  const zh = mod.messages.zh
+  const legacy = {
+    name: 'legacy-feature',
+    hasSpec: true,
+    stage: 'empty',
+    flags: [],
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+  }
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [workspaceOption(WORKSPACE.root, WORKSPACE.title, [
+      specMissing('missing-spec'),
+      nonCompliant('bad-tickets'),
+      unreviewedFeature('awaiting-review'),
+      legacy,
+      doneFeature('closed-one'),
+    ])],
+  }, async ({ container }) => {
+    const pending = container.querySelector<HTMLElement>('[data-feature-archive-pending]')
+    assert.ok(pending, 'the cannot-archive group renders in the Domain Lead archive section')
+    assert.match(
+      pending!.querySelector('[data-feature-archive-pending-title]')?.textContent ?? '',
+      /还不能归档 \(4\)/u,
+    )
+    const rows = Array.from(
+      pending!.querySelectorAll<HTMLElement>('[data-feature-archive-pending-row]'),
+    )
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-feature-archive-pending-row')),
+      ['missing-spec', 'bad-tickets', 'awaiting-review', 'legacy-feature'],
+      'all four non-done active features are listed; the done one is excluded',
+    )
+    const rowFor = (feature: string) => {
+      const row = container.querySelector<HTMLElement>(
+        `[data-feature-archive-pending-row="${feature}"]`,
+      )
+      assert.ok(row, `cannot-archive row for ${feature}`)
+      return row!
+    }
+
+    for (const feature of ['missing-spec', 'bad-tickets']) {
+      const archivRow = rowFor(feature)
+      const schedulabilityRow = container.querySelector<HTMLElement>(
+        `[data-schedulability-row="${feature}"]`,
+      )
+      assert.ok(schedulabilityRow, `${feature} has a schedulability row`)
+      assert.equal(
+        archivRow.querySelector('[data-feature-archive-pending-reason-label]')?.textContent?.trim(),
+        schedulabilityRow!.querySelector('[data-schedulability-reason-label]')?.textContent?.trim(),
+        `${feature} shows the same reason copy in both sections`,
+      )
+      assert.equal(
+        archivRow.querySelector('[data-feature-archive-pending-next-step]')?.textContent?.trim(),
+        schedulabilityRow!.querySelector('[data-schedulability-next-step]')?.textContent?.trim(),
+        `${feature} shows the same next-step copy in both sections`,
+      )
+      assert.ok(
+        archivRow.querySelector(`[data-feature-archive-pending-action="${feature}"]`),
+        `${feature} has a rendered schedulability row to scroll to`,
+      )
+    }
+    assert.equal(
+      rowFor('missing-spec').querySelector('[data-feature-archive-pending-reason-label]')?.textContent?.trim(),
+      zh['schedulability.reason.spec-missing'],
+    )
+    assert.equal(
+      rowFor('bad-tickets').querySelector('[data-feature-archive-pending-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.fix-tickets'],
+    )
+
+    const reviewRow = rowFor('awaiting-review')
+    const reviewSchedulability = container.querySelector<HTMLElement>(
+      '[data-schedulability-row="awaiting-review"]',
+    )
+    assert.ok(reviewSchedulability, 'the unreviewed feature has its own schedulability row')
+    assert.equal(
+      reviewRow.querySelector('[data-feature-archive-pending-review-hint]')?.textContent?.trim(),
+      zh['schedulability.unreviewed.hint'],
+    )
+    assert.equal(
+      reviewRow.querySelector('[data-feature-archive-pending-review-hint]')?.textContent?.trim(),
+      reviewSchedulability!.querySelector('[data-schedulability-review-hint]')?.textContent?.trim(),
+      'the unreviewed hint is the same schedulability.unreviewed.hint copy',
+    )
+    assert.ok(reviewRow.querySelector('[data-feature-archive-pending-action="awaiting-review"]'))
+
+    const legacyRow = rowFor('legacy-feature')
+    assert.equal(container.querySelector('[data-schedulability-row="legacy-feature"]'), null)
+    assert.equal(
+      legacyRow.querySelector('[data-feature-archive-pending-no-verdict]')?.textContent?.trim(),
+      zh['featureArchive.pending.noVerdict'],
+      'a missing verdict gets a readable generic note instead of a guessed reason',
+    )
+    assert.equal(
+      legacyRow.querySelector('[data-feature-archive-pending-action="legacy-feature"]'),
+      null,
+      'without a schedulability row the Go handle button is hidden',
+    )
+    assert.equal(container.querySelector('[data-feature-archive-pending-row="closed-one"]'), null)
+  })
+})

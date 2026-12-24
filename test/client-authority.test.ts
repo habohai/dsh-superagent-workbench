@@ -159,18 +159,27 @@ function translator(dictionary: Record<string, string>) {
   }
 }
 
+interface AuthorityWorkspaceFixture {
+  root: string
+  title: string
+  features: string[]
+  featureStates?: PortfolioAuthorityFeatureOption[]
+  /** The read-only archive list; an empty list is enough to enable archive controls. */
+  archived?: unknown[]
+}
+
 interface AuthorityHarness {
   requests: AuthorityRequest[]
   record: () => AuthorityRecord | undefined
   authorityRun: (sessionId: string | undefined, request: AuthorityRequest) => Promise<unknown>
   statusValue: () => unknown
   optionsValue: () => unknown
-  workspaceOption: (root: string) => { root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] } | undefined
+  workspaceOption: (root: string) => AuthorityWorkspaceFixture | undefined
 }
 
 function createAuthorityHarness(options: {
   initial?: AuthorityRecord
-  workspaces?: Array<{ root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] }>
+  workspaces?: AuthorityWorkspaceFixture[]
 } = {}): AuthorityHarness {
   let record = options.initial === undefined ? undefined : structuredClone(options.initial)
   const requests: AuthorityRequest[] = []
@@ -1223,6 +1232,80 @@ test('the Domain Lead session sees only its own role-scoped data and never the g
 
     assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }], 'only the scoped read route is used')
     assert.equal(requests.length, 0, 'the Domain Lead panel wrote no authority command')
+  })
+})
+
+test('the cannot-archive group is role-scoped and Go handle sends no authority command', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+      schedulability: {
+        feature: 'alpha',
+        schedulable: false,
+        reason: 'no-ready-ticket',
+        nextStep: 'advance-tickets',
+      },
+    },
+    {
+      name: 'beta',
+      hasSpec: true,
+      stage: 'done',
+      flags: [],
+      counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [
+      { root: '/w/one', title: 'One', features: ['alpha', 'beta'], featureStates: states, archived: [] },
+      {
+        root: '/w/two',
+        title: 'Two',
+        features: ['gamma'],
+        featureStates: [{
+          name: 'gamma',
+          hasSpec: true,
+          stage: 'ready',
+          flags: [],
+          counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+        }],
+        archived: [],
+      },
+    ],
+  })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+  }, async ({ container, requests, reads }) => {
+    const pending = container.querySelector<HTMLElement>('[data-feature-archive-pending]')
+    assert.ok(pending, 'the Domain Lead archive section renders the cannot-archive group')
+    assert.deepEqual(
+      Array.from(pending!.querySelectorAll<HTMLElement>('[data-feature-archive-pending-row]'))
+        .map(row => row.getAttribute('data-feature-archive-pending-row')),
+      ['alpha'],
+      'only the bound Workspace\'s non-done active feature is listed',
+    )
+    assert.equal(pending!.textContent?.includes('gamma'), false)
+    assert.equal(pending!.textContent?.includes('/w/two'), false)
+    const action = pending!.querySelector<HTMLButtonElement>(
+      '[data-feature-archive-pending-action="alpha"]',
+    )
+    assert.ok(action, 'alpha has a schedulability row and gets the Go handle button')
+    const schedulabilityRow = container.querySelector<HTMLElement>('[data-schedulability-row="alpha"]')
+    assert.ok(schedulabilityRow)
+    const before = reads.length
+    await click(action!)
+    assert.equal(reads.length, before, 'Go handle performs no authority read')
+    assert.equal(requests.length, 0, 'Go handle sends no authority command')
+    assert.equal(
+      container.querySelector('[data-schedulability-row="alpha"]'),
+      schedulabilityRow,
+      'the schedulability row is still the same rendered row',
+    )
   })
 })
 
