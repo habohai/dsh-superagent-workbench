@@ -13,6 +13,7 @@ const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
 const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
 const workspaceDispatch = readSkillBody('assets/skills/workspace-dispatch.md')
+const workspaceRetro = readSkillBody('assets/skills/workspace-retro.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -299,4 +300,52 @@ test('the feature AGENTS.md template stays within the 2KB budget', () => {
   assert.ok(filledBytes <= 2048, `a filled feature AGENTS.md template is ${filledBytes} bytes`)
   assert.ok(template.includes('## 详情'), 'detail links have their own section')
   assert.ok(template.includes('[spec.md](spec.md) · [issues/](issues/) · [context/](context/)'))
+})
+
+
+test('workspace-retro is a human-only Workspace retrospective over existing records', () => {
+  assert.match(workspaceRetro, /human-invoked Workspace-level\s+retrospective/i)
+  assert.match(workspaceRetro, /\/workspace-retro/)
+  assert.match(workspaceRetro, /superagent_status/)
+  assert.match(workspaceRetro, /lastRetroAt/)
+  assert.match(workspaceRetro, /superagent_retro/)
+  assert.match(workspaceRetro, /superagent_hygiene/)
+  assert.match(workspaceRetro, /unconvertedCandidates/)
+  assert.match(workspaceRetro, /## Executions/)
+  assert.match(workspaceRetro, /repair-requests\.json/)
+  assert.match(workspaceRetro, /runs\.json/)
+  assert.match(workspaceRetro, /docs\/notes/)
+  assert.match(workspaceRetro, /context\.md/)
+  // Every scope flag the human can pass is named.
+  for (const flag of ['--since', '--feature', '--show', '--all']) {
+    assert.ok(workspaceRetro.includes(flag), `workspace-retro names ${flag}`)
+  }
+  // The candidate shape.
+  assert.match(workspaceRetro, /at most five candidates/i)
+  assert.match(workspaceRetro, /\*\*Evidence\*\*/)
+  assert.match(workspaceRetro, /\*\*Landing\*\*/)
+  assert.match(workspaceRetro, /\*\*Cost\*\*/)
+  assert.match(workspaceRetro, /no landing, no candidate/i)
+  assert.match(workspaceRetro, /If a candidate has no landing, do not write it/i)
+  // Per-item human decision with a reason.
+  assert.match(workspaceRetro, /ask_user_question/)
+  assert.match(workspaceRetro, /each candidate separately/i)
+  assert.match(workspaceRetro, /accepted/)
+  assert.match(workspaceRetro, /rejected/)
+  assert.match(workspaceRetro, /reason/)
+  // Dedupe and re-raise.
+  assert.match(workspaceRetro, /fingerprint/)
+  assert.match(workspaceRetro, /not a\s+new candidate/i)
+  assert.match(workspaceRetro, /re-raise|re-raised/i)
+  assert.match(workspaceRetro, /previous decision/)
+  assert.match(workspaceRetro, /new instance/)
+  // Boundaries: no session logs, no global retro, no other file writes.
+  assert.match(workspaceRetro, /Do not read session logs/i)
+  assert.match(workspaceRetro, /Do not use the global retro skill/i)
+  assert.match(workspaceRetro, /~\/\.agents\/skills\/retro/)
+  assert.match(workspaceRetro, /Do not automatically change files/i)
+  assert.match(workspaceRetro, /only write[^\n]*retro ledger/i)
+  assert.match(workspaceRetro, /Do not write a markdown retro report/i)
+  assert.match(workspaceRetro, /draft Task ticket/i)
+  assert.match(workspaceRetro, /"action": "finish"/)
 })

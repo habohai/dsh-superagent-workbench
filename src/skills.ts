@@ -28,12 +28,21 @@ export const WORKSPACE_TO_TICKETS_SKILL_NAME = 'workspace-to-tickets'
 /** Human-only bug feedback intake that writes a local bug Task ticket. */
 export const WORKSPACE_REPORT_BUG_SKILL_NAME = 'workspace-report-bug'
 
+/** Human-only Workspace-level retrospective over the retro ledger. */
+export const WORKSPACE_RETRO_SKILL_NAME = 'workspace-retro'
+
 /**
  * The one human-only dispatch command for the Portfolio Controller. Its
  * explicit invocation is the authorization evidence for a one-item or a
  * multi-item batch; the model can never invoke it on its own.
  */
 export const WORKSPACE_DISPATCH_SKILL_NAME = 'workspace-dispatch'
+
+const RETRO_DESCRIPTION = 'Human-only Workspace retrospective: after the human explicitly invokes /workspace-retro, read the superagent_status retro read model and the existing Workbench records from lastRetroAt (or --since) across all features (or one --feature), propose at most five environment-improvement candidates with evidence, landing and cost, ask the human per candidate with ask_user_question, record accepted/rejected with reasons through superagent_retro, and set lastRetroAt at the end. '
+  + 'Reuse superagent_hygiene unconvertedCandidates; never read session logs, never call the global retro skill, and never change files other than the retro ledger. A decided fingerprint is not a new candidate without a new instance; a new instance is re-raised with the previous decision and reason.'
+
+/** Chinese text for workspace-retro skill description. */
+export const WORKSPACE_RETRO_SKILL_DESCRIPTION_ZH = "人类专用的 Workspace 级 retro：在人类显式调用 /workspace-retro 后，读取 superagent_status 的 retro 读模型与工作台已有记录，默认自 lastRetroAt 以来、全部 feature（可用 --since 覆盖起点、--feature 只看一个 feature），给出至多 5 条带证据 / 落点 / 代价的环境改进候选，用 ask_user_question 逐条问人，经 superagent_retro 记录 accepted / rejected 及理由，结束时置 lastRetroAt。复用 superagent_hygiene 的 unconvertedCandidates；绝不读 session 日志、不调用全局 retro skill、除 retro 台账外不改任何文件。已决定的 fingerprint 无新实例时不再当新候选，出现新实例则以「重提」带上上次决定与理由。"
 
 const DESCRIPTION = 'Initialize a Superagent Workbench Workspace with its fixed four-range choice. '
   + 'Call superagent_init to resolve the selected range (it asks the fixed question only when no range is stored), '
@@ -227,6 +236,22 @@ export function registerWorkspaceDispatchSkill(ctx: Context): void {
     description: DISPATCH_DESCRIPTION,
     descriptionZh: WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH,
     assetFile: 'workspace-dispatch.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-retro` skill. It is human-invocable only:
+ * only the human can start a Workspace retrospective, and Workers never
+ * receive it.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceRetroSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_RETRO_SKILL_NAME,
+    description: RETRO_DESCRIPTION,
+    descriptionZh: WORKSPACE_RETRO_SKILL_DESCRIPTION_ZH,
+    assetFile: 'workspace-retro.md',
     modelInvocable: false,
   })
 }

@@ -5,6 +5,7 @@ import {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
+  WORKSPACE_RETRO_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
   WORKSPACE_TO_TICKETS_SKILL_NAME,
   stripSkillFrontmatter,
@@ -54,6 +55,12 @@ const SKILLS: readonly SkillAsset[] = [
     file: 'workspace-report-bug.md',
     modelInvocable: false,
     heading: '# Workspace report bug',
+  },
+  {
+    name: WORKSPACE_RETRO_SKILL_NAME,
+    file: 'workspace-retro.md',
+    modelInvocable: false,
+    heading: '# Workspace retro',
   },
 ]
 
