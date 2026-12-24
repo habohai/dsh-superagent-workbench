@@ -163,6 +163,22 @@ test('a batch_advance pass for this feature is batch.advanced', () => {
   assert.equal(event.stateVersion, 'batch-advanced:batch-7:demo@2026-12-21T10:00:00.000Z')
 })
 
+test('re-observing the same batch_advance facts keeps one state version; an empty newlyPassed emits nothing', () => {
+  const advance = {
+    batchId: 'batch-7',
+    newlyPassed: [{ workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
+  }
+  const first = detectNotificationEvents(observation({ tickets: [], batchAdvance: advance }))
+  const second = detectNotificationEvents(observation({ tickets: [], batchAdvance: advance }))
+  assert.equal(first.length, 1)
+  assert.equal(first[0].stateVersion, second[0].stateVersion)
+  assert.equal(first[0].stateVersion, 'batch-advanced:batch-7:demo@2026-12-21T10:00:00.000Z')
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets: [],
+    batchAdvance: { batchId: 'batch-7', newlyPassed: [] },
+  })), [])
+})
+
 test('a batch_advance pass for another feature does not emit', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'done' })],

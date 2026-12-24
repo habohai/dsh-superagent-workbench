@@ -21,6 +21,7 @@ import { REPAIR_REQUEST_STATUSES, RepairRequestStore } from './repair-requests.j
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import { runPlanParameters } from './workspace-run-tools.js'
+import { notifyBatchAdvanced } from './notification-observer.js'
 
 /**
  * Read-only repair-request ledger action of the Portfolio Controller.
@@ -793,6 +794,19 @@ export function registerPortfolioControllerTools(
         const batchId = typeof args.batchId === 'string' ? args.batchId.trim() : ''
         if (batchId === '') throw new Error('batchId is required for batch_advance.')
         const result = await operations.advanceBatch({ agent, batchId, signal: exec.signal })
+        // `batch.advanced` is the one event whose fact is transient: only this
+        // call knows which items its overall-review pass recorded *now*. A
+        // duplicate advance reports no newlyPassed, so nothing is re-sent.
+        if (result.newlyPassed.length > 0) {
+          await notifyBatchAdvanced({
+            batchId,
+            newlyPassed: result.newlyPassed.map((row) => {
+              const item = result.batch.items.find(candidate => candidate.id === row.itemId)
+              const reviewPassedAt = item?.reviewPassedAt ?? row.recordedAt
+              return { workspace: row.workspace, feature: row.feature, reviewPassedAt }
+            }),
+          })
+        }
         return {
           action: 'batch_advance',
           message: result.message,

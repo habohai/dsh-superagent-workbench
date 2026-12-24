@@ -14,6 +14,7 @@ import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { notifySchedulingWake } from './scheduling-wake.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 import type { SchedulingChangeKind } from './scheduling-wake.js'
 import {
   DEFAULT_EXECUTION_STATE,
@@ -2073,17 +2074,23 @@ export function createTaskOperations(
     number: string,
     execution: string,
   ): void {
-    if (planningSignal === undefined) return
-    try {
-      planningSignal.taskStateChanged({
-        workspace: root,
-        feature,
-        task: `${feature}/${number}`,
-        execution,
-      })
-    } catch (error) {
-      ctx.logger.warn('superagent: signalling the planning wake-up failed: %o', error)
+    if (planningSignal !== undefined) {
+      try {
+        planningSignal.taskStateChanged({
+          workspace: root,
+          feature,
+          task: `${feature}/${number}`,
+          execution,
+        })
+      } catch (error) {
+        ctx.logger.warn('superagent: signalling the planning wake-up failed: %o', error)
+      }
     }
+    // The ticket file is already durably written and re-read: a ticket that
+    // entered blocked / needs-decision is a `run.needs-human` candidate. The
+    // observer runs after the transition, never from a periodic scan, and it
+    // must not depend on whether a planning signal was wired.
+    notifyFeatureChanged(root, feature)
   }
 
   /**
@@ -2742,7 +2749,13 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
-        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+        if (changed) {
+          signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+          // A resolution may move a blocked ticket to needs-decision: both are
+          // person states a human is waiting on, and the new execution number
+          // is a new `run.needs-human` state version.
+          notifyFeatureChanged(root, feature)
+        }
         return {
           workspace: root,
           feature,
@@ -3148,7 +3161,13 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
-        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+        if (changed) {
+          signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+          // A verification-failed blocked ticket is a `run.failed` candidate
+          // once the streak reaches two; passing a re-run moves it back to
+          // done. Observation follows the successful ticket write.
+          notifyFeatureChanged(root, feature)
+        }
         return {
           workspace: root,
           feature,
