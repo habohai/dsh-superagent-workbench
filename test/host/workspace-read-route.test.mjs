@@ -1262,3 +1262,75 @@ test('the read route serves notify-status and notify-quiet-hours with the comman
   assert.equal(commandQuiet.ok, true, commandQuiet.text)
   assert.deepEqual(commandQuiet.value, quiet.value)
 })
+
+test('the controller-session read returns the recorded controller id without writing and is null before a controller exists', async () => {
+  const base = await freshDir('controller-session-read')
+  const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(stateDir, { recursive: true })
+  const statePath = join(stateDir, 'portfolio-controller.json')
+  await writeFile(statePath, JSON.stringify({ version: 1 }), 'utf8')
+
+  const lead = await newAgent('route-controller-read-lead', base)
+  const other = await newAgent('route-controller-read-other', base)
+  const commandCount = async agent => (await agent.session.readEvents())
+    .filter(event => event.type === 'command/run').length
+  const beforeCommands = await Promise.all([commandCount(lead), commandCount(other)])
+  const agentsBefore = ctx.agents.list().map(entry => entry.id).sort()
+
+  // No controller yet: any live Session gets null; the read never creates an
+  // Agent or a controller Session and writes nothing to the durable record.
+  for (const reader of [lead, other]) {
+    const missing = await readRoute({ sessionId: reader.id, action: 'controller-session' })
+    assert.equal(missing.status, 200, missing.text)
+    assert.equal(missing.value, null)
+  }
+  assert.equal(await readFile(statePath, 'utf8'), JSON.stringify({ version: 1 }), 'the missing read writes nothing')
+  assert.deepEqual(ctx.agents.list().map(entry => entry.id).sort(), agentsBefore, 'the read creates no Agent')
+
+  // Once the durable record has a controller, the read returns its payload.
+  const controllerId = 'route-controller-read-controller'
+  await writeFile(statePath, JSON.stringify({
+    version: 1,
+    controller: {
+      sessionId: controllerId,
+      name: 'portfolio-controller',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      promptedAt: '2026-12-20T00:00:00.000Z',
+    },
+  }), 'utf8')
+  const recorded = await readFile(statePath, 'utf8')
+  for (const reader of [lead, other]) {
+    const exists = await readRoute({ sessionId: reader.id, action: 'controller-session' })
+    assert.equal(exists.status, 200, exists.text)
+    assert.equal(exists.value.sessionId, controllerId)
+    assert.equal(exists.value.name, 'portfolio-controller')
+    assert.equal(exists.value.created, false)
+    assert.equal(exists.value.prompted, true)
+    assert.equal(exists.value.workspaceBound, false)
+  }
+  assert.equal(await readFile(statePath, 'utf8'), recorded, 'the existing read writes nothing')
+
+  // Same permission boundary as the command: only a live Session through the
+  // authenticated WebServer may read; the query takes no path or other field.
+  const notLive = await readRoute({ sessionId: 'route-controller-read-missing', action: 'controller-session' })
+  assert.equal(notLive.status, 404, notLive.text)
+  assert.equal(notLive.value.error.code, 'session-not-live')
+  assert.equal(ctx.agents.get('route-controller-read-missing'), undefined, 'the read never creates an Agent')
+  const withPath = await readRoute({ sessionId: lead.id, action: 'controller-session', path: base })
+  assert.equal(withPath.status, 400)
+  assert.match(withPath.value.error.message, /controller-session read accepts no path/)
+  const withFields = await readRoute({ sessionId: lead.id, action: 'controller-session', workspace: base })
+  assert.equal(withFields.status, 400)
+  assert.match(withFields.value.error.message, /accepts no workspace, feature, chatId, or threadId/)
+  const url = readUrl({ sessionId: lead.id, action: 'controller-session' })
+  const unauthenticated = await fetch(`${ctx.webServer.getOrigin()}${new URL(url).pathname}${new URL(url).search}`)
+  await unauthenticated.body?.cancel()
+  assert.ok(
+    [401, 403, 503].includes(unauthenticated.status),
+    `expected the required-admission route to reject an unauthenticated controller-session read, got ${unauthenticated.status}`,
+  )
+
+  const afterCommands = await Promise.all([commandCount(lead), commandCount(other)])
+  assert.deepEqual(afterCommands, beforeCommands, 'controller-session reads write no command/run records')
+})

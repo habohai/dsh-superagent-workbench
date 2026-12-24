@@ -847,6 +847,12 @@ export interface PlanningRequirementRunResult {
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
   ensure(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerSessionResult>
+  /**
+   * Read the recorded persistent controller Session without creating,
+   * priming or writing anything. Returns undefined before the controller has
+   * ever been ensured.
+   */
+  readSession(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerSessionResult | undefined>
   /** List Workspaces the controller may read or schedule. */
   workspaces(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerWorkspacesResult>
   /**
@@ -1890,6 +1896,15 @@ export function createPortfolioControllerOperations(
           ? `Created the one persistent Portfolio Controller Session ${outcome.record.sessionId} (${outcome.record.name}); it is not bound to a Workspace.`
           : payload.message,
       }
+    },
+
+    async readSession(input) {
+      input.signal?.throwIfAborted()
+      // A pure read of the durable record: unlike ensure it never groups a
+      // Workspace, primes the controller or writes the store.
+      const state = await store.read()
+      if (state.controller === undefined) return undefined
+      return await controllerPayload(state.controller)
     },
 
     async workspaces(input) {

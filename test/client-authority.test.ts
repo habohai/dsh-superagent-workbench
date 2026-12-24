@@ -325,6 +325,12 @@ interface PanelOptions {
   overviewInit?: unknown
   /** The need-you rows the command mock answers; defaults to an empty list. */
   needYou?: unknown
+  /**
+   * The read-only `controller-session` answer: `exists` returns the recorded
+   * controller Session, `missing` returns `null` (the command ensure fallback);
+   * omitted keeps the route unsupported so the command fallback stays default.
+   */
+  controllerSession?: 'exists' | 'missing'
 }
 
 async function withPanel(
@@ -334,14 +340,33 @@ async function withPanel(
     container: HTMLElement
     requests: AuthorityRequest[]
     reads: ReadCall[]
+    opened: string[]
+    workspaceActions: string[]
     harness: AuthorityHarness
   }) => Promise<void>,
 ) {
   const role: PanelRole = options.role ?? 'controller'
   const reads: ReadCall[] = []
+  const opened: string[] = []
+  const workspaceActions: string[] = []
   const fetch: FakeFetch = async (input) => {
     const url = new URL(input)
     const action = url.searchParams.get('action') ?? ''
+    if (action === 'controller-session') {
+      if (options.controllerSession === undefined) {
+        return { ok: false, status: 404, text: async () => '' }
+      }
+      reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+      if (options.controllerSession === 'missing') return jsonResponse(null)
+      return jsonResponse({
+        sessionId: 'controller-session-1',
+        name: 'portfolio-controller',
+        created: false,
+        prompted: true,
+        workspaceBound: false,
+        message: 'recorded',
+      })
+    }
     // Only the authority read matters here; the other reads fall back to the
     // command mock below, exactly as a base-only Host would.
     if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
@@ -388,7 +413,7 @@ async function withPanel(
       },
     },
     uiWorkspace: {
-      openSession() {},
+      openSession(sessionId: string) { opened.push(sessionId) },
     },
     remote: {
       commands: {
@@ -401,6 +426,17 @@ async function withPanel(
           const WORKSPACE_PREFIX = '/superagent-workspace '
           if (line.startsWith(WORKSPACE_PREFIX)) {
             const request = JSON.parse(line.slice(WORKSPACE_PREFIX.length)) as { action?: string }
+            workspaceActions.push(request.action ?? '')
+            if (request.action === 'controller-session') {
+              return commandSuccess({
+                sessionId: 'controller-session-1',
+                name: 'portfolio-controller',
+                created: true,
+                prompted: true,
+                workspaceBound: false,
+                message: 'created',
+              })
+            }
             if (request.action === 'overview') {
               return commandSuccess({
                 workspaces: options.overviewWorkspaces ?? [],
@@ -438,7 +474,7 @@ async function withPanel(
       }))
     })
     await settle()
-    await run({ container, requests: harness.requests, reads, harness })
+    await run({ container, requests: harness.requests, reads, opened, workspaceActions, harness })
   } finally {
     await act(async () => {
       root.unmount()
@@ -1601,6 +1637,65 @@ test('the other Session workbench is one hint plus Open Portfolio Controller and
     }
     assert.deepEqual(reads, [], 'an ordinary Session never reads authority')
     assert.equal(requests.length, 0, 'an ordinary Session writes no authority command')
+  })
+})
+
+test('the Domain Lead opens an existing controller Session through the read route with no controller-session command', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {
+    role: 'domain-lead',
+    t: zh,
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    controllerSession: 'exists',
+  }, async ({ container, reads, opened, workspaceActions }) => {
+    const button = container.querySelector<HTMLButtonElement>('[data-controller-entry] button')
+    assert.ok(button, 'the Domain Lead has the controller entry button')
+    const before = workspaceActions.length
+    await click(button)
+    assert.deepEqual(opened, ['controller-session-1'], 'the read-route sessionId is opened')
+    assert.deepEqual(
+      reads.filter(read => read.action === 'controller-session'),
+      [{ action: 'controller-session', sessionId: 'session-1' }],
+      'the existing controller id comes from the read-only route',
+    )
+    assert.equal(workspaceActions.length, before, 'opening an existing controller executes no command')
+    assert.equal(
+      workspaceActions.includes('controller-session'),
+      false,
+      'no superagent-workspace controller-session command is executed',
+    )
+  })
+})
+
+test('the Domain Lead still falls back to the controller-session command when the read route reports no controller', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {
+    role: 'domain-lead',
+    t: zh,
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    controllerSession: 'missing',
+  }, async ({ container, reads, opened, workspaceActions }) => {
+    const button = container.querySelector<HTMLButtonElement>('[data-controller-entry] button')
+    assert.ok(button, 'the Domain Lead has the controller entry button')
+    const before = workspaceActions.length
+    await click(button)
+    assert.deepEqual(opened, ['controller-session-1'])
+    assert.deepEqual(
+      reads.filter(read => read.action === 'controller-session'),
+      [{ action: 'controller-session', sessionId: 'session-1' }],
+      'the read route is tried first even when it finds no controller',
+    )
+    assert.deepEqual(
+      workspaceActions.slice(before),
+      ['controller-session'],
+      'only the missing-controller branch falls back to the ensure command',
+    )
   })
 })
 
