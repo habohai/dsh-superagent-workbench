@@ -34,7 +34,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
   const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
   try {
     const tools = superagentTools(host.ctx)
-    assert.equal(tools.length, 18, 'the plugin registers the existing tools plus superagent_git, superagent_repository, superagent_contract_tag and superagent_hygiene')
+    assert.equal(tools.length, 19, 'the plugin registers the existing tools plus superagent_git, superagent_repository, superagent_contract_tag, superagent_hygiene and superagent_retro')
     for (const tool of tools) {
       assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
       const parameters = descriptions(tool.parameters)
@@ -79,6 +79,30 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.ok(status, 'the status tool is registered')
     assert.match(status.description, /verify/, 'the Chinese status description names the verify visibility')
     assert.match(status.description, /未配置/, 'the Chinese status description carries the unconfigured copy')
+    assert.match(status.description, /retro/, 'the Chinese status description names the retro read model')
+    assert.match(status.description, /doneSince/, 'the Chinese status description names the due count')
+    assert.match(status.description, /\/workspace-retro/, 'the Chinese status description carries the retro hint wording')
+
+    const hygiene = tools.find(tool => tool.name === 'superagent_hygiene')
+    assert.ok(hygiene, 'the hygiene tool is registered')
+    assert.match(hygiene.description, /retro/, 'the Chinese hygiene description names the retro read model')
+    assert.match(hygiene.description, /doneSince/, 'the Chinese hygiene description names the due count')
+
+    const review = tools.find(tool => tool.name === 'superagent_review')
+    assert.ok(review, 'the review tool is registered')
+    assert.match(review.description, /retro/, 'the Chinese review description names the retro hint')
+    assert.match(review.description, /\/workspace-retro/, 'the Chinese review description carries the retro hint wording')
+
+    const retro = tools.find(tool => tool.name === 'superagent_retro')
+    assert.ok(retro, 'the retro tool is registered')
+    assert.deepEqual(retro.parameters.properties.action.enum, ['read', 'record', 'finish'])
+    assert.deepEqual(retro.parameters.properties.status.enum, ['open', 'accepted', 'rejected'])
+    assert.match(retro.description, /领域主责/, 'the Chinese retro description names the Domain Lead')
+    assert.match(retro.description, /fingerprint/, 'the Chinese retro description names the dedupe fingerprint')
+    assert.match(retro.description, /duplicate/, 'the Chinese retro description names the duplicate outcome')
+    assert.match(retro.description, /re-raised/, 'the Chinese retro description names the re-raise outcome')
+    assert.match(retro.parameters.properties.fingerprint.description, /去重键/, 'the fingerprint description is Chinese')
+    assert.match(retro.parameters.properties.instances.description, /实例/, 'the instances description is Chinese')
 
     const task = tools.find(tool => tool.name === 'superagent_task')
     assert.equal(task.name, 'superagent_task')
@@ -117,10 +141,16 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.match(portfolio.description, /owner/, 'the Chinese tool description names the owner filter')
 
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
-    assert.equal(skills.length, 7)
+    assert.equal(skills.length, 8)
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }
+    const retroSkill = skills.find(skill => skill.name === 'workspace-retro')
+    assert.ok(retroSkill, 'the workspace-retro skill is registered')
+    assert.equal(retroSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-retro')
+    assert.equal(retroSkill.invocation.userInvocable, true, 'the human can invoke /workspace-retro')
+    assert.match(skills.find(skill => skill.name === 'workspace-retro').description, /retro/i)
+
     const toTickets = await host.ctx.skills.get('workspace-to-tickets')
     assert.ok(toTickets, 'the workspace-to-tickets skill is registered')
     assert.match(toTickets.content, /## 验收/u, 'the ticket template requires the ## 验收 heading')
@@ -156,6 +186,25 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     const status = host.ctx.tools.get('superagent_status')
     assert.match(status.description, /verify/, 'the English status description names the verify visibility')
     assert.match(status.description, /unconfigured/, 'the English status description carries the unconfigured copy')
+    assert.match(status.description, /retro/, 'the English status description names the retro read model')
+    assert.match(status.description, /doneSince/, 'the English status description names the due count')
+
+    const hygiene = host.ctx.tools.get('superagent_hygiene')
+    assert.ok(hygiene, 'the hygiene tool is registered')
+    assert.match(hygiene.description, /retro/, 'the English hygiene description names the retro read model')
+    assert.match(hygiene.description, /doneSince/, 'the English hygiene description names the due count')
+
+    const review = host.ctx.tools.get('superagent_review')
+    assert.ok(review, 'the review tool is registered')
+    assert.match(review.description, /retro/, 'the English review description names the retro hint')
+    assert.match(review.description, /\/workspace-retro/, 'the English review description carries the retro hint wording')
+    const retro = host.ctx.tools.get('superagent_retro')
+    assert.ok(retro, 'the retro tool is registered')
+    assert.match(retro.description, /Domain Lead/, 'the English retro description names the Domain Lead')
+    assert.match(retro.description, /fingerprint/, 'the English retro description names the dedupe fingerprint')
+    assert.equal(CJK.test(retro.description), false, 'the retro tool description stays English')
+    assert.equal(descriptions(retro.parameters).some(description => CJK.test(description)), false,
+      'the retro parameter descriptions stay English')
     const task = host.ctx.tools.get('superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'))
     assert.ok(task.parameters.properties.action.enum.includes('retry'),

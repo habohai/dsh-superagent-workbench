@@ -22,7 +22,7 @@
 
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isFeatureArchiveDirectoryName } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import type { SessionOrigin } from '@deepseek-ai/dsh-session'
 import {
   conversationKey,
@@ -876,7 +876,22 @@ async function requireExistingFeature(
   feature: string,
   language: HostLanguage,
 ): Promise<void> {
-  if (await featureExists(workspace, feature)) return
+  if (await featureExists(workspace, feature)) {
+    // An archived feature keeps its live `.scratch/<feature>` directory (only
+    // spec / issues are moved to `.scratch/archive/`). It has no notification
+    // switch until it is unarchived; the archive marker is the truth.
+    if (await isFeatureArchived(workspace, feature)) {
+      const available = await availableFeatures(workspace)
+      throw new NotifyOperationError(
+        'notify-feature-not-found',
+        language === 'zh'
+          ? `feature ${JSON.stringify(feature)} 已归档，没有通知开关，先解除归档再设置。现有 feature：${available.length === 0 ? '（无）' : available.join('、')}。`
+          : `Feature ${JSON.stringify(feature)} is archived and has no notification switch until it is unarchived. Existing features: ${available.length === 0 ? '(none)' : available.join(', ')}.`,
+        { workspace, feature, available, archived: true },
+      )
+    }
+    return
+  }
   const available = await availableFeatures(workspace)
   throw new NotifyOperationError(
     'notify-feature-not-found',
@@ -904,12 +919,17 @@ async function availableFeatures(workspace: string): Promise<string[]> {
     if (isEnoent(error)) return []
     throw error
   }
-  return entries
+  const names = entries
     .filter(entry => entry.isDirectory()
       && !entry.name.startsWith('.')
       && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
+  const active: string[] = []
+  for (const name of names) {
+    if (!(await isFeatureArchived(workspace, name))) active.push(name)
+  }
+  return active
 }
 
 function isEnoent(error: unknown): boolean {

@@ -173,6 +173,12 @@ interface FeatureRow {
   stage: string
   flags?: string[]
   counts?: { total: number; done: number; blocked: number; ready: number }
+  schedulability?: {
+    feature: string
+    schedulable: boolean
+    reason: string
+    nextStep: string
+  }
 }
 
 interface Scenario {
@@ -198,6 +204,10 @@ function defaultCounts(row: FeatureRow) {
   }
 }
 
+function schedulabilityOf(row: FeatureRow) {
+  return row.schedulability === undefined ? {} : { schedulability: row.schedulability }
+}
+
 function featureStateOf(row: FeatureRow) {
   return {
     feature: row.feature,
@@ -205,6 +215,7 @@ function featureStateOf(row: FeatureRow) {
     stage: row.stage,
     flags: row.flags ?? [],
     counts: defaultCounts(row),
+    ...schedulabilityOf(row),
   }
 }
 
@@ -228,6 +239,7 @@ function createHarness(scenario: Scenario) {
       stage: row.stage,
       flags: row.flags ?? [],
       counts: defaultCounts(row),
+      ...schedulabilityOf(row),
     })),
     ...(scenario.omitArchived === true
       ? {}
@@ -756,5 +768,250 @@ test('a failed restore shows the readable Host reason and leaves the feature in 
       'the feature stays in the archived list',
     )
     assert.equal(restoreButtonOf(container, 'archived-one').disabled, false)
+  })
+})
+
+
+test('the archive section renders the cannot-archive group between the archivable rows and the collapsed archived group', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  await withPanel({
+    features: [
+      { feature: 'done-one', stage: 'done' },
+      { feature: 'review-one', stage: 'unreviewed' },
+      {
+        feature: 'ready-one',
+        stage: 'ready',
+        schedulability: { feature: 'ready-one', schedulable: true, reason: 'runnable', nextStep: 'none' },
+      },
+      { feature: 'flagged-archived-one', stage: 'unreviewed', flags: ['archived'] },
+      { feature: 'empty-one', hasSpec: false, stage: 'empty' },
+    ],
+    archived: [ARCHIVED_ONE],
+    t: zh,
+  }, async ({ container }) => {
+    const section = container.querySelector<HTMLElement>('[data-feature-archive-section]')
+    assert.ok(section)
+    const order = Array.from(section!.querySelectorAll<HTMLElement>(
+      '[data-feature-archive-active], [data-feature-archive-pending], [data-feature-archive-archived]',
+    )).map(node => node.hasAttribute('data-feature-archive-active')
+      ? 'archivable'
+      : node.hasAttribute('data-feature-archive-pending')
+        ? 'pending'
+        : 'archived')
+    assert.deepEqual(order, ['archivable', 'pending', 'archived'], 'three groups in document order')
+
+    const pending = section!.querySelector<HTMLElement>('[data-feature-archive-pending]')
+    assert.ok(pending)
+    assert.equal(pending!.getAttribute('data-feature-archive-pending-count'), '3')
+    assert.equal(
+      pending!.querySelector('[data-feature-archive-pending-title]')?.textContent?.trim(),
+      '还不能归档 (3)',
+    )
+    assert.deepEqual(
+      Array.from(pending!.querySelectorAll<HTMLElement>('[data-feature-archive-pending-row]'))
+        .map(row => row.getAttribute('data-feature-archive-pending-row')),
+      ['review-one', 'ready-one', 'empty-one'],
+      'every non-done active feature in projection order; done and archived features are excluded',
+    )
+    assert.equal(
+      pending!.querySelector('[data-feature-archive-pending-row="flagged-archived-one"]'),
+      null,
+      'an archived flag keeps a feature out even when the active list carries it',
+    )
+    assert.equal(pending!.querySelector('[data-feature-archive-pending-row="done-one"]'), null)
+    assert.equal(pending!.querySelector('details'), null, 'the cannot-archive group has no collapse state')
+    const archived = archivedGroup(container)
+    assert.ok(archived)
+    assert.equal(archived!.open, false, 'the archived group stays collapsed by default')
+  })
+})
+
+test('the cannot-archive group is omitted when no non-done active feature exists', async () => {
+  await withPanel({
+    features: [{ feature: 'done-one', stage: 'done' }],
+    archived: [ARCHIVED_ONE],
+  }, async ({ container }) => {
+    assert.equal(container.querySelector('[data-feature-archive-pending]'), null)
+    assert.equal(container.querySelector('[data-feature-archive-pending-title]'), null)
+    assert.equal(container.querySelectorAll('[data-feature-archive-pending-row]').length, 0)
+    assert.ok(container.querySelector('[data-feature-archive-row="done-one"]'))
+    assert.ok(archivedGroup(container))
+  })
+})
+
+test('every cannot-archive row shows its feature, stage badge and reason / next-step copy', async () => {
+  const mod = loadClient()
+  const zh = mod.messages.zh
+  const tZh = translator(zh)
+  await withPanel({
+    features: [
+      { feature: 'review-one', stage: 'unreviewed' },
+      {
+        feature: 'ready-one',
+        stage: 'ready',
+        schedulability: { feature: 'ready-one', schedulable: true, reason: 'runnable', nextStep: 'none' },
+      },
+      {
+        feature: 'bad-tickets-one',
+        stage: 'stalled',
+        schedulability: {
+          feature: 'bad-tickets-one',
+          schedulable: false,
+          reason: 'tickets-non-compliant',
+          nextStep: 'fix-tickets',
+        },
+      },
+      { feature: 'legacy-one', hasSpec: false, stage: 'empty' },
+      { feature: 'done-one', stage: 'done' },
+    ],
+    archived: [ARCHIVED_ONE],
+    t: tZh,
+  }, async ({ container }) => {
+    const row = (feature: string) => {
+      const found = container.querySelector<HTMLElement>(
+        `[data-feature-archive-pending-row="${feature}"]`,
+      )
+      assert.ok(found, `cannot-archive row for ${feature}`)
+      return found!
+    }
+
+    const review = row('review-one')
+    assert.match(review.textContent ?? '', /review-one/u)
+    assert.equal(review.getAttribute('data-feature-archive-pending-stage'), 'unreviewed')
+    assert.ok(review.querySelector('[data-authority-feature-stage="unreviewed"]'), 'stage badge')
+    assert.equal(
+      review.querySelector('[data-feature-archive-pending-review-hint]')?.textContent?.trim(),
+      zh['schedulability.unreviewed.hint'],
+    )
+    assert.equal(review.querySelector('[data-feature-archive-pending-reason-label]'), null)
+    assert.equal(review.querySelector('[data-feature-archive-pending-next-step]'), null)
+
+    const ready = row('ready-one')
+    assert.equal(ready.querySelector('[data-authority-feature-stage="ready"]') !== null, true)
+    assert.equal(
+      ready.querySelector('[data-feature-archive-pending-reason-label]')?.textContent?.trim(),
+      zh['schedulability.reason.runnable'],
+    )
+    assert.equal(
+      ready.querySelector('[data-feature-archive-pending-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.none'],
+    )
+    assert.equal(ready.querySelector('[data-feature-archive-pending-review-hint]'), null)
+
+    const bad = row('bad-tickets-one')
+    assert.equal(bad.querySelector('[data-authority-feature-stage="stalled"]') !== null, true)
+    assert.equal(
+      bad.querySelector('[data-feature-archive-pending-reason-label]')?.textContent?.trim(),
+      zh['schedulability.reason.tickets-non-compliant'],
+    )
+    assert.equal(
+      bad.querySelector('[data-feature-archive-pending-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.fix-tickets'],
+    )
+
+    const legacy = row('legacy-one')
+    assert.equal(legacy.querySelector('[data-authority-feature-stage="empty"]') !== null, true)
+    assert.equal(
+      legacy.querySelector('[data-feature-archive-pending-no-verdict]')?.textContent?.trim(),
+      zh['featureArchive.pending.noVerdict'],
+    )
+    assert.equal(legacy.querySelector('[data-feature-archive-pending-reason-label]'), null)
+    assert.equal(legacy.querySelector('[data-feature-archive-pending-next-step]'), null)
+    assert.equal(legacy.querySelector('[data-feature-archive-pending-review-hint]'), null)
+
+    assert.equal(container.querySelector('[data-feature-archive-pending-row="done-one"]'), null)
+  })
+})
+
+test('Go handle scrolls to the schedulability row without changing state and is hidden when that row is absent', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  await withPanel({
+    features: [
+      { feature: 'review-one', stage: 'unreviewed' },
+      {
+        feature: 'ready-one',
+        stage: 'ready',
+        schedulability: { feature: 'ready-one', schedulable: true, reason: 'runnable', nextStep: 'none' },
+      },
+      { feature: 'legacy-one', hasSpec: false, stage: 'empty' },
+    ],
+    archived: [],
+    t: zh,
+  }, async ({ container, reads, parsedRequests }) => {
+    const actionFor = (feature: string) => container.querySelector<HTMLButtonElement>(
+      `[data-feature-archive-pending-action="${feature}"]`,
+    )
+    assert.ok(actionFor('review-one'), 'the unreviewed feature has a schedulability row, so it gets the button')
+    assert.ok(actionFor('ready-one'), 'a feature with a Host verdict has a schedulability row and the button')
+    assert.equal(
+      actionFor('legacy-one'),
+      null,
+      'no verdict means no schedulability row, so no Go handle button is rendered',
+    )
+    assert.equal(container.querySelector('[data-schedulability-row="legacy-one"]'), null)
+    assert.equal(actionFor('review-one')!.textContent?.trim(), '去处理')
+    assert.equal(
+      actionFor('ready-one')!.getAttribute('aria-label'),
+      '去处理 feature ready-one',
+    )
+
+    const before = { reads: reads.length, requests: parsedRequests().length }
+    const scrolled: HTMLElement[] = []
+    const proto = globalThis.HTMLElement.prototype as unknown as Record<string, unknown>
+    const original = proto.scrollIntoView
+    proto.scrollIntoView = function (this: HTMLElement) { scrolled.push(this) }
+    try {
+      await click(actionFor('ready-one')!)
+      await click(actionFor('review-one')!)
+    } finally {
+      proto.scrollIntoView = original
+    }
+
+    assert.deepEqual(
+      scrolled.map(element => element.getAttribute('data-schedulability-row')),
+      ['ready-one', 'review-one'],
+      'each click scrolls the matching schedulability row into view',
+    )
+    assert.equal(reads.length, before.reads, 'Go handle performs no authority read')
+    assert.equal(parsedRequests().length, before.requests, 'Go handle sends no Host command')
+    assert.equal(container.querySelectorAll('[data-feature-archive-pending-row]').length, 3)
+    assert.ok(actionFor('ready-one') && actionFor('review-one'), 'the buttons stay in place')
+  })
+})
+
+test('the cannot-archive title, Go handle button and generic note are localized in zh and en', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const en = translator(mod.messages.en)
+  await withPanel({
+    features: [
+      { feature: 'review-one', stage: 'unreviewed' },
+      { feature: 'legacy-one', hasSpec: false, stage: 'empty' },
+    ],
+    archived: [ARCHIVED_ONE],
+    t: zh,
+  }, async ({ container, rerender }) => {
+    const title = () => container.querySelector('[data-feature-archive-pending-title]')?.textContent?.trim()
+    const action = () => container.querySelector<HTMLButtonElement>(
+      '[data-feature-archive-pending-action="review-one"]',
+    )
+    assert.equal(title(), '还不能归档 (2)')
+    assert.equal(action()?.textContent?.trim(), '去处理')
+    assert.equal(action()?.getAttribute('aria-label'), '去处理 feature review-one')
+    assert.equal(
+      container.querySelector('[data-feature-archive-pending-no-verdict]')?.textContent?.trim(),
+      mod.messages.zh['featureArchive.pending.noVerdict'],
+    )
+
+    await rerender(en)
+    assert.equal(title(), 'Cannot archive yet (2)')
+    assert.equal(action()?.textContent?.trim(), 'Go handle')
+    assert.equal(action()?.getAttribute('aria-label'), 'Go handle feature review-one')
+    assert.equal(
+      container.querySelector('[data-feature-archive-pending-no-verdict]')?.textContent?.trim(),
+      mod.messages.en['featureArchive.pending.noVerdict'],
+    )
   })
 })

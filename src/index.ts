@@ -50,6 +50,8 @@ import {
 } from './portfolio-controller.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
+import { registerWorkspaceRetroSkill } from './skills.js'
+import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
 import { NotificationQuietHoursStore, NotificationStore } from './notification-store.js'
 import {
@@ -75,6 +77,8 @@ export * from './register/runs.js'
 export * from './register/portfolio.js'
 export * from './feature-state.js'
 export * from './feature-state-tools.js'
+export * from './retro-ledger.js'
+export * from './retro-tools.js'
 export * from './notification-events.js'
 export * from './notification-policy.js'
 export * from './notification-render.js'
@@ -172,10 +176,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // the model-facing `superagent_status` tool registered here, and the panel
   // read route's `action=state` (registered with the workspace read route
   // above). Both wrap `createFeatureStateReader` -> feature-state.ts.
-  registerFeatureStateTools(ctx, createFeatureStateReader(ctx, {
+  const featureStateReader = createFeatureStateReader(ctx, {
     workspace: requireWorkspaceRegistration(shared).workspaceOperations,
     tasks: requireTasksRegistration(shared).taskOperations,
-  }))
+  })
+  registerFeatureStateTools(ctx, featureStateReader)
+
+  // The human-only /workspace-retro skill and the Domain-Lead-only ledger
+  // entry point. The skill is registered here (not by a domain register) so
+  // it exists for every Session that can invoke it; Workers still never see
+  // it because its id is in PLUGIN_SKILL_IDS. `superagent_retro` reuses the
+  // one feature-state reader so its due window reads the same derivation.
+  registerWorkspaceRetroSkill(ctx)
+  registerRetroTools(ctx, {
+    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
+    states: featureStateReader,
+  })
 
   // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
   // ticket 02's event sender and the Feishu gateway transport (implementation

@@ -1642,6 +1642,10 @@ test('the conversation dock is one localized line that expands in place to the f
       assert.ok(list, 'the expanded list is in place under the line')
       assert.equal(list.hidden, false, 'the list is now visible')
       assert.equal(list.id, button.getAttribute('aria-controls'), 'aria-controls names the list')
+      assert.match(list.style.maxHeight, /dsh-conversation-viewport-height/, 'the expanded list is capped to the conversation viewport')
+      assert.match(list.style.maxHeight, /\/ ?2|0\.5/, 'the cap is half of the conversation viewport')
+      assert.equal(list.style.overflowY, 'auto', 'a long progress list scrolls inside its cap')
+      assert.equal(list.style.overscrollBehavior, 'contain')
       const entries = Array.from(section.querySelectorAll('[data-run-wait-dock-progress-entry]'))
       assert.equal(entries.length, 4, 'every recorded entry is shown, including earlier ones')
       for (const [index, entry] of entries.entries()) {

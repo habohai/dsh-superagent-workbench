@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -27,6 +27,7 @@ import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '../src/workspace-run.js'
 import { workspaceRunStateKey } from '../src/workspace-run.js'
+import type { RetroLedger } from '../src/retro-ledger.js'
 import { noReadyTasksStopMessage } from '../src/workspace-run/plan.js'
 
 const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
@@ -175,8 +176,15 @@ async function harness(options: {
   run?: Partial<WorkspaceRunRecord>
   review?: FinalReviewRecord
   grant?: Partial<RunGrantRecord>
+  retroLedger?: RetroLedger
+  /** Create `.scratch/demo/spec.md` so the shared Workspace projection sees demo. */
+  scratch?: boolean
 }): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'superagent-final-review-'))
+  if (options.scratch === true) {
+    await mkdir(join(root, '.scratch', 'demo'), { recursive: true })
+    await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo\n', 'utf8')
+  }
   const tasks = fakeTasks(options.tasks, root)
   const key = finalReviewStateKey(root, 'demo')
   const reviewState: FinalReviewState = { version: 1, reviews: {} }
@@ -248,6 +256,11 @@ async function harness(options: {
       store,
       runStore,
       grants,
+      retro: {
+        async read() {
+          return options.retroLedger ?? { version: 1 as const, candidates: [] }
+        },
+      },
       externalIssues: {
         async close() {
           throw new Error('the review settlement tests never close external issues')
@@ -1082,4 +1095,89 @@ test('the no-ready-tasks stop message names the draft count and set_execution ne
   assert.match(onlyDraft, /all 2 remaining ticket\(s\) are still draft/)
   assert.match(onlyDraft, /There are 2 draft \(unfinalised\) Task\(s\): demo\/03 \(draft\), demo\/04 \(draft\)\./)
   assert.match(onlyDraft, /draft -> pending/)
+})
+
+
+function passReviewForDemo(recordedAt: string): FinalReviewRecord {
+  return {
+    workspace: '',
+    feature: 'demo',
+    reviewer: 'code-review',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: PASS_SUMMARY,
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['demo/01'],
+    cycle: 1,
+    recordedAt,
+    file: '.scratch/demo/reviews/code-review.md',
+    referenceTaskId: 'demo/01',
+    requestFingerprint: 'pass-review-for-demo',
+  }
+}
+
+test('superagent_review status nextActions carries the shared retro hint only when a feature is due', async () => {
+  // One done feature: its current pass review recorded the stage turning done.
+  const due = await harness({
+    tasks: [doneTask('01')],
+    review: passReviewForDemo('2026-12-20T00:00:00.000Z'),
+    scratch: true,
+  })
+  try {
+    const status = await due.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, true)
+    assert.ok(status.review, 'the current pass review makes the feature stage done')
+    const hint = 'Since the last retro, 1 feature became done; you can run /workspace-retro.'
+    assert.ok(status.closeout.nextActions.includes(hint),
+      'the same localized sentence the status retro.hint carries is a next action')
+    assert.ok(status.message.includes(hint), 'the closeout message lists the same next action')
+  } finally {
+    await rm(due.root, { recursive: true, force: true })
+  }
+
+  // A cursor at the latest doneAt means N=0: no retro sentence at all.
+  const satisfied = await harness({
+    tasks: [doneTask('01')],
+    review: passReviewForDemo('2026-12-20T00:00:00.000Z'),
+    scratch: true,
+    retroLedger: {
+      version: 1,
+      lastRetroAt: '2026-12-20T00:00:00.000Z',
+      candidates: [],
+    },
+  })
+  try {
+    const status = await satisfied.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, true)
+    assert.equal(
+      status.closeout.nextActions.some(action => action.includes('/workspace-retro')),
+      false,
+      'no retro hint when doneSince is zero',
+    )
+  } finally {
+    await rm(satisfied.root, { recursive: true, force: true })
+  }
+
+  // A cursor before the doneAt makes one feature due again.
+  const older = await harness({
+    tasks: [doneTask('01')],
+    review: passReviewForDemo('2026-12-20T00:00:00.000Z'),
+    scratch: true,
+    retroLedger: {
+      version: 1,
+      lastRetroAt: '2026-12-01T00:00:00.000Z',
+      candidates: [],
+    },
+  })
+  try {
+    const status = await older.operations.status({ agent: agent(), feature: 'demo' })
+    assert.ok(
+      status.closeout.nextActions.includes(
+        'Since the last retro, 1 feature became done; you can run /workspace-retro.',
+      ),
+    )
+  } finally {
+    await rm(older.root, { recursive: true, force: true })
+  }
 })

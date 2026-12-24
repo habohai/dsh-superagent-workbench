@@ -1036,6 +1036,35 @@ function schedulabilityRowVisible(state: PortfolioAuthorityFeatureOption): boole
 }
 
 /**
+ * Whether the schedulability section actually renders a row for this state.
+ *
+ * It mirrors SchedulabilitySection's row filter exactly: `unreviewed` always
+ * has its own review-hint row, while every other stage needs a well-formed
+ * Host verdict. The archive section uses this only to decide whether its
+ * "go handle" jump has a target; the click still queries the rendered row.
+ * @param state - one feature-state projection.
+ * @returns whether the schedulability section lists this feature.
+ */
+function schedulabilityRowAvailable(state: PortfolioAuthorityFeatureOption): boolean {
+  return schedulabilityRowVisible(state)
+    && (state.stage === 'unreviewed' || schedulabilityVerdictOf(state) !== undefined)
+}
+
+/**
+ * Scroll the schedulability section's row for one feature into view.
+ *
+ * This is a pure viewport action: it sends no command, performs no read and
+ * changes no React state. A Host without a verdict renders no row — the
+ * archive row also hides its button then — so a missing row is a no-op.
+ * @param feature - the feature name the schedulability row is keyed by.
+ * @param from - the button's own element, whose document is searched.
+ */
+function scrollToSchedulabilityRow(feature: string, from: HTMLElement): void {
+  const row = from.ownerDocument.querySelector<HTMLElement>(`[data-schedulability-row="${feature}"]`)
+  row?.scrollIntoView?.({ block: 'center' })
+}
+
+/**
  * Render the one schedulability verdict per feature, straight from the Host's
  * projection: the same check and the same copy the Portfolio Controller
  * prints. This is what keeps a migrated / spec-less feature from turning into
@@ -1070,12 +1099,12 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
           const visible = states.filter(schedulabilityRowVisible)
           const withSpec = visible.filter(state => state.hasSpec).length
           const rows = visible
+            .filter(schedulabilityRowAvailable)
             .map(state => ({
               feature: state.name,
               stage: state.stage,
               verdict: state.stage === 'unreviewed' ? undefined : schedulabilityVerdictOf(state),
             }))
-            .filter(row => row.stage === 'unreviewed' || row.verdict !== undefined)
           // All features filtered away (only done / archived) is not an empty
           // or spec-less Workspace: suppress the Workspace-level spec summary
           // instead of reporting a misleading reason.
@@ -1289,11 +1318,17 @@ function notifyFeatureStates(
   features: readonly string[],
 ): NotifyFeatureRowState[] {
   if (read.featureSwitches !== undefined) {
-    return read.featureSwitches.map(entry => ({
-      feature: entry.feature,
-      enabled: entry.enabled,
-      effective: entry.effective,
-    }))
+    // The Host already skips archived features; intersect with the Workspace
+    // option's live feature list as a second gate so a stale status read can
+    // never bring an archived row back (and unarchiving shows it again).
+    const visible = new Set(features)
+    return read.featureSwitches
+      .filter(entry => visible.has(entry.feature))
+      .map(entry => ({
+        feature: entry.feature,
+        enabled: entry.enabled,
+        effective: entry.effective,
+      }))
   }
   const subscribed = new Set(read.subscriptions.map(subscription => subscription.feature))
   return features.map((feature) => {
@@ -3089,6 +3124,20 @@ export function WorkspacePanel({
       if (state !== undefined && state.stage === 'done') archivableRows.push({ feature, state })
     }
   }
+  // Every other active feature of this Workspace fills the expanded "cannot
+  // archive yet" group: not projected `done`, and never carrying the archived
+  // flag. The projection is read verbatim (no ticket counting); a feature
+  // without a projected state (an older Host) is left out rather than guessed
+  // into this group.
+  const pendingArchiveRows: Array<{ feature: string; state: PortfolioAuthorityFeatureOption }> = []
+  if (archiveSupported) {
+    for (const [index, feature] of (boundAuthorityOption?.features ?? []).entries()) {
+      const state = boundAuthorityOption === undefined
+        ? undefined
+        : authorityFeatureStateAt(boundAuthorityOption, feature, index)
+      if (state !== undefined && schedulabilityRowVisible(state)) pendingArchiveRows.push({ feature, state })
+    }
+  }
   const archiveLoading = !authorityLoaded
   const archiveReadError = authorityLoaded && boundAuthorityOption === undefined && authorityError !== undefined
     ? authorityError
@@ -3688,6 +3737,82 @@ export function WorkspacePanel({
                                   </button>
                                 </div>
                               ))}
+                            </div>
+                          )}
+
+                        {pendingArchiveRows.length === 0
+                          ? null
+                          : (
+                            <div
+                              data-feature-archive-pending
+                              data-feature-archive-pending-count={pendingArchiveRows.length}
+                              style={{ marginTop: 8 }}
+                            >
+                              <div
+                                data-feature-archive-pending-title
+                                style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}
+                              >
+                                {t('featureArchive.pending.title', { count: pendingArchiveRows.length })}
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                {pendingArchiveRows.map(({ feature, state }) => {
+                                  const verdict = state.stage === 'unreviewed' ? undefined : schedulabilityVerdictOf(state)
+                                  return (
+                                    <div
+                                      key={feature}
+                                      data-feature-archive-pending-row={feature}
+                                      data-feature-archive-pending-stage={state.stage}
+                                      style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                                    >
+                                      <span style={{ fontWeight: 500 }}>{feature}</span>
+                                      {authorityFeatureStateBadges(state, t)}
+                                      {schedulabilityRowAvailable(state)
+                                        ? (
+                                          <button
+                                            type="button"
+                                            data-feature-archive-pending-action={feature}
+                                            aria-label={t('featureArchive.pending.actionAria', { feature })}
+                                            onClick={(event) => { scrollToSchedulabilityRow(feature, event.currentTarget) }}
+                                            style={secondaryButton}
+                                          >
+                                            {t('featureArchive.pending.action')}
+                                          </button>
+                                        )
+                                        : null}
+                                      <div
+                                        data-feature-archive-pending-reason
+                                        style={{ color: labelSecondary, flexBasis: '100%', overflowWrap: 'anywhere' }}
+                                      >
+                                        {state.stage === 'unreviewed'
+                                          ? (
+                                            <span data-feature-archive-pending-review-hint>
+                                              {t('schedulability.unreviewed.hint')}
+                                            </span>
+                                          )
+                                          : verdict !== undefined
+                                            ? (
+                                              <>
+                                                <span data-feature-archive-pending-reason-label>
+                                                  {verdict.reason === 'runnable'
+                                                    ? t('schedulability.reason.runnable')
+                                                    : t(`schedulability.reason.${verdict.reason}`)}
+                                                </span>
+                                                {' '}
+                                                <span data-feature-archive-pending-next-step>
+                                                  {t(`schedulability.next.${verdict.nextStep}`)}
+                                                </span>
+                                              </>
+                                            )
+                                            : (
+                                              <span data-feature-archive-pending-no-verdict>
+                                                {t('featureArchive.pending.noVerdict')}
+                                              </span>
+                                            )}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
                             </div>
                           )}
 

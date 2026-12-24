@@ -436,6 +436,35 @@ test('status reports the default-off workspace switch and every default-on featu
   }
 })
 
+test('status hides archive-marked features, refuses their switches, and shows them again after unarchive', async () => {
+  const fixture = await harness()
+  try {
+    const marker = join(fixture.workspace, '.scratch', 'other', '.archive.json')
+    await writeFile(marker, '{"version":1}\n', 'utf8')
+    const archived = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.deepEqual(archived.featureSwitches, [
+      { feature: 'demo', enabled: true, effective: false },
+    ], 'an archived feature is no longer a notification switch row')
+    assert.equal(archived.message.includes('"other"'), false)
+    await assert.rejects(fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: 'other',
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-feature-not-found')
+      assert.match((error as Error).message, /archived/)
+      return true
+    })
+    await rm(marker)
+    const restored = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.deepEqual(restored.featureSwitches.map(entry => entry.feature), ['demo', 'other'],
+      'unarchiving removes the marker and the feature comes back')
+  } finally {
+    await fixture.close()
+  }
+})
+
 test('setWorkspaceSwitch writes the master switch, resolves its target, and status reflects it', async () => {
   const fixture = await harness()
   try {

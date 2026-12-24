@@ -150,6 +150,8 @@
 - **归档清理**：`clearFeatureNotifications` 仍按 `(workspace, feature)` 删除全部订阅目标与 `pending`，保留其它 feature / workspace 以及 `lastSent` / `bucket`，并额外丢弃该 feature 的开关覆盖（回落到默认开）；Workspace 总开关不动。
 - **测试**：`test/notification-store.test.ts` 覆盖默认值与 AND、开关持久化、workspace 目标与 clear；`test/notification-send.test.ts` 覆盖 ws 关 / feature 关不发、以及无 subscription 记录的默认-on feature 通过 workspace 目标发送；`test/notify-operations.test.ts` 覆盖 on/off 切 feature 开关、status 新模型、`setWorkspaceSwitch` 的读写与拒绝；`test/notification-policy.test.ts` 覆盖 AND 生效；`test/host/progress-notify.test.mjs` 与 `test/host/workspace-read-route.test.mjs` 用真实 Host 覆盖面板 `notify-workspace` 与 `notify-status` 新字段。
 
+- **归档 feature 不再出现在通知开关里（2026-12-24 修复）**：`notify-operations.ts` 的 `availableFeatures` / `requireExistingFeature` 用 `isFeatureArchived`（`.scratch/<feature>/.archive.json` 标记）过滤——归档后不出现在 `featureSwitches` 与 `superagent_notify status` 里，也不进「现有 feature」名单；对归档 feature 的 `on` / `off` / `status --feature` 以 `notify-feature-not-found` 拒绝（文案说明已归档，`details.archived: true`）。解除归档（marker 被移除）后恢复。`test/notify-operations.test.ts` 覆盖隐藏 → 拒绝 → 解除归档再现。
+
 ### 运行中吸收中途定稿的票（agent-robustness/34）
 
 - 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。
@@ -327,3 +329,14 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 - **缺验收仍可读**：没有任何可接受的验收标题或空条目时，派生仍以 `missing-acceptance` 等新一轮，错误文案同时点名 `## 验收`、`## Acceptance` 与 `**验收**`，不静默丢弃验收标准。
 - **票面规范**：`workspace-to-tickets` skill 的票模板写明验收必须使用 `## 验收` 二级标题（新票不写 `**验收**` 粗体段；`## Acceptance` 与旧票的 `**验收**` 仍可被自动 plan 读取）。
 - **测试**：`test/scheduling-wake.test.ts` 覆盖 `## 验收`、`## Acceptance`、`**验收**` 三种写法派生同一个 `acceptance`、`**验收**` 票被 `absorbTicketFrontier` 当场派发，以及不支持的标题得到可读的 `missing-acceptance`；`test/host/host-i18n.test.mjs` 校验注册的 `workspace-to-tickets` skill 文案写明 `## 验收` 二级标题。
+
+### workspace-retro 的读状态提示（workspace-retro/01）
+
+- feature-state 的 Workspace 投影新增只读 `retro: { lastRetroAt, doneSince, hint? }`（定义与台账形状见 [任务与工作流](tasks.md) 的 workspace-retro/01 决策记录）：`superagent_status` 与 `superagent_hygiene` 的返回里都带同一对象，`doneSince` 是上次 retro 之后 stage 变 `done` 的 feature 数（无 `lastRetroAt` 时按全部未归档 `done` feature 计），`hint` 仅在 `doneSince > 0` 时给出。它只读既有记录与 `retro.json`，不写文件、不发消息、不加定时器，也不新增 `need_you` 行；`hygiene.count` 的六组口径不变。
+- `superagent_review status` 的 `nextActions` 复用同一次 Workspace 投影的 `retro.hint`：N>0 时多一句「自上次 retro 后 N 个 feature done，可 /workspace-retro」（en 同义句），N=0（游标等于最新 `recordedAt` 或更晚）时没有这句；提示由 `src/retro-ledger.ts` 的同一 `retroDueHint(count, language)` 生成，`record` 结果的 closeout 也共用。整体 review 的 pass 把 feature 推到 `done` 时 `recordedAt` 就是它变 done 的时间，本次读即可看到提示。
+
+### workspace-retro 的 skill 与台账决策入口（workspace-retro/02）
+
+- 新增 human-only 的 `/workspace-retro` skill（`assets/skills/workspace-retro.md`，`disable-model-invocation: true`），在 `src/skills.ts` 与 `src/index.ts` 注册，并加入 `PLUGIN_SKILL_IDS`（Worker 拿不到）。skill 先读 `superagent_status` 的 `retro` 读模型，再按 `--since` / `--feature`（默认自 `lastRetroAt` 以来、全部 feature）/ `--show` / `--all` 读 `superagent_retro` 的窗口与候选历史；只读工作台已有记录并复用 `superagent_hygiene` 的 `unconvertedCandidates`，不读 session 日志、不调用全局 retro、不改台账以外的文件。一次 ≤5 条候选，每条证据 / 落点 / 代价，无落点不写，逐条 `ask_user_question` 记 accepted / rejected 及理由；accepted 的落地仍走正常流程。
+- 新增 Domain-Lead-only 的 `superagent_retro`（`src/retro-tools.ts`）：`read` 默认从 `lastRetroAt` 起读跨 feature 窗口（`since` / `feature` / `show` / `all` 过滤，返回 `dueFeatures` 与同一 `retro` 读模型）；`record` 记候选决定并对同 fingerprint 去重——已有决定且无新实例返回 `duplicate`，出现新实例（`instances` 新增）则 `re-raised` 并附上次决定与理由；`finish` 原子地把 `lastRetroAt` 置为当前时间。台账候选新增可选 `instances` / `reRaisedFrom`，旧台账仍可读。
+- 测试：新增 `test/retro-tool.test.ts` 与 `test/host/retro.test.mjs`；`test/skill-frontmatter.test.ts`、`test/workflow-skills.test.ts`、`test/host/host-i18n.test.mjs` 随之更新。

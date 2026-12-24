@@ -312,3 +312,38 @@ test('the notification panel is localized in zh and en for the collapsed Workspa
   assert.equal('notify.label' in en, false)
   assert.equal('notify.label' in zh, false)
 })
+
+
+test('the cannot-archive group and Go handle copy is localized in zh and en', () => {
+  const keys = [
+    'featureArchive.pending.title',
+    'featureArchive.pending.action',
+    'featureArchive.pending.actionAria',
+    'featureArchive.pending.noVerdict',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+  assert.equal(zh['featureArchive.pending.title'], '还不能归档 ({count})')
+  assert.equal(en['featureArchive.pending.title'], 'Cannot archive yet ({count})')
+  assert.equal(zh['featureArchive.pending.action'], '去处理')
+  assert.equal(en['featureArchive.pending.action'], 'Go handle')
+  assert.match(zh['featureArchive.pending.actionAria'], /\{feature\}/)
+  assert.match(en['featureArchive.pending.actionAria'], /\{feature\}/)
+  assert.equal(
+    createTranslator(zh)('featureArchive.pending.title', { count: 8 }),
+    '还不能归档 (8)',
+  )
+  assert.equal(
+    createTranslator(en)('featureArchive.pending.title', { count: 8 }),
+    'Cannot archive yet (8)',
+  )
+  assert.match(zh['featureArchive.pending.noVerdict'], /可调度性判定/)
+  assert.match(en['featureArchive.pending.noVerdict'], /schedulability verdict/)
+  assert.match(zh['schedulability.unreviewed.hint'], /整体评审/)
+  assert.match(en['schedulability.unreviewed.hint'], /overall review/)
+})
