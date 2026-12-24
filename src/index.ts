@@ -53,7 +53,7 @@ import {
   configuredFeishuGateway,
   createFeishuConversationDirectory,
 } from './conversation-directory.js'
-import { createNotifyOperations } from './notify-operations.js'
+import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
@@ -196,7 +196,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     store: notificationStore,
     directory: conversationDirectory,
     language,
+    // The notification target is the Portfolio Controller Session's gateway-bot
+    // p2p binding, never the calling Domain Lead Session's own binding. Both
+    // `superagent_notify` and the panel's workspace command resolve through
+    // this one reader.
+    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
+  // The panel's `superagent-workspace` command runs in the workspace domain,
+  // which is registered before this notification runtime; publishing the
+  // operations as a Host service lets the command handler read / write the
+  // same objects without widening the workspace registration signature.
+  ctx.provide(NOTIFY_OPERATIONS_SERVICE_NAME, notificationOperations)
   registerNotifyTools(ctx, {
     operations: notificationOperations,
     workspace: requireWorkspaceRegistration(shared).workspaceOperations,

@@ -11,11 +11,12 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
+import { callPanel, callTool } from './helpers/workspace-fixture.mjs'
 
 const CHAT = 'oc_progress_notify'
 const THREAD = 'om_progress_notify'
@@ -554,5 +555,145 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('the panel notify command and superagent_notify resolve the controller gateway-bot p2p binding', async () => {
+  const { workspace: rawWorkspace } = await createFeatureWorkspace('notify-wiring')
+  const workspace = await realpath(rawWorkspace)
+  const controllerSessionId = 'notify-wiring-controller'
+  const dlSessionId = 'notify-wiring-domain-lead'
+  const stateDir = join(host.home, 'feishu-bot-wiring')
+  const botOpenId = 'ou_wiring_bot'
+  const chatId = 'oc_wiring_p2p'
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, 'binding-state.v2.jsonl'), `${JSON.stringify({
+    botId: botOpenId,
+    op: 'bind',
+    key: chatId,
+    chatId,
+    sessionId: controllerSessionId,
+    source: 'manual',
+    at: 1,
+    state: 'active',
+  })}\n`, 'utf8')
+  await writeFile(join(stateDir, 'chats.json'), JSON.stringify({ [chatId]: { kind: 'p2p' } }), 'utf8')
+
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const at = '2026-12-22T00:00:00.000Z'
+  await writeFile(join(dataDir, 'workspaces.json'), JSON.stringify({
+    version: 1,
+    workspaces: {
+      [workspace]: {
+        root: workspace,
+        title: 'notify wiring',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: dlSessionId,
+        createdAt: at,
+        updatedAt: at,
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+
+  // The profile has no habo-assistant entry. Give the real Cordis loader an
+  // ACTIVE fake gateway config so `configuredFeishuGateway(ctx)` finds the
+  // binding-state files above (the rest of the entry list stays untouched).
+  const loader = host.ctx.loader
+  const originalEntries = loader.entries.bind(loader)
+  const gatewayEntry = {
+    options: { id: 'habo-assistant', name: 'habo-assistant', config: { botOpenId, stateDir } },
+    // FiberState.ACTIVE is a const-enum member (2); the package exports no runtime value.
+    fiber: { state: 2, effectiveConfig: { botOpenId, stateDir } },
+  }
+  Object.defineProperty(loader, 'entries', {
+    configurable: true,
+    writable: true,
+    value: function* () {
+      yield gatewayEntry
+      yield* originalEntries()
+    },
+  })
+
+  const controllerHandle = await host.ctx.agents.create({
+    sessionId: controllerSessionId,
+    meta: { cwd: host.home },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  const dlHandle = await host.ctx.agents.create({
+    sessionId: dlSessionId,
+    meta: { cwd: workspace },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+
+  try {
+    const before = await callPanel(host.ctx, controllerHandle.agent, {
+      action: 'notify-status',
+      workspace,
+      feature: FEATURE,
+    })
+    assert.equal(before.ok, true, before.text)
+    assert.equal(before.value.bound, true)
+    assert.deepEqual(before.value.target, {
+      sessionId: controllerSessionId,
+      conversation: { chatId },
+    })
+    assert.deepEqual(before.value.subscriptions, [])
+
+    const tool = await callTool(host.ctx, dlHandle.agent, 'superagent_notify', {
+      action: 'on',
+      feature: FEATURE,
+      by: 'human',
+    })
+    assert.equal(tool.isError, false, tool.text)
+    assert.match(tool.text, /Notifications are on/)
+    const wire = tool.result.value
+    assert.equal(wire.subscription.chatId, chatId)
+    assert.equal(wire.subscription.by, 'human')
+
+    const status = await callPanel(host.ctx, dlHandle.agent, {
+      action: 'notify-status',
+      workspace,
+      feature: FEATURE,
+    })
+    assert.equal(status.ok, true, status.text)
+    assert.equal(status.value.bound, true)
+    assert.equal(status.value.target.sessionId, controllerSessionId)
+    assert.equal(status.value.target.conversation.chatId, chatId)
+    assert.equal(status.value.subscriptions.length, 1)
+    assert.equal(status.value.subscriptions[0].chatId, chatId)
+    assert.equal(status.value.subscriptions[0].by, 'human')
+
+    const stored = JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8'))
+    assert.equal(stored.subscriptions.length, 1)
+    assert.equal(stored.subscriptions[0].chatId, chatId)
+    assert.equal(stored.subscriptions[0].by, 'human')
+
+    const off = await callPanel(host.ctx, dlHandle.agent, {
+      action: 'notify-off',
+      workspace,
+      feature: FEATURE,
+    })
+    assert.equal(off.ok, true, off.text)
+    assert.equal(off.value.removed.length, 1)
+    assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8')).subscriptions, [])
+
+    const on = await callPanel(host.ctx, dlHandle.agent, {
+      action: 'notify-on',
+      workspace,
+      feature: FEATURE,
+    })
+    assert.equal(on.ok, true, on.text)
+    assert.equal(on.value.subscription.chatId, chatId)
+    assert.equal(on.value.subscription.by, 'human')
+  } finally {
+    Reflect.deleteProperty(loader, 'entries')
+    await controllerHandle.dispose()
+    await dlHandle.dispose()
   }
 })
