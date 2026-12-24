@@ -2047,6 +2047,40 @@ test('the controller workbench collapses every Workspace by default, expands its
   }, { onCommand: notifyCommandHandler(fixtures) })
 })
 
+test('the notification section drops feature rows outside the live Workspace feature list', async () => {
+  const workspaces = [
+    boardWorkspace('/w/alpha', 'Alpha', [boardFeature('alpha-one', [])]),
+  ]
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/alpha': {
+      bound: true,
+      targetChatId: 'oc_controller',
+      features: ['alpha-one', 'archived-one'],
+      workspaceSwitch: true,
+      subscriptions: [],
+    },
+  }
+  await withTicketBoard('controller', workspaces, async ({ container, messages }) => {
+    await settle()
+    const root = container.querySelector<HTMLElement>('[data-notify-workspace="/w/alpha"]')
+    assert.ok(root)
+    assert.equal(
+      root.querySelector('[data-notify-workspace-count]')?.textContent?.trim(),
+      messages.zh['notify.count'].replace('{enabled}', '1').replace('{total}', '1'),
+      'the archived feature is not counted',
+    )
+    const expand = root.querySelector<HTMLButtonElement>('[data-notify-expand]')
+    assert.ok(expand)
+    await click(expand)
+    assert.ok(root.querySelector('[data-notify-row="alpha-one"]'), 'the live feature still renders')
+    assert.equal(
+      root.querySelector('[data-notify-row="archived-one"]'),
+      null,
+      'a feature outside workspace.features never renders',
+    )
+  }, { onCommand: notifyCommandHandler(fixtures) })
+})
+
 test('the domain-lead workbench collapses its own Workspace, expands its features and toggles both switch levels', async () => {
   const own = boardWorkspace('/w/own', 'Own workspace', [
     boardFeature('own-one', []),

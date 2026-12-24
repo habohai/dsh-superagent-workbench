@@ -150,6 +150,8 @@
 - **归档清理**：`clearFeatureNotifications` 仍按 `(workspace, feature)` 删除全部订阅目标与 `pending`，保留其它 feature / workspace 以及 `lastSent` / `bucket`，并额外丢弃该 feature 的开关覆盖（回落到默认开）；Workspace 总开关不动。
 - **测试**：`test/notification-store.test.ts` 覆盖默认值与 AND、开关持久化、workspace 目标与 clear；`test/notification-send.test.ts` 覆盖 ws 关 / feature 关不发、以及无 subscription 记录的默认-on feature 通过 workspace 目标发送；`test/notify-operations.test.ts` 覆盖 on/off 切 feature 开关、status 新模型、`setWorkspaceSwitch` 的读写与拒绝；`test/notification-policy.test.ts` 覆盖 AND 生效；`test/host/progress-notify.test.mjs` 与 `test/host/workspace-read-route.test.mjs` 用真实 Host 覆盖面板 `notify-workspace` 与 `notify-status` 新字段。
 
+- **归档 feature 不再出现在通知开关里（2026-12-24 修复）**：`notify-operations.ts` 的 `availableFeatures` / `requireExistingFeature` 用 `isFeatureArchived`（`.scratch/<feature>/.archive.json` 标记）过滤——归档后不出现在 `featureSwitches` 与 `superagent_notify status` 里，也不进「现有 feature」名单；对归档 feature 的 `on` / `off` / `status --feature` 以 `notify-feature-not-found` 拒绝（文案说明已归档，`details.archived: true`）。解除归档（marker 被移除）后恢复。`test/notify-operations.test.ts` 覆盖隐藏 → 拒绝 → 解除归档再现。
+
 ### 运行中吸收中途定稿的票（agent-robustness/34）
 
 - 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。

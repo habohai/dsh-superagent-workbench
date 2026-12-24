@@ -1289,11 +1289,17 @@ function notifyFeatureStates(
   features: readonly string[],
 ): NotifyFeatureRowState[] {
   if (read.featureSwitches !== undefined) {
-    return read.featureSwitches.map(entry => ({
-      feature: entry.feature,
-      enabled: entry.enabled,
-      effective: entry.effective,
-    }))
+    // The Host already skips archived features; intersect with the Workspace
+    // option's live feature list as a second gate so a stale status read can
+    // never bring an archived row back (and unarchiving shows it again).
+    const visible = new Set(features)
+    return read.featureSwitches
+      .filter(entry => visible.has(entry.feature))
+      .map(entry => ({
+        feature: entry.feature,
+        enabled: entry.enabled,
+        effective: entry.effective,
+      }))
   }
   const subscribed = new Set(read.subscriptions.map(subscription => subscription.feature))
   return features.map((feature) => {
