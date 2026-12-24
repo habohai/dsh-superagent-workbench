@@ -1246,3 +1246,48 @@ test('review findings and draft tickets wait for the morning digest in quiet hou
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
+
+test('the controller whitelist lets the notification transport reach feishu_send_to_chat while other tools stay refused', async () => {
+  const calls = []
+  const disposeGateway = await registerFakeGateway(calls)
+  const controllerSessionId = 'notify-allowlist-controller'
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+  const controllerHandle = await host.ctx.agents.create({
+    sessionId: controllerSessionId,
+    meta: { cwd: host.home },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  try {
+    // The worker-policy agent/created listener loads the durable controller
+    // identity asynchronously. Probe a non-allowlisted tool until the exact
+    // Session is recognized as the controller role.
+    let refusal
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      refusal = await callTool(host.ctx, controllerHandle.agent, 'superagent_task', { action: 'list' })
+      if (refusal.result.error?.info?.code === 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED') break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(refusal.isError, true)
+    assert.equal(refusal.result.error?.info?.code, 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED',
+      'a tool outside the controller whitelist is still refused')
+
+    const transport = modules.transport.createToolNotifyTransport({
+      tools: host.ctx.tools,
+      agent: controllerHandle.agent,
+    })
+    const delivered = await transport.send({ chatId: CHAT, text: 'controller notification' })
+    assert.deepEqual(delivered, { delivered: true },
+      'the controller Session reaches the gateway instead of PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED')
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], { chat: CHAT, text: 'controller notification' })
+  } finally {
+    disposeGateway()
+    await controllerHandle.dispose()
+  }
+})
