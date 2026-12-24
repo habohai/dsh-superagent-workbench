@@ -22,11 +22,9 @@
  * `src/notification-policy.ts`; quiet hours belong to ticket 05. This module
  * sends whatever the policy asks for.
  *
- * `run.completed` / `batch.advanced` may also carry one model-written sentence
- * (`src/notification-summary.ts`): the injected summarizer only returns text,
- * this sender still owns the send right, and a missing or failed sentence
- * degrades to the plain template. The urgent kinds (including
- * `run.orchestrator-failed`) never call the summarizer.
+ * Every message is a fixed template from `notification-render.ts`: the send
+ * path never calls a model. `progress-notify/11` removed the ticket-04 model
+ * summary after confirming that the production send path never invoked it.
  */
 
 import type { HostLanguage } from './host-language.js'
@@ -46,8 +44,6 @@ import type {
 } from './notification-store.js'
 import type { NotifyOperations } from './notify-operations.js'
 import type { NotifyTransport } from './notification-transport.js'
-import { summaryAppliesTo } from './notification-summary.js'
-import type { NotificationSummarizer, NotificationSummaryInput } from './notification-summary.js'
 
 export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
 
@@ -106,11 +102,7 @@ export interface NotifyPublishResult {
 /** What the Host needs from a sender. */
 export interface NotificationSender {
   /** Deliver one event to one conversation (dedupe applies). Never throws. */
-  send(
-    event: NotifyEvent,
-    target: NotificationTarget,
-    input?: NotificationSummaryInput,
-  ): Promise<NotificationSendResult>
+  send(event: NotifyEvent, target: NotificationTarget): Promise<NotificationSendResult>
   /**
    * Deliver several events as one message to one conversation.
    *
@@ -127,7 +119,7 @@ export interface NotificationSender {
     options?: { mode?: NotificationBatchMode },
   ): Promise<NotificationBatchSendResult>
   /** Deliver one event to every subscribed conversation of its feature. Never throws. */
-  publish(event: NotifyEvent, input?: NotificationSummaryInput): Promise<NotifyPublishResult>
+  publish(event: NotifyEvent): Promise<NotifyPublishResult>
 }
 
 /** Warning sink; defaults to a no-op. */
@@ -143,12 +135,6 @@ export interface NotificationSenderDeps {
   transport: NotifyTransport
   /** Host output language for the rendered template. */
   language: HostLanguage
-  /**
-   * Optional model-written sentence for `run.completed` / `batch.advanced`.
-   * It only supplies text: dedupe, rendering and sending stay here, and any
-   * failure falls back to the plain template.
-   */
-  summary?: NotificationSummarizer
   /** Readable warning sink (the Host logger). */
   warn?: NotificationWarn
 }
@@ -161,28 +147,10 @@ export interface NotificationSenderDeps {
 export function createNotificationSender(deps: NotificationSenderDeps): NotificationSender {
   const warn = deps.warn ?? (() => undefined)
 
-  /**
-   * One memoized summary per publish call: the model runs at most once even
-   * when a feature has several subscribed chats, and only after a target
-   * passed the dedupe check.
-   */
-  const summaryFactory = (
-    event: NotifyEvent,
-    input: NotificationSummaryInput | undefined,
-  ): (() => Promise<string | undefined>) => {
-    let pending: Promise<string | undefined> | undefined
-    return () => {
-      if (deps.summary === undefined || !summaryAppliesTo(event.kind)) return Promise.resolve(undefined)
-      pending ??= deps.summary(event, deps.language, input).catch(() => undefined)
-      return pending
-    }
-  }
-
   const deliver: (
     event: NotifyEvent,
     target: NotificationTarget,
-    summary: () => Promise<string | undefined>,
-  ) => Promise<NotificationSendResult> = async (event, target, summary) => {
+  ) => Promise<NotificationSendResult> = async (event, target) => {
     if (target === undefined || target === null
       || typeof target.chatId !== 'string' || target.chatId.trim() === '') {
       return {
@@ -217,17 +185,9 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       }
     }
 
-    // Only a target that will really be sent pays for the sentence. The
-    // summarizer never rejects; the guard here is a last line of defence.
-    let sentence: string | undefined
-    try {
-      sentence = await summary()
-    } catch {
-      sentence = undefined
-    }
     let text: string
     try {
-      text = renderNotification(event, deps.language, sentence)
+      text = renderNotification(event, deps.language)
     } catch (error) {
       const reason = `the notification template could not be rendered: ${errorText(error)}`
       warn(`superagent-workbench: the ${event.kind} notification for feature ${event.feature} was not sent: ${reason}.`)
@@ -359,11 +319,11 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
   };
 
   return {
-    async send(event, target, input) {
-      return await deliver(event, target, summaryFactory(event, input))
+    async send(event, target) {
+      return await deliver(event, target)
     },
     sendMany,
-    async publish(event, input) {
+    async publish(event) {
       let state: NotificationState
       try {
         state = await deps.store.read()
@@ -374,13 +334,12 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         )
         return { event, results: [] }
       }
-      const summary = summaryFactory(event, input)
       const results: NotificationSendResult[] = []
       for (const subscription of subscribedTargets(state, event)) {
         results.push(await deliver(event, {
           chatId: subscription.chatId,
           ...(subscription.threadId === undefined ? {} : { threadId: subscription.threadId }),
-        }, summary))
+        }))
       }
       return { event, results }
     },
