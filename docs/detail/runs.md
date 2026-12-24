@@ -129,6 +129,12 @@
 - **既有 feature 行为不变**：存在的 feature 即使没有任何订阅仍返回成功、空订阅与默认关闭的说明；不指定 `feature` 的全量 `status` 不做 feature 存在性校验；`on` 复用同一条拒绝，`off` 不变。
 - **测试**：`test/notify-operations.test.ts` 覆盖 `NotifyOperations.status` 的 `notify-feature-not-found`（中英文消息、`details`、有读无写、存在的 feature 仍成功）与 `superagent_notify status` 的拒绝；`test/need-you-answer-command.test.ts` 用真实 panel command 覆盖领域主责与总控两种角色的 `notify-status` 错误返回、存在的 feature 仍成功以及不写状态文件。
 
+### 归档 feature 时自动关闭飞书通知订阅（notify-ui/06）
+
+- **同一条 archive 路径**：`WorkspaceOperations.archiveFeature` 在 stage `done` 门槛、冷存压缩、SUMMARY 与 marker 写入都成功之后（幂等的「已归档再归档」分支同样处理），懒取 `superagentNotifyOperations` service 调 `NotifyOperations.clearFeature({ workspace, feature })`：删除 `notifications.json` 的 `subscriptions` 里该 `(workspace, feature)` 的**全部**订阅（所有 chat / thread），并清掉 `pending` 里该 `(workspace, feature)` 的条目；`lastSent` 去重记忆与按 chat 的 `bucket` 不动，其它 feature / workspace 的订阅与 pending 也不动。`superagent_workspace archive-feature` 工具与面板 `superagent-workspace` command 走同一个 `archiveFeature`，因此两条入口都会关闭；`clearFeature` 不要求绑定仍存在。归档失败（门槛拒绝、压缩 / marker 失败）在清理之前就抛错，所以不清订阅；`unarchive-feature` 不恢复订阅。
+- **报告**：结果新增 `notificationCleanup?: { removedSubscriptions, removedPending }`（被删订阅条数；没有可删条目时字段缺省），message 追加 `Closed N Feishu notification subscription(s) …` / `Cleared M pending notification(s) …`。清理失败只记 warning 并在 `notificationCleanup.error` / message 说明，不回滚已成功的归档。数据层规则在 `clearFeatureNotifications`（`notification-store.ts`），只改 `subscriptions` / `pending`。
+- **测试**：`test/notification-store.test.ts` 覆盖按 `(workspace, feature)` 清全部 chat / thread 订阅与 pending、保留其它 feature / workspace / `lastSent` / `bucket` 以及幂等；`test/notify-operations.test.ts` 覆盖 `NotifyOperations.clearFeature`；`test/feature-archive.test.ts` 覆盖共享 archive 清理 helper 的计数与无 service 时的 no-op；真实 Host 用例 `test/host/feature-archive.test.mjs` 用 tool 与面板 command 各归档一个 feature，断言订阅 / pending 清理与其它 feature / workspace 不变、stage 非 done 与冷存失败时不清、unarchive 不恢复。
+
 ### 运行中吸收中途定稿的票（agent-robustness/34）
 
 - 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。

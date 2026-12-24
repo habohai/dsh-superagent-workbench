@@ -7,6 +7,7 @@ import {
   NotificationError,
   NotificationStore,
   NOTIFY_EVENT_KINDS,
+  clearFeatureNotifications,
   dedupeKey,
   emptyNotificationState,
   findSubscription,
@@ -18,7 +19,7 @@ import {
   subscribe,
   unsubscribe,
 } from '../src/notification-store.js'
-import type { NotificationKey, NotificationState } from '../src/notification-store.js'
+import type { NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
 
 const WORKSPACE = '/workspace/notify-store'
 const CHAT = 'oc_notify_store'
@@ -40,6 +41,19 @@ function key(overrides: Partial<NotificationKey> = {}): NotificationKey {
     workspace: WORKSPACE,
     feature: 'demo',
     eventKind: 'run.completed',
+    ...overrides,
+  }
+}
+
+function pending(feature: string, overrides: Partial<PendingNotification> = {}): PendingNotification {
+  return {
+    chatId: CHAT,
+    workspace: WORKSPACE,
+    feature,
+    eventKind: 'run.completed',
+    stateVersion: 'version-1',
+    createdAt: NOW,
+    dueAt: NOW,
     ...overrides,
   }
 }
@@ -399,5 +413,51 @@ test('a sorted snapshot of the state is stable across reads', async () => {
     const first = sortSubscriptions(await store.read())
     const second = sortSubscriptions(await store.read())
     assert.deepEqual(first, second)
+  })
+})
+
+test('clearFeatureNotifications drops every chat/thread subscription and pending entry of one feature only', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run((state) => {
+      subscribe(state, { chatId: CHAT, threadId: 'om_one', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, threadId: 'om_two', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      subscribe(state, { chatId: 'oc_other_chat', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'other', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: '/workspace/other', feature: 'demo', by: 'human', at: NOW })
+      assert.equal(notificationMarkSent(state, key(), 'version-1'), true)
+      state.bucket[CHAT] = { tokens: 3, updatedAt: NOW }
+      state.pending.push(
+        pending('demo', { threadId: 'om_one' }),
+        pending('demo', { chatId: 'oc_other_chat', reason: 'quiet-hours' }),
+        pending('other'),
+        pending('demo', { workspace: '/workspace/other' }),
+      )
+    })
+
+    const removed = await store.run(state => clearFeatureNotifications(state, WORKSPACE, 'demo'))
+    assert.deepEqual(
+      removed.removedSubscriptions.map(subscription => `${subscription.chatId}:${subscription.threadId ?? ''}`).sort(),
+      [`${CHAT}:om_one`, `${CHAT}:om_two`, 'oc_other_chat:'],
+      'every chat and thread subscribed to the archived feature is removed',
+    )
+    assert.equal(removed.removedPending, 2)
+
+    const state = await store.read()
+    assert.deepEqual(
+      state.subscriptions.map(subscription => `${subscription.workspace}/${subscription.feature}`),
+      [`${WORKSPACE}/other`, '/workspace/other/demo'],
+      'another feature and another workspace keep their subscriptions',
+    )
+    assert.deepEqual(
+      state.pending.map(entry => `${entry.workspace}/${entry.feature}/${entry.chatId}`),
+      [`${WORKSPACE}/other/${CHAT}`, `/workspace/other/demo/${CHAT}`],
+      'another feature and another workspace keep their pending entries',
+    )
+    assert.equal(state.lastSent[dedupeKey(key())], 'version-1', 'the dedupe memory is left alone')
+    assert.deepEqual(state.bucket[CHAT], { tokens: 3, updatedAt: NOW }, 'the per-chat bucket is left alone')
+
+    const again = await store.run(state => clearFeatureNotifications(state, WORKSPACE, 'demo'))
+    assert.deepEqual(again.removedSubscriptions, [])
+    assert.equal(again.removedPending, 0, 'clearing an already-clear feature is a zero-count no-op')
   })
 })

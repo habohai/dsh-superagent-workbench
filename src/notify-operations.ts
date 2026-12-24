@@ -31,6 +31,7 @@ import {
 import type { ConversationDirectory, ConversationRef } from './conversation-directory.js'
 import type { HostLanguage } from './host-language.js'
 import {
+  clearFeatureNotifications,
   findSubscription,
   matchingSubscriptions,
   notificationMarkSent,
@@ -182,6 +183,24 @@ export interface DisableNotifyResult {
   message: string
 }
 
+/** Input for closing the notification state of one archived feature. */
+export interface ClearFeatureNotifyInput {
+  /** Absolute canonical Workspace root of the archived feature. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+}
+
+/** Result of closing every notification record of one archived feature. */
+export interface ClearFeatureNotifyResult {
+  workspace: string
+  feature: string
+  /** Every subscription removed for this `(workspace, feature)`; all chats / threads. */
+  removedSubscriptions: NotificationSubscription[]
+  /** How many pending entries were dropped for the same pair. */
+  removedPending: number
+}
+
 /** Input for `status` (always read-only). */
 export interface NotifyStatusInput extends NotifyRequestBase {
   /**
@@ -227,6 +246,15 @@ export interface NotifyOperations {
   on(input: EnableNotifyInput): Promise<EnableNotifyResult>
   /** Disable notifications for one feature (all its conversations when unqualified). */
   off(input: DisableNotifyInput): Promise<DisableNotifyResult>
+  /**
+   * Close the notification state of one archived feature: remove every
+   * subscription and every pending entry for exactly this `(workspace, feature)`,
+   * across all chats / threads. Called by the shared `archiveFeature` path after
+   * the feature archive succeeded. Does not require a notification target to
+   * still be bound, and leaves other features / workspaces, `lastSent` and the
+   * token buckets untouched.
+   */
+  clearFeature(input: ClearFeatureNotifyInput): Promise<ClearFeatureNotifyResult>
   /**
    * Read subscriptions and the recorded send versions; never writes.
    * A named `feature` that does not exist is refused with
@@ -327,6 +355,18 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
           : (language === 'zh'
             ? `已关闭 ${scope} 的 ${removed.length} 条通知订阅。`
             : `Turned off ${removed.length} notification subscription(s) for ${scope}.`),
+      }
+    },
+
+    async clearFeature(input) {
+      const workspace = requireWorkspace(input.workspace, language)
+      const feature = requireFeature(input.feature, language)
+      const cleared = await deps.store.run(state => clearFeatureNotifications(state, workspace, feature))
+      return {
+        workspace,
+        feature,
+        removedSubscriptions: cleared.removedSubscriptions,
+        removedPending: cleared.removedPending,
       }
     },
 

@@ -20,8 +20,8 @@ import type {
 } from '../src/conversation-directory.js'
 import { createNotifyOperations, NotifyOperationError } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, notificationStatePath } from '../src/notification-store.js'
-import type { NotificationKey } from '../src/notification-store.js'
+import { NotificationStore, notificationStatePath, subscribe } from '../src/notification-store.js'
+import type { NotificationKey, PendingNotification } from '../src/notification-store.js'
 import {
   NOTIFY_TOOL_ACTIONS,
   NOTIFY_TOOL_NAME,
@@ -1457,4 +1457,65 @@ test('the gateway directory reads the default state dir and portfolio-controller
     assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), true)
     assert.deepEqual(await directory.listBySession('other-session'), [])
   })
+})
+
+function pendingNotification(workspace: string, feature: string, chatId: string): PendingNotification {
+  return {
+    chatId,
+    workspace,
+    feature,
+    eventKind: 'run.completed',
+    stateVersion: 'version-1',
+    createdAt: NOW,
+    dueAt: NOW,
+  }
+}
+
+test('clearFeature removes every subscription and pending entry of the archived feature only', async () => {
+  const fixture = await harness({ bindings: [] })
+  try {
+    const otherWorkspace = '/workspace/notify-other'
+    await fixture.store.run((state) => {
+      subscribe(state, { chatId: CHAT, threadId: THREAD, workspace: fixture.workspace, feature: FEATURE, by: 'human', at: NOW })
+      subscribe(state, { chatId: 'oc_second_chat', workspace: fixture.workspace, feature: FEATURE, by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: fixture.workspace, feature: 'other', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: otherWorkspace, feature: FEATURE, by: 'human', at: NOW })
+      state.pending.push(
+        pendingNotification(fixture.workspace, FEATURE, CHAT),
+        pendingNotification(fixture.workspace, FEATURE, 'oc_second_chat'),
+        pendingNotification(fixture.workspace, 'other', CHAT),
+        pendingNotification(otherWorkspace, FEATURE, CHAT),
+      )
+    })
+
+    const cleared = await fixture.operations.clearFeature({
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(cleared.workspace, fixture.workspace)
+    assert.equal(cleared.feature, FEATURE)
+    assert.equal(cleared.removedSubscriptions.length, 2, 'all chats / threads of the feature are removed')
+    assert.equal(cleared.removedPending, 2, 'all pending entries of the feature are dropped')
+
+    const state = await fixture.store.read()
+    assert.deepEqual(
+      state.subscriptions.map(subscription => `${subscription.workspace}/${subscription.feature}/${subscription.chatId}`).sort(),
+      [`${fixture.workspace}/other/${CHAT}`, `${otherWorkspace}/${FEATURE}/${CHAT}`].sort(),
+      'another feature and another workspace keep their subscriptions',
+    )
+    assert.deepEqual(
+      state.pending.map(entry => `${entry.workspace}/${entry.feature}/${entry.chatId}`).sort(),
+      [`${fixture.workspace}/other/${CHAT}`, `${otherWorkspace}/${FEATURE}/${CHAT}`].sort(),
+      'another feature and another workspace keep their pending entries',
+    )
+
+    const again = await fixture.operations.clearFeature({
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.deepEqual(again.removedSubscriptions, [])
+    assert.equal(again.removedPending, 0, 'a second clear is an idempotent zero-count no-op')
+  } finally {
+    await fixture.close()
+  }
 })

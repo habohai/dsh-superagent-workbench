@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Buffer } from 'node:buffer'
@@ -26,6 +26,10 @@ import {
   writeFeatureArchiveMarker,
 } from '../src/feature-archive.js'
 import type { FeatureSummaryTaskFact } from '../src/feature-archive.js'
+import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
+import { NotificationStore, subscribe } from '../src/notification-store.js'
+import { createNotifyOperations } from '../src/notify-operations.js'
+import { clearArchivedFeatureNotifications } from '../src/workspace-operations.js'
 
 const SPEC = `# demo
 
@@ -288,4 +292,61 @@ test('sessionDescendantIds cannot loop on a cyclic parent chain', () => {
     { sessionId: 'b', parentSessionId: 'a' },
   ]
   assert.deepEqual(sessionDescendantIds(links, ['a']), ['b'])
+})
+
+test('the shared archive cleanup closes just the archived (workspace, feature) notifications and reports the counts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'feature-archive-notifications-'))
+  try {
+    const workspace = join(root, 'workspace')
+    const store = new NotificationStore(join(root, 'notifications.json'))
+    const now = '2026-12-24T00:00:00.000Z'
+    await store.run((state) => {
+      subscribe(state, { chatId: 'oc_one', threadId: 'om_one', workspace, feature: 'demo', by: 'human', at: now })
+      subscribe(state, { chatId: 'oc_two', workspace, feature: 'demo', by: 'human', at: now })
+      subscribe(state, { chatId: 'oc_one', workspace, feature: 'other', by: 'human', at: now })
+      subscribe(state, { chatId: 'oc_one', workspace: '/workspace/elsewhere', feature: 'demo', by: 'human', at: now })
+      state.pending.push({
+        chatId: 'oc_one',
+        workspace,
+        feature: 'demo',
+        eventKind: 'run.completed',
+        stateVersion: 'version-1',
+        createdAt: now,
+        dueAt: now,
+      }, {
+        chatId: 'oc_one',
+        workspace,
+        feature: 'other',
+        eventKind: 'run.completed',
+        stateVersion: 'version-1',
+        createdAt: now,
+        dueAt: now,
+      })
+    })
+    const operations = createNotifyOperations({
+      store,
+      directory: createMemoryConversationDirectory([]),
+      language: 'en',
+      now: () => Date.parse(now),
+    })
+
+    assert.equal(await clearArchivedFeatureNotifications(undefined, workspace, 'demo'), undefined,
+      'a Host without the notification runtime is a no-op')
+    const cleared = await clearArchivedFeatureNotifications(operations, workspace, 'demo')
+    assert.deepEqual(cleared, { removedSubscriptions: 2, removedPending: 1 })
+
+    const state = await store.read()
+    assert.deepEqual(
+      state.subscriptions.map(subscription => `${subscription.workspace}/${subscription.feature}/${subscription.chatId}`).sort(),
+      [`${workspace}/other/oc_one`, '/workspace/elsewhere/demo/oc_one'].sort(),
+    )
+    assert.deepEqual(
+      state.pending.map(entry => `${entry.workspace}/${entry.feature}`),
+      [`${workspace}/other`],
+    )
+    assert.equal(await clearArchivedFeatureNotifications(operations, workspace, 'demo'), undefined,
+      'nothing left to remove omits the result field')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
