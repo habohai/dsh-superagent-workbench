@@ -207,7 +207,7 @@ test('the Chinese template states the feature, what happened, the human action a
   assert.match(text, /01-first/u)
   assert.match(text, /被阻塞（blocked）/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /在这个群里回复/u)
+  assert.match(text, /在这个对话里回一句你的处置意见/u)
   assert.doesNotMatch(text, /What happened/u)
 })
 
@@ -288,7 +288,7 @@ test('the orchestrator-failed template names the failure kind and message and as
   assert.match(zh, /编排者失败（contract-tag-missing）：repository "repo" has no contract tag。/u)
   assert.match(zh, /待你处理/u)
   assert.match(zh, /重新授权或重试 run/u)
-  assert.match(zh, /\/workspace\/demo\/\.scratch\/demo（也可直接在这个群里回复）/u)
+  assert.match(zh, /\/workspace\/demo\/\.scratch\/demo（也可直接回复这里）/u)
 
   const en = renderNotification(event, 'en')
   assert.match(en, /\[Superagent orchestrator failed\] demo/u)
