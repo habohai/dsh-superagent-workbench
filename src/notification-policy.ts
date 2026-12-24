@@ -75,6 +75,44 @@ import type {
 /** Host service name of the ticket-03 policy (`ctx.get('superagentNotifyPolicy')`). */
 export const NOTIFY_POLICY_SERVICE_NAME = 'superagentNotifyPolicy'
 
+/** Minimum spacing between notification policy ticks on the auto-scheduler's interval. */
+export const NOTIFICATION_POLICY_TICK_INTERVAL_MS = 60_000
+
+/** Injectable clock and interval for {@link createNotificationPolicyTickThrottle}. */
+export interface NotificationPolicyTickThrottleOptions {
+  /** Clock in epoch milliseconds; defaults to `Date.now`. */
+  now?: () => number
+  /** Minimum spacing between calls; defaults to {@link NOTIFICATION_POLICY_TICK_INTERVAL_MS}. */
+  intervalMs?: number
+}
+
+/**
+ * Throttle the notification policy tick handed to the auto-scheduler's
+ * one-second `onTick`: the first scheduler tick calls the policy immediately,
+ * while later scheduler ticks reach it at most once per minute. A skipped tick
+ * returns `undefined` without calling the policy. The auto-scheduler's own
+ * one-second cadence is untouched, and event detection / `submitAll` never go
+ * through this throttle. The clock is injectable so tests can prove the window
+ * without waiting.
+ * @param tick - the policy tick, called with the throttle's clock.
+ * @param options - injectable clock and interval overrides.
+ * @returns an `onTick` callback for `createPortfolioAutoScheduler`.
+ */
+export function createNotificationPolicyTickThrottle(
+  tick: NotificationPolicy['tick'],
+  options: NotificationPolicyTickThrottleOptions = {},
+): () => Promise<NotificationPolicyTickResult> | undefined {
+  const now = options.now ?? (() => Date.now())
+  const intervalMs = positiveInteger(options.intervalMs, NOTIFICATION_POLICY_TICK_INTERVAL_MS)
+  let lastTickAt: number | undefined
+  return () => {
+    const nowMs = now()
+    if (lastTickAt !== undefined && nowMs - lastTickAt < intervalMs) return undefined
+    lastTickAt = nowMs
+    return tick({ now: nowMs })
+  }
+}
+
 /** A partial `Config.notify` accepted by tests and hand-built callers. */
 export interface NotifyConfigInput {
   coalesce?: Partial<NotificationCoalesceConfig>
@@ -221,7 +259,7 @@ export function normalizeNotifyConfig(config?: NotifyConfigInput): NotifyConfig 
  * Refill one chat's token bucket from the elapsed time.
  *
  * Whole tokens only: a partial refill interval stays banked in `updatedAt`, so
- * ticking every second (the Host's cadence) does not lose progress and does not
+ * the Host's throttled once-a-minute tick does not lose progress and does not
  * change the file until a token actually appears. A full bucket keeps its
  * record untouched so an idle Host performs no writes. A missing record means
  * a fresh chat, which starts full.

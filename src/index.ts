@@ -68,7 +68,7 @@ import {
   createNotificationSummaryGenerator,
   createSubagentNotificationSummaryRunner,
 } from './notification-summary.js'
-import { createNotificationPolicy, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
+import { createNotificationPolicy, createNotificationPolicyTickThrottle, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 import {
   createNotificationObserver,
   installNotificationObserver,
@@ -294,8 +294,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // coalescing window per feature plus a per-chat token bucket. Ticket 05
   // adds the quiet-hours window on the same pending buffer. It starts no
   // timer of its own; `startPortfolioAutoScheduler` hands its `tick` to the
-  // already-running scheduler interval below, so due windows, token refill and
-  // the morning digest follow the Host's existing cadence.
+  // already-running one-second scheduler interval below through a one-minute
+  // throttle. That keeps the scheduler's own cadence unchanged while due
+  // windows, token refill and the morning digest run at most a minute late.
+  // Event detection and `submitAll` stay immediate mutation-driven triggers.
   const notificationQuietHoursStore = new NotificationQuietHoursStore()
   const notificationPolicy = createNotificationPolicy({
     store: notificationStore,
@@ -329,9 +331,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   // The auto-scheduler reads all four domains' operations, so it starts after
   // they registered; the portfolio operations read its snapshot on demand. Its
-  // existing tick also drives the notification policy, which is why the policy
-  // never creates a timer.
-  startPortfolioAutoScheduler(ctx, shared, () => notificationPolicy.tick())
+  // existing one-second tick also drives the notification policy, which is why
+  // the policy never creates a timer; the throttle is the only thing slowed to
+  // once a minute, never the scheduler itself.
+  const throttledNotificationTick = createNotificationPolicyTickThrottle(
+    input => notificationPolicy.tick(input),
+  )
+  startPortfolioAutoScheduler(ctx, shared, throttledNotificationTick)
   installOrchestratorScopeLifecycle(ctx, shared)
 
   try {
