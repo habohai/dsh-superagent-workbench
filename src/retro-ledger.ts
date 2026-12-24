@@ -51,6 +51,42 @@ export interface RetroCandidate {
   reason?: string
   /** ISO timestamp of the last candidate decision. */
   time: string
+  /**
+   * Concrete instances that raised the candidate: a feature name, or a
+   * `feature/ticket` reference such as `alpha/01`. Dedupe compares this set:
+   * a decided fingerprint is re-raised only when an instance outside the
+   * already-seen set appears. Optional so a ledger written before structured
+   * instances stays valid.
+   */
+  instances?: string[]
+  /** The previous candidate this one re-raises after a new instance. */
+  reRaisedFrom?: string
+}
+
+/** The decision snapshot a re-raised candidate carries from its predecessor. */
+export interface RetroPreviousDecision {
+  /** Candidate id the decision belongs to. */
+  id: string
+  status: RetroCandidateStatus
+  /** Why the previous candidate was accepted / rejected, when recorded. */
+  reason?: string
+  /** ISO timestamp of that decision. */
+  time: string
+}
+
+/** The dedupe verdict when a candidate is offered again. */
+export type RetroDedupeOutcome = 'new' | 'open' | 'duplicate' | 're-raise'
+
+/** Pure dedupe verdict for one candidate offer against the current ledger. */
+export interface RetroDedupePlan {
+  outcome: RetroDedupeOutcome
+  /**
+   * The still-open candidate to update, or the decided candidate this offer
+   * duplicates / re-raises.
+   */
+  previous?: RetroCandidate
+  /** Input instances never seen on a decided candidate with this fingerprint. */
+  newInstances: string[]
 }
 
 /** Entire plugin-owned retro ledger file. */
@@ -114,6 +150,28 @@ export function retroLedgerPath(): string {
  */
 export function defaultRetroLedger(): RetroLedger {
   return { version: 1, candidates: [] }
+}
+
+function optionalInstances(value: unknown, field: string): string[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new RetroLedgerError('invalid-ledger', `${field} must be a non-empty array of strings when present.`)
+  }
+  const seen = new Set<string>()
+  const instances: string[] = []
+  for (const [index, item] of value.entries()) {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw new RetroLedgerError(
+        'invalid-ledger',
+        `${field}[${index}] must be a non-empty string.`,
+      )
+    }
+    const trimmed = item.trim()
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    instances.push(trimmed)
+  }
+  return instances
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -192,6 +250,10 @@ export function normalizeRetroLedger(value: unknown): RetroLedger {
     const reason = entry.reason === undefined || entry.reason === null
       ? undefined
       : requiredText(entry.reason, `${prefix}.reason`)
+    const instances = optionalInstances(entry.instances, `${prefix}.instances`)
+    const reRaisedFrom = entry.reRaisedFrom === undefined || entry.reRaisedFrom === null
+      ? undefined
+      : requiredText(entry.reRaisedFrom, `${prefix}.reRaisedFrom`)
     return {
       id,
       fingerprint: requiredText(entry.fingerprint, `${prefix}.fingerprint`),
@@ -201,6 +263,8 @@ export function normalizeRetroLedger(value: unknown): RetroLedger {
       status: status as RetroCandidateStatus,
       ...(reason === undefined ? {} : { reason }),
       time: requiredTimestamp(entry.time, `${prefix}.time`),
+      ...(instances === undefined ? {} : { instances }),
+      ...(reRaisedFrom === undefined ? {} : { reRaisedFrom }),
     }
   })
   return {
@@ -286,6 +350,58 @@ export class RetroLedgerStore {
  */
 export async function readRetroLedger(): Promise<RetroLedger> {
   return await new RetroLedgerStore().read()
+}
+
+/**
+ * The decision summary of one candidate, as returned with a re-raise.
+ * @param candidate - the recorded candidate.
+ * @returns its id, status, optional reason and time.
+ */
+export function retroDecisionOf(candidate: RetroCandidate): RetroPreviousDecision {
+  return {
+    id: candidate.id,
+    status: candidate.status,
+    ...(candidate.reason === undefined ? {} : { reason: candidate.reason }),
+    time: candidate.time,
+  }
+}
+
+/**
+ * Decide what a candidate offer means against the ledger.
+ *
+ * Pure: it reads no file and changes nothing. The rules are the retro dedupe
+ * contract. A still-open candidate with the same fingerprint is updated rather
+ * than duplicated; otherwise a decided fingerprint is a duplicate when the
+ * offered instances add nothing, and is re-raised as soon as one instance was
+ * never seen on a decided candidate with that fingerprint. Without structured
+ * instances a decided fingerprint is always a duplicate.
+ * @param candidates - every candidate currently in the ledger.
+ * @param input - the offered fingerprint and its concrete instances.
+ * @returns the outcome plus the previous candidate and the new instances.
+ */
+export function planRetroCandidate(
+  candidates: readonly RetroCandidate[],
+  input: { fingerprint: string; instances?: readonly string[] },
+): RetroDedupePlan {
+  const same = candidates.filter(candidate => candidate.fingerprint === input.fingerprint)
+  const offered = input.instances ?? []
+  const open = same.find(candidate => candidate.status === 'open')
+  const decided = same
+    .filter(candidate => candidate.status !== 'open')
+    .sort((left, right) => Date.parse(left.time) - Date.parse(right.time))
+  const known = new Set<string>(decided.flatMap(candidate => candidate.instances ?? []))
+  const newInstances = offered.filter(instance => !known.has(instance))
+  if (open !== undefined) {
+    return { outcome: 'open', previous: open, newInstances }
+  }
+  const previous = decided.at(-1)
+  if (previous === undefined) {
+    return { outcome: 'new', newInstances }
+  }
+  if (newInstances.length === 0) {
+    return { outcome: 'duplicate', previous, newInstances }
+  }
+  return { outcome: 're-raise', previous, newInstances }
 }
 
 /**
