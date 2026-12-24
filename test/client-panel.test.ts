@@ -448,16 +448,17 @@ async function typeIntoTextarea(element: HTMLTextAreaElement, value: string) {
   })
 }
 
+type TicketBoardCommandOutcome = { error: string } | { value: unknown }
+
 interface TicketBoardCommandOptions {
   /**
-   * Inspect, mutate the board fixture for, answer with a custom success value,
-   * or fail one /superagent-workspace request. Return `{ error }` to make the
-   * Host answer with that readable error, `{ value }` for a custom success
-   * payload, or undefined for the default success payload.
+   * Inspect, mutate the board fixture for, fail, or answer one
+   * /superagent-workspace request. Return `{ error }` to make the Host answer
+   * with that readable error, `{ value }` for a custom success payload, or
+   * undefined for the default success payload.
    */
   onCommand?: (request: Record<string, unknown>) =>
-    Promise<{ error: string } | { value: unknown } | void>
-    | { error: string } | { value: unknown } | void
+    Promise<TicketBoardCommandOutcome | void> | TicketBoardCommandOutcome | void
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1294,14 +1295,15 @@ async function withTicketBoard(
           requests.push(request)
           const outcome = options.onCommand === undefined ? undefined : await options.onCommand(request)
           if (outcome !== undefined) {
+            if ('error' in outcome) {
+              return {
+                ok: true,
+                value: { commandId: 'cmd', result: { kind: 'error', text: outcome.error } },
+              }
+            }
             return {
               ok: true,
-              value: {
-                commandId: 'cmd',
-                result: 'error' in outcome
-                  ? { kind: 'error', text: outcome.error }
-                  : { kind: 'success', text: JSON.stringify(outcome.value) },
-              },
+              value: { commandId: 'cmd', result: { kind: 'success', text: JSON.stringify(outcome.value) } },
             }
           }
           const root = workspaces[0]?.root ?? '/w/board'
@@ -2096,6 +2098,153 @@ test('a failed notification status read shows a readable error in the section', 
       onCommand: request => request.action === 'notify-status'
         ? { error: 'notify-host-down: notification state is unavailable.' }
         : undefined,
+    },
+  )
+})
+
+test('the controller workbench edits the global quiet-hours setting while the Domain Lead sees no form', async () => {
+  let stored = { enabled: true, start: '22:00', end: '08:00' }
+  let hostFailure: string | undefined
+  const quietRequests: Record<string, unknown>[] = []
+  const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
+    if (request.action === 'notify-quiet-hours') {
+      quietRequests.push(request)
+      return {
+        value: { action: 'quiet-hours', settings: { ...stored }, digestAt: stored.end, stored: true },
+      }
+    }
+    if (request.action === 'notify-quiet-hours-set') {
+      quietRequests.push(request)
+      if (hostFailure !== undefined) return { error: hostFailure }
+      stored = {
+        enabled: request.enabled as boolean,
+        start: request.start as string,
+        end: request.end as string,
+      }
+      return {
+        value: { action: 'quiet-hours-set', settings: { ...stored }, digestAt: stored.end, stored: true },
+      }
+    }
+    return undefined
+  }
+
+  await withTicketBoard(
+    'controller',
+    [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
+    async ({ container, messages, rerender }) => {
+      const section = () => {
+        const node = container.querySelector<HTMLElement>('[data-quiet-hours]')
+        assert.ok(node, 'the Controller workbench renders the quiet-hours section')
+        return node
+      }
+      const enabledInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-enabled]') as HTMLInputElement
+      const startInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-start]') as HTMLInputElement
+      const endInput = () => section().querySelector<HTMLInputElement>('[data-quiet-hours-end]') as HTMLInputElement
+      const saveButton = () => section().querySelector<HTMLButtonElement>('[data-quiet-hours-save]') as HTMLButtonElement
+      const setRequests = () => quietRequests.filter(request => request.action === 'notify-quiet-hours-set')
+
+      assert.equal(messages.en['quietHours.title'], 'Quiet hours')
+      assert.match(messages.zh['quietHours.title'] ?? '', /勿扰时段/u)
+      assert.equal(enabledInput().checked, true)
+      assert.equal(startInput().value, '22:00')
+      assert.equal(endInput().value, '08:00')
+      assert.match(
+        section().querySelector('[data-quiet-hours-midnight]')?.textContent ?? '',
+        /22:00.*08:00/u,
+        'the default window is labelled as crossing midnight',
+      )
+      assert.match(
+        section().querySelector('[data-quiet-hours-digest]')?.textContent ?? '',
+        /08:00/u,
+        'the digest is shown at the end time',
+      )
+
+      // enabled off + a cross-midnight window through the form.
+      await click(enabledInput() as unknown as HTMLButtonElement)
+      assert.equal(enabledInput().checked, false, 'the checkbox is controlled by the form state')
+      await typeInto(startInput(), '22:30')
+      await typeInto(endInput(), '06:30')
+      await click(saveButton())
+      assert.equal(quietRequests[0]?.action, 'notify-quiet-hours')
+      assert.deepEqual(setRequests().at(-1), {
+        action: 'notify-quiet-hours-set',
+        enabled: false,
+        start: '22:30',
+        end: '06:30',
+      })
+      assert.equal(enabledInput().checked, false)
+      assert.equal(startInput().value, '22:30')
+      assert.equal(endInput().value, '06:30')
+      assert.match(section().querySelector('[data-quiet-hours-notice]')?.textContent ?? '', /已保存勿扰时段/u)
+      assert.equal(section().querySelector('[data-quiet-hours-error]'), null)
+
+      // A malformed start / end is refused locally with readable copy and no request.
+      const beforeInvalid = setRequests().length
+      await typeInto(startInput(), '25:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.startFormat'],
+      )
+      assert.equal(setRequests().length, beforeInvalid, 'an invalid start never reaches the Host')
+      await typeInto(startInput(), '22:00')
+      await typeInto(endInput(), '26:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.endFormat'],
+      )
+      assert.equal(setRequests().length, beforeInvalid, 'an invalid end never reaches the Host')
+
+      // start == end would be an empty window: readable error, no request.
+      await typeInto(endInput(), '22:00')
+      await click(saveButton())
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        messages.zh['quietHours.error.same'],
+      )
+      assert.match(messages.zh['quietHours.error.same'] ?? '', /跨零点/u)
+      assert.equal(setRequests().length, beforeInvalid, 'start == end never reaches the Host')
+
+      // A Host refusal is shown verbatim and the form stays editable.
+      await typeInto(endInput(), '08:00')
+      hostFailure = 'The Host could not save the quiet-hours setting: disk full.'
+      await click(saveButton())
+      assert.equal(setRequests().length, beforeInvalid + 1)
+      assert.equal(
+        section().querySelector('[data-quiet-hours-error]')?.textContent?.trim(),
+        hostFailure,
+      )
+      assert.equal(section().querySelector('[data-quiet-hours-notice]'), null)
+      assert.equal(endInput().value, '08:00')
+
+      // Retrying after the Host recovers saves and shows the notice.
+      hostFailure = undefined
+      await click(saveButton())
+      assert.match(section().querySelector('[data-quiet-hours-notice]')?.textContent ?? '', /已保存勿扰时段/u)
+      assert.equal(section().querySelector('[data-quiet-hours-error]'), null)
+
+      // The English copy is used when the locale changes.
+      await rerender(boardTranslator(messages.en))
+      const english = container.querySelector<HTMLElement>('[data-quiet-hours]')
+      assert.ok(english)
+      assert.match(english.textContent ?? '', /Quiet hours/u)
+      assert.equal(english.querySelector('[data-quiet-hours-start]')?.getAttribute('aria-label'), 'Quiet-hours start time (HH:MM)')
+    },
+    { onCommand },
+  )
+
+  // Domain Lead never sees the form and never asks for the setting.
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
+    async ({ container, requests }) => {
+      assert.equal(container.querySelector('[data-quiet-hours]'), null)
+      assert.equal(
+        requests.some(request => String(request.action).startsWith('notify-quiet-hours')),
+        false,
+        'the Domain Lead sends no quiet-hours command',
+      )
     },
   )
 })

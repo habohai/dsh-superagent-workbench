@@ -19,6 +19,11 @@
  *   and 05). Ticket 03 stores the captured event facts and a readable reason
  *   so a window or digest can be rendered after the live state has moved on.
  *
+ * A second, smaller plugin-data file (`notification-quiet-hours.json`) holds
+ * the one global writable quiet-hours setting (`enabled` / `start` / `end`,
+ * notify-ui/03). The policy re-reads it on every submit / tick and overlays it
+ * on the Config quiet hours, so a panel save needs no restart.
+ *
  * This module owns the durable shapes; the policy that fills and consumes
  * `bucket` / `pending` lives in `notification-policy.ts`.
  *
@@ -32,6 +37,11 @@ import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { ConversationRef } from './conversation-directory.js'
 import type { NotifyEvent } from './notification-events.js'
+import {
+  QuietHoursSettingsError,
+  validateQuietHoursSettings,
+} from './notification-quiet-hours.js'
+import type { NotificationQuietHoursSettings } from './notification-quiet-hours.js'
 
 /** The five event kinds the notification feature may ever send. */
 export const NOTIFY_EVENT_KINDS = [
@@ -163,6 +173,91 @@ export function notificationStatePath(): string {
 /** A fresh, empty state: no subscription means nothing is ever sent. */
 export function emptyNotificationState(): NotificationState {
   return { version: 1, subscriptions: [], lastSent: {}, bucket: {}, pending: [] }
+}
+
+/**
+ * Absolute path of the global writable quiet-hours setting. It lives beside
+ * `notifications.json` in the plugin data directory, never in the profile
+ * `cordis.patch.yml` Config file.
+ */
+export function notificationQuietHoursPath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'notification-quiet-hours.json')
+}
+
+/**
+ * Durable `enabled` / `start` / `end` quiet-hours setting (notify-ui/03).
+ *
+ * One global setting, shared by every Workspace and chat. The policy reads it
+ * on each submit / tick and overlays it on `notify.quietHours` from Config, so
+ * a save takes effect without a Host restart. A missing file is the normal
+ * "never saved" state (the Config defaults still apply); a malformed file is
+ * a readable error, never a silent reset.
+ */
+export class NotificationQuietHoursStore {
+  private tail = Promise.resolve()
+
+  /**
+   * @param file - absolute settings file path; defaults to the plugin data file.
+   */
+  constructor(private readonly file: string = notificationQuietHoursPath()) {}
+
+  /** Absolute path this store reads and writes. */
+  path(): string {
+    return this.file
+  }
+
+  /**
+   * Read the saved setting without creating the file.
+   * @returns the setting, or undefined when none has been saved yet.
+   */
+  async read(): Promise<NotificationQuietHoursSettings | undefined> {
+    let raw: string
+    try {
+      raw = await readFile(this.file, 'utf8')
+    } catch (error) {
+      if (isEnoent(error)) return undefined
+      throw error
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch {
+      throw new QuietHoursSettingsError(
+        `superagent-workbench: quiet-hours settings at ${this.file} are not valid JSON.`,
+      )
+    }
+    try {
+      return validateQuietHoursSettings(parsed)
+    } catch (error) {
+      if (error instanceof QuietHoursSettingsError) {
+        throw new QuietHoursSettingsError(
+          `superagent-workbench: quiet-hours settings at ${this.file} are invalid: ${error.message}`,
+        )
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Validate and persist one setting, serialized through this store instance
+   * and written atomically (temporary file renamed over the target).
+   * @param input - the `enabled` / `start` / `end` shape to save.
+   * @returns the canonical setting that was written.
+   */
+  async save(input: unknown): Promise<NotificationQuietHoursSettings> {
+    const settings = validateQuietHoursSettings(input)
+    const task = async (): Promise<NotificationQuietHoursSettings> => {
+      const target = this.file
+      await mkdir(dirname(target), { recursive: true })
+      const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+      await writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`, 'utf8')
+      await rename(temporary, target)
+      return settings
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
 }
 
 /**

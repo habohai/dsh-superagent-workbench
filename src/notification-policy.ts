@@ -41,6 +41,7 @@ import type {
   NotifyConfig,
 } from './config.js'
 import {
+  applyQuietHoursSettings,
   assessQuietHours,
   normalizeQuietHoursConfig,
   quietHoursAllowsKind,
@@ -48,6 +49,7 @@ import {
 import { NOTIFY_EVENT_KINDS } from './notification-store.js'
 import type {
   NotificationBucket,
+  NotificationQuietHoursStore,
   NotificationState,
   NotificationStore,
   NotificationSubscription,
@@ -136,6 +138,12 @@ export interface NotificationPolicyDeps {
   sender: Pick<NotificationSender, 'send' | 'sendMany'>
   /** Validated `Config.notify`; defaults apply when omitted. */
   config?: NotifyConfigInput
+  /**
+   * Writable global quiet-hours setting in the plugin data directory. Read on
+   * every submit and tick so a panel save takes effect without a restart.
+   * Omitted means the Config quiet hours alone apply.
+   */
+  quietHoursStore?: Pick<NotificationQuietHoursStore, 'read'>
   /** Injectable clock, used by tests and deterministic callers. */
   now?: () => number
   /** Readable warning sink (the Host logger). */
@@ -225,6 +233,21 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   const config = normalizeNotifyConfig(deps.config)
   const warn = deps.warn ?? (() => undefined)
   const now = deps.now ?? (() => Date.now())
+  const configuredQuietHours = config.quietHours
+
+  /**
+   * The quiet hours effective for this call: the Config block (`allow`,
+   * `timeZone`, `perChat`) overlaid with the saved global setting when one
+   * exists. The file is read fresh each time, so saving 22:00–08:00 or turning
+   * quiet hours off from the panel affects the very next submit or tick.
+   */
+  async function currentQuietHours(): Promise<typeof configuredQuietHours> {
+    if (deps.quietHoursStore === undefined) return configuredQuietHours
+    const stored = await deps.quietHoursStore.read()
+    return stored === undefined
+      ? configuredQuietHours
+      : applyQuietHoursSettings(configuredQuietHours, stored)
+  }
   // Every submit/tick mutates the same pending buffer and buckets. One
   // in-process queue keeps the read-decide-send-write sequence coherent without
   // holding `NotificationStore.run` across a transport call (which would
@@ -264,7 +287,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
    * window otherwise).
    */
-  async function submitOne(event: NotifyEvent, nowMs: number): Promise<NotificationPolicySubmitResult> {
+  async function submitOne(
+    event: NotifyEvent,
+    nowMs: number,
+    quietHours: NotificationQuietHoursConfig,
+  ): Promise<NotificationPolicySubmitResult> {
     assertEvent(event)
     const { subscribed, needed } = await neededTargets(event)
     if (subscribed.length === 0) {
@@ -279,7 +306,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     const immediateTargets: NotificationSubscription[] = []
     const windowTargets: NotificationSubscription[] = []
     for (const target of needed) {
-      const assessment = assessQuietHours(config.quietHours, nowMs, target.chatId)
+      const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
       if (assessment.quiet && !quietHoursAllowsKind(assessment.resolved.allow, event.kind)) {
         quietTargets.push(target)
         quietDueAt.set(target.chatId, assessment.digestAtMs)
@@ -314,7 +341,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     if (windowTargets.length > 0) {
       // A windowed event for a chat that is not quiet still coalesces; the
       // early-flush cap deliberately ignores quiet-hours entries.
-      const windowed = await bufferWindowEvent(event, nowMs, windowTargets)
+      const windowed = await bufferWindowEvent(event, nowMs, quietHours, windowTargets)
       sends.push(...windowed.sends)
       buffered += windowed.buffered
     }
@@ -403,6 +430,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   async function bufferWindowEvent(
     event: NotifyEvent,
     nowMs: number,
+    quietHours: NotificationQuietHoursConfig,
     needed: readonly NotificationSubscription[],
   ): Promise<NotificationPolicySubmitResult> {
     const earlyFlush = new Set<string>()
@@ -425,7 +453,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
 
     let sends: NotificationBatchSendResult[] = []
     if (earlyFlush.size > 0) {
-      const flushed = await flush(nowMs, earlyFlush)
+      const flushed = await flush(nowMs, quietHours, earlyFlush)
       sends = [...flushed.sent, ...flushed.digests]
     }
     return {
@@ -474,6 +502,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    */
   async function flush(
     nowMs: number,
+    quietHours: NotificationQuietHoursConfig,
     forceGroups: ReadonlySet<string> = new Set(),
   ): Promise<{ sent: NotificationBatchSendResult[]; digests: NotificationBatchSendResult[] }> {
     const state = await deps.store.read()
@@ -502,7 +531,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     for (const [chatId, entries] of byChat) {
       const bucket = buckets.get(chatId)
       if (bucket === undefined) continue
-      const assessment = assessQuietHours(config.quietHours, nowMs, chatId)
+      const assessment = assessQuietHours(quietHours, nowMs, chatId)
       const quietNow = assessment.quiet
       // Quiet entries due at digestAt join the rate-limit overflow in the one
       // digest a chat may receive this tick. If the chat is quiet again (a
@@ -634,7 +663,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     return exclusive(async () => {
       const nowMs = now()
       try {
-        return await submitOne(event, nowMs)
+        const quietHours = await currentQuietHours()
+        return await submitOne(event, nowMs, quietHours)
       } catch (error) {
         const reason = `the notification policy failed: ${errorText(error)}`
         warn(
@@ -650,6 +680,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     const nowMs = input.now ?? now()
     return exclusive(async () => {
       try {
+        // Read the saved setting before deciding anything, so the tick's
+        // quiet-hours split and any digest it sends use the latest values.
+        const quietHours = await currentQuietHours()
         const state = await refillStoredBuckets(nowMs)
         if (state.pending.length === 0) {
           // The common quiet tick: one read, no write, no second read.
@@ -661,7 +694,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
             buckets: tokenSnapshot(state.bucket),
           }
         }
-        const flushed = await flush(nowMs)
+        const flushed = await flush(nowMs, quietHours)
         const after = await deps.store.read()
         return {
           now: new Date(nowMs).toISOString(),

@@ -48,7 +48,7 @@ import {
 import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
-import { NotificationStore } from './notification-store.js'
+import { NotificationQuietHoursStore, NotificationStore } from './notification-store.js'
 import {
   configuredFeishuGateway,
   createFeishuConversationDirectory,
@@ -267,11 +267,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // timer of its own; `startPortfolioAutoScheduler` hands its `tick` to the
   // already-running scheduler interval below, so due windows, token refill and
   // the morning digest follow the Host's existing cadence.
+  const notificationQuietHoursStore = new NotificationQuietHoursStore()
   const notificationPolicy = createNotificationPolicy({
     store: notificationStore,
     operations: notificationOperations,
     sender: notificationSender,
     config: effective.notify,
+    quietHoursStore: notificationQuietHoursStore,
     warn: (message, detail) => ctx.logger.warn(message, detail),
   })
   ctx.provide(NOTIFY_POLICY_SERVICE_NAME, notificationPolicy)

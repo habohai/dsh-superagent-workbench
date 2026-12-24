@@ -1415,6 +1415,230 @@ function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeEr
   )
 }
 
+/** Global quiet-hours setting as the Host returns it (notify-ui/03). */
+interface QuietHoursFormState {
+  enabled: boolean
+  start: string
+  end: string
+}
+
+/**
+ * Read the `notify-quiet-hours` command answer. An older Host (or one without
+ * the command) has no `settings` object, so the panel shows a readable
+ * unavailable note instead of inventing defaults over its state.
+ */
+function readQuietHoursSettings(value: unknown): QuietHoursFormState | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const settings = (value as { settings?: unknown }).settings
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) return undefined
+  const record = settings as Record<string, unknown>
+  if (typeof record.enabled !== 'boolean') return undefined
+  if (typeof record.start !== 'string' || typeof record.end !== 'string') return undefined
+  return { enabled: record.enabled, start: record.start, end: record.end }
+}
+
+/**
+ * Canonical `HH:MM` for a valid 24-hour clock string, else undefined. A
+ * one-digit hour is accepted (`8:00`) and padded, matching the Host validator.
+ */
+function quietHoursClock(value: string): string | undefined {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/u.exec(value.trim())
+  if (match === null) return undefined
+  return `${String(match[1]).padStart(2, '0')}:${match[2]}`
+}
+
+/**
+ * The Controller-only global quiet-hours form (notify-ui/03).
+ *
+ * Reads the saved setting with the `notify-quiet-hours` command and saves with
+ * `notify-quiet-hours-set` (`enabled` + `start` + `end`). Validation is local
+ * first (HH:MM format and start != end; a start later than the end crosses
+ * midnight and is valid); a Host refusal is shown verbatim. Saving takes
+ * effect on the next notification submit / tick, so no restart is needed.
+ * @param props - the controller Session, the panel command runner and translator.
+ * @returns the quiet-hours section.
+ */
+function QuietHoursSection({ sessionId, run, t }: {
+  sessionId: string
+  run: WorkspacePanelProps['run']
+  t: Translator
+}): ReactNode {
+  const [form, setForm] = useState<QuietHoursFormState | undefined>()
+  const [loaded, setLoaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<PanelError | undefined>()
+  const [notice, setNotice] = useState<string | undefined>()
+  const savingRef = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    setForm(undefined)
+    setLoaded(false)
+    setError(undefined)
+    setNotice(undefined)
+    void (async () => {
+      try {
+        const value = await run(sessionId, { action: 'notify-quiet-hours' } as unknown as WorkspaceRequest)
+        if (!active) return
+        const settings = readQuietHoursSettings(value)
+        if (settings === undefined) setError({ key: 'quietHours.unavailable' })
+        else setForm(settings)
+      } catch (caught) {
+        if (active) setError(errorOf(caught))
+      } finally {
+        if (active) setLoaded(true)
+      }
+    })()
+    return () => { active = false }
+  }, [run, sessionId])
+
+  const save = async (): Promise<void> => {
+    if (savingRef.current || form === undefined) return
+    const start = quietHoursClock(form.start)
+    const end = quietHoursClock(form.end)
+    if (start === undefined) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.startFormat' })
+      return
+    }
+    if (end === undefined) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.endFormat' })
+      return
+    }
+    if (start === end) {
+      setNotice(undefined)
+      setError({ key: 'quietHours.error.same' })
+      return
+    }
+    savingRef.current = true
+    setSaving(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      const value = await run(sessionId, {
+        action: 'notify-quiet-hours-set',
+        enabled: form.enabled,
+        start,
+        end,
+      } as unknown as WorkspaceRequest)
+      const settings = readQuietHoursSettings(value)
+      if (settings === undefined) {
+        setError({ key: 'quietHours.unavailable' })
+      } else {
+        setForm(settings)
+        setNotice(t('quietHours.saved'))
+      }
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
+  }
+
+  const fieldStyle = { ...inputStyle, width: 96 }
+  const startPreview = form === undefined ? undefined : quietHoursClock(form.start)
+  const endPreview = form === undefined ? undefined : quietHoursClock(form.end)
+
+  return (
+    <section
+      data-quiet-hours
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('quietHours.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('quietHours.hint')}</div>
+      {!loaded
+        ? <div data-quiet-hours-loading style={{ color: labelSecondary, fontSize: 12 }}>{t('quietHours.loading')}</div>
+        : form === undefined
+          ? null
+          : (
+            <div data-quiet-hours-form>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8 }}>
+                <input
+                  type="checkbox"
+                  data-quiet-hours-enabled
+                  aria-label={t('quietHours.enabledAria')}
+                  checked={form.enabled}
+                  disabled={saving}
+                  onChange={(event) => {
+                    const enabled = event.target.checked
+                    setForm(current => current === undefined ? current : { ...current, enabled })
+                  }}
+                />
+                <span>{t('quietHours.enabled')}</span>
+              </label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'end', flexWrap: 'wrap', marginBottom: 6 }}>
+                <label style={{ fontSize: 12, color: labelSecondary }}>
+                  <div style={{ marginBottom: 2 }}>{t('quietHours.start')}</div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="22:00"
+                    data-quiet-hours-start
+                    aria-label={t('quietHours.startAria')}
+                    value={form.start}
+                    disabled={saving}
+                    onChange={(event) => {
+                      const start = event.target.value
+                      setForm(current => current === undefined ? current : { ...current, start })
+                    }}
+                    style={fieldStyle}
+                  />
+                </label>
+                <label style={{ fontSize: 12, color: labelSecondary }}>
+                  <div style={{ marginBottom: 2 }}>{t('quietHours.end')}</div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="08:00"
+                    data-quiet-hours-end
+                    aria-label={t('quietHours.endAria')}
+                    value={form.end}
+                    disabled={saving}
+                    onChange={(event) => {
+                      const end = event.target.value
+                      setForm(current => current === undefined ? current : { ...current, end })
+                    }}
+                    style={fieldStyle}
+                  />
+                </label>
+                <button
+                  type="button"
+                  data-quiet-hours-save
+                  disabled={saving}
+                  onClick={() => { void save() }}
+                  style={secondaryButton}
+                >
+                  {saving ? t('quietHours.saving') : t('quietHours.save')}
+                </button>
+              </div>
+              {startPreview !== undefined && endPreview !== undefined && startPreview > endPreview
+                ? (
+                  <div data-quiet-hours-midnight style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                    {t('quietHours.crossesMidnight', { start: startPreview, end: endPreview })}
+                  </div>
+                )
+                : null}
+              <div data-quiet-hours-digest style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                {t('quietHours.digestAt', { time: endPreview ?? form.end })}
+              </div>
+            </div>
+          )}
+      {error !== undefined
+        ? (
+          <div role="alert" data-quiet-hours-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
+            {'key' in error ? t(error.key, error.params) : error.text}
+          </div>
+        )
+        : null}
+      {notice !== undefined
+        ? <div data-quiet-hours-notice style={{ color: labelSecondary, fontSize: 12, marginTop: 4 }}>{notice}</div>
+        : null}
+    </section>
+  )
+}
+
 /** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
 interface NeedYouAnswerUiState {
   open: boolean
@@ -2908,6 +3132,10 @@ export function WorkspacePanel({
             {t('panel.subtitle')}
           </div>
         )
+        : null}
+
+      {activeRole === 'controller' && sessionId !== undefined && sessionId !== ''
+        ? <QuietHoursSection sessionId={sessionId} run={run} t={t} />
         : null}
 
       {activeRole === 'domain-lead' || activeRole === 'legacy'
