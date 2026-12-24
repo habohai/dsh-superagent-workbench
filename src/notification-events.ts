@@ -97,7 +97,8 @@ export interface NotificationReviewState {
   /**
    * Task ids the review covered. When present, the pass only counts for the
    * current ticket set: a stale pass that misses a newly added Task (or covers
-   * a removed one) is not a completion.
+   * a removed one) is not a completion. A `dropped` ticket is cancelled, not
+   * reviewed, so it is not part of that set.
    */
   reviewedTaskIds?: readonly string[]
 }
@@ -473,9 +474,15 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
 function detectCompleted(observation: NotificationObservation): NotifyEvent | undefined {
   const review = observation.review
   if (review === undefined || review.verdict !== 'pass') return undefined
-  if (observation.tickets.length === 0) return undefined
-  if (!observation.tickets.every(ticket => ticket.execution === 'done')) return undefined
-  if (!reviewCoversEveryTicket(review, observation.tickets)) return undefined
+  // A dropped ticket is a human decision to cancel it, not unfinished work
+  // (the same rule as feature-state's done stage): it no longer belongs to the
+  // Task set, so it neither blocks completion nor needs review coverage.
+  const completed = observation.tickets.filter(ticket => ticket.execution !== 'dropped')
+  // At least one ticket must actually be done. An all-dropped feature delivered
+  // nothing and must never produce run.completed.
+  if (completed.length === 0) return undefined
+  if (!completed.every(ticket => ticket.execution === 'done')) return undefined
+  if (!reviewCoversEveryTicket(review, completed)) return undefined
 
   const cycle = review.cycle
   return {
@@ -483,7 +490,9 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     workspace: observation.workspace,
     feature: observation.feature,
     stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
-    tickets: observation.tickets.map(toEventTicket),
+    // Only the tickets that count as the delivery: the dropped ones are not
+    // done and must not make the rendered count claim they are.
+    tickets: completed.map(toEventTicket),
     review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
   }
 }
@@ -620,6 +629,11 @@ function toEventTicket(ticket: NotificationTicketState): NotifyEventTicket {
   }
 }
 
+/**
+ * Whether the review's reviewed id set is exactly the ticket set that counts
+ * for completion. The caller passes the non-dropped tickets: a cancelled
+ * ticket is not reviewed, so it is neither required nor allowed in the set.
+ */
 function reviewCoversEveryTicket(
   review: NotificationReviewState,
   tickets: readonly NotificationTicketState[],
