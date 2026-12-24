@@ -10,15 +10,17 @@
  * commands it sends are explicit human actions — the stop action, and the two
  * draft-ticket Workspace actions, finalise-ticket and cancel-ticket.
  *
- * Elapsed time comes from the real records: the run record's `startedAt`
- * while executing, and the integration queue request's `startedAt` while the
- * run waits in `waiting-integration`.
+ * Elapsed time comes from the real records. The run row's `time` uses the
+ * run record's `startedAt` while executing and the integration queue
+ * request's `startedAt` while the run waits in `waiting-integration`; the
+ * conversation dock has ONE clock and always counts from `run.startedAt`.
  */
 
 import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -94,7 +96,7 @@ export interface RunActivityRegistration {
   readonly observe: (sessionId: string) => ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]>
   /** Expanded body component for `conversation.session.panel.activity.item.content`. */
   readonly Content: (props: RunActivityContentProps) => ReactNode
-  /** Conversation dock entry: latest wait activity of the owned active run. */
+  /** Conversation dock entry: one-line status of the owned non-terminal run. */
   readonly WaitDock: (props: RunWaitDockProps) => ReactNode
   /** Stop timers and drop subscriptions. */
   readonly dispose: () => void
@@ -341,6 +343,7 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
     if (run === undefined) return null
     return (
       <RunWaitDockView
+        key={run.id}
         run={run}
         now={Date.now()}
         t={props.t ?? deps.t ?? fallbackTranslator}
@@ -445,19 +448,19 @@ function runTimeOf(run: RunActivityRun): number | undefined {
   return isoMs(run.updatedAt) ?? isoMs(run.startedAt)
 }
 
-/** Run record statuses the conversation dock treats as an active run. */
-const WAIT_DOCK_ACTIVE_RUN_STATUSES = new Set(['running', 'waiting-integration'])
+/** Run record statuses that end a run; every other status keeps the dock visible. */
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'stopped', 'needs-decision'])
 
 /**
- * Select the run the conversation dock answers for: a run the Session owns
- * (`orchestrator` is that Session id) which is still running or waiting for
- * integration. Another Session's run, an archived feature and every
- * suspended-for-review or terminal status is deliberately excluded. When the
- * Session owns several active runs the newest-updated one wins, matching the
- * order the Host's `activity` read returns.
+ * Select the run the conversation dock answers for: a non-terminal run the
+ * Session owns (`orchestrator` is that Session id), skipping archived
+ * features. This is a terminal denylist rather than an active-status
+ * allowlist, so a status added later still inherits the dock. When the Session
+ * owns several live runs the newest-updated one wins, matching the order the
+ * Host's `activity` read returns.
  * @param read - the same `activity` read the Runs panel consumes.
  * @param sessionId - the Session whose conversation renders the dock.
- * @returns the run to show, or undefined when there is nothing active to show.
+ * @returns the run to show, or undefined when there is nothing live to show.
  */
 function activeOwnedRunOf(
   read: WorkspaceRunActivityRead,
@@ -467,16 +470,17 @@ function activeOwnedRunOf(
   for (const run of read.runs) {
     if (run.orchestrator !== sessionId) continue
     if ((run.state?.flags ?? []).includes('archived')) continue
-    if (!WAIT_DOCK_ACTIVE_RUN_STATUSES.has(run.runStatus)) continue
+    if (TERMINAL_RUN_STATUSES.has(run.runStatus)) continue
     if (selected === undefined || run.updatedAt > selected.updatedAt) selected = run
   }
   return selected
 }
 
 function waitDockStateLabel(runStatus: string, t: Translator): string {
-  return runStatus === 'running'
-    ? t('activity.dock.state.running')
-    : t('activity.dock.state.waiting-integration')
+  if (runStatus === 'running') return t('activity.dock.state.running')
+  if (runStatus === 'waiting-integration') return t('activity.dock.state.waiting-integration')
+  if (runStatus === 'waiting-review') return t('activity.dock.state.waiting-review')
+  return t('activity.dock.state.active')
 }
 
 interface RunWaitDockViewProps {
@@ -485,21 +489,184 @@ interface RunWaitDockViewProps {
   readonly t: Translator
 }
 
+/** Structured display fields of one waiting-progress line (also parsed from older text-only records). */
+interface ProgressFields {
+  readonly kind?: string | undefined
+  readonly task?: string | undefined
+  readonly detail?: string | undefined
+  readonly output?: string | undefined
+  readonly position?: number | undefined
+  readonly ahead?: number | undefined
+}
+
 /**
- * The dock entry above the composer: state, feature, elapsed wait and the
- * newest `run.progress.activity` line (ellipsized; the full line stays in
- * `title`). Earlier activity lines fold into a native details list so the
- * dock stays one compact line when there is one entry. When the run has no
- * recorded activity yet, the panel's own wait summary is the readable line.
+ * Best-effort structured view of a record written before the queue recorder
+ * stored the fields: parse the known diagnostic line shapes, never its copy.
+ * @param entry - a text-only progress entry.
+ * @returns whatever structured fields can be read from `text`.
+ */
+function legacyProgressFieldsOf(entry: RunActivityProgressEntry): ProgressFields {
+  const text = singleLine(entry.text).replace(/\s*·\s*\d+s elapsed$/u, '')
+  const output = /^\[queue\] (.+?) output: (.*)$/u.exec(text)
+  if (output !== null) return { task: output[1], output: output[2] }
+  const position = /^\[queue\] (.+?) is at queue position (\d+)(?: \((\d+) ahead\))?$/u.exec(text)
+  if (position !== null) {
+    return {
+      task: position[1],
+      position: Number(position[2]),
+      ...(position[3] === undefined ? {} : { ahead: Number(position[3]) }),
+    }
+  }
+  const phase = /^\[queue\] (\S+) (.+?) → (\S+)(?: \((.*)\))?$/u.exec(text)
+  if (phase !== null) {
+    return {
+      kind: phase[1],
+      task: phase[2],
+      ...(phase[4] === undefined ? {} : { detail: phase[4] }),
+    }
+  }
+  return {}
+}
+
+function progressFieldsOf(entry: RunActivityProgressEntry): ProgressFields {
+  if (
+    entry.kind !== undefined || entry.task !== undefined || entry.detail !== undefined
+    || entry.output !== undefined || entry.position !== undefined || entry.ahead !== undefined
+  ) {
+    return entry
+  }
+  return legacyProgressFieldsOf(entry)
+}
+
+/**
+ * The localized phrase of one waiting-progress line: time is rendered beside
+ * it, the diagnostic `text` never is. Structured fields win; older entries
+ * are parsed. An entry that cannot be understood still gets generic localized
+ * copy rather than raw diagnostics.
+ * @param entry - one recorded waiting-progress line.
+ * @param t - locale-bound translator.
+ * @returns the localized phrase (without the time).
+ */
+function progressEntryPhraseOf(entry: RunActivityProgressEntry, t: Translator): string {
+  const fields = progressFieldsOf(entry)
+  if (fields.output !== undefined) {
+    return t('activity.progress.output', { output: singleLine(fields.output) })
+  }
+  if (fields.position !== undefined && Number.isFinite(fields.position)) {
+    return fields.ahead !== undefined && fields.ahead > 0
+      ? t('activity.progress.positionAhead', { position: fields.position, ahead: fields.ahead })
+      : t('activity.progress.position', { position: fields.position })
+  }
+  const task = singleLine(fields.task ?? '')
+  const detail = singleLine(fields.detail ?? '')
+  const kind = singleLine(fields.kind ?? '')
+  switch (entry.phase) {
+    case 'preparing':
+      return task === '' || kind === ''
+        ? t('activity.progress.other')
+        : t('activity.progress.preparing', { task, kind })
+    case 'merging':
+      return task === '' ? t('activity.progress.other') : t('activity.progress.merging', { task })
+    case 'verifying': {
+      const subject = detail !== ''
+        ? detail
+        : kind !== '' && task !== '' ? `${kind} ${task}` : task
+      return subject === ''
+        ? t('activity.progress.other')
+        : t('activity.progress.verifying', { detail: subject })
+    }
+    case 'cleanup':
+      return task === '' ? t('activity.progress.other') : t('activity.progress.cleanup', { task })
+    case 'waiting': {
+      const subject = detail !== '' ? detail : kind !== '' ? `waiting: ${kind}-in-progress` : task
+      return subject === ''
+        ? t('activity.progress.other')
+        : t('activity.progress.waiting', { detail: subject })
+    }
+    case 'done':
+      return task === '' ? t('activity.progress.other') : t('activity.progress.done', { task })
+    default:
+      return t('activity.progress.other')
+  }
+}
+
+/**
+ * The localized "what is it doing now" phrase of one integration queue
+ * request, without any elapsed text (the dock has one clock).
+ */
+function waitRequestPhraseOf(request: RunActivityWaitingRequest, t: Translator): string {
+  const running = request.status === 'running'
+    || (request.status === undefined && request.phase !== undefined)
+  if (running) {
+    const task = singleLine(request.task)
+    const detail = singleLine(request.detail ?? '')
+    switch (request.phase) {
+      case 'preparing':
+        return t('activity.progress.preparing', { task, kind: request.kind })
+      case 'merging':
+        return t('activity.progress.merging', { task })
+      case 'verifying':
+        return t('activity.progress.verifying', {
+          detail: detail !== '' ? detail : `${request.kind} ${task}`,
+        })
+      case 'waiting':
+        return t('activity.progress.waiting', {
+          detail: detail !== '' ? detail : `waiting: ${request.kind}-in-progress`,
+        })
+      case 'cleanup':
+        return t('activity.progress.cleanup', { task })
+      case 'done':
+        break
+      default:
+        return t('activity.dock.what.running', { kind: request.kind, task })
+    }
+  }
+  if (request.status === 'queued') {
+    return request.position === undefined
+      ? t('activity.summary.queueUnknown')
+      : t('activity.summary.queue', { position: request.position })
+  }
+  return t('activity.summary.queueUnknown')
+}
+
+/** The localized "what is it doing now" phrase of the dock line, never a raw activity record. */
+function waitDockWhatOf(run: RunActivityRun, t: Translator): string {
+  if (run.waiting?.reason === 'waiting-review' || run.runStatus === 'waiting-review') {
+    return t('activity.dock.what.review')
+  }
+  if (run.waiting?.reason === 'waiting-integration' || run.runStatus === 'waiting-integration') {
+    const request = pickWaitRequest(run)
+    return request === undefined
+      ? t('activity.summary.queueUnknown')
+      : waitRequestPhraseOf(request, t)
+  }
+  if (run.runStatus === 'running') {
+    const workers = run.tickets.filter(ticket => ticket.execution === 'running').length
+    if (workers > 0) return t('activity.summary.workers', { count: workers })
+    return t('activity.summary.idle')
+  }
+  return t('activity.dock.what.default')
+}
+
+/**
+ * The dock entry above the composer: ONE quiet status line
+ * (`state · feature · elapsed — localized activity`) anchored to
+ * `run.startedAt`, with no border or background. The whole line is an
+ * accessible toggle: it is collapsed by default and expands in place into the
+ * full localized waiting-progress list (all entries, time plus phrase).
  */
 function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
+  const [expanded, setExpanded] = useState(false)
+  const listId = useId()
   const entries = run.activity ?? []
-  const latest = entries[entries.length - 1]
-  const anchor = runTimeOf(run)
-  const seconds = anchor === undefined ? 0 : Math.max(0, Math.floor((now - anchor) / 1000))
-  const latestText = latest === undefined ? undefined : singleLine(latest.text)
-  const activityText = latestText ?? runSummaryOf(run, now, t)
-  const earlier = entries.slice(0, -1).reverse()
+  const startedAt = isoMs(run.startedAt)
+  const seconds = startedAt === undefined ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000))
+  const headline = t('activity.dock.headline', {
+    state: waitDockStateLabel(run.runStatus, t),
+    feature: run.feature,
+    elapsed: elapsedLabel(seconds, t),
+    activity: waitDockWhatOf(run, t),
+  })
   return (
     <section
       data-run-wait-dock={run.id}
@@ -507,88 +674,103 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
       aria-label={t('activity.dock.aria', { feature: run.feature })}
       style={{
         minWidth: 0,
-        padding: '6px 10px',
+        margin: 0,
         marginBottom: 6,
-        borderRadius: 8,
-        border: '1px solid var(--dsw-alias-border-l2)',
-        background: 'var(--dsw-alias-bg-base)',
+        padding: 0,
         fontSize: 12,
         lineHeight: '18px',
+        color: 'var(--dsw-alias-label-secondary)',
       }}
     >
-      <div
-        data-run-wait-dock-headline=""
-        style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}
+      <button
+        type="button"
+        data-run-wait-dock-toggle=""
+        aria-expanded={expanded}
+        aria-controls={listId}
+        title={headline}
+        onClick={() => { setExpanded(value => !value) }}
+        style={{
+          display: 'block',
+          boxSizing: 'border-box',
+          width: '100%',
+          minWidth: 0,
+          margin: 0,
+          padding: 0,
+          border: 'none',
+          borderStyle: 'none',
+          borderWidth: 0,
+          background: 'none',
+          backgroundColor: 'transparent',
+          appearance: 'none',
+          boxShadow: 'none',
+          color: 'inherit',
+          fontFamily: 'inherit',
+          fontSize: 12,
+          lineHeight: '18px',
+          textAlign: 'left',
+          cursor: 'pointer',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
       >
-        <span aria-hidden="true" style={{ flex: 'none' }}>⌛</span>
         <span
+          data-run-wait-dock-headline=""
           style={{
-            flex: '1 1 auto',
+            display: 'block',
             minWidth: 0,
-            fontWeight: 600,
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
           }}
         >
-          {t('activity.dock.headline', {
-            state: waitDockStateLabel(run.runStatus, t),
-            feature: run.feature,
-            elapsed: elapsedLabel(seconds, t),
-          })}
+          {headline}
         </span>
+      </button>
+      <div
+        id={listId}
+        data-run-wait-dock-progress=""
+        hidden={!expanded}
+        style={{ minWidth: 0, marginTop: 2 }}
+      >
+        {!expanded
+          ? null
+          : entries.length === 0
+            ? <div data-run-wait-dock-empty="">{t('activity.dock.empty')}</div>
+            : (
+              <ol
+                data-run-wait-dock-progress-list=""
+                style={{ listStyle: 'none', margin: 0, padding: 0, minWidth: 0 }}
+              >
+                {entries.map((entry, index) => (
+                  <li
+                    key={`${entry.requestId}:${entry.at}:${index}`}
+                    data-run-wait-dock-progress-entry=""
+                    data-progress-phase={entry.phase}
+                    style={{ display: 'flex', gap: 6, alignItems: 'baseline', minWidth: 0 }}
+                  >
+                    <time
+                      dateTime={entry.at}
+                      title={entry.at}
+                      style={{ flex: 'none', fontVariantNumeric: 'tabular-nums', opacity: 0.75 }}
+                    >
+                      {progressClock(entry.at)}
+                    </time>
+                    <span
+                      data-run-wait-dock-progress-text=""
+                      style={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}
+                    >
+                      {progressEntryPhraseOf(entry, t)}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
       </div>
-      {activityText === undefined || activityText === ''
-        ? null
-        : (
-          <div
-            data-run-wait-dock-activity={latest?.phase ?? ''}
-            title={latest?.text}
-            style={{
-              minWidth: 0,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              opacity: 0.85,
-            }}
-          >
-            {activityText}
-          </div>
-        )}
-      {earlier.length === 0
-        ? null
-        : (
-          <details data-run-wait-dock-history="" style={{ marginTop: 2 }}>
-            <summary style={{ cursor: 'pointer', opacity: 0.75 }}>
-              {t('activity.dock.more', { count: earlier.length })}
-            </summary>
-            <ol style={{ listStyle: 'none', margin: 0, padding: '2px 0 0', minWidth: 0 }}>
-              {earlier.map((entry, index) => (
-                <li
-                  key={`${entry.requestId}:${entry.at}:${index}`}
-                  data-run-wait-dock-history-entry=""
-                  title={entry.text}
-                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.75 }}
-                >
-                  {singleLine(entry.text)}
-                </li>
-              ))}
-            </ol>
-          </details>
-        )}
     </section>
   )
 }
 
-/**
- * The ONE summary line of an orchestrator row. It answers "what is it waiting
- * for" only: verifying with elapsed, merging with ticket and elapsed, queue
- * position, N Workers running, or idle. It never names the output tail.
- * @param run - one run row.
- * @param now - current time for elapsed labels.
- * @param t - locale-bound translator.
- * @returns the summary text, or undefined for a terminal run with nothing to add.
- */
 function runSummaryOf(run: RunActivityRun, now: number, t: Translator): string | undefined {
   if (run.waiting?.reason === 'waiting-review') {
     const seconds = secondsSince(run.updatedAt, now)
@@ -849,9 +1031,9 @@ function progressClock(at: string): string {
 
 /**
  * The expanded body's bounded waiting-progress log, read from the run record's
- * `progress.activity`. This is the labelled fallback while DSH offers no
- * plugin-record append API this plugin may call: the entries never enter the
- * orchestrator Session event stream, messages, or model context.
+ * `progress.activity`: all entries, each a local clock plus a localized
+ * phrase (never the diagnostic `text`). The entries stay out of the
+ * orchestrator Session event stream, messages and model context.
  */
 function RunActivityProgress({
   entries,
@@ -868,9 +1050,6 @@ function RunActivityProgress({
     >
       <div data-run-activity-progress-title="" style={{ fontWeight: 600 }}>
         {t('activity.progress.title')}
-      </div>
-      <div data-run-activity-progress-fallback="" style={{ opacity: 0.75, marginBottom: 4 }}>
-        {t('activity.progress.fallback')}
       </div>
       <ol data-run-activity-progress-list="" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
         {entries.map((entry, index) => (
@@ -891,7 +1070,7 @@ function RunActivityProgress({
               data-run-activity-progress-text=""
               style={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}
             >
-              {singleLine(entry.text)}
+              {progressEntryPhraseOf(entry, t)}
             </span>
           </li>
         ))}

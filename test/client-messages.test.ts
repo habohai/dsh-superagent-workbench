@@ -194,3 +194,55 @@ test('the orchestrator activity summaries exist in zh and en and never mention t
   assert.match(zh['activity.elapsed.minutes'], /分/)
   assert.match(en['activity.summary.merging'], /Merging/i)
 })
+
+test('the run wait dock and its progress list are localized in zh and en without the old raw-log copy', () => {
+  const keys = [
+    'activity.dock.state.running',
+    'activity.dock.state.waiting-integration',
+    'activity.dock.state.waiting-review',
+    'activity.dock.state.active',
+    'activity.dock.what.review',
+    'activity.dock.what.running',
+    'activity.dock.what.integrate',
+    'activity.dock.what.default',
+    'activity.dock.empty',
+    'activity.progress.title',
+    'activity.progress.preparing',
+    'activity.progress.merging',
+    'activity.progress.verifying',
+    'activity.progress.cleanup',
+    'activity.progress.waiting',
+    'activity.progress.done',
+    'activity.progress.output',
+    'activity.progress.position',
+    'activity.progress.positionAhead',
+    'activity.progress.other',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+    assert.equal(/\[queue\]|→|elapsed|fallback/i.test(`${en[key]} ${zh[key]}`), false, `${key} never shows raw log text`)
+  }
+
+  assert.equal(zh['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity}')
+  assert.equal(en['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity}')
+  assert.equal(zh['activity.dock.state.waiting-review'], '等待验收')
+  assert.match(en['activity.dock.state.waiting-review'], /review/i)
+  assert.match(zh['activity.progress.preparing'], /正在准备 \{task\} 的 \{kind\}/)
+  assert.match(en['activity.progress.preparing'], /Preparing the \{kind\} for \{task\}/)
+  assert.match(zh['activity.progress.verifying'], /正在验证 \{detail\}/)
+  assert.match(zh['activity.progress.output'], /验证输出：\{output\}/)
+  assert.match(en['activity.progress.output'], /Verification output: \{output\}/)
+  assert.match(zh['activity.progress.positionAhead'], /\{position\}/)
+  assert.match(zh['activity.progress.positionAhead'], /\{ahead\}/)
+  assert.equal(/fallback|等待进度（/i.test(`${en['activity.progress.title']} ${zh['activity.progress.title']}`), false)
+
+  assert.equal('activity.progress.fallback' in en, false, 'the internal fallback explanation is gone')
+  assert.equal('activity.progress.fallback' in zh, false)
+  assert.equal('activity.dock.more' in en, false, 'the earlier-progress fold copy is gone')
+  assert.equal('activity.dock.more' in zh, false)
+  assert.equal('activity.dock.history' in en, false)
+})

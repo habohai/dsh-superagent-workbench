@@ -98,7 +98,12 @@ export interface RunActivityWaiting {
   requests: RunActivityWaitingRequest[]
 }
 
-/** One detailed queue-waiting progress line from the run record's `progress.activity`. */
+/**
+ * One detailed queue-waiting progress line from the run record's
+ * `progress.activity`. `text` is the durable diagnostic record; the optional
+ * structured fields below are what the Client localizes for display (the raw
+ * text is never rendered).
+ */
 export interface RunActivityProgressEntry {
   /** RFC 3339 time the line was recorded. */
   at: string
@@ -108,6 +113,18 @@ export interface RunActivityProgressEntry {
   phase: string
   /** Human-readable line recorded while the run waited (stage, elapsed, output tail, queue position). */
   text: string
+  /** Queue request kind the line describes (`worktree` / `integrate` / `verify` / `closeout`). */
+  kind?: string
+  /** Task the queue request works on. */
+  task?: string
+  /** Short detail of the stage, for example the verification command. */
+  detail?: string
+  /** Last output line recorded while a verification request ran. */
+  output?: string
+  /** 1-based queue position while the request waited in its lane. */
+  position?: number
+  /** Number of requests ahead in the lane while the request was queued. */
+  ahead?: number
 }
 
 /** One run row: the feature-state projection plus its own tickets. */
@@ -296,6 +313,12 @@ function isRunActivityProgressEntry(value: unknown): value is RunActivityProgres
   if (!isRecord(value)) return false
   for (const key of ['at', 'requestId', 'phase', 'text']) {
     if (typeof value[key] !== 'string') return false
+  }
+  for (const key of ['kind', 'task', 'detail', 'output'] as const) {
+    if (value[key] !== undefined && typeof value[key] !== 'string') return false
+  }
+  for (const key of ['position', 'ahead'] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== 'number' || !Number.isFinite(value[key]))) return false
   }
   return true
 }
