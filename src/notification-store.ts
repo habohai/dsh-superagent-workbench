@@ -5,10 +5,20 @@
  * directory) carries everything the notification feature must remember across
  * a Host restart:
  *
- * - `subscriptions`: who asked to be told about which feature. The default is
- *   absence, so an empty file means "send nothing". A subscription is keyed by
- *   `(chatId, threadId, workspace, feature)`, records `by` (only `human` may
- *   subscribe) and `at`.
+ * - `workspaceSwitches`: one workspace-level "send notifications" master
+ *   switch per Workspace root. Its default is **off**, so a missing record
+ *   means "send nothing". A record may also carry the controller-p2p
+ *   conversation the panel resolved when the switch was turned on; that is
+ *   the delivery target of the Workspace's default-on features.
+ * - `featureSwitches`: per-feature switch overrides. The default is **on**,
+ *   so a feature with no record (including a feature that did not exist when
+ *   the Workspace switch was enabled) is on. A notification is effective only
+ *   when `workspace switch AND feature switch` is true.
+ * - `subscriptions`: recorded delivery targets, keyed by
+ *   `(chatId, threadId, workspace, feature)`. A subscription record no longer
+ *   means "notifications are on": the effective judgement above decides.
+ *   `on` still records the controller-p2p target it resolved, so existing
+ *   per-feature targets keep working.
  * - `lastSent`: the dedupe memory `(chatId, workspace, feature, eventKind)` ->
  *   state version. A version is a deterministic snapshot value (a run's
  *   `updatedAt`, a review cycle, a `need_you` content hash), never a wall
@@ -61,20 +71,62 @@ export type NotifyEventKind = (typeof NOTIFY_EVENT_KINDS)[number]
  */
 export type NotifyActor = 'human' | 'agent'
 
-/** One recorded subscription; its identity is the four-key tuple below. */
-export interface NotificationSubscription {
-  /** Provider chat id the subscription delivers to. */
-  chatId: string
-  /** Provider thread / topic id, when the subscription targets a thread. */
-  threadId?: string
+/** Built-in value of the workspace-level notification master switch. */
+export const NOTIFY_WORKSPACE_SWITCH_DEFAULT = false
+
+/** Built-in value of a per-feature switch (new features are on by default). */
+export const NOTIFY_FEATURE_SWITCH_DEFAULT = true
+
+/**
+ * One stored delivery target. The record is keyed by the four-key tuple
+ * below; its *presence* no longer turns notifications on.
+ */
+export interface NotificationDeliveryTarget extends ConversationRef {
   /** Absolute Workspace root the feature belongs to. */
   workspace: string
   /** Feature directory name under `.scratch/`. */
   feature: string
+}
+
+/** One recorded subscription target; its identity is the four-key tuple below. */
+export interface NotificationSubscription extends NotificationDeliveryTarget {
   /** Source of the subscription; only `human` is ever stored. */
   by: NotifyActor
   /** ISO time the subscription was first written. */
   at: string
+}
+
+/**
+ * One stored workspace-level master switch. A missing record means the
+ * default (`NOTIFY_WORKSPACE_SWITCH_DEFAULT`, off).
+ */
+export interface NotificationWorkspaceSwitch {
+  /** Absolute Workspace root the switch belongs to. */
+  workspace: string
+  /** The workspace master switch value. */
+  enabled: boolean
+  /**
+   * Controller-p2p conversation the panel resolved when the switch was turned
+   * on. It is the target of the default-on features without a per-feature
+   * subscription target; optional because the store-level switch may be set
+   * without choosing a target.
+   */
+  chatId?: string
+  /** Optional thread/topic inside `chatId`. */
+  threadId?: string
+}
+
+/**
+ * One stored per-feature switch override. A missing record means the default
+ * (`NOTIFY_FEATURE_SWITCH_DEFAULT`, on).
+ */
+export interface NotificationFeatureSwitch {
+  /** Absolute Workspace root the feature belongs to. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** The per-feature switch value. */
+  enabled: boolean
 }
 
 /** Identity of one subscription. */
@@ -132,7 +184,12 @@ export interface PendingNotification extends ConversationRef {
 /** The whole notification state file. */
 export interface NotificationState {
   version: 1
+  /** Recorded delivery targets; presence alone never means "on". */
   subscriptions: NotificationSubscription[]
+  /** Workspace-level master switches; absent = off (the default). */
+  workspaceSwitches: NotificationWorkspaceSwitch[]
+  /** Per-feature switch overrides; absent = on (the default). */
+  featureSwitches: NotificationFeatureSwitch[]
   /** Dedupe key (`dedupeKey`) -> the last state version sent for it. */
   lastSent: Record<string, string>
   /** Per-chat buckets, keyed by chatId, refilled by the notification policy. */
@@ -170,9 +227,17 @@ export function notificationStatePath(): string {
   return dshPath('data', 'dsh-superagent-workbench', 'notifications.json')
 }
 
-/** A fresh, empty state: no subscription means nothing is ever sent. */
+/** A fresh state: the workspace switch defaults off, so nothing is sent. */
 export function emptyNotificationState(): NotificationState {
-  return { version: 1, subscriptions: [], lastSent: {}, bucket: {}, pending: [] }
+  return {
+    version: 1,
+    subscriptions: [],
+    workspaceSwitches: [],
+    featureSwitches: [],
+    lastSent: {},
+    bucket: {},
+    pending: [],
+  }
 }
 
 /**
@@ -308,6 +373,202 @@ export function parseDedupeKey(key: string): DecodedDedupeKey | undefined {
   return { chatId, workspace, feature, eventKind: eventKind as NotifyEventKind }
 }
 
+/** Find the stored workspace master switch for one Workspace root. */
+export function findWorkspaceSwitch(
+  state: NotificationState,
+  workspace: string,
+): NotificationWorkspaceSwitch | undefined {
+  return state.workspaceSwitches.find(entry => entry.workspace === workspace)
+}
+
+/**
+ * Whether the workspace-level master switch is on. A missing record uses the
+ * built-in default, which is off.
+ */
+export function workspaceSwitchEnabled(state: NotificationState, workspace: string): boolean {
+  return findWorkspaceSwitch(state, workspace)?.enabled ?? NOTIFY_WORKSPACE_SWITCH_DEFAULT
+}
+
+/** Find the stored per-feature switch override for one feature. */
+export function findFeatureSwitch(
+  state: NotificationState,
+  workspace: string,
+  feature: string,
+): NotificationFeatureSwitch | undefined {
+  return state.featureSwitches.find(entry => entry.workspace === workspace && entry.feature === feature)
+}
+
+/**
+ * Whether one feature's switch is on. A feature with no record uses the
+ * built-in default, which is on (also for a feature created after the switch
+ * was last written).
+ */
+export function featureSwitchEnabled(
+  state: NotificationState,
+  workspace: string,
+  feature: string,
+): boolean {
+  return findFeatureSwitch(state, workspace, feature)?.enabled ?? NOTIFY_FEATURE_SWITCH_DEFAULT
+}
+
+/**
+ * The effective notification judgement: the workspace master switch AND the
+ * per-feature switch. Both sides default independently (workspace off,
+ * feature on).
+ */
+export function notificationEnabled(
+  state: NotificationState,
+  workspace: string,
+  feature: string,
+): boolean {
+  return workspaceSwitchEnabled(state, workspace) && featureSwitchEnabled(state, workspace, feature)
+}
+
+/** Input for writing the workspace-level master switch. */
+export interface SetWorkspaceSwitchInput {
+  workspace: string
+  enabled: boolean
+  /**
+   * Controller-p2p target the panel resolved when turning the switch on.
+   * Optional for a store-level switch; the operations layer resolves it.
+   */
+  chatId?: string
+  threadId?: string
+}
+
+/** Outcome of `setWorkspaceSwitch`. */
+export interface SetWorkspaceSwitchResult {
+  workspaceSwitch: NotificationWorkspaceSwitch
+  /** False when the stored switch value and target were already this value. */
+  changed: boolean
+}
+
+/**
+ * Upsert the workspace-level master switch (default off).
+ * @param state - loaded state, mutated in place.
+ * @param input - Workspace root, value and optional resolved target.
+ * @returns the stored switch and whether this call changed it.
+ */
+export function setWorkspaceSwitch(
+  state: NotificationState,
+  input: SetWorkspaceSwitchInput,
+): SetWorkspaceSwitchResult {
+  const workspace = requireText(input.workspace, 'workspace')
+  if (typeof input.enabled !== 'boolean') {
+    throw new NotificationError(
+      'notify-invalid-subscription',
+      'The workspace notification switch requires an explicit boolean `enabled`.',
+      { workspace },
+    )
+  }
+  const chatId = input.chatId === undefined ? undefined : requireText(input.chatId, 'chatId')
+  const threadId = optionalText(input.threadId, 'threadId')
+  if (threadId !== undefined && chatId === undefined) {
+    throw new NotificationError(
+      'notify-invalid-subscription',
+      'A notification switch threadId requires a chatId.',
+      { workspace },
+    )
+  }
+  const existing = findWorkspaceSwitch(state, workspace)
+  const workspaceSwitch: NotificationWorkspaceSwitch = {
+    workspace,
+    enabled: input.enabled,
+    ...(chatId === undefined ? {} : { chatId }),
+    ...(threadId === undefined ? {} : { threadId }),
+  }
+  const changed = existing === undefined
+    || existing.enabled !== workspaceSwitch.enabled
+    || existing.chatId !== workspaceSwitch.chatId
+    || existing.threadId !== workspaceSwitch.threadId
+  if (existing === undefined) state.workspaceSwitches.push(workspaceSwitch)
+  else state.workspaceSwitches[state.workspaceSwitches.indexOf(existing)] = workspaceSwitch
+  return { workspaceSwitch, changed }
+}
+
+/** Input for writing one per-feature switch. */
+export interface SetFeatureSwitchInput {
+  workspace: string
+  feature: string
+  enabled: boolean
+}
+
+/** Outcome of `setFeatureSwitch`. */
+export interface SetFeatureSwitchResult {
+  featureSwitch: NotificationFeatureSwitch
+  /** False when the effective feature switch value was already this value. */
+  changed: boolean
+}
+
+/**
+ * Upsert one per-feature switch override (default on).
+ * @param state - loaded state, mutated in place.
+ * @param input - Workspace root, feature directory name and switch value.
+ * @returns the stored switch and whether the effective value changed.
+ */
+export function setFeatureSwitch(
+  state: NotificationState,
+  input: SetFeatureSwitchInput,
+): SetFeatureSwitchResult {
+  const workspace = requireText(input.workspace, 'workspace')
+  const feature = requireText(input.feature, 'feature')
+  if (typeof input.enabled !== 'boolean') {
+    throw new NotificationError(
+      'notify-invalid-subscription',
+      'A feature notification switch requires an explicit boolean `enabled`.',
+      { workspace, feature },
+    )
+  }
+  const previous = featureSwitchEnabled(state, workspace, feature)
+  const existing = findFeatureSwitch(state, workspace, feature)
+  const featureSwitch: NotificationFeatureSwitch = { workspace, feature, enabled: input.enabled }
+  if (existing === undefined) state.featureSwitches.push(featureSwitch)
+  else state.featureSwitches[state.featureSwitches.indexOf(existing)] = featureSwitch
+  return { featureSwitch, changed: previous !== input.enabled }
+}
+
+/**
+ * The effective delivery targets of one `(workspace, feature)`.
+ *
+ * Returns nothing unless `workspace switch AND feature switch` is true. When
+ * it is, explicit subscription targets for the feature come first (one per
+ * chat, file order, exactly like the old `subscribedTargets`), followed by
+ * the Workspace switch's resolved controller-p2p target when it names another
+ * chat. That target is what lets a default-on feature with no subscription
+ * record notify as soon as the workspace master switch is on.
+ * @param state - loaded state.
+ * @param workspace - absolute Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the distinct delivery targets.
+ */
+export function notificationTargets(
+  state: NotificationState,
+  workspace: string,
+  feature: string,
+): NotificationDeliveryTarget[] {
+  if (!notificationEnabled(state, workspace, feature)) return []
+  const targets: NotificationDeliveryTarget[] = []
+  const chats = new Set<string>()
+  for (const subscription of state.subscriptions) {
+    if (subscription.workspace !== workspace || subscription.feature !== feature) continue
+    if (chats.has(subscription.chatId)) continue
+    chats.add(subscription.chatId)
+    targets.push(subscription)
+  }
+  const workspaceSwitch = findWorkspaceSwitch(state, workspace)
+  if (workspaceSwitch?.enabled === true
+    && workspaceSwitch.chatId !== undefined
+    && !chats.has(workspaceSwitch.chatId)) {
+    targets.push({
+      chatId: workspaceSwitch.chatId,
+      ...(workspaceSwitch.threadId === undefined ? {} : { threadId: workspaceSwitch.threadId }),
+      workspace,
+      feature,
+    })
+  }
+  return targets
+}
+
 /**
  * Find the exact subscription for a four-key tuple.
  * @param state - loaded state.
@@ -329,26 +590,36 @@ export function findSubscription(
 }
 
 /**
- * Every subscription that could deliver one event. A key without a thread
- * matches every thread of that chat; the dedupe identity then suppresses the
- * event for the whole chat.
+ * Every effective delivery target that matches one event key. The workspace
+ * switch AND feature switch must both be on; a missing switch uses its own
+ * default. A key without a thread matches every thread of that chat; the
+ * dedupe identity then suppresses the event for the whole chat.
  * @param state - loaded state.
  * @param key - the event identity.
- * @returns the matching subscriptions in file order.
+ * @returns the matching delivery targets.
  */
-export function matchingSubscriptions(
+export function matchingNotificationTargets(
   state: NotificationState,
   key: NotificationKey,
-): NotificationSubscription[] {
+): NotificationDeliveryTarget[] {
   const chatId = requireText(key.chatId, 'chatId')
   const workspace = requireText(key.workspace, 'workspace')
   const feature = requireText(key.feature, 'feature')
   const threadId = optionalText(key.threadId, 'threadId')
   requireEventKind(key.eventKind)
-  return state.subscriptions.filter(subscription => subscription.chatId === chatId
-    && subscription.workspace === workspace
-    && subscription.feature === feature
-    && (threadId === undefined || subscription.threadId === threadId))
+  return notificationTargets(state, workspace, feature).filter(target => target.chatId === chatId
+    && (threadId === undefined || target.threadId === threadId))
+}
+
+/**
+ * Legacy name of {@link matchingNotificationTargets}. It now returns the
+ * effective (AND-gated) delivery targets, never raw subscription records.
+ */
+export function matchingSubscriptions(
+  state: NotificationState,
+  key: NotificationKey,
+): NotificationDeliveryTarget[] {
+  return matchingNotificationTargets(state, key)
 }
 
 /** Input for writing one subscription. */
@@ -372,6 +643,8 @@ export interface SubscribeResult {
  * This is the single write gate for "who may subscribe": any source other
  * than `human` is refused with a readable reason before the state is touched.
  * Re-subscribing the same tuple is idempotent and keeps the original `at`.
+ * Recording a target does **not** turn notifications on: the workspace switch
+ * (default off) AND the feature switch (default on) still decide delivery.
  * @param state - loaded state, mutated in place.
  * @param input - subscription identity, source and time.
  * @returns the stored record and whether it was new.
@@ -436,12 +709,12 @@ export interface FeatureNotificationCleanup {
  * Close the notification state of one feature: drop every subscription and
  * every pending entry for exactly one `(workspace, feature)` pair.
  *
- * This is the archive cleanup, not a user `off`: every conversation that
- * subscribed to the feature is removed at once, so no buffered or later event
- * can be delivered to a feature that left the panel and the scheduler. Only
- * `subscriptions` and `pending` are touched — `lastSent` keeps its dedupe
- * memory (it never invents a subscription) and the token buckets stay per
- * chat. Other features and other workspaces are left untouched.
+ * This is the archive cleanup, not a user `off`: every delivery target and
+ * pending entry of the feature is removed at once, and the feature's switch
+ * override is dropped so it is not left behind. No buffered or later event can
+ * be delivered to a feature that left the panel and the scheduler. `lastSent`
+ * keeps its dedupe memory and the token buckets stay per chat; other features,
+ * other workspaces and the workspace master switch are left untouched.
  * @param state - loaded state, mutated in place.
  * @param workspace - canonical Workspace root of the archived feature.
  * @param feature - feature directory name under `.scratch/`.
@@ -462,15 +735,18 @@ export function clearFeatureNotifications(
   if (removedPending > 0) {
     state.pending = state.pending.filter(entry => !matches(entry))
   }
+  state.featureSwitches = state.featureSwitches.filter(entry => !matches(entry))
   return { removedSubscriptions, removedPending }
 }
 
 /**
  * Decide whether one event still needs a send, from state alone.
  *
- * False when nothing is subscribed (the default-off guarantee), false when the
- * same state version was already recorded, true otherwise. This function only
- * reads: it never records a send, so a false answer has no side effect.
+ * False when the workspace switch AND the feature switch are not both on (the
+ * defaults are workspace off, feature on), false when no delivery target
+ * matches the key, false when the same state version was already recorded,
+ * true otherwise. This function only reads: it never records a send, so a
+ * false answer has no side effect.
  * Conversation-level pre-send validation lives in `NotifyOperations`.
  * @param state - loaded state.
  * @param key - the event identity.
@@ -483,7 +759,7 @@ export function notificationNeedsSend(
   version: string,
 ): boolean {
   const stateVersion = requireVersion(version)
-  if (matchingSubscriptions(state, key).length === 0) return false
+  if (matchingNotificationTargets(state, key).length === 0) return false
   return state.lastSent[dedupeKey(key)] !== stateVersion
 }
 
@@ -504,7 +780,7 @@ export function notificationMarkSent(
   version: string,
 ): boolean {
   const stateVersion = requireVersion(version)
-  if (matchingSubscriptions(state, key).length === 0) return false
+  if (matchingNotificationTargets(state, key).length === 0) return false
   state.lastSent[dedupeKey(key)] = stateVersion
   return true
 }
@@ -595,11 +871,60 @@ function parseState(parsed: unknown, file: string): NotificationState {
     throw invalidState(file, 'subscriptions must be an array')
   }
   const subscriptions = record.subscriptions.map((entry, index) => parseSubscription(entry, file, index))
+  const workspaceSwitches = parseWorkspaceSwitches(record.workspaceSwitches, file)
+  const featureSwitches = parseFeatureSwitches(record.featureSwitches, file)
 
   const lastSent = parseLastSent(record.lastSent, file)
   const bucket = parseBucket(record.bucket, file)
   const pending = parsePending(record.pending, file)
-  return { version: 1, subscriptions, lastSent, bucket, pending }
+  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending }
+}
+
+function parseWorkspaceSwitches(value: unknown, file: string): NotificationWorkspaceSwitch[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalidState(file, 'workspaceSwitches must be an array')
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `workspaceSwitches[${index}] must be an object`)
+    }
+    const record = entry as Record<string, unknown>
+    const workspace = readText(record.workspace, file, `workspaceSwitches[${index}].workspace`)
+    if (typeof record.enabled !== 'boolean') {
+      throw invalidState(file, `workspaceSwitches[${index}].enabled must be a boolean`)
+    }
+    const chatId = record.chatId === undefined
+      ? undefined
+      : readText(record.chatId, file, `workspaceSwitches[${index}].chatId`)
+    const threadId = record.threadId === undefined
+      ? undefined
+      : readText(record.threadId, file, `workspaceSwitches[${index}].threadId`)
+    if (threadId !== undefined && chatId === undefined) {
+      throw invalidState(file, `workspaceSwitches[${index}].threadId requires chatId`)
+    }
+    return {
+      workspace,
+      enabled: record.enabled,
+      ...(chatId === undefined ? {} : { chatId }),
+      ...(threadId === undefined ? {} : { threadId }),
+    }
+  })
+}
+
+function parseFeatureSwitches(value: unknown, file: string): NotificationFeatureSwitch[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalidState(file, 'featureSwitches must be an array')
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `featureSwitches[${index}] must be an object`)
+    }
+    const record = entry as Record<string, unknown>
+    const workspace = readText(record.workspace, file, `featureSwitches[${index}].workspace`)
+    const feature = readText(record.feature, file, `featureSwitches[${index}].feature`)
+    if (typeof record.enabled !== 'boolean') {
+      throw invalidState(file, `featureSwitches[${index}].enabled must be a boolean`)
+    }
+    return { workspace, feature, enabled: record.enabled }
+  })
 }
 
 function parseSubscription(entry: unknown, file: string, index: number): NotificationSubscription {

@@ -18,7 +18,12 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { HostLanguage } from './host-language.js'
 import { NotifyOperationError } from './notify-operations.js'
-import type { NotifyOperations, NotifyTarget, NotifyUnboundReason } from './notify-operations.js'
+import type {
+  NotifyFeatureSwitchState,
+  NotifyOperations,
+  NotifyTarget,
+  NotifyUnboundReason,
+} from './notify-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { NotificationSubscription, NotifyEventKind } from './notification-store.js'
@@ -33,7 +38,7 @@ export const NOTIFY_TOOL_ACTIONS = ['on', 'off', 'status'] as const
 export type NotifyToolAction = (typeof NOTIFY_TOOL_ACTIONS)[number]
 
 /** Chinese text for the `superagent_notify` tool description. */
-export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理 Superagent 进度通知的订阅，只做数据层：不检测事件、不渲染、也不发送任何消息。action=on 由人类显式要求时，为调用会话绑定的 Workspace + 指定 feature 开启通知；只有人类可以订阅，Host 检测到非人类来源（例如 subagent 会话，或 by 不是 human）时会拒绝并给出可读原因，agent 不能自己订阅。action=off 关闭该 feature 的订阅（可用 chatId/threadId 只关一个群/话题）。action=status 只读返回当前订阅、最近一次各事件记录的发送状态版本、通知目标会话与未绑定原因；没有任何订阅时通知保持默认关闭。通知目标一律按总控 Session（portfolio-controller.json 的 controller.sessionId）的 gateway bot p2p 绑定解析，不是调用会话自己的绑定：总控未绑定、或绑定了多个 p2p 而未指定 chatId 时，on 报可读错误（多个 p2p 会列出候选）且不写订阅。订阅里只保存 { chatId, threadId }，会话是否可用一律通过 ConversationDirectory 解析。通知默认关闭；去重按 (chatId, workspace, feature, eventKind) 的状态版本判断，同一版本不会重发，重启后仍然成立。"
+export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理 Superagent 进度通知的开关，只做数据层：不检测事件、不渲染、也不发送任何消息。通知模型是 workspace 级总开关（默认关，只在面板修改）AND per-feature 开关（默认开）：两个都开才会发送。action=on 由人类显式要求时，打开调用会话绑定的 Workspace + 指定 feature 的 feature 开关并记录总控 p2p 目标；只有人类可以订阅，Host 检测到非人类来源（例如 subagent 会话，或 by 不是 human）时会拒绝并给出可读原因，agent 不能自己订阅。action=off 关闭该 feature 的开关并删除它的通知目标。action=status 只读返回 workspace 总开关、每个 feature 开关及其生效值、已记录的通知目标、最近一次各事件记录的发送状态版本、通知目标会话与未绑定原因；workspace 开关默认关，所以默认不发送，feature 开关默认开（新 feature 也默认开）。通知目标一律按总控 Session（portfolio-controller.json 的 controller.sessionId）的 gateway bot p2p 绑定解析，不是调用会话自己的绑定：总控未绑定、或绑定了多个 p2p 而未指定 chatId 时，on 报可读错误（多个 p2p 会列出候选）且不写订阅。通知目标只保存 { chatId, threadId }，会话是否可用一律通过 ConversationDirectory 解析。去重按 (chatId, workspace, feature, eventKind) 的状态版本判断，同一版本不会重发，重启后仍然成立。"
 
 const NOTIFY_SUBSCRIPTION_SCHEMA = {
   type: 'object',
@@ -89,6 +94,16 @@ const NOTIFY_UNBOUND_REASON_SCHEMA = {
   },
 } as const
 
+const NOTIFY_FEATURE_SWITCH_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    feature: { type: 'string', required: true },
+    enabled: { type: 'boolean', required: true },
+    effective: { type: 'boolean', required: true },
+  },
+} as const
+
 const NOTIFY_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: true,
@@ -98,10 +113,16 @@ const NOTIFY_RESULT_SCHEMA = {
     workspace: { type: 'string', required: true },
     feature: { type: 'string' },
     created: { type: 'boolean' },
+    changed: { type: 'boolean' },
+    enabled: { type: 'boolean' },
     removed: { type: 'integer' },
     subscription: NOTIFY_SUBSCRIPTION_SCHEMA,
     subscriptions: { type: 'array', required: true, items: NOTIFY_SUBSCRIPTION_SCHEMA },
     lastSent: { type: 'array', required: true, items: NOTIFY_LAST_SENT_SCHEMA },
+    /** The workspace-level master switch (default off). */
+    workspaceSwitch: { type: 'boolean' },
+    /** The per-feature switches under `.scratch/` (default on). */
+    featureSwitches: { type: 'array', items: NOTIFY_FEATURE_SWITCH_SCHEMA },
     bound: { type: 'boolean' },
     target: NOTIFY_TARGET_SCHEMA,
     unboundReason: NOTIFY_UNBOUND_REASON_SCHEMA,
@@ -125,9 +146,15 @@ interface NotifyToolResult {
   workspace: string
   feature?: string
   created?: boolean
+  changed?: boolean
+  enabled?: boolean
   removed?: number
   subscription?: NotificationSubscription
   subscriptions: NotificationSubscription[]
+  /** The workspace-level master switch (default off). */
+  workspaceSwitch?: boolean
+  /** The per-feature switch values (default on). */
+  featureSwitches?: NotifyFeatureSwitchState[]
   lastSent: Array<{
     key: string
     version: string
@@ -160,12 +187,13 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
 
   registerHostTool(ctx, defineTool({
     name: NOTIFY_TOOL_NAME,
-    description: localizeHostText(ctx, 'Manage Superagent progress-notification subscriptions. '
+    description: localizeHostText(ctx, 'Manage Superagent progress-notification subscriptions and switches. '
       + 'This is the data layer only: it detects no events, renders no message and sends nothing. '
-      + 'action=on enables notifications for the current Session\'s bound Workspace plus one feature when a human explicitly asks for it. '
+      + 'The model is a workspace-level master switch (default off; the panel, not this tool, changes it) AND a per-feature switch (default on): a notification is effective only when both are on. '
+      + 'action=on turns the feature switch on for the current Session\'s bound Workspace plus one feature when a human explicitly asks for it and records its controller-p2p target. '
       + 'Only a human may subscribe: the Host refuses a Session it observed as subagent and any source other than human with a readable reason, so an agent cannot subscribe itself. '
-      + 'action=off turns the feature\'s subscription off (name chatId/threadId to close one chat or thread only). '
-      + 'action=status is read-only and returns the current subscriptions, the last state version recorded per event, the notification target and any unbound reason; with no subscription notifications stay off by default. '
+      + 'action=off turns the feature switch off and drops its delivery targets. '
+      + 'action=status is read-only and returns the workspace switch, every feature switch with its effective value, the recorded targets, the last state version recorded per event, the notification target and any unbound reason; the workspace switch is off by default and each feature switch is on by default (new features too), so nothing is sent until both are on. '
       + 'The notification target is always the gateway-bot p2p binding of the Portfolio Controller Session (portfolio-controller.json\'s controller.sessionId), never the calling Session\'s own binding: an unbound controller or several p2p candidates makes on fail with a readable error, listing the candidates when there are several, and no subscription is written. '
       + 'A subscription stores only { chatId, threadId } and every conversation question is resolved through ConversationDirectory. '
       + 'Dedupe is keyed by the state version of (chatId, workspace, feature, eventKind): an unchanged version is not re-sent, including after a Host restart.', NOTIFY_TOOL_DESCRIPTION_ZH),
@@ -174,7 +202,7 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
         type: 'string',
         required: true,
         enum: [...NOTIFY_TOOL_ACTIONS],
-        description: localizeHostText(ctx, 'on enables notifications for one feature, off disables them, status reads them without writing.', 'on 为指定 feature 开启通知，off 关闭通知，status 只读返回订阅与最近发送记录。'),
+        description: localizeHostText(ctx, 'on turns one feature\'s switch on, off turns it off, status reads the workspace switch and the feature switches without writing.', 'on 打开指定 feature 的开关，off 关闭它，status 只读返回 workspace 总开关、各 feature 开关与最近发送记录。'),
       },
       feature: {
         type: 'string',
@@ -182,7 +210,7 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
       },
       workspace: {
         type: 'string',
-        description: localizeHostText(ctx, 'Optional explicit Workspace root; must equal the Session\'s bound Workspace.', '可选的 Workspace 根路径；必须等于当前会话绑定的 Workspace。'),
+        description: localizeHostText(ctx, 'Optional explicit Workspace root; must equal the Session\'s bound Workspace. The workspace-level master switch can only be changed in the panel.', '可选的 Workspace 根路径；必须等于当前会话绑定的 Workspace。workspace 级总开关只能在面板修改。'),
       },
       chatId: {
         type: 'string',
@@ -275,6 +303,8 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
           workspace: result.workspace,
           feature: result.feature,
           created: result.created,
+          changed: result.changed,
+          enabled: result.enabled,
           subscription: result.subscription,
           subscriptions: [result.subscription],
           lastSent: [],
@@ -293,6 +323,8 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
           message: result.message,
           workspace: result.workspace,
           feature: result.feature,
+          changed: result.changed,
+          enabled: result.enabled,
           removed: result.removed.length,
           subscriptions: [],
           lastSent: [],
@@ -310,6 +342,8 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
         message: result.message,
         workspace: result.workspace,
         ...(result.feature === undefined ? {} : { feature: result.feature }),
+        workspaceSwitch: result.workspaceSwitch,
+        featureSwitches: result.featureSwitches,
         subscriptions: result.subscriptions,
         lastSent: result.lastSent,
         bound: result.bound,

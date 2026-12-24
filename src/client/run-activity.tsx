@@ -673,10 +673,14 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
       data-run-wait-dock-state={run.runStatus}
       aria-label={t('activity.dock.aria', { feature: run.feature })}
       style={{
+        boxSizing: 'border-box',
+        width: 'calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance)'
+          + ' - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset))',
+        maxWidth: 'calc(var(--dsh-composer-card-max-width)'
+          + ' - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset))',
+        margin: '0 auto 6px',
+        padding: '0 var(--dsh-composer-dock-inset)',
         minWidth: 0,
-        margin: 0,
-        marginBottom: 6,
-        padding: 0,
         fontSize: 12,
         lineHeight: '18px',
         color: 'var(--dsw-alias-label-secondary)',

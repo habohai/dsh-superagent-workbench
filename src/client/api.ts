@@ -607,6 +607,13 @@ function isNotifyTargetView(value: unknown): value is NotifyTargetView {
     && (value.sessionId === undefined || typeof value.sessionId === 'string')
 }
 
+function isNotifyFeatureSwitchView(value: unknown): value is NotifyFeatureSwitchView {
+  if (!isJsonRecord(value)) return false
+  return typeof value.feature === 'string' && value.feature !== ''
+    && typeof value.enabled === 'boolean'
+    && typeof value.effective === 'boolean'
+}
+
 function isNotifyUnboundReasonView(value: unknown): value is NotifyUnboundReasonView {
   if (!isJsonRecord(value)) return false
   return typeof value.code === 'string' && typeof value.kind === 'string'
@@ -627,6 +634,9 @@ export function readNotifyStatus(value: unknown): NotifyStatusResult {
     && typeof value.workspace === 'string' && value.workspace !== ''
     && (value.feature === undefined || typeof value.feature === 'string')
     && Array.isArray(value.subscriptions) && value.subscriptions.every(isNotifySubscriptionView)
+    && (value.workspaceSwitch === undefined || typeof value.workspaceSwitch === 'boolean')
+    && (value.featureSwitches === undefined
+      || (Array.isArray(value.featureSwitches) && value.featureSwitches.every(isNotifyFeatureSwitchView)))
     && typeof value.bound === 'boolean'
     && (value.bound ? isNotifyTargetView(value.target) : isNotifyUnboundReasonView(value.unboundReason))) {
     return value as unknown as NotifyStatusResult
@@ -708,11 +718,26 @@ export interface NotifySubscriptionView {
   at?: string
 }
 
+/** One per-feature switch value as the notify-status read returns it. */
+export interface NotifyFeatureSwitchView {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** The per-feature switch value (default on). */
+  enabled: boolean
+  /** Effective judgement: workspace switch AND this feature switch. */
+  effective: boolean
+}
+
 /** Result of the panel's read-only notify-status command. */
 export interface NotifyStatusResult {
   action: 'status'
   workspace: string
   feature?: string
+  /** The workspace-level master switch (default off). */
+  workspaceSwitch?: boolean
+  /** The per-feature switches under `.scratch/` (default on). */
+  featureSwitches?: NotifyFeatureSwitchView[]
+  /** Recorded delivery targets; presence alone does not mean "on". */
   subscriptions: NotifySubscriptionView[]
   /** True when one conversation can be written to right now. */
   bound: boolean
@@ -751,6 +776,7 @@ export interface WorkspaceRequest {
     | 'notify-status'
     | 'notify-on'
     | 'notify-off'
+    | 'notify-workspace'
     | 'notify-quiet-hours'
     | 'notify-quiet-hours-set'
   path?: string
@@ -797,7 +823,7 @@ export interface WorkspaceRequest {
   chatId?: string
   /** Optional thread/topic inside chatId for the notify actions. */
   threadId?: string
-  /** Global quiet-hours switch for the notify-quiet-hours-set action. */
+  /** Switch value for the notify-workspace and notify-quiet-hours-set actions. */
   enabled?: boolean
   /** Local HH:MM window start for the notify-quiet-hours-set action. */
   start?: string

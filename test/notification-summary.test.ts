@@ -44,7 +44,7 @@ import type {
 } from '../src/notification-summary.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import { NOTIFY_TOOL_NAME } from '../src/notification-tools.js'
-import { NotificationStore, subscribe } from '../src/notification-store.js'
+import { NotificationStore, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
 import { FEISHU_SEND_TOOL_NAME } from '../src/notification-transport.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
 
@@ -86,14 +86,17 @@ async function harness(bindings: readonly ConversationBinding[] = [{
     operations,
     subscribe: async (overrides = {}) => {
       const threadId = overrides.threadId === undefined ? THREAD : overrides.threadId
-      await store.run(state => subscribe(state, {
-        chatId: overrides.chatId ?? CHAT,
-        ...(threadId === null ? {} : { threadId }),
-        workspace,
-        feature: FEATURE,
-        by: 'human',
-        at: NOW,
-      }))
+      await store.run((state) => {
+        setWorkspaceSwitch(state, { workspace, enabled: true })
+        subscribe(state, {
+          chatId: overrides.chatId ?? CHAT,
+          ...(threadId === null ? {} : { threadId }),
+          workspace,
+          feature: FEATURE,
+          by: 'human',
+          at: NOW,
+        })
+      })
     },
     close: async () => {
       await rm(root, { recursive: true, force: true })

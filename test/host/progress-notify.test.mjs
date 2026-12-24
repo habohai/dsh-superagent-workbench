@@ -109,14 +109,17 @@ async function createFeatureWorkspace(label) {
 }
 
 async function subscribe(runtime, workspace, feature = FEATURE) {
-  await runtime.store.run(state => modules.store.subscribe(state, {
-    chatId: CHAT,
-    threadId: THREAD,
-    workspace,
-    feature,
-    by: 'human',
-    at: NOW,
-  }))
+  await runtime.store.run((state) => {
+    modules.store.setWorkspaceSwitch(state, { workspace, enabled: true })
+    modules.store.subscribe(state, {
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace,
+      feature,
+      by: 'human',
+      at: NOW,
+    })
+  })
 }
 
 function completedEvent(workspace, version, tickets = ['01-first']) {
@@ -698,6 +701,52 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(on.ok, true, on.text)
     assert.equal(on.value.subscription.chatId, chatId)
     assert.equal(on.value.subscription.by, 'human')
+
+    // The panel-only workspace master switch resolves and stores the same
+    // controller gateway-bot p2p target; notify-status reports it together
+    // with each default-on feature switch and the effective AND value.
+    const workspaceOn = await callPanel(host.ctx, controllerHandle.agent, {
+      action: 'notify-workspace',
+      workspace,
+      enabled: true,
+    })
+    assert.equal(workspaceOn.ok, true, workspaceOn.text)
+    assert.equal(workspaceOn.value.workspaceSwitch, true)
+    assert.deepEqual(workspaceOn.value.target, {
+      sessionId: controllerSessionId,
+      conversation: { chatId },
+    })
+    const switched = await callPanel(host.ctx, dlHandle.agent, {
+      action: 'notify-status',
+      workspace,
+    })
+    assert.equal(switched.ok, true, switched.text)
+    assert.equal(switched.value.workspaceSwitch, true)
+    assert.deepEqual(switched.value.featureSwitches, [
+      { feature: FEATURE, enabled: true, effective: true },
+    ])
+    const storedSwitch = JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(storedSwitch.workspaceSwitches, [{
+      workspace,
+      enabled: true,
+      chatId,
+    }])
+
+    const workspaceOff = await callPanel(host.ctx, controllerHandle.agent, {
+      action: 'notify-workspace',
+      workspace,
+      enabled: false,
+    })
+    assert.equal(workspaceOff.ok, true, workspaceOff.text)
+    assert.equal(workspaceOff.value.workspaceSwitch, false)
+    const switchedOff = await callPanel(host.ctx, dlHandle.agent, {
+      action: 'notify-status',
+      workspace,
+    })
+    assert.equal(switchedOff.value.workspaceSwitch, false)
+    assert.deepEqual(switchedOff.value.featureSwitches, [
+      { feature: FEATURE, enabled: true, effective: false },
+    ])
   } finally {
     Reflect.deleteProperty(loader, 'entries')
     await controllerHandle.dispose()

@@ -46,6 +46,7 @@ interface Harness {
   workspace: string
   file: string
   subscriptions: () => Promise<Awaited<ReturnType<NotificationStore['read']>>>
+  enableWorkspace: (enabled?: boolean) => Promise<void>
 }
 
 /**
@@ -83,6 +84,9 @@ async function harness(
     workspace,
     file,
     subscriptions: async () => store.read(),
+    enableWorkspace: async (enabled = true) => {
+      await operations.setWorkspaceSwitch({ sessionId: SESSION, workspace, enabled, by: 'human' })
+    },
     close: async () => {
       await rm(root, { recursive: true, force: true })
     },
@@ -359,7 +363,9 @@ test('off removes the feature\'s subscriptions and status reflects the result', 
       feature: FEATURE,
     })
     assert.equal(off.removed.length, 2)
-    assert.match(off.message, /Turned off 2 notification subscription/)
+    assert.equal(off.enabled, false)
+    assert.match(off.message, /Turned off the feature switch/)
+    assert.match(off.message, /removed 2 notification target/)
     const after = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
     assert.deepEqual(after.subscriptions, [])
     assert.match(after.message, /Subscriptions: none/)
@@ -370,13 +376,14 @@ test('off removes the feature\'s subscriptions and status reflects the result', 
       feature: FEATURE,
     })
     assert.equal(again.removed.length, 0)
-    assert.match(again.message, /nothing to turn off/)
+    assert.equal(again.changed, false)
+    assert.match(again.message, /already off/)
   } finally {
     await fixture.close()
   }
 })
 
-test('off can close only one conversation of a feature', async () => {
+test('off turns the whole feature switch off regardless of a supplied conversation', async () => {
   const fixture = await harness({
     bindings: [
       { conversation: { chatId: CHAT, threadId: THREAD }, sessionId: SESSION },
@@ -399,9 +406,171 @@ test('off can close only one conversation of a feature', async () => {
       feature: FEATURE,
       conversation: { chatId: CHAT, threadId: THREAD },
     })
-    assert.deepEqual(off.removed.map(subscription => subscription.chatId), [CHAT])
+    assert.deepEqual(off.removed.map(subscription => subscription.chatId).sort(), [CHAT, 'oc_second_chat'].sort())
     const state = await fixture.subscriptions()
-    assert.deepEqual(state.subscriptions.map(subscription => subscription.chatId), ['oc_second_chat'])
+    assert.deepEqual(state.subscriptions, [])
+    assert.equal(
+      state.featureSwitches.find(entry => entry.workspace === fixture.workspace && entry.feature === FEATURE)?.enabled,
+      false,
+      'the per-feature switch is off (not a per-chat subset)',
+    )
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('status reports the default-off workspace switch and every default-on feature switch', async () => {
+  const fixture = await harness()
+  try {
+    const initial = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(initial.workspaceSwitch, false, 'the workspace master switch defaults off')
+    assert.deepEqual(initial.featureSwitches, [
+      { feature: 'demo', enabled: true, effective: false },
+      { feature: 'other', enabled: true, effective: false },
+    ], 'every existing feature switch defaults on, but the workspace switch keeps it ineffective')
+    assert.match(initial.message, /Workspace switch: off/)
+    assert.match(initial.message, /Feature switches \(default on\): "demo" on \(effective off\), "other" on \(effective off\)/)
+    assert.equal(await exists(fixture.file), false, 'a status read never creates the state file')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('setWorkspaceSwitch writes the master switch, resolves its target, and status reflects it', async () => {
+  const fixture = await harness()
+  try {
+    const enabled = await fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: true,
+      by: 'human',
+    })
+    assert.equal(enabled.action, 'workspace-switch')
+    assert.equal(enabled.workspaceSwitch, true)
+    assert.equal(enabled.changed, true)
+    assert.deepEqual(enabled.target, {
+      sessionId: SESSION,
+      conversation: { chatId: CHAT, threadId: THREAD },
+    })
+    assert.match(enabled.message, /Turned on the notification master switch/)
+
+    const status = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(status.workspaceSwitch, true)
+    assert.deepEqual(status.featureSwitches, [
+      { feature: 'demo', enabled: true, effective: true },
+      { feature: 'other', enabled: true, effective: true },
+    ])
+    assert.match(status.message, /Workspace switch: on/)
+    const state = await fixture.subscriptions()
+    assert.deepEqual(state.workspaceSwitches, [{
+      workspace: fixture.workspace,
+      enabled: true,
+      chatId: CHAT,
+      threadId: THREAD,
+    }], 'the resolved controller-p2p target is stored with the switch')
+
+    const disabled = await fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: false,
+      by: 'human',
+    })
+    assert.equal(disabled.workspaceSwitch, false)
+    assert.equal(disabled.changed, true)
+    const afterOff = await fixture.operations.status({ sessionId: SESSION, workspace: fixture.workspace })
+    assert.equal(afterOff.workspaceSwitch, false)
+    assert.deepEqual(afterOff.featureSwitches.map(entry => entry.effective), [false, false])
+
+    const again = await fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: false,
+      by: 'human',
+    })
+    assert.equal(again.changed, false)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('a workspace switch off suppresses needsSend even when the feature switch and targets are on', async () => {
+  const fixture = await harness()
+  try {
+    await fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    })
+    const event = key({ chatId: CHAT, workspace: fixture.workspace })
+    assert.equal(await fixture.operations.needsSend(event, 'version-1'), false,
+      'the default-off workspace switch suppresses the enabled feature')
+
+    await fixture.enableWorkspace()
+    assert.equal(await fixture.operations.needsSend(event, 'version-1'), true)
+
+    await fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: false,
+      by: 'human',
+    })
+    assert.equal(await fixture.operations.needsSend(event, 'version-1'), false)
+
+    await fixture.enableWorkspace()
+    const off = await fixture.operations.off({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(off.enabled, false)
+    assert.equal(await fixture.operations.needsSend(event, 'version-1'), false,
+      'the feature switch off suppresses even with the workspace switch on')
+
+    const on = await fixture.operations.on({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+      by: 'human',
+    })
+    assert.equal(on.enabled, true)
+    assert.equal(await fixture.operations.needsSend(event, 'version-1'), true,
+      'both switches on and the target bound make the event sendable again')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('setWorkspaceSwitch refuses non-human sources and an unbound controller without writing', async () => {
+  const fixture = await harness({ bindings: [] })
+  try {
+    await assert.rejects(fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: true,
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-unbound')
+      assert.match((error as Error).message, /not bound to any conversation/)
+      return true
+    })
+    await assert.rejects(fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: true,
+      by: 'agent',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-non-human-source')
+      return true
+    })
+    await assert.rejects(fixture.operations.setWorkspaceSwitch({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      enabled: true,
+      by: 'human',
+      callerOrigin: 'subagent',
+    }), error => refusalCode(error) === 'notify-non-human-source')
+    assert.equal(await exists(fixture.file), false, 'a refused workspace switch writes nothing')
   } finally {
     await fixture.close()
   }
@@ -416,6 +585,7 @@ test('status is read-only and reports subscriptions plus recorded state versions
       feature: FEATURE,
       by: 'human',
     })
+    await fixture.enableWorkspace()
     const event = key({ chatId: CHAT, workspace: fixture.workspace })
     await fixture.operations.markSent(event, 'run:42')
     const before = await readFile(fixture.file, 'utf8')
@@ -475,6 +645,7 @@ test('needsSend is false while the subscribed conversation is unbound', async ()
       feature: FEATURE,
       by: 'human',
     })
+    await fixture.enableWorkspace()
     const event = key({ chatId: CHAT, workspace: fixture.workspace })
     assert.equal(await fixture.operations.needsSend(event, 'version-1'), true)
     fixture.directory.unbind({ chatId: CHAT, threadId: THREAD })
@@ -496,6 +667,7 @@ test('dedupe is per (chat, workspace, feature, event kind) and survives a simula
       feature: FEATURE,
       by: 'human',
     })
+    await fixture.enableWorkspace()
     const completed = key({ chatId: CHAT, workspace: fixture.workspace, eventKind: 'run.completed' })
     assert.equal(await fixture.operations.needsSend(completed, 'cycle-1'), true)
     assert.equal(await fixture.operations.markSent(completed, 'cycle-1'), true)
@@ -900,19 +1072,32 @@ test('superagent_notify on writes the subscription and status reads it back', as
 
     const status = await fixture.definition.execute({ action: 'status' }, exec) as {
       subscriptions: Array<{ feature?: string }>
+      workspaceSwitch?: boolean
+      featureSwitches?: Array<{ feature: string; enabled: boolean; effective: boolean }>
       lastSent: unknown[]
       message: string
     }
     assert.equal(status.subscriptions.length, 1)
     assert.equal(status.subscriptions[0]?.feature, FEATURE)
+    assert.equal(status.workspaceSwitch, false, 'the tool status returns the default-off workspace switch')
+    assert.deepEqual(status.featureSwitches, [
+      { feature: FEATURE, enabled: true, effective: false },
+    ], 'the tool status returns the default-on feature switch and its AND-gated effective value')
     assert.deepEqual(validateJsonSchemaValue(fixture.definition.output.schema, status), [])
 
     const off = await fixture.definition.execute({ action: 'off', feature: FEATURE }, exec) as {
       removed?: number
+      enabled?: boolean
     }
     assert.equal(off.removed, 1)
+    assert.equal(off.enabled, false)
     const state = await fixture.notifications.read()
     assert.deepEqual(state.subscriptions, [])
+    assert.equal(
+      state.featureSwitches.find(entry => entry.workspace === fixture.workspace && entry.feature === FEATURE)?.enabled,
+      false,
+      'superagent_notify off toggles the same per-feature switch the panel uses',
+    )
   })
 })
 

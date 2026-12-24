@@ -877,6 +877,23 @@ test('the workspace command grammar accepts the notify actions and requires thei
     () => parseWorkspaceCommandInput('{"action":"notify-off","workspace":"/w/one"}'),
     /feature is required for notify-off/u,
   )
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'notify-workspace',
+    workspace: '/w/one',
+    enabled: true,
+  })), {
+    action: 'notify-workspace',
+    workspace: '/w/one',
+    enabled: true,
+  })
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-workspace","workspace":"/w/one"}'),
+    /notify-workspace requires enabled/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-workspace","workspace":"/w/one","enabled":true,"path":"/w/two"}'),
+    /notify-workspace accepts only/u,
+  )
   assert.throws(
     () => parseWorkspaceCommandInput('{"action":"notify-on","feature":"demo"}'),
     /workspace is required for notify-on/u,
@@ -899,10 +916,10 @@ test('the workspace command grammar accepts the notify actions and requires thei
   )
   assert.throws(
     () => parseWorkspaceCommandInput('{"action":"list","chatId":"oc_a"}'),
-    /chatId is only supported for notify-status, notify-on or notify-off/u,
+    /chatId is only supported for notify-status, notify-on, notify-off or notify-workspace/u,
   )
   assert.throws(
     () => parseWorkspaceCommandInput('{"action":"answer-task","feature":"demo","task":"demo/01","answer":"Yes","chatId":"oc_a"}'),
-    /chatId is only supported for notify-status, notify-on or notify-off/u,
+    /chatId is only supported for notify-status, notify-on, notify-off or notify-workspace/u,
   )
 })

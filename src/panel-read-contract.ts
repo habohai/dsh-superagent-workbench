@@ -355,7 +355,7 @@ export interface WorkspacePanelReadRequest {
   path?: string
   /** Explicit Workspace root for the notify reads; required for `notify-status`. */
   workspace?: string
-  /** Optional feature filter for `notify-status`. */
+  /** Optional feature filter for `notify-status`; the payload also carries `workspaceSwitch` and `featureSwitches`. */
   feature?: string
   /** Explicit conversation for `notify-status` when the controller has several p2p bindings. */
   chatId?: string
