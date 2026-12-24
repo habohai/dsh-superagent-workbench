@@ -135,6 +135,89 @@ test('a pass review of a feature with no tickets is not a completion', () => {
   assert.deepEqual(events, [])
 })
 
+test('done tickets plus a dropped ticket and a pass review covering the done tickets is run.completed', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
+      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
+      ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['02-second', '01-first'] },
+    run: { status: 'completed' },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.completed')
+  assert.equal(event.review?.verdict, 'pass')
+  assert.equal(event.review?.cycle, 7)
+  assert.equal(event.stateVersion, 'completed:review-7')
+  assert.deepEqual(event.tickets.map(candidate => candidate.id), ['01-first', '02-second'],
+    'the cancelled ticket is not reported as a done ticket')
+})
+
+test('a dropped ticket does not let another non-done ticket count as complete', () => {
+  for (const execution of ['pending', 'blocked', 'needs-decision', 'failed', 'draft', 'review', 'running']) {
+    const events = detectNotificationEvents(observation({
+      tickets: [
+        ticket({ id: '01-first', execution: 'done' }),
+        ticket({ id: '02-second', execution, lastExecution: 2 }),
+        ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
+      ],
+      review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
+    }))
+    assert.equal(
+      events.filter(event => event.kind === 'run.completed').length,
+      0,
+      `${execution} still blocks run.completed`,
+    )
+  }
+})
+
+test('a pending ticket plus a dropped ticket produces nothing at all', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'pending' }),
+      ticket({ id: '06-dropped', execution: 'dropped' }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('an all-dropped feature never produces run.completed', () => {
+  const tickets = [
+    ticket({ id: '01-first', execution: 'dropped' }),
+    ticket({ id: '02-second', execution: 'dropped' }),
+  ]
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets,
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: [] },
+  })), [], 'a pass reviewing nothing completes nothing')
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets,
+    review: { verdict: 'pass', cycle: 7 },
+  })), [], 'a pass without reviewedTaskIds completes nothing either')
+})
+
+test('the pass review must cover exactly the non-dropped tickets', () => {
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '06-dropped', execution: 'dropped' }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '06-dropped'] },
+  })), [], 'a review that still counts the cancelled ticket is stale')
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'done' }),
+      ticket({ id: '06-dropped', execution: 'dropped' }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first'] },
+  })), [], 'ignoring dropped tickets does not ignore a missing done ticket')
+})
+
 test('a findings review with a needs-decision run is a deferred run.needs-human event, not run.completed', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'done' })],

@@ -313,6 +313,48 @@ test('observe submits detected events to the policy and the ten-minute window th
   }
 })
 
+test('an observer-built observation with done + dropped tickets and a pass review is run.completed', async () => {
+  // The real progress-notify shape: tickets 01-05 and 07-12 are done, 06 is
+  // dropped, and overall review cycle 7 passed over the eleven done ids.
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const doneIds = ['01', '02', '03', '04', '05', '07', '08', '09', '10', '11', '12']
+      .map(number => `${number}-ticket`)
+    h.tickets = [
+      ...doneIds.map(id => ticketView({ id, execution: 'done' })),
+      ticketView({ id: '06-dropped', execution: 'dropped' }),
+    ]
+    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
+      cycle: 7,
+      reviewedTaskIds: doneIds,
+    })
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(observation.tickets.length, 12, 'the observer still reports the dropped ticket')
+    assert.equal(observation.tickets.find(candidate => candidate.id === '06-dropped')?.execution, 'dropped')
+    assert.equal(observation.review?.cycle, 7)
+    assert.deepEqual(observation.review?.reviewedTaskIds, doneIds)
+
+    const events = detectNotificationEvents(observation)
+    assert.deepEqual(events.map(event => event.kind), ['run.completed'])
+    assert.equal(events[0].stateVersion, 'completed:review-7')
+    assert.equal(events[0].review?.cycle, 7)
+    assert.equal(events[0].tickets.length, 11)
+    assert.ok(events[0].tickets.every(candidate => candidate.id !== '06-dropped'))
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'])
+    assert.equal(h.sent.length, 0, 'run.completed still waits for the coalescing window')
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.match(h.sent[0].text, /all 11 tickets of this feature are done and overall review cycle 7 passed/u)
+    assert.doesNotMatch(h.sent[0].text, /06-dropped/u)
+  } finally {
+    await h.close()
+  }
+})
+
 test('the first run silently seeds current state versions; restart stays quiet; a real change is submitted', async () => {
   const h = await harness()
   try {
