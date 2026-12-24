@@ -4,8 +4,9 @@
  * The panel never reads the filesystem or computes Workspace facts. Writes and
  * `init-claim` send a small JSON request to the Host session command through
  * the official Client `remote.commands` service and parse the command's JSON
- * text result; read-only overview/init-status requests may instead use the
- * Host's read-only HTTP route and fall back to that same command.
+ * text result; read-only overview/init-status/need-you requests, including
+ * the notification reads notify-status and notify-quiet-hours, may instead use
+ * the Host's read-only HTTP route and fall back to that same command.
  */
 
 import type { FeatureSchedulability } from '../feature-schedulability.js'
@@ -959,9 +960,11 @@ export async function runPortfolioAuthorityCommand(
 }
 
 /**
- * Run one panel request. Read-only `overview` and `init-status` requests first
- * use the Host's read route when the Client has a transport; every write and
- * `init-claim` never goes through that route.
+ * Run one panel request. Read-only `overview`, `init-status`, `need-you`,
+ * `notify-status` and `notify-quiet-hours` requests first use the Host's read
+ * route when the Client has a transport; every write and `init-claim` never
+ * goes through that route. A missing route or an unreachable transport falls
+ * back to the same session command, while a real route error is surfaced.
  * @param commands - Client `remote.commands` face.
  * @param sessionId - Session the panel belongs to.
  * @param request - explicit operation and its user-provided fields.
@@ -978,10 +981,18 @@ export async function runWorkspaceRequest(
     throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
   }
   if (readTransport !== undefined
-    && (request.action === 'overview' || request.action === 'init-status' || request.action === 'need-you')) {
+    && (request.action === 'overview'
+      || request.action === 'init-status'
+      || request.action === 'need-you'
+      || request.action === 'notify-status'
+      || request.action === 'notify-quiet-hours')) {
     const outcome = await readWorkspacePanel(readTransport, sessionId, {
       action: request.action,
       ...(request.path === undefined ? {} : { path: request.path }),
+      ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+      ...(request.feature === undefined ? {} : { feature: request.feature }),
+      ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
+      ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
     })
     if (outcome.kind === 'value') return outcome.value
     if (outcome.kind === 'error') {

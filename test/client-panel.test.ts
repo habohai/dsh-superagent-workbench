@@ -459,6 +459,12 @@ interface TicketBoardCommandOptions {
    */
   onCommand?: (request: Record<string, unknown>) =>
     Promise<TicketBoardCommandOutcome | void> | TicketBoardCommandOutcome | void
+  /**
+   * Answer a read-route URL before the default authority fixture. Return
+   * undefined to leave the read unanswered (the fixture's 404 keeps the
+   * command fallback), or a value/status to serve it on the read route.
+   */
+  onRead?: (url: URL) => { value: unknown; status?: number } | undefined
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1257,12 +1263,15 @@ async function withTicketBoard(
 ): Promise<void> {
   const requests: Record<string, unknown>[] = []
   const fetch: PanelFetch = async (input: string) => {
-    const action = new URL(input).searchParams.get('action') ?? ''
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
     const json = (value: unknown, status = 200) => ({
       ok: status >= 200 && status < 300,
       status,
       text: async () => JSON.stringify(value),
     })
+    const read = options.onRead?.(url)
+    if (read !== undefined) return json(read.value, read.status ?? 200)
     if (action !== 'authority') return json({}, 404)
     if (role === 'controller') {
       return json({
@@ -2245,6 +2254,118 @@ test('the controller workbench edits the global quiet-hours setting while the Do
         false,
         'the Domain Lead sends no quiet-hours command',
       )
+    },
+  )
+})
+
+test('notification reads use the read route while notify writes and quiet-hours saves stay session commands', async () => {
+  const workspace = boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])
+  const fixtures: Record<string, NotifyFixtureWorkspace> = {
+    '/w/board': { bound: true, targetChatId: 'oc_controller', subscriptions: [] },
+  }
+  let stored = { enabled: true, start: '22:00', end: '08:00' }
+  const readCalls: URL[] = []
+  const commandHandler = notifyCommandHandler(fixtures)
+  const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
+    if (request.action === 'notify-quiet-hours-set') {
+      stored = {
+        enabled: request.enabled as boolean,
+        start: request.start as string,
+        end: request.end as string,
+      }
+      return {
+        value: {
+          action: 'quiet-hours-set',
+          settings: { ...stored },
+          digestAt: stored.end,
+          stored: true,
+          message: 'saved',
+        },
+      }
+    }
+    return commandHandler(request)
+  }
+
+  await withTicketBoard(
+    'controller',
+    [workspace],
+    async ({ container, requests }) => {
+      await settle()
+      const readsOf = (action: string) => readCalls.filter(url => url.searchParams.get('action') === action)
+      const commandsOf = (action: string) => requests.filter(request => request.action === action)
+
+      // Initial reads: notify-status and notify-quiet-hours are served by the
+      // read route and never by commands (so no command/run timeline record).
+      assert.equal(commandsOf('notify-status').length, 0, 'the status read makes no command')
+      assert.equal(commandsOf('notify-quiet-hours').length, 0, 'the quiet-hours read makes no command')
+      const statusReads = readsOf('notify-status')
+      assert.equal(statusReads.length, 1)
+      assert.equal(statusReads[0]?.searchParams.get('sessionId'), 'session-1')
+      assert.equal(statusReads[0]?.searchParams.get('workspace'), '/w/board')
+      assert.equal(readsOf('notify-quiet-hours').length, 1)
+      const toggle = container.querySelector<HTMLButtonElement>('[data-notify-toggle]')
+      assert.ok(toggle, 'the notification switch rendered from the read-route status')
+      assert.equal(
+        container.querySelector('[data-notify-row="demo"]')?.getAttribute('data-notify-enabled'),
+        'false',
+      )
+
+      // A subscribe write stays on the session command; its status re-read
+      // goes back through the read route.
+      await click(toggle!)
+      await settle()
+      assert.equal(commandsOf('notify-on').length, 1, 'notify-on remains a session command')
+      assert.deepEqual(commandsOf('notify-on')[0], {
+        action: 'notify-on',
+        workspace: '/w/board',
+        feature: 'demo',
+      })
+      assert.equal(commandsOf('notify-status').length, 0, 'the post-write re-read is not a command')
+      assert.equal(readsOf('notify-status').length, 2, 'the post-write re-read uses the read route')
+      assert.equal(
+        container.querySelector('[data-notify-row="demo"]')?.getAttribute('data-notify-enabled'),
+        'true',
+      )
+
+      // A quiet-hours save stays a session command; the initial read remains a
+      // read-route call and there is no notify-quiet-hours command.
+      const start = container.querySelector<HTMLInputElement>('[data-quiet-hours-start]')
+      const end = container.querySelector<HTMLInputElement>('[data-quiet-hours-end]')
+      const save = container.querySelector<HTMLButtonElement>('[data-quiet-hours-save]')
+      assert.ok(start && end && save)
+      await typeInto(start!, '23:00')
+      await typeInto(end!, '07:00')
+      await click(save!)
+      assert.deepEqual(commandsOf('notify-quiet-hours-set')[0], {
+        action: 'notify-quiet-hours-set',
+        enabled: true,
+        start: '23:00',
+        end: '07:00',
+      })
+      assert.equal(commandsOf('notify-quiet-hours').length, 0, 'the quiet-hours read never falls back to a command')
+      assert.equal(readsOf('notify-quiet-hours').length, 1)
+    },
+    {
+      onRead: url => {
+        const action = url.searchParams.get('action')
+        if (action !== 'notify-status' && action !== 'notify-quiet-hours') return undefined
+        readCalls.push(url)
+        if (action === 'notify-status') {
+          const root = url.searchParams.get('workspace') ?? ''
+          const fixture = fixtures[root]
+          return fixture === undefined ? undefined : { value: notifyFixtureStatus(root, fixture) }
+        }
+        return {
+          value: {
+            action: 'quiet-hours',
+            settings: { ...stored },
+            digestAt: stored.end,
+            stored: true,
+            message: 'quiet hours',
+          },
+        }
+      },
+      onCommand,
     },
   )
 })
