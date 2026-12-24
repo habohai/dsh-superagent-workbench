@@ -27,6 +27,8 @@ import type {
   FinalReviewVerdict,
   FinalReviewerKind,
 } from './final-review.js'
+import { createFeatureStateOperations } from './feature-state.js'
+import type { RetroLedgerStore } from './retro-ledger.js'
 import {
   createExternalIssueCloseOperations,
   listCloseableExternalIssues,
@@ -998,6 +1000,12 @@ interface CloseoutInput {
   git: GitRunner
   signal?: AbortSignal
   warnings?: string[]
+  /**
+   * The localized retro due hint, present exactly when the shared Workspace
+   * retro read model says `doneSince > 0`. Built by the same helper the
+   * status / hygiene reads use; the nextActions entry is that same sentence.
+   */
+  retroHint?: string
 }
 
 async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout> {
@@ -1118,6 +1126,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
         + '(selected issues, or the whole closeable batch).',
     )
   }
+  if (input.retroHint !== undefined) nextActions.push(input.retroHint)
   nextActions.push('Final PR/merge remains the human\'s decision; the plugin did not open a PR, push, or merge a trunk branch.')
 
   const convergence = runRecord?.convergence
@@ -1212,6 +1221,8 @@ export function createFinalReviewOperations(
     store?: FinalReviewStore
     runStore?: WorkspaceRunStore
     grants?: RunGrantStore
+    /** Retro ledger reader for the nextActions hint; tests inject a ledger. */
+    retro?: Pick<RetroLedgerStore, 'read'>
     /** Explicitly authorized external issue close; defaults to the shared close client. */
     externalIssues?: Pick<ExternalIssueCloseOperations, 'close'>
   },
@@ -1223,6 +1234,29 @@ export function createFinalReviewOperations(
   const externalIssues = deps.externalIssues
     ?? createExternalIssueCloseOperations(ctx, { workspace, tasks })
   const queues = new Map<string, Promise<void>>()
+  // The one shared feature-state derivation also owns the retro read model, so
+  // the review hint and the status / hygiene `retro` object cannot diverge.
+  const featureStates = createFeatureStateOperations(ctx, {
+    tasks,
+    reviews: store,
+    runs: runStore,
+    ...(deps.retro === undefined ? {} : { retro: deps.retro }),
+  })
+
+  /**
+   * The same sentence `superagent_status` carries as `retro.hint`; absent
+   * when the Workspace has no due feature. A read failure degrades to no
+   * hint instead of failing the review status read.
+   */
+  async function retroHintFor(agent: Agent, root: string): Promise<string | undefined> {
+    try {
+      const state = await featureStates.workspace({ agent, workspace: root })
+      return state.retro?.hint
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the retro read model for the review closeout failed: %o', error)
+      return undefined
+    }
+  }
 
   function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
     const previous = queues.get(root) ?? Promise.resolve()
@@ -1392,6 +1426,7 @@ export function createFinalReviewOperations(
   async function statusFor(
     root: string,
     feature: string,
+    agent: Agent,
     listedTasks: readonly TaskView[],
     review: FinalReviewRecord | undefined,
     signal: AbortSignal | undefined,
@@ -1405,6 +1440,7 @@ export function createFinalReviewOperations(
     // uses, so the closeout must not report its historical failure either.
     await reconcileRunAfterRecordedPass(root, feature, review, finalisedTaskIds)
     const runRecord = await readRunRecord(root, feature)
+    const retroHint = await retroHintFor(agent, root)
     const closeout = await buildCloseout({
       workspace: root,
       feature,
@@ -1413,6 +1449,7 @@ export function createFinalReviewOperations(
       ...(runRecord === undefined ? {} : { runRecord }),
       git,
       ...(signal === undefined ? {} : { signal }),
+      ...(retroHint === undefined ? {} : { retroHint }),
     })
     return {
       workspace: root,
@@ -1470,7 +1507,7 @@ export function createFinalReviewOperations(
         // A retried record can arrive after a crash between writing the review
         // and closing the owning waiting-review run: settle it here too.
         await settleRunAfterReview(root, feature, existing, taskIds)
-        const status = await statusFor(root, feature, tasksNow, existing, options.signal)
+        const status = await statusFor(root, feature, agent, tasksNow, existing, options.signal)
         return {
           ...status,
           alreadyRecorded: true,
@@ -1556,7 +1593,7 @@ export function createFinalReviewOperations(
       feature,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
-    const status = await statusFor(root, feature, refreshed.tasks, record, options.signal)
+    const status = await statusFor(root, feature, agent, refreshed.tasks, record, options.signal)
     const prefix = `Recorded overall review cycle ${cycle} for feature ${feature} (${record.verdict}, reviewer ${record.reviewer}) in ${relativePath}. `
       + `Referenced from Task ${lastTask.id}.`
     return {
@@ -1608,7 +1645,7 @@ export function createFinalReviewOperations(
         })
         const state = await store.read()
         const review = state.reviews[finalReviewStateKey(root, feature)]
-        return await statusFor(root, feature, listed.tasks, review, input.signal)
+        return await statusFor(root, feature, input.agent, listed.tasks, review, input.signal)
       })
     },
 
@@ -1660,7 +1697,7 @@ export function createFinalReviewOperations(
           const newIdsAllFinding = newIds.every(id => existing.findingTaskIds.includes(id))
           if (existing.reviewerKind === 'auxiliary-read-only' && existing.reviewer === reviewer) {
             if (newIds.length === 0 || (newIdsAllFinding && !readiness.allReady)) {
-              const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+              const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
               return {
                 ...status,
                 alreadyRecorded: true,
@@ -1704,7 +1741,7 @@ export function createFinalReviewOperations(
         } catch (error) {
           policies.discardReadOnlyReviewer(reviewerSessionId)
           const reason = errorText(error)
-          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {
             ...status,
             alreadyRecorded: false,
@@ -1721,7 +1758,7 @@ export function createFinalReviewOperations(
           result = await activation.result
         } catch (error) {
           const reason = errorText(error)
-          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {
             ...status,
             alreadyRecorded: false,
@@ -1736,7 +1773,7 @@ export function createFinalReviewOperations(
           const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
             ? ''
             : `: ${result.diagnostic}`
-          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {
             ...status,
             alreadyRecorded: false,
@@ -1749,7 +1786,7 @@ export function createFinalReviewOperations(
         }
         const validated = validateAuxiliaryOutput(result.structured, reviewer)
         if (!validated.ok) {
-          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {
             ...status,
             alreadyRecorded: false,
@@ -1791,7 +1828,7 @@ export function createFinalReviewOperations(
         })
         const state = await store.read()
         const review = state.reviews[finalReviewStateKey(root, feature)]
-        const status = await statusFor(root, feature, listed.tasks, review, input.signal)
+        const status = await statusFor(root, feature, input.agent, listed.tasks, review, input.signal)
         return {
           ...status,
           authorized: closed.authorized,
