@@ -184,7 +184,11 @@ export interface DisableNotifyResult {
 
 /** Input for `status` (always read-only). */
 export interface NotifyStatusInput extends NotifyRequestBase {
-  /** Optional feature filter. */
+  /**
+   * Optional feature filter. When named, the feature must exist under
+   * `.scratch/`; a missing feature is refused readably with
+   * `notify-feature-not-found` instead of reading as an empty subscription.
+   */
   feature?: string
 }
 
@@ -223,7 +227,11 @@ export interface NotifyOperations {
   on(input: EnableNotifyInput): Promise<EnableNotifyResult>
   /** Disable notifications for one feature (all its conversations when unqualified). */
   off(input: DisableNotifyInput): Promise<DisableNotifyResult>
-  /** Read subscriptions and the recorded send versions; never writes. */
+  /**
+   * Read subscriptions and the recorded send versions; never writes.
+   * A named `feature` that does not exist is refused with
+   * `notify-feature-not-found`.
+   */
   status(input: NotifyStatusInput): Promise<NotifyStatusResult>
   /** Whether one event still needs a send (subscription + binding + version). */
   needsSend(key: NotificationKey, version: string): Promise<boolean>
@@ -248,16 +256,7 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
       if (input.by !== 'human' || input.callerOrigin === 'subagent') {
         throw nonHumanRefusal(language, feature, input.by, input.callerOrigin)
       }
-      const available = await availableFeatures(workspace)
-      if (!(await featureExists(workspace, feature))) {
-        throw new NotifyOperationError(
-          'notify-feature-not-found',
-          language === 'zh'
-            ? `未找到 feature ${JSON.stringify(feature)}：${workspace} 下没有 .scratch/${feature} 目录。现有 feature：${available.length === 0 ? '（无）' : available.join('、')}。`
-            : `Feature ${JSON.stringify(feature)} was not found: ${workspace} has no .scratch/${feature} directory. Existing features: ${available.length === 0 ? '(none)' : available.join(', ')}.`,
-          { workspace, feature, available },
-        )
-      }
+      await requireExistingFeature(workspace, feature, language)
       const resolution = await resolveTarget(deps, sessionId, input.conversation, language)
       if (resolution.unboundReason !== undefined) throw unboundRefusal(resolution.unboundReason)
       const selected = resolution.target as NotifyTarget
@@ -334,6 +333,7 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
     async status(input) {
       const workspace = requireWorkspace(input.workspace, language)
       const feature = input.feature === undefined ? undefined : requireFeature(input.feature, language)
+      if (feature !== undefined) await requireExistingFeature(workspace, feature, language)
       const conversation = input.conversation === undefined
         ? undefined
         : requireConversation(input.conversation, language)
@@ -662,6 +662,29 @@ function requireConversation(value: ConversationRef, language: HostLanguage): Co
     )
   }
   return { chatId, threadId }
+}
+
+/**
+ * Refuse a feature name that has no `.scratch/<feature>` directory.
+ *
+ * Shared by `on` and by `status` when a feature filter is named: both refer
+ * to a real feature, so a typo reads as "feature not found" (naming the
+ * existing features) rather than as an empty subscription or a silent no-op.
+ */
+async function requireExistingFeature(
+  workspace: string,
+  feature: string,
+  language: HostLanguage,
+): Promise<void> {
+  if (await featureExists(workspace, feature)) return
+  const available = await availableFeatures(workspace)
+  throw new NotifyOperationError(
+    'notify-feature-not-found',
+    language === 'zh'
+      ? `未找到 feature ${JSON.stringify(feature)}：${workspace} 下没有 .scratch/${feature} 目录。现有 feature：${available.length === 0 ? '（无）' : available.join('、')}。`
+      : `Feature ${JSON.stringify(feature)} was not found: ${workspace} has no .scratch/${feature} directory. Existing features: ${available.length === 0 ? '(none)' : available.join(', ')}.`,
+    { workspace, feature, available },
+  )
 }
 
 async function featureExists(workspace: string, feature: string): Promise<boolean> {
