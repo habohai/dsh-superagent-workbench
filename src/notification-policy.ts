@@ -52,7 +52,7 @@ import type {
   NotificationQuietHoursStore,
   NotificationState,
   NotificationStore,
-  NotificationSubscription,
+  NotificationDeliveryTarget,
   NotifyEventKind,
   PendingNotification,
   PendingNotificationReason,
@@ -266,12 +266,12 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * start from this single answer, so a retry cannot double-count a target.
    */
   async function neededTargets(event: NotifyEvent): Promise<{
-    subscribed: NotificationSubscription[]
-    needed: NotificationSubscription[]
+    subscribed: NotificationDeliveryTarget[]
+    needed: NotificationDeliveryTarget[]
   }> {
     const state = await deps.store.read()
     const subscribed = subscribedTargets(state, event)
-    const needed: NotificationSubscription[] = []
+    const needed: NotificationDeliveryTarget[] = []
     for (const target of subscribed) {
       if (await deps.operations.needsSend(eventKey(event, target), event.stateVersion)) {
         needed.push(target)
@@ -301,10 +301,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       return suppressedResult(event, 'no subscribed conversation still needs this state version')
     }
 
-    const quietTargets: NotificationSubscription[] = []
+    const quietTargets: NotificationDeliveryTarget[] = []
     const quietDueAt = new Map<string, number>()
-    const immediateTargets: NotificationSubscription[] = []
-    const windowTargets: NotificationSubscription[] = []
+    const immediateTargets: NotificationDeliveryTarget[] = []
+    const windowTargets: NotificationDeliveryTarget[] = []
     for (const target of needed) {
       const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
       if (assessment.quiet && !quietHoursAllowsKind(assessment.resolved.allow, event.kind)) {
@@ -373,10 +373,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   async function deliverImmediate(
     event: NotifyEvent,
     nowMs: number,
-    needed: readonly NotificationSubscription[],
+    needed: readonly NotificationDeliveryTarget[],
   ): Promise<NotificationPolicySubmitResult> {
-    const reserved: NotificationSubscription[] = []
-    const overflow: NotificationSubscription[] = []
+    const reserved: NotificationDeliveryTarget[] = []
+    const overflow: NotificationDeliveryTarget[] = []
     await deps.store.run((fresh) => {
       for (const target of needed) {
         const taken = takeToken(fresh.bucket[target.chatId], config.bucket, nowMs)
@@ -431,7 +431,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     event: NotifyEvent,
     nowMs: number,
     quietHours: NotificationQuietHoursConfig,
-    needed: readonly NotificationSubscription[],
+    needed: readonly NotificationDeliveryTarget[],
   ): Promise<NotificationPolicySubmitResult> {
     const earlyFlush = new Set<string>()
     let buffered = 0

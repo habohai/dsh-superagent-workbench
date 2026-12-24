@@ -16,7 +16,7 @@ import {
 import type { NotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, subscribe } from '../src/notification-store.js'
+import { NotificationStore, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
 import type { NotificationKey, NotificationSubscription } from '../src/notification-store.js'
 import {
   createToolNotifyTransport,
@@ -73,15 +73,18 @@ async function harness(options: {
     store,
     operations,
     subscribe: async (overrides = {}) => {
-      await store.run(state => subscribe(state, {
-        chatId: CHAT,
-        threadId: THREAD,
-        workspace,
-        feature: FEATURE,
-        by: 'human',
-        at: NOW,
-        ...overrides,
-      }))
+      await store.run((state) => {
+        setWorkspaceSwitch(state, { workspace, enabled: true })
+        subscribe(state, {
+          chatId: CHAT,
+          threadId: THREAD,
+          workspace,
+          feature: FEATURE,
+          by: 'human',
+          at: NOW,
+          ...overrides,
+        })
+      })
     },
     close: async () => {
       await rm(root, { recursive: true, force: true })
@@ -403,6 +406,85 @@ test('no subscription means no send at all', async () => {
     const direct = await notifications.send(completedEvent(h.workspace), { chatId: CHAT, threadId: THREAD })
     assert.equal(direct.outcome, 'suppressed')
     assert.equal(transport.sent.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the workspace switch defaults off, so a subscription target alone sends nothing', async () => {
+  const h = await harness()
+  try {
+    await h.store.run(state => subscribe(state, {
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace: h.workspace,
+      feature: FEATURE,
+      by: 'human',
+      at: NOW,
+    }))
+    const transport = recordingTransport()
+    const notifications = sender(h, transport.transport)
+    const result = await notifications.publish(completedEvent(h.workspace))
+    assert.deepEqual(result.results, [], 'the default-off workspace switch suppresses the event')
+    assert.equal(transport.sent.length, 0)
+    assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a workspace switch on with the feature switch off sends nothing, and turning the feature on sends', async () => {
+  const h = await harness()
+  try {
+    await h.store.run((state) => {
+      setWorkspaceSwitch(state, { workspace: h.workspace, enabled: true, chatId: CHAT, threadId: THREAD })
+      setFeatureSwitch(state, { workspace: h.workspace, feature: FEATURE, enabled: false })
+    })
+    const transport = recordingTransport()
+    const notifications = sender(h, transport.transport)
+    const off = await notifications.publish(completedEvent(h.workspace))
+    assert.deepEqual(off.results, [], 'the feature switch off suppresses even with the workspace switch on')
+    assert.equal(transport.sent.length, 0)
+    assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
+
+    await h.store.run(state => setFeatureSwitch(state, {
+      workspace: h.workspace,
+      feature: FEATURE,
+      enabled: true,
+    }))
+    const on = await notifications.publish(completedEvent(h.workspace))
+    assert.equal(on.results[0]?.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the workspace switch target notifies a default-on feature with no subscription record', async () => {
+  const h = await harness()
+  try {
+    await h.store.run(state => setWorkspaceSwitch(state, {
+      workspace: h.workspace,
+      enabled: true,
+      chatId: CHAT,
+      threadId: THREAD,
+    }))
+    const transport = recordingTransport()
+    const notifications = sender(h, transport.transport)
+    const result = await notifications.publish(completedEvent(h.workspace))
+    assert.equal(result.results.length, 1)
+    assert.equal(result.results[0]?.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0]?.chatId, CHAT)
+    assert.equal(transport.sent[0]?.threadId, THREAD)
+
+    await h.store.run(state => setWorkspaceSwitch(state, {
+      workspace: h.workspace,
+      enabled: false,
+    }))
+    const suppressed = await notifications.publish(completedEvent(h.workspace, { stateVersion: 'completed:review-3' }))
+    assert.deepEqual(suppressed.results, [], 'turning the workspace switch off suppresses the next version')
+    assert.equal(transport.sent.length, 1)
   } finally {
     await h.close()
   }

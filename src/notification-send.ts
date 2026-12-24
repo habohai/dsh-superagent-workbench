@@ -36,11 +36,12 @@ import {
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
+import { notificationTargets } from './notification-store.js'
 import type {
+  NotificationDeliveryTarget,
   NotificationKey,
   NotificationState,
   NotificationStore,
-  NotificationSubscription,
   NotifyEventKind,
 } from './notification-store.js'
 import type { NotifyOperations } from './notify-operations.js'
@@ -387,31 +388,30 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
 }
 
 /**
- * Find the subscribed conversations of one event, one per chat.
+ * Find the effective delivery conversations of one event, one per chat.
+ *
+ * The old "a subscription record exists = on" judgement is gone: a target is
+ * returned only when the workspace-level master switch (default off) AND the
+ * per-feature switch (default on) are both on. The effective targets are the
+ * feature's recorded subscription targets plus the Workspace switch's
+ * resolved controller-p2p target, so a default-on feature without a
+ * subscription record notifies as soon as the workspace switch is on.
  *
  * Ticket 01's dedupe identity is `(chat, workspace, feature, kind)` and
  * deliberately omits the thread, so several threads subscribed in one chat are
- * still one recipient: only the first subscription (file order) is used and
- * the dedupe then suppresses the rest. Ticket 03's policy uses the same rule,
- * so the coalescing window and the token bucket see exactly the recipients the
+ * still one recipient: only the first target for a chat is used and the dedupe
+ * then suppresses the rest. Ticket 03's policy uses the same helper, so the
+ * coalescing window and the token bucket see exactly the recipients the
  * single-event sender would.
  * @param state - loaded notification state.
  * @param event - the event to address.
- * @returns the distinct delivery targets.
+ * @returns the distinct delivery targets (empty when the switches are off).
  */
 export function subscribedTargets(
   state: NotificationState,
   event: NotifyEvent,
-): NotificationSubscription[] {
-  const targets: NotificationSubscription[] = []
-  const chats = new Set<string>()
-  for (const subscription of state.subscriptions) {
-    if (subscription.workspace !== event.workspace || subscription.feature !== event.feature) continue
-    if (chats.has(subscription.chatId)) continue
-    chats.add(subscription.chatId)
-    targets.push(subscription)
-  }
-  return targets
+): NotificationDeliveryTarget[] {
+  return notificationTargets(state, event.workspace, event.feature)
 }
 
 /** Drop duplicate `(kind, stateVersion)` pairs; one message never names one event twice. */

@@ -32,13 +32,17 @@ import type { ConversationDirectory, ConversationRef } from './conversation-dire
 import type { HostLanguage } from './host-language.js'
 import {
   clearFeatureNotifications,
-  findSubscription,
-  matchingSubscriptions,
+  featureSwitchEnabled,
+  findWorkspaceSwitch,
+  matchingNotificationTargets,
   notificationMarkSent,
   notificationNeedsSend,
   parseDedupeKey,
+  setFeatureSwitch,
+  setWorkspaceSwitch,
   subscribe,
   unsubscribe,
+  workspaceSwitchEnabled,
 } from './notification-store.js'
 import type {
   NotificationKey,
@@ -161,7 +165,12 @@ export interface EnableNotifyInput extends NotifyRequestBase {
 /** Result of `on`. */
 export interface EnableNotifyResult {
   action: 'on'
+  /** Whether this call added a new delivery target record. */
   created: boolean
+  /** Whether this call changed the per-feature switch value. */
+  changed: boolean
+  /** The per-feature switch value after the call. */
+  enabled: boolean
   workspace: string
   feature: string
   subscription: NotificationSubscription
@@ -177,9 +186,37 @@ export interface DisableNotifyInput extends NotifyRequestBase {
 /** Result of `off`. */
 export interface DisableNotifyResult {
   action: 'off'
+  /** Whether this call changed the per-feature switch value. */
+  changed: boolean
+  /** The per-feature switch value after the call. */
+  enabled: boolean
   workspace: string
   feature: string
+  /** Delivery target records removed with the feature switch. */
   removed: NotificationSubscription[]
+  message: string
+}
+
+/** Input for changing the workspace-level notification master switch (panel only). */
+export interface SetWorkspaceNotifyInput extends NotifyRequestBase {
+  /** The workspace master switch value to write. */
+  enabled: boolean
+  /** Declared source; only `human` is accepted. */
+  by: NotifyActor
+  /** Host-observed Session origin; `subagent` is refused. */
+  callerOrigin?: SessionOrigin
+}
+
+/** Result of changing the workspace-level notification master switch. */
+export interface SetWorkspaceNotifyResult {
+  action: 'workspace-switch'
+  workspace: string
+  /** The workspace master switch after the call. */
+  workspaceSwitch: boolean
+  /** Whether this call changed the stored switch (or its target). */
+  changed: boolean
+  /** The resolved controller-p2p target when the switch is on. */
+  target?: NotifyTarget
   message: string
 }
 
@@ -224,11 +261,26 @@ export interface NotifyLastSentEntry {
   eventKind: NotifyEventKind
 }
 
+/** One per-feature switch value, as `status` reports it. */
+export interface NotifyFeatureSwitchState {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** The per-feature switch value (default on). */
+  enabled: boolean
+  /** Effective judgement: workspace switch AND this feature switch. */
+  effective: boolean
+}
+
 /** Result of `status`. */
 export interface NotifyStatusResult {
   action: 'status'
   workspace: string
   feature?: string
+  /** The workspace-level master switch (default off). */
+  workspaceSwitch: boolean
+  /** Every feature switch under `.scratch/`, or the single requested feature. */
+  featureSwitches: NotifyFeatureSwitchState[]
+  /** Recorded delivery targets (a record no longer means "on"). */
   subscriptions: NotificationSubscription[]
   lastSent: NotifyLastSentEntry[]
   /** True when one conversation can be written to right now. */
@@ -242,10 +294,16 @@ export interface NotifyStatusResult {
 
 /** The notification policy surface used by the tool and by later tickets. */
 export interface NotifyOperations {
-  /** Enable notifications for one feature in one bound conversation. */
+  /** Turn one feature's switch on (and record its controller-p2p target). */
   on(input: EnableNotifyInput): Promise<EnableNotifyResult>
-  /** Disable notifications for one feature (all its conversations when unqualified). */
+  /** Turn one feature's switch off and drop its delivery targets. */
   off(input: DisableNotifyInput): Promise<DisableNotifyResult>
+  /**
+   * Read or change the workspace-level master switch (default off). Enabling
+   * resolves and stores the controller-p2p target; the workspace switch is
+   * only exposed to the panel, never to the model-facing tool.
+   */
+  setWorkspaceSwitch(input: SetWorkspaceNotifyInput): Promise<SetWorkspaceNotifyResult>
   /**
    * Close the notification state of one archived feature: remove every
    * subscription and every pending entry for exactly this `(workspace, feature)`,
@@ -285,51 +343,72 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
         throw nonHumanRefusal(language, feature, input.by, input.callerOrigin)
       }
       await requireExistingFeature(workspace, feature, language)
-      const resolution = await resolveTarget(deps, sessionId, input.conversation, language)
+      const requestedConversation = input.conversation === undefined
+        ? undefined
+        : requireConversation(input.conversation, language)
+      // A workspace switch that already resolved its controller-p2p target
+      // supplies that target when the caller names none. This keeps a
+      // per-feature toggle usable after the panel picked one of several p2p
+      // candidates for the Workspace.
+      const current = await deps.store.read()
+      const workspaceSwitch = findWorkspaceSwitch(current, workspace)
+      const switchConversation = workspaceSwitch?.enabled === true && workspaceSwitch.chatId !== undefined
+        ? {
+          chatId: workspaceSwitch.chatId,
+          ...(workspaceSwitch.threadId === undefined ? {} : { threadId: workspaceSwitch.threadId }),
+        }
+        : undefined
+      const resolution = await resolveTarget(
+        deps,
+        sessionId,
+        requestedConversation ?? switchConversation,
+        language,
+      )
       if (resolution.unboundReason !== undefined) throw unboundRefusal(resolution.unboundReason)
       const selected = resolution.target as NotifyTarget
       const at = new Date(now()).toISOString()
-      const result = await deps.store.run(state => subscribe(state, {
-        chatId: selected.conversation.chatId,
-        ...(selected.conversation.threadId === undefined ? {} : { threadId: selected.conversation.threadId }),
-        workspace,
-        feature,
-        by: 'human',
-        at,
-      }))
+      const result = await deps.store.run((state) => {
+        const subscribed = subscribe(state, {
+          chatId: selected.conversation.chatId,
+          ...(selected.conversation.threadId === undefined ? {} : { threadId: selected.conversation.threadId }),
+          workspace,
+          feature,
+          by: 'human',
+          at,
+        })
+        const switched = setFeatureSwitch(state, { workspace, feature, enabled: true })
+        return { subscribed, changed: switched.changed }
+      })
       const target = conversationLabel(selected.conversation, language)
       return {
         action: 'on',
-        created: result.created,
+        created: result.subscribed.created,
+        changed: result.changed,
+        enabled: true,
         workspace,
         feature,
-        subscription: result.subscription,
+        subscription: result.subscribed.subscription,
         message: language === 'zh'
-          ? (result.created
-            ? `已为 feature ${JSON.stringify(feature)} 在 ${target}（${workspace}）开启通知；订阅来源 human。`
-            : `feature ${JSON.stringify(feature)} 在 ${target}（${workspace}）已经订阅过通知，未重复写入；订阅来源 human。`)
-          : (result.created
-            ? `Notifications are on for feature ${JSON.stringify(feature)} in ${target} (${workspace}); the subscription source is human.`
-            : `Feature ${JSON.stringify(feature)} was already subscribed in ${target} (${workspace}); no duplicate record was written. The subscription source is human.`),
+          ? (result.subscribed.created
+            ? `已为 feature ${JSON.stringify(feature)} 在 ${target}（${workspace}）开启通知；订阅来源 human，feature 开关为开（生效还需 workspace 总开关）。`
+            : `feature ${JSON.stringify(feature)} 在 ${target}（${workspace}）已经有通知目标，未重复写入；订阅来源 human，feature 开关为开（生效还需 workspace 总开关）。`)
+          : (result.subscribed.created
+            ? `Notifications are on for feature ${JSON.stringify(feature)} in ${target} (${workspace}); the subscription source is human and the feature switch is on (the workspace switch still has to be on for delivery).`
+            : `Feature ${JSON.stringify(feature)} already had a notification target in ${target} (${workspace}); no duplicate record was written. The subscription source is human and the feature switch is on (the workspace switch still has to be on for delivery).`),
       }
     },
 
     async off(input) {
       const workspace = requireWorkspace(input.workspace, language)
       const feature = requireFeature(input.feature, language)
-      const conversation = input.conversation === undefined
-        ? undefined
-        : requireConversation(input.conversation, language)
-      const removed = await deps.store.run((state) => {
-        const targets = conversation === undefined
-          ? state.subscriptions.filter(subscription => subscription.workspace === workspace
-            && subscription.feature === feature)
-          : [findSubscription(state, {
-            chatId: conversation.chatId,
-            ...(conversation.threadId === undefined ? {} : { threadId: conversation.threadId }),
-            workspace,
-            feature,
-          })].filter((subscription): subscription is NotificationSubscription => subscription !== undefined)
+      // `off` is the per-feature switch now: it turns the whole feature off
+      // (the switch is per feature, not per chat) and drops its delivery
+      // targets. A supplied conversation is validated but no longer narrows
+      // the switch operation.
+      if (input.conversation !== undefined) requireConversation(input.conversation, language)
+      const result = await deps.store.run((state) => {
+        const targets = state.subscriptions.filter(subscription => subscription.workspace === workspace
+          && subscription.feature === feature)
         for (const target of targets) {
           unsubscribe(state, {
             chatId: target.chatId,
@@ -338,23 +417,74 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
             feature: target.feature,
           })
         }
-        return targets
+        const switched = setFeatureSwitch(state, { workspace, feature, enabled: false })
+        return { targets, changed: switched.changed }
       })
       const scope = language === 'zh'
         ? `feature ${JSON.stringify(feature)}（${workspace}）`
         : `feature ${JSON.stringify(feature)} (${workspace})`
       return {
         action: 'off',
+        changed: result.changed,
+        enabled: false,
         workspace,
         feature,
-        removed,
-        message: removed.length === 0
+        removed: result.targets,
+        message: result.changed
           ? (language === 'zh'
-            ? `${scope} 没有通知订阅，无需关闭；通知仍保持默认关闭。`
-            : `There was no notification subscription for ${scope}; nothing to turn off. Notifications stay off by default.`)
+            ? `已关闭 ${scope} 的 feature 开关（删除了 ${result.targets.length} 条通知目标）。`
+            : `Turned off the feature switch for ${scope} (removed ${result.targets.length} notification target(s)).`)
           : (language === 'zh'
-            ? `已关闭 ${scope} 的 ${removed.length} 条通知订阅。`
-            : `Turned off ${removed.length} notification subscription(s) for ${scope}.`),
+            ? `${scope} 的 feature 开关已经关闭，无需再关。`
+            : `The feature switch for ${scope} was already off; nothing changed.`),
+      }
+    },
+
+    async setWorkspaceSwitch(input) {
+      const workspace = requireWorkspace(input.workspace, language)
+      const sessionId = requireSession(input.sessionId, language)
+      if (input.by !== 'human' || input.callerOrigin === 'subagent') {
+        throw new NotifyOperationError(
+          'notify-non-human-source',
+          language === 'zh'
+            ? `未修改 workspace ${JSON.stringify(workspace)} 的通知总开关：只有人类可以修改它。`
+            : `The notification master switch of workspace ${JSON.stringify(workspace)} was not changed: only a human may change it.`,
+          { workspace, by: input.by, origin: input.callerOrigin },
+        )
+      }
+      const conversation = input.conversation === undefined
+        ? undefined
+        : requireConversation(input.conversation, language)
+      if (!input.enabled) {
+        const result = await deps.store.run(state => setWorkspaceSwitch(state, { workspace, enabled: false }))
+        return {
+          action: 'workspace-switch',
+          workspace,
+          workspaceSwitch: false,
+          changed: result.changed,
+          message: language === 'zh'
+            ? `已关闭 workspace ${JSON.stringify(workspace)} 的通知总开关；该 workspace 不会再发送任何通知。`
+            : `Turned off the notification master switch for workspace ${JSON.stringify(workspace)}; it will send no notification.`,
+        }
+      }
+      const resolution = await resolveTarget(deps, sessionId, conversation, language)
+      if (resolution.unboundReason !== undefined) throw unboundRefusal(resolution.unboundReason)
+      const selected = resolution.target as NotifyTarget
+      const result = await deps.store.run(state => setWorkspaceSwitch(state, {
+        workspace,
+        enabled: true,
+        chatId: selected.conversation.chatId,
+        ...(selected.conversation.threadId === undefined ? {} : { threadId: selected.conversation.threadId }),
+      }))
+      return {
+        action: 'workspace-switch',
+        workspace,
+        workspaceSwitch: true,
+        changed: result.changed,
+        target: selected,
+        message: language === 'zh'
+          ? `已开启 workspace ${JSON.stringify(workspace)} 的通知总开关；目标会话：${conversationLabel(selected.conversation, language)}。各 feature 的开关仍默认开，可单独关闭。`
+          : `Turned on the notification master switch for workspace ${JSON.stringify(workspace)}; target conversation: ${conversationLabel(selected.conversation, language)}. Feature switches stay on by default and can be turned off individually.`,
       }
     },
 
@@ -403,9 +533,36 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
       }
       lastSent.sort((left, right) => left.key.localeCompare(right.key))
 
+      const workspaceSwitch = workspaceSwitchEnabled(state, workspace)
+      const available = await availableFeatures(workspace)
+      const featureNames = feature === undefined
+        ? available
+        : available.includes(feature) ? [feature] : []
+      const featureSwitches: NotifyFeatureSwitchState[] = featureNames.map(name => {
+        const enabled = featureSwitchEnabled(state, workspace, name)
+        return { feature: name, enabled, effective: workspaceSwitch && enabled }
+      })
+
       const lines: string[] = []
+      const switchLabel = (value: boolean): string => language === 'zh'
+        ? (value ? '开' : '关')
+        : (value ? 'on' : 'off')
+      const switchLines = language === 'zh'
+        ? [
+          `- 工作区总开关：${switchLabel(workspaceSwitch)}（默认关）。`,
+          featureSwitches.length === 0
+            ? '- feature 开关（默认开）：无。'
+            : `- feature 开关（默认开）：${featureSwitches.map(entry => `${JSON.stringify(entry.feature)} ${switchLabel(entry.enabled)}（生效${switchLabel(entry.effective)}）`).join('、')}。生效 = 工作区总开关 AND feature 开关。`,
+        ]
+        : [
+          `- Workspace switch: ${switchLabel(workspaceSwitch)} (default off).`,
+          featureSwitches.length === 0
+            ? '- Feature switches (default on): none.'
+            : `- Feature switches (default on): ${featureSwitches.map(entry => `${JSON.stringify(entry.feature)} ${switchLabel(entry.enabled)} (effective ${switchLabel(entry.effective)})`).join(', ')}. Effective = workspace switch AND feature switch.`,
+        ]
       if (language === 'zh') {
         lines.push(`通知状态（${workspace}）：`)
+        lines.push(...switchLines)
         if (subscriptions.length === 0) {
           lines.push('- 订阅：无。通知默认关闭，不会产生任何发送。')
         } else {
@@ -429,6 +586,7 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
         }
       } else {
         lines.push(`Notification status (${workspace}):`)
+        lines.push(...switchLines)
         if (subscriptions.length === 0) {
           lines.push('- Subscriptions: none. Notifications are off by default and nothing is sent.')
         } else {
@@ -455,6 +613,8 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
         action: 'status',
         workspace,
         ...(feature === undefined ? {} : { feature }),
+        workspaceSwitch,
+        featureSwitches,
         subscriptions,
         lastSent,
         bound: resolution.target !== undefined,
@@ -467,10 +627,10 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
     async needsSend(key, version) {
       const state = await deps.store.read()
       if (!notificationNeedsSend(state, key, version)) return false
-      const sendable = await Promise.all(matchingSubscriptions(state, key)
-        .map(subscription => deps.directory.canSend({
-          chatId: subscription.chatId,
-          ...(subscription.threadId === undefined ? {} : { threadId: subscription.threadId }),
+      const sendable = await Promise.all(matchingNotificationTargets(state, key)
+        .map(target => deps.directory.canSend({
+          chatId: target.chatId,
+          ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
         })))
       return sendable.some(Boolean)
     },
