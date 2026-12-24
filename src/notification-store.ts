@@ -424,6 +424,47 @@ export function unsubscribe(
   return existing
 }
 
+/** What closing one feature's notification state removed from the store. */
+export interface FeatureNotificationCleanup {
+  /** Every subscription removed for the `(workspace, feature)` pair; all chats / threads. */
+  removedSubscriptions: NotificationSubscription[]
+  /** How many pending entries were dropped for the same pair. */
+  removedPending: number
+}
+
+/**
+ * Close the notification state of one feature: drop every subscription and
+ * every pending entry for exactly one `(workspace, feature)` pair.
+ *
+ * This is the archive cleanup, not a user `off`: every conversation that
+ * subscribed to the feature is removed at once, so no buffered or later event
+ * can be delivered to a feature that left the panel and the scheduler. Only
+ * `subscriptions` and `pending` are touched — `lastSent` keeps its dedupe
+ * memory (it never invents a subscription) and the token buckets stay per
+ * chat. Other features and other workspaces are left untouched.
+ * @param state - loaded state, mutated in place.
+ * @param workspace - canonical Workspace root of the archived feature.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the removed subscriptions and the count of removed pending entries.
+ */
+export function clearFeatureNotifications(
+  state: NotificationState,
+  workspace: string,
+  feature: string,
+): FeatureNotificationCleanup {
+  const matches = (entry: { workspace: string; feature: string }): boolean =>
+    entry.workspace === workspace && entry.feature === feature
+  const removedSubscriptions = state.subscriptions.filter(matches)
+  if (removedSubscriptions.length > 0) {
+    state.subscriptions = state.subscriptions.filter(entry => !matches(entry))
+  }
+  const removedPending = state.pending.filter(matches).length
+  if (removedPending > 0) {
+    state.pending = state.pending.filter(entry => !matches(entry))
+  }
+  return { removedSubscriptions, removedPending }
+}
+
 /**
  * Decide whether one event still needs a send, from state alone.
  *

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool } from './helpers/workspace-fixture.mjs'
+import { callPanel, callTool } from './helpers/workspace-fixture.mjs'
 
 const STATUS_TOOL = 'superagent_status'
 const TASK_TOOL = 'superagent_task'
@@ -207,6 +207,39 @@ async function writePassReview(canonical, feature, taskId, cycle = 1) {
     requestFingerprint: 'fp',
   }
   await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+}
+
+function notificationSubscription(workspace, feature, chatId, threadId) {
+  return {
+    chatId,
+    ...(threadId === undefined ? {} : { threadId }),
+    workspace,
+    feature,
+    by: 'human',
+    at: '2026-12-24T00:00:00.000Z',
+  }
+}
+
+function pendingNotification(workspace, feature, chatId) {
+  return {
+    chatId,
+    workspace,
+    feature,
+    eventKind: 'run.completed',
+    stateVersion: 'version-1',
+    createdAt: '2026-12-24T00:00:00.000Z',
+    dueAt: '2026-12-24T00:10:00.000Z',
+  }
+}
+
+async function writeNotificationState(state) {
+  const file = join(host.home, 'data', STATE_DIR, 'notifications.json')
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+}
+
+async function readNotificationState() {
+  return JSON.parse(await readFile(join(host.home, 'data', STATE_DIR, 'notifications.json'), 'utf8'))
 }
 
 /** Split a SUMMARY.md into its `## ` sections. */
@@ -734,4 +767,127 @@ test('migrate(active) → archive → unarchive → archive keeps the migrated l
     'a re-archive after unarchive records the same complete Session set')
   assert.deepEqual([...afterAgain].sort(), [...new Set([...archivedBeforeMigration, ...expected])].sort(),
     'the re-archive archives the same set as the first archive')
+})
+
+test('archive-feature closes the archived feature\'s notification subscriptions and pending entries on the tool and panel paths', async () => {
+  const base = await freshDir('feature-archive-notifications')
+  const root = join(base, 'notify-archive-ws')
+  const agent = await createBoundLead(base, 'feature-archive-notifications-agent', root, 'Archive Notifications Workspace')
+  const canonical = await realpath(root)
+  const toolFeature = 'notify-tool-feature'
+  const panelFeature = 'notify-panel-feature'
+  const readyFeature = 'notify-ready-feature'
+  const otherFeature = 'notify-other-feature'
+  const failureFeature = 'notify-failure-feature'
+  const otherWorkspace = join(base, 'other-notify-workspace')
+  const done = feature => writeFeature(root, feature, {
+    tickets: [{ number: '01', title: `Done ${feature}`, execution: 'done' }],
+  }).then(() => writePassReview(canonical, feature, `${feature}/01`, 1))
+
+  await done(toolFeature)
+  await done(panelFeature)
+  await done(failureFeature)
+  await writeFeature(root, otherFeature, {
+    tickets: [{ number: '01', title: 'Other feature stays active', execution: 'pending' }],
+  })
+  await writeFeature(root, readyFeature, {
+    tickets: [{ number: '01', title: 'Still pending', execution: 'pending' }],
+  })
+
+  await writeNotificationState({
+    version: 1,
+    subscriptions: [
+      notificationSubscription(canonical, toolFeature, 'oc_notify_one', 'om_notify_thread'),
+      notificationSubscription(canonical, toolFeature, 'oc_notify_one', 'om_notify_other'),
+      notificationSubscription(canonical, toolFeature, 'oc_notify_two'),
+      notificationSubscription(canonical, panelFeature, 'oc_notify_one'),
+      notificationSubscription(canonical, readyFeature, 'oc_notify_one'),
+      notificationSubscription(canonical, otherFeature, 'oc_notify_one'),
+      notificationSubscription(canonical, failureFeature, 'oc_notify_one'),
+      notificationSubscription(otherWorkspace, toolFeature, 'oc_notify_one'),
+    ],
+    lastSent: {},
+    bucket: {},
+    pending: [
+      pendingNotification(canonical, toolFeature, 'oc_notify_one'),
+      pendingNotification(canonical, panelFeature, 'oc_notify_one'),
+      pendingNotification(canonical, readyFeature, 'oc_notify_one'),
+      pendingNotification(canonical, otherFeature, 'oc_notify_one'),
+      pendingNotification(canonical, failureFeature, 'oc_notify_one'),
+      pendingNotification(otherWorkspace, toolFeature, 'oc_notify_one'),
+    ],
+  })
+
+  const archivedByTool = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: toolFeature,
+  })
+  assert.equal(archivedByTool.isError, false, archivedByTool.text)
+  assert.equal(archivedByTool.result.value.archived, true)
+  assert.match(archivedByTool.result.value.message, /Closed 3 Feishu notification subscription\(s\)/u)
+  assert.match(archivedByTool.result.value.message, /Cleared 1 pending notification\(s\)/u)
+
+  let state = await readNotificationState()
+  assert.equal(state.subscriptions.some(entry => entry.workspace === canonical && entry.feature === toolFeature), false,
+    'every chat and thread subscription of the archived feature is gone')
+  assert.equal(state.pending.some(entry => entry.workspace === canonical && entry.feature === toolFeature), false,
+    'the archived feature\'s pending entry is gone')
+  assert.deepEqual(
+    state.subscriptions.filter(entry => entry.feature !== toolFeature || entry.workspace !== canonical)
+      .map(entry => `${entry.workspace}/${entry.feature}/${entry.chatId}/${entry.threadId ?? ''}`).sort(),
+    [
+      `${canonical}/${panelFeature}/oc_notify_one/`,
+      `${canonical}/${readyFeature}/oc_notify_one/`,
+      `${canonical}/${otherFeature}/oc_notify_one/`,
+      `${canonical}/${failureFeature}/oc_notify_one/`,
+      `${otherWorkspace}/${toolFeature}/oc_notify_one/`,
+    ].sort(),
+    'another feature and another workspace keep their subscriptions',
+  )
+  assert.deepEqual(
+    state.pending.filter(entry => entry.feature !== toolFeature || entry.workspace !== canonical)
+      .map(entry => `${entry.workspace}/${entry.feature}`).sort(),
+    [
+      `${canonical}/${panelFeature}`,
+      `${canonical}/${readyFeature}`,
+      `${canonical}/${otherFeature}`,
+      `${canonical}/${failureFeature}`,
+      `${otherWorkspace}/${toolFeature}`,
+    ].sort(),
+    'another feature and another workspace keep their pending entries',
+  )
+
+  const archivedByPanel = await callPanel(ctx, agent, { action: 'archive-feature', feature: panelFeature })
+  assert.equal(archivedByPanel.ok, true, archivedByPanel.text)
+  assert.equal(archivedByPanel.value.archived, true)
+  assert.deepEqual(archivedByPanel.value.notificationCleanup, { removedSubscriptions: 1, removedPending: 1 },
+    'the panel command goes through the same archiveFeature cleanup')
+  state = await readNotificationState()
+  assert.equal(state.subscriptions.some(entry => entry.feature === panelFeature && entry.workspace === canonical), false)
+  assert.equal(state.pending.some(entry => entry.feature === panelFeature && entry.workspace === canonical), false)
+
+  const beforeRefusals = await readNotificationState()
+  const refused = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature: readyFeature })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /only a feature in stage "done" can be archived/u)
+  assert.deepEqual(await readNotificationState(), beforeRefusals,
+    'a stage gate refusal leaves subscriptions and pending untouched')
+
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'unarchive-feature', feature: toolFeature })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  const afterRestore = await readNotificationState()
+  assert.equal(afterRestore.subscriptions.some(entry => entry.workspace === canonical && entry.feature === toolFeature), false)
+  assert.equal(afterRestore.pending.some(entry => entry.workspace === canonical && entry.feature === toolFeature), false)
+  assert.deepEqual(afterRestore, beforeRefusals, 'unarchive never restores notification subscriptions or pending entries')
+
+  // A genuine archive failure after the stage gate: make the archive target
+  // unusable so the cold-storage move throws before any marker is written.
+  await rm(join(root, '.scratch', 'archive'), { recursive: true, force: true })
+  await writeFile(join(root, '.scratch', 'archive'), 'not a directory\n', 'utf8')
+  const failed = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature: failureFeature })
+  assert.equal(failed.isError, true)
+  assert.deepEqual(await readNotificationState(), beforeRefusals,
+    'a failed archive never clears subscriptions or pending entries')
+
 })
