@@ -586,16 +586,20 @@ export const en = {
   // config (verify-config/04). Informational only: a run is never blocked.
   'verify.unconfigured.title': 'Verification is not configured for this Workspace',
   'verify.unconfigured.reminder': 'Domain Lead: probe verification-command candidates from the repository files (package.json scripts, Makefile, CI, README) and have the human confirm one before writing .scratch/verify-config.json (for example through /workspace-init or superagent_workspace set-verify-config). Runs still continue and are never blocked.',
-  // Feishu notification subscriptions for both workbenches. The state,
-  // target and unbound / ambiguous reason are Host facts (notify-status); the
-  // switch sends the 01 notify-on / notify-off panel command.
+  // Feishu notification subscriptions for both workbenches. Each Workspace
+  // starts collapsed: title, master switch, enabled / total feature count and
+  // an expand arrow. The state, target and unbound / ambiguous reason are Host
+  // facts (notify-status); the master switch sends the 01 notify-workspace
+  // panel command and each feature switch sends notify-on / notify-off.
   'notify.title': 'Feishu notifications',
-  'notify.hint': 'One switch per feature. New subscriptions notify the Portfolio Controller Session\'s gateway-bot p2p chat.',
-  'notify.label': 'Feishu notifications',
+  'notify.hint': 'Collapsed by Workspace. The master switch defaults off and each feature switch defaults on; a feature notifies only when both are on. Expand a Workspace to toggle its features.',
   'notify.on': 'On',
   'notify.off': 'Off',
-  'notify.state.on': 'Subscribed',
-  'notify.state.off': 'Not subscribed',
+  'notify.workspace.label': 'Master switch',
+  'notify.workspace.toggleAria': 'Toggle Feishu notifications for Workspace {workspace}',
+  'notify.count': '{enabled} / {total} features on',
+  'notify.expandAria': 'Show features of {workspace}',
+  'notify.collapseAria': 'Hide features of {workspace}',
   'notify.toggleAria': 'Toggle Feishu notifications for {feature}',
   'notify.saving': 'Saving…',
   'notify.loading': 'Loading notification state…',
@@ -1198,15 +1202,19 @@ export const zh: Record<MessageKey, string> = {
   // 本 Workspace 没有验证配置时的可见提示（verify-config/04）；只读提示，不阻断 run。
   'verify.unconfigured.title': '本 Workspace 未配置验证',
   'verify.unconfigured.reminder': '领域主责：探测仓库里的验证命令候选（package.json scripts、Makefile、CI、README），经人确认后写入 .scratch/verify-config.json（可用 /workspace-init 或 superagent_workspace set-verify-config）。run 照常继续，绝不会被阻断。',
-  // 两个工作台的飞书通知订阅：状态 / 目标 / 未绑定原因都是 notify-status 的
-  // Host 事实；开关发送 01 的 notify-on / notify-off 面板命令。
+  // 两个工作台的飞书通知订阅：每个 Workspace 默认收起（名字 / 总开关 / 计数 /
+  // 展开箭头），展开后才看 feature 列表与一次目标会话。状态 / 目标 / 未绑定原因
+  // 都是 notify-status 的 Host 事实；总开关发送 01 的 notify-workspace 面板命令，
+  // feature 开关发送 notify-on / notify-off。
   'notify.title': '飞书通知',
-  'notify.hint': '每个 feature 一个开关；新订阅通知发送到总控会话绑定的网关机器人私聊（p2p）。',
-  'notify.label': '飞书通知',
+  'notify.hint': '按 Workspace 收起；总开关默认关，feature 开关默认开，生效 = 总开关 AND feature 开关。展开 Workspace 可分别切换 feature。',
   'notify.on': '开',
   'notify.off': '关',
-  'notify.state.on': '已订阅',
-  'notify.state.off': '未订阅',
+  'notify.workspace.label': '总开关',
+  'notify.workspace.toggleAria': '切换 Workspace {workspace} 的飞书通知总开关',
+  'notify.count': '已开 {enabled} / {total} 个 feature',
+  'notify.expandAria': '展开 {workspace} 的 feature',
+  'notify.collapseAria': '收起 {workspace} 的 feature',
   'notify.toggleAria': '切换 {feature} 的飞书通知',
   'notify.saving': '保存中…',
   'notify.loading': '正在读取通知状态…',

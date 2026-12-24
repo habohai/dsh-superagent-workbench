@@ -1268,27 +1268,79 @@ function notifyTargetLabel(conversation: NotifyConversationView, t: Translator):
     : `${conversation.chatId} · ${t('notify.thread', { threadId: conversation.threadId })}`
 }
 
+/** One feature's switch values as the notification panel renders them. */
+interface NotifyFeatureRowState {
+  feature: string
+  enabled: boolean
+  effective: boolean
+}
+
+/**
+ * Read one Workspace's feature switches. Current Hosts return
+ * `featureSwitches` (with the effective AND judgement); an older Host without
+ * that field still renders the authority feature list using the old
+ * subscription-presence state.
+ * @param read - the Workspace's notify-status result.
+ * @param features - the Workspace's feature list as the authority read returned it.
+ * @returns one row per feature with its switch values.
+ */
+function notifyFeatureStates(
+  read: NotifyStatusResult,
+  features: readonly string[],
+): NotifyFeatureRowState[] {
+  if (read.featureSwitches !== undefined) {
+    return read.featureSwitches.map(entry => ({
+      feature: entry.feature,
+      enabled: entry.enabled,
+      effective: entry.effective,
+    }))
+  }
+  const subscribed = new Set(read.subscriptions.map(subscription => subscription.feature))
+  return features.map((feature) => {
+    const enabled = subscribed.has(feature)
+    return { feature, enabled, effective: enabled }
+  })
+}
+
+/**
+ * The row key of one Workspace's notification master toggle. It is kept
+ * distinct from the per-feature row keys so one busy write never reads as the
+ * other one by name.
+ */
+function notifyWorkspaceRowKey(workspace: string): string {
+  return `${workspace}\u0000\u0000workspace`
+}
+
 /**
  * The Feishu notification subscription section of both workbenches.
  *
  * It lists the role-scoped Workspace options the panel already holds (the
  * controller sees every Workspace, a Domain Lead only its own), so the rows
- * never widen beyond what the Host returned. Every row is one feature with
- * its on/off switch, current subscription state, target conversation and the
- * Host's readable unbound / ambiguous reason. The toggle sends the 01 panel
- * command; the parent re-reads notify-status afterwards.
- * @param props - the role-visible Workspaces, their notify status and the toggle handler.
+ * never widen beyond what the Host returned. Each Workspace starts collapsed
+ * into one row: title, master switch, the enabled / total feature count and
+ * an expand arrow. Expanding reveals the target conversation once at the top
+ * and one bare feature row (name + switch) per feature. The switches send the
+ * 01 panel commands; the parent re-reads notify-status afterwards.
+ * @param props - the role-visible Workspaces, their notify status and the toggle handlers.
  * @returns the notification section, or null before the role-scoped read lands.
  */
-function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeError, onToggle, t }: {
+function NotifySubscriptionSection({
+  workspaces, loaded, statuses, busy, writeError, onToggle, onToggleWorkspace, t,
+}: {
   workspaces: readonly PortfolioAuthorityWorkspaceOption[]
   loaded: boolean
   statuses: Record<string, NotifyWorkspaceState>
   busy: string | undefined
   writeError: { key: string; error: PanelError } | undefined
   onToggle: (workspace: string, feature: string, enabled: boolean) => void
+  onToggleWorkspace: (workspace: string, enabled: boolean) => void
   t: Translator
 }): ReactNode {
+  // Per-Workspace expansion is local presentation state: every Workspace is
+  // collapsed on mount and after the visible Workspace set changes.
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const workspaceKey = workspaces.map(workspace => workspace.root).join('\u0001')
+  useEffect(() => { setExpanded({}) }, [workspaceKey])
   if (!loaded || workspaces.length === 0) return null
   return (
     <section
@@ -1300,11 +1352,69 @@ function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeEr
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {workspaces.map((workspace) => {
           const state = statuses[workspace.root]
+          const read = state?.read
+          const isExpanded = expanded[workspace.root] === true
+          const featureRows = read === undefined ? [] : notifyFeatureStates(read, workspace.features)
+          const enabledCount = featureRows.filter(row => row.enabled).length
+          const workspaceOn = read?.workspaceSwitch === true
+          const masterKey = notifyWorkspaceRowKey(workspace.root)
           return (
-            <div key={workspace.root} data-notify-workspace={workspace.root}>
-              <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
-                {workspace.title}
+            <div key={workspace.root} data-notify-workspace={workspace.root} data-notify-expanded={isExpanded ? 'true' : 'false'}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
+                  {workspace.title}
+                </span>
+                {read === undefined
+                  ? null
+                  : (
+                    <>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={workspaceOn}
+                        aria-label={t('notify.workspace.toggleAria', { workspace: workspace.title })}
+                        data-notify-workspace-toggle
+                        data-notify-toggle="workspace"
+                        disabled={busy !== undefined}
+                        onClick={() => { onToggleWorkspace(workspace.root, workspaceOn) }}
+                        style={workspaceOn ? secondaryButton : quietButton}
+                      >
+                        {busy === masterKey
+                          ? t('notify.saving')
+                          : `${t('notify.workspace.label')} · ${t(workspaceOn ? 'notify.on' : 'notify.off')}`}
+                      </button>
+                      <span data-notify-workspace-count style={{ color: labelSecondary, fontSize: 12 }}>
+                        {t('notify.count', { enabled: enabledCount, total: featureRows.length })}
+                      </span>
+                      <button
+                        type="button"
+                        data-notify-expand
+                        aria-expanded={isExpanded}
+                        aria-label={t(isExpanded ? 'notify.collapseAria' : 'notify.expandAria', { workspace: workspace.title })}
+                        title={t(isExpanded ? 'notify.collapseAria' : 'notify.expandAria', { workspace: workspace.title })}
+                        onClick={() => {
+                          setExpanded(current => ({ ...current, [workspace.root]: current[workspace.root] !== true }))
+                        }}
+                        style={quietButton}
+                      >
+                        {isExpanded ? '▾' : '▸'}
+                      </button>
+                    </>
+                  )}
               </div>
+              {writeError?.key === masterKey
+                ? (
+                  <div
+                    role="alert"
+                    data-notify-workspace-error={workspace.root}
+                    style={{ color: danger, fontSize: 12, overflowWrap: 'anywhere' }}
+                  >
+                    {'key' in writeError.error
+                      ? t(writeError.error.key, writeError.error.params)
+                      : writeError.error.text}
+                  </div>
+                )
+                : null}
               {state?.error !== undefined
                 ? (
                   <div
@@ -1317,82 +1427,76 @@ function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeEr
                       : t('notify.readError', { message: state.error.text })}
                   </div>
                 )
-                : state?.read === undefined
+                : read === undefined
                   ? (
                     <div data-notify-loading style={{ color: labelSecondary, fontSize: 12 }}>
                       {t('notify.loading')}
                     </div>
                   )
-                  : (
-                    workspace.features.length === 0
-                      ? (
-                        <div data-notify-empty style={{ color: labelSecondary, fontSize: 12 }}>
-                          {t('notify.empty')}
-                        </div>
-                      )
-                      : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                          {workspace.features.map((feature) => {
-                            const subscriptions = state.read!.subscriptions
-                              .filter(subscription => subscription.feature === feature)
-                            const enabled = subscriptions.length > 0
-                            const key = notifyRowKey(workspace.root, feature)
+                  : isExpanded
+                    ? (
+                      <div
+                        data-notify-details
+                        style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}
+                      >
+                        {read.bound && read.target !== undefined
+                          ? (
+                            <div
+                              data-notify-target
+                              style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+                            >
+                              {t('notify.target', { target: notifyTargetLabel(read.target.conversation, t) })}
+                            </div>
+                          )
+                          : read.bound
+                            ? null
+                            : (
+                              <div
+                                data-notify-unbound={workspace.root}
+                                style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+                              >
+                                {read.unboundReason?.message ?? ''}
+                              </div>
+                            )}
+                        {featureRows.length === 0
+                          ? (
+                            <div data-notify-empty style={{ color: labelSecondary, fontSize: 12 }}>
+                              {t('notify.empty')}
+                            </div>
+                          )
+                          : featureRows.map((entry) => {
+                            const enabled = entry.enabled
+                            const key = notifyRowKey(workspace.root, entry.feature)
                             const rowBusy = busy === key
-                            const targets = enabled
-                              ? subscriptions.map(subscription => notifyTargetLabel(subscription, t))
-                              : state.read!.bound && state.read!.target !== undefined
-                                ? [notifyTargetLabel(state.read!.target.conversation, t)]
-                                : []
                             return (
                               <div
-                                key={feature}
-                                data-notify-row={feature}
+                                key={entry.feature}
+                                data-notify-row={entry.feature}
                                 data-notify-enabled={enabled ? 'true' : 'false'}
+                                data-notify-effective={entry.effective ? 'true' : 'false'}
                               >
                                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                                  <span style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>{feature}</span>
-                                  <span data-notify-state={enabled ? 'on' : 'off'} style={featureStateBadge}>
-                                    {t(enabled ? 'notify.state.on' : 'notify.state.off')}
+                                  <span style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
+                                    {entry.feature}
                                   </span>
                                   <button
                                     type="button"
                                     role="switch"
                                     aria-checked={enabled}
-                                    aria-label={t('notify.toggleAria', { feature })}
-                                    data-notify-toggle={feature}
+                                    aria-label={t('notify.toggleAria', { feature: entry.feature })}
+                                    data-notify-toggle={entry.feature}
                                     disabled={busy !== undefined}
-                                    onClick={() => { onToggle(workspace.root, feature, enabled) }}
+                                    onClick={() => { onToggle(workspace.root, entry.feature, enabled) }}
                                     style={enabled ? secondaryButton : quietButton}
                                   >
-                                    {rowBusy
-                                      ? t('notify.saving')
-                                      : `${t('notify.label')} · ${t(enabled ? 'notify.on' : 'notify.off')}`}
+                                    {rowBusy ? t('notify.saving') : t(enabled ? 'notify.on' : 'notify.off')}
                                   </button>
                                 </div>
-                                {targets.map(target => (
-                                  <div
-                                    key={target}
-                                    data-notify-target
-                                    style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
-                                  >
-                                    {t('notify.target', { target })}
-                                  </div>
-                                ))}
-                                {!state.read!.bound
-                                  ? (
-                                    <div
-                                      data-notify-unbound={feature}
-                                      style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
-                                    >
-                                      {state.read!.unboundReason?.message ?? ''}
-                                    </div>
-                                  )
-                                  : null}
                                 {writeError?.key === key
                                   ? (
                                     <div
                                       role="alert"
-                                      data-notify-error={feature}
+                                      data-notify-error={entry.feature}
                                       style={{ color: danger, fontSize: 12, overflowWrap: 'anywhere' }}
                                     >
                                       {'key' in writeError.error
@@ -1404,9 +1508,9 @@ function NotifySubscriptionSection({ workspaces, loaded, statuses, busy, writeEr
                               </div>
                             )
                           })}
-                        </div>
-                      )
-                  )}
+                      </div>
+                    )
+                    : null}
             </div>
           )
         })}
@@ -1814,7 +1918,8 @@ export function WorkspacePanel({
     { feature: string; action: 'archive' | 'restore'; message: string } | undefined
   >()
   // The notify-status read of every role-visible Workspace, keyed by Session.
-  // The toggle sends the 01 notify-on / notify-off command and then re-reads.
+  // The feature toggles send the 01 notify-on / notify-off commands, the
+  // master toggle sends notify-workspace, and every write re-reads status.
   const [notifyState, setNotifyState] = useState<NotifyPanelState | undefined>()
   const [notifyBusy, setNotifyBusy] = useState<string | undefined>()
   const [notifyWriteError, setNotifyWriteError] = useState<{ key: string; error: PanelError } | undefined>()
@@ -2087,6 +2192,28 @@ export function WorkspacePanel({
     setNotifyWriteError(undefined)
     try {
       await run(sessionId, { action: enabled ? 'notify-off' : 'notify-on', workspace, feature })
+      await loadNotifyStatus(workspace)
+    } catch (caught) {
+      setNotifyWriteError({ key, error: errorOf(caught) })
+    } finally {
+      notifyBusyRef.current = false
+      setNotifyBusy(undefined)
+    }
+  }
+
+  /**
+   * Flip one Workspace's notification master switch through the 01
+   * notify-workspace action, then re-read that Workspace so the master state,
+   * feature counts and target always reflect what was written.
+   */
+  const toggleNotifyWorkspace = async (workspace: string, enabled: boolean): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || notifyBusyRef.current) return
+    notifyBusyRef.current = true
+    const key = notifyWorkspaceRowKey(workspace)
+    setNotifyBusy(key)
+    setNotifyWriteError(undefined)
+    try {
+      await run(sessionId, { action: 'notify-workspace', workspace, enabled: !enabled })
       await loadNotifyStatus(workspace)
     } catch (caught) {
       setNotifyWriteError({ key, error: errorOf(caught) })
@@ -4678,12 +4805,14 @@ export function WorkspacePanel({
               t={t}
             />
             <NotifySubscriptionSection
+              key={sessionId ?? ''}
               workspaces={notifyWorkspaces}
               loaded={authorityLoaded}
               statuses={notifyStatuses}
               busy={notifyBusy}
               writeError={notifyWriteError}
               onToggle={(workspace, feature, enabled) => { void toggleNotify(workspace, feature, enabled) }}
+              onToggleWorkspace={(workspace, enabled) => { void toggleNotifyWorkspace(workspace, enabled) }}
               t={t}
             />
           </>

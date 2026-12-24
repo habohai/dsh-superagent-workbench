@@ -246,3 +246,69 @@ test('the run wait dock and its progress list are localized in zh and en without
   assert.equal('activity.dock.more' in zh, false)
   assert.equal('activity.dock.history' in en, false)
 })
+
+test('the notification panel is localized in zh and en for the collapsed Workspace row and the expanded switches', () => {
+  const keys = [
+    'notify.title',
+    'notify.hint',
+    'notify.on',
+    'notify.off',
+    'notify.workspace.label',
+    'notify.workspace.toggleAria',
+    'notify.count',
+    'notify.expandAria',
+    'notify.collapseAria',
+    'notify.toggleAria',
+    'notify.saving',
+    'notify.loading',
+    'notify.empty',
+    'notify.target',
+    'notify.thread',
+    'notify.readError',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+  }
+  for (const key of ['notify.hint', 'notify.workspace.label', 'notify.expandAria', 'notify.collapseAria'] as const) {
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+
+  // The collapsed row counts the on feature switches / all features.
+  assert.equal(
+    createTranslator(zh)('notify.count', { enabled: 1, total: 2 }),
+    '已开 1 / 2 个 feature',
+  )
+  assert.equal(
+    createTranslator(en)('notify.count', { enabled: 1, total: 2 }),
+    '1 / 2 features on',
+  )
+  assert.match(zh['notify.hint'], /总开关/)
+  assert.match(zh['notify.hint'], /默认关/)
+  assert.match(zh['notify.hint'], /AND/)
+  assert.match(en['notify.hint'], /Collapsed by Workspace/i)
+  assert.match(en['notify.hint'], /master switch/i)
+  assert.match(en['notify.hint'], /defaults off/i)
+  assert.match(zh['notify.workspace.label'], /总开关/)
+  assert.match(zh['notify.workspace.toggleAria'], /\{workspace\}/)
+  assert.match(en['notify.workspace.toggleAria'], /\{workspace\}/)
+  assert.match(zh['notify.expandAria'], /\{workspace\}/)
+  assert.match(zh['notify.collapseAria'], /\{workspace\}/)
+  assert.match(en['notify.expandAria'], /\{workspace\}/)
+  assert.match(en['notify.collapseAria'], /\{workspace\}/)
+  assert.match(zh['notify.toggleAria'], /\{feature\}/)
+  assert.match(en['notify.toggleAria'], /\{feature\}/)
+  assert.equal(zh['notify.target'], '目标会话：{target}')
+  assert.equal(en['notify.target'], 'Target conversation: {target}')
+
+  // The old per-feature state badge and label keys are gone: a feature row is
+  // just the feature name and its switch.
+  assert.equal('notify.state.on' in en, false)
+  assert.equal('notify.state.on' in zh, false)
+  assert.equal('notify.state.off' in en, false)
+  assert.equal('notify.state.off' in zh, false)
+  assert.equal('notify.label' in en, false)
+  assert.equal('notify.label' in zh, false)
+})
