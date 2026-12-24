@@ -4,6 +4,7 @@
  * Agent tool. The receiving Agent resolved by the Host is always the actor.
  */
 
+import { realpath } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
@@ -26,12 +27,16 @@ import { readWorkspacePanelOverview } from './panel-overview.js'
 import { readPanelNeedYou } from './workspace-read-route.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import type { SettleRepairRequestFromPanelInput } from './repair-command.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
+import { resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
+import { NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
+import type { NotifyOperations } from './notify-operations.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，或读取 / 开关 feature 的飞书通知订阅"
 
 type WorkspaceAction =
   | 'list'
@@ -57,6 +62,9 @@ type WorkspaceAction =
   | 'archive-feature'
   | 'unarchive-feature'
   | 'settle-repair-request'
+  | 'notify-status'
+  | 'notify-on'
+  | 'notify-off'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -82,9 +90,14 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'archive-feature',
   'unarchive-feature',
   'settle-repair-request',
+  'notify-status',
+  'notify-on',
+  'notify-off',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
+
+const NOTIFY_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['notify-status', 'notify-on', 'notify-off'])
 
 interface WorkspaceCommandRequest {
   action: WorkspaceAction
@@ -114,6 +127,10 @@ interface WorkspaceCommandRequest {
   reason?: string
   /** Explicit Workspace root for an answer-task, finalise-ticket or cancel-ticket sent by the controller. */
   workspace?: string
+  /** Explicit conversation for notify-on / notify-off when the controller has several p2p bindings. */
+  chatId?: string
+  /** Optional thread/topic inside chatId for the notify actions. */
+  threadId?: string
   /** Repair-request id for settle-repair-request (the need-you row's id). */
   requestId?: string
   /** accepted (approve) or rejected (reject) for settle-repair-request. */
@@ -188,7 +205,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
     'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'reason', 'workspace', 'requestId', 'status',
-    'resolution',
+    'resolution', 'chatId', 'threadId',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -249,6 +266,17 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const task = record.task
   if (task !== undefined && (typeof task !== 'string' || task.trim() === '' || task.length > 200)) {
     throw requestError('task must be a non-empty string of at most 200 characters.')
+  }
+  const chatId = record.chatId
+  if (chatId !== undefined && (typeof chatId !== 'string' || chatId.trim() === '' || chatId.length > 500)) {
+    throw requestError('chatId must be a non-empty string of at most 500 characters.')
+  }
+  const threadId = record.threadId
+  if (threadId !== undefined && (typeof threadId !== 'string' || threadId.trim() === '' || threadId.length > 500)) {
+    throw requestError('threadId must be a non-empty string of at most 500 characters.')
+  }
+  if (threadId !== undefined && chatId === undefined) {
+    throw requestError('threadId requires chatId.')
   }
   const answer = record.answer
   if (answer !== undefined && (typeof answer !== 'string' || answer.length > 20000)) {
@@ -371,6 +399,18 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       || approvalToken !== undefined) {
       throw requestError('settle-repair-request accepts only requestId, status and resolution.')
     }
+  } else if (NOTIFY_ACTIONS.has(typedAction)) {
+    if (workspace === undefined) throw requestError(`workspace is required for ${typedAction}.`)
+    if (typedAction !== 'notify-status' && feature === undefined) {
+      throw requestError(`feature is required for ${typedAction}.`)
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || task !== undefined || answer !== undefined || reason !== undefined
+      || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || requestId !== undefined || repairStatus !== undefined || resolution !== undefined) {
+      throw requestError(`${typedAction} accepts only workspace, feature, chatId and threadId.`)
+    }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
@@ -383,8 +423,9 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     && typedAction !== 'unarchive-feature'
     && typedAction !== 'answer-task'
     && typedAction !== 'finalise-ticket'
-    && typedAction !== 'cancel-ticket') {
-    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature, answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
+    && typedAction !== 'cancel-ticket'
+    && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature, answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
   }
   if (task !== undefined && typedAction !== 'answer-task'
     && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket') {
@@ -397,8 +438,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError(`reason is only supported for cancel-ticket, not ${typedAction}.`)
   }
   if (workspace !== undefined && typedAction !== 'answer-task'
-    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket') {
-    throw requestError(`workspace is only supported for answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
+    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket'
+    && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`workspace is only supported for answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
+  }
+  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`chatId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
+  }
+  if (threadId !== undefined && !NOTIFY_ACTIONS.has(typedAction)) {
+    throw requestError(`threadId is only supported for notify-status, notify-on or notify-off, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
     throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
@@ -460,6 +508,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(requestId === undefined ? {} : { requestId }),
     ...(repairStatus === undefined ? {} : { status: repairStatus }),
     ...(resolution === undefined ? {} : { resolution }),
+    ...(chatId === undefined ? {} : { chatId }),
+    ...(threadId === undefined ? {} : { threadId }),
   }
 }
 
@@ -630,6 +680,10 @@ async function executeRequest(
         ...(request.path === undefined ? {} : { path: request.path }),
         signal,
       })
+    case 'notify-status':
+    case 'notify-on':
+    case 'notify-off':
+      return await executeNotifyCommand({ ctx, operations, agent, request })
     case 'settle-repair-request': {
       // The panel's approve / reject control: the same settle write as the
       // superagent_repair settle action. It is a session command, so it is
@@ -644,6 +698,111 @@ async function executeRequest(
       })
     }
   }
+}
+
+/** Host service lookup for the notification operations installed after the domain registrations. */
+function notificationOperationsFor(ctx: Context): NotifyOperations {
+  const candidate: unknown = typeof ctx.get === 'function' ? ctx.get(NOTIFY_OPERATIONS_SERVICE_NAME) : undefined
+  if (candidate === undefined || candidate === null) {
+    throw requestError('Notification operations are not available in this Host.')
+  }
+  return candidate as NotifyOperations
+}
+
+/**
+ * Authorize and canonicalize the Workspace a notify command names.
+ *
+ * The panel command is a human-issued session command, so it does not go
+ * through `requireBoundMain` (which only admits the Domain Lead bound to a
+ * Workspace). The durable role decides: the Portfolio Controller may act on
+ * every known Workspace, a Domain Lead only on the one Workspace it is bound
+ * to. Orchestrator, Worker and unknown Sessions are refused.
+ * @param operations - shared Workspace operations (the durable list).
+ * @param agent - the Session command's acting Agent.
+ * @param requested - the explicit Workspace root from the command request.
+ * @returns the canonical Workspace root the command may read / write.
+ */
+async function authorizeNotifyWorkspace(
+  operations: WorkspaceOperations,
+  agent: Agent,
+  requested: string | undefined,
+): Promise<string> {
+  const value = typeof requested === 'string' ? requested.trim() : ''
+  if (value === '') {
+    throw requestError('workspace is required for a notify action: name the Workspace root to read or change.')
+  }
+  let root: string
+  try {
+    root = await realpath(value)
+  } catch {
+    throw new WorkspaceOperationError(
+      'workspace-not-found',
+      `workspace-not-found: Workspace directory does not exist: ${value}`,
+    )
+  }
+  const listing = await operations.list()
+  const record = listing.workspaces.find(candidate => candidate.root === root)
+  if (record === undefined) {
+    throw new WorkspaceOperationError(
+      'workspace-not-found',
+      `workspace-not-found: ${root} is not a Superagent Workspace known to this plugin.`,
+    )
+  }
+  const sessionId = String(agent.id)
+  const context = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
+  const allowed = context.role === 'controller'
+    || (context.role === 'domain-lead' && uniqueBoundWorkspace(listing.workspaces, sessionId)?.root === record.root)
+  if (!allowed) {
+    throw new WorkspaceOperationError(
+      'not-main-session',
+      `not-main-session: Session ${sessionId} is neither the Portfolio Controller nor the Domain Lead bound to Workspace ${record.root}; it cannot read or change that Workspace's notification subscriptions.`,
+    )
+  }
+  return record.root
+}
+
+/**
+ * Run one panel notification command. The action is a session command, so the
+ * Host records the human source itself (`by: 'human'`) and the Client never
+ * supplies it; the target conversation always comes from the controller's
+ * gateway-bot p2p binding inside `NotifyOperations`.
+ */
+async function executeNotifyCommand(input: {
+  ctx: Context
+  operations: WorkspaceOperations
+  agent: Agent
+  request: WorkspaceCommandRequest
+}): Promise<unknown> {
+  const { ctx, operations, agent, request } = input
+  const notify = notificationOperationsFor(ctx)
+  const workspace = await authorizeNotifyWorkspace(operations, agent, request.workspace)
+  const conversation = request.chatId === undefined
+    ? undefined
+    : { chatId: request.chatId, ...(request.threadId === undefined ? {} : { threadId: request.threadId }) }
+  const sessionId = String(agent.id)
+  if (request.action === 'notify-status') {
+    return await notify.status({
+      sessionId,
+      workspace,
+      ...(request.feature === undefined ? {} : { feature: request.feature }),
+      ...(conversation === undefined ? {} : { conversation }),
+    })
+  }
+  if (request.action === 'notify-on') {
+    return await notify.on({
+      sessionId,
+      workspace,
+      feature: request.feature ?? '',
+      by: 'human',
+      ...(conversation === undefined ? {} : { conversation }),
+    })
+  }
+  return await notify.off({
+    sessionId,
+    workspace,
+    feature: request.feature ?? '',
+    ...(conversation === undefined ? {} : { conversation }),
+  })
 }
 
 /**
@@ -667,7 +826,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), or read / change a feature\'s Feishu notification subscription', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

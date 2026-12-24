@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { parseWorkspaceCommandInput, registerWorkspaceCommand } from '../src/command.js'
+import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
+import type { ConversationRef, MemoryConversationDirectory } from '../src/conversation-directory.js'
+import { NotificationStore, notificationStatePath } from '../src/notification-store.js'
+import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from '../src/notify-operations.js'
+import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskOperations } from '../src/task-operations.js'
+import { workspaceStatePath } from '../src/workspace-store.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 /** A needs-decision ticket with one Worker Report already in its history. */
@@ -464,5 +470,398 @@ test('the workspace command grammar accepts finalise-ticket / cancel-ticket and 
   assert.throws(
     () => parseWorkspaceCommandInput('{"action":"need-you","workspace":"/w/one"}'),
     /workspace is only supported/u,
+  )
+})
+
+/* ------------------------------------------------------------------ */
+/* The panel notification command                                     */
+/* ------------------------------------------------------------------ */
+
+const NOTIFY_FEATURE = 'demo'
+const NOTIFY_CHAT = 'oc_notify_chat'
+const NOTIFY_THREAD = 'om_notify_topic'
+const NOTIFY_NOW_MS = Date.parse('2026-12-22T12:00:00.000Z')
+
+interface NotifyCommandFixture {
+  root: string
+  otherRoot: string
+  controllerSessionId: string
+  dlSessionId: string
+  directory: MemoryConversationDirectory
+  notificationsFile: string
+  dlAgent: Agent
+  controllerAgent: Agent
+  run(rawInput: string): Promise<CommandResult>
+  runAs(agent: Agent, rawInput: string): Promise<CommandResult>
+  cleanup(): Promise<void>
+}
+
+/**
+ * A real Workspace state + controller identity over a temporary DSH home and
+ * the real `superagent-workspace` command handler, with a memory binding
+ * directory owned by the controller Session (never by the Domain Lead).
+ */
+async function notifyCommandFixture(
+  label: string,
+  options: { chats?: readonly ConversationRef[] } = {},
+): Promise<NotifyCommandFixture> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  const workspace = join(home, 'workspace')
+  const otherWorkspace = join(home, 'other-workspace')
+  await mkdir(join(workspace, '.scratch', NOTIFY_FEATURE), { recursive: true })
+  await mkdir(join(otherWorkspace, '.scratch', NOTIFY_FEATURE), { recursive: true })
+  const root = await realpath(workspace)
+  const otherRoot = await realpath(otherWorkspace)
+  process.env.DSH_HOME = home
+  const controllerSessionId = `controller-${label}`
+  const dlSessionId = `domain-lead-${label}`
+  const otherDlSessionId = `other-domain-lead-${label}`
+
+  await mkdir(dirname(workspaceStatePath()), { recursive: true })
+  const record = (workspaceRoot: string, title: string, planningSessionId: string) => ({
+    root: workspaceRoot,
+    title,
+    initEligible: false,
+    origin: 'imported',
+    planningSessionId,
+    createdAt: '2026-12-21T00:00:00.000Z',
+    updatedAt: '2026-12-21T00:00:00.000Z',
+  })
+  await writeFile(workspaceStatePath(), `${JSON.stringify({
+    version: 1,
+    workspaces: {
+      [root]: record(root, 'notify workbench', dlSessionId),
+      [otherRoot]: record(otherRoot, 'other workbench', otherDlSessionId),
+    },
+  })}\n`, 'utf8')
+  await writeFile(portfolioControllerStatePath(), `${JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  })}\n`, 'utf8')
+
+  const chats = options.chats ?? [{ chatId: NOTIFY_CHAT, threadId: NOTIFY_THREAD }]
+  const directory = createMemoryConversationDirectory(chats.map(conversation => ({
+    conversation,
+    sessionId: controllerSessionId,
+  })))
+  const operations = createNotifyOperations({
+    store: new NotificationStore(),
+    directory,
+    language: 'en',
+    now: () => NOTIFY_NOW_MS,
+    controllerSessionId,
+  })
+  const workspaceOperations = {
+    async list() {
+      const state = JSON.parse(await readFile(workspaceStatePath(), 'utf8')) as {
+        workspaces: Record<string, unknown>
+      }
+      return { workspaces: Object.values(state.workspaces) }
+    },
+  } as unknown as WorkspaceOperations
+
+  let handler: ((invocation: unknown) => Promise<CommandResult>) | undefined
+  const commandCtx = {
+    logger: { warn() {} },
+    reflect: { get: () => undefined },
+    get(name: string) {
+      return name === NOTIFY_OPERATIONS_SERVICE_NAME ? operations : undefined
+    },
+    commands: {
+      register(spec: { handler: (invocation: unknown) => Promise<CommandResult> }) {
+        handler = spec.handler
+        return () => {}
+      },
+    },
+  } as unknown as Context
+  // Only the notify branches run for these requests; the other handles are
+  // never reached.
+  registerWorkspaceCommand(
+    commandCtx,
+    workspaceOperations,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  )
+
+  const makeAgent = (id: string): Agent => ({
+    id,
+    session: { header: { id, origin: 'normal' } },
+  }) as unknown as Agent
+  const dlAgent = makeAgent(dlSessionId)
+  const controllerAgent = makeAgent(controllerSessionId)
+  const runAs = async (agent: Agent, rawInput: string): Promise<CommandResult> => {
+    assert.ok(handler, 'the workspace command registered a handler')
+    const result = await handler({ rawInput, agent, signal: new AbortController().signal })
+    return { kind: result.kind, text: result.text ?? '' }
+  }
+  return {
+    root,
+    otherRoot,
+    controllerSessionId,
+    dlSessionId,
+    directory,
+    notificationsFile: notificationStatePath(),
+    dlAgent,
+    controllerAgent,
+    run: rawInput => runAs(dlAgent, rawInput),
+    runAs,
+    async cleanup() {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      await rm(home, { recursive: true, force: true })
+    },
+  }
+}
+
+test('the panel notify commands write a human subscription through the controller p2p binding and read it back', async () => {
+  const f = await notifyCommandFixture('notify-command-write')
+  try {
+    const on = await f.run(JSON.stringify({
+      action: 'notify-on',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(on.kind, 'success', on.text)
+    const enabled = JSON.parse(on.text ?? '{}') as {
+      action: string
+      created: boolean
+      subscription: { chatId: string; threadId?: string; workspace: string; feature: string; by: string }
+    }
+    assert.equal(enabled.action, 'on')
+    assert.equal(enabled.created, true)
+    assert.equal(enabled.subscription.chatId, NOTIFY_CHAT)
+    assert.equal(enabled.subscription.threadId, NOTIFY_THREAD)
+    assert.equal(enabled.subscription.workspace, f.root)
+    assert.equal(enabled.subscription.feature, NOTIFY_FEATURE)
+    assert.equal(enabled.subscription.by, 'human')
+
+    const stored = JSON.parse(await readFile(f.notificationsFile, 'utf8')) as {
+      subscriptions: Array<{ by: string; chatId: string; workspace: string }>
+    }
+    assert.equal(stored.subscriptions.length, 1)
+    assert.equal(stored.subscriptions[0]?.by, 'human')
+    assert.equal(stored.subscriptions[0]?.chatId, NOTIFY_CHAT)
+    assert.equal(stored.subscriptions[0]?.workspace, f.root)
+
+    const read = await f.run(JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(read.kind, 'success', read.text)
+    const status = JSON.parse(read.text ?? '{}') as {
+      bound: boolean
+      target?: { sessionId: string; conversation: { chatId: string; threadId?: string } }
+      unboundReason?: unknown
+      subscriptions: Array<{ feature: string; chatId: string }>
+    }
+    assert.equal(status.bound, true)
+    assert.deepEqual(status.target, {
+      sessionId: f.controllerSessionId,
+      conversation: { chatId: NOTIFY_CHAT, threadId: NOTIFY_THREAD },
+    })
+    assert.equal(status.unboundReason, undefined)
+    assert.deepEqual(status.subscriptions.map(subscription => subscription.feature), [NOTIFY_FEATURE])
+    assert.deepEqual(status.subscriptions.map(subscription => subscription.chatId), [NOTIFY_CHAT])
+
+    const off = await f.run(JSON.stringify({
+      action: 'notify-off',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(off.kind, 'success', off.text)
+    const disabled = JSON.parse(off.text ?? '{}') as { removed: unknown[] }
+    assert.equal(disabled.removed.length, 1)
+    const after = JSON.parse(await readFile(f.notificationsFile, 'utf8')) as { subscriptions: unknown[] }
+    assert.deepEqual(after.subscriptions, [])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the controller workbench can act on any Workspace and pick one of several p2p candidates', async () => {
+  const f = await notifyCommandFixture('notify-command-controller', {
+    chats: [{ chatId: 'oc_first' }, { chatId: 'oc_second' }],
+  })
+  try {
+    const read = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(read.kind, 'success', read.text)
+    const status = JSON.parse(read.text ?? '{}') as {
+      bound: boolean
+      target?: unknown
+      unboundReason?: { code: string; kind: string; message: string; candidates?: string[] }
+    }
+    assert.equal(status.bound, false)
+    assert.equal(status.target, undefined)
+    assert.equal(status.unboundReason?.code, 'notify-conversation-ambiguous')
+    assert.equal(status.unboundReason?.kind, 'conversation-ambiguous')
+    assert.deepEqual(status.unboundReason?.candidates, ['chat oc_first', 'chat oc_second'])
+
+    const refused = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-on',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(refused.kind, 'error')
+    assert.match(refused.text ?? '', /chat oc_first/)
+    assert.match(refused.text ?? '', /chat oc_second/)
+    await assert.rejects(readFile(f.notificationsFile), 'an ambiguous target wrote no subscription')
+
+    const selected = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-on',
+      workspace: f.otherRoot,
+      feature: NOTIFY_FEATURE,
+      chatId: 'oc_second',
+    }))
+    assert.equal(selected.kind, 'success', selected.text)
+    const value = JSON.parse(selected.text ?? '{}') as {
+      subscription: { chatId: string; workspace: string }
+    }
+    assert.equal(value.subscription.chatId, 'oc_second')
+    assert.equal(value.subscription.workspace, f.otherRoot)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a Domain Lead may only act on its own Workspace and other Sessions are refused', async () => {
+  const f = await notifyCommandFixture('notify-command-scope')
+  try {
+    const outside = await f.run(JSON.stringify({
+      action: 'notify-on',
+      workspace: f.otherRoot,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(outside.kind, 'error')
+    assert.match(outside.text ?? '', /neither the Portfolio Controller nor the Domain Lead/)
+    const envelope = JSON.parse(outside.text ?? '{}') as { error?: { code?: string } }
+    assert.equal(envelope.error?.code, 'not-main-session')
+    await assert.rejects(readFile(f.notificationsFile))
+
+    const stranger = {
+      id: 'stranger-session',
+      session: { header: { id: 'stranger-session', origin: 'normal' } },
+    } as unknown as Agent
+    const refused = await f.runAs(stranger, JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+    }))
+    assert.equal(refused.kind, 'error')
+    assert.match(refused.text ?? '', /neither the Portfolio Controller nor the Domain Lead/)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the notify command reads the unbound reason and notify-on writes no subscription when unbound', async () => {
+  const f = await notifyCommandFixture('notify-command-unbound', { chats: [] })
+  try {
+    const read = await f.run(JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(read.kind, 'success', read.text)
+    const status = JSON.parse(read.text ?? '{}') as {
+      bound: boolean
+      target?: unknown
+      unboundReason?: { code: string; kind: string; message: string; sessionId?: string }
+    }
+    assert.equal(status.bound, false)
+    assert.equal(status.target, undefined)
+    assert.equal(status.unboundReason?.code, 'notify-conversation-unbound')
+    assert.equal(status.unboundReason?.kind, 'conversation-unbound')
+    assert.equal(status.unboundReason?.sessionId, f.controllerSessionId)
+    assert.match(status.unboundReason?.message ?? '', /not bound to any conversation/)
+    assert.match(status.unboundReason?.message ?? '', new RegExp(f.controllerSessionId))
+
+    const refused = await f.run(JSON.stringify({
+      action: 'notify-on',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(refused.kind, 'error')
+    assert.match(refused.text ?? '', /Portfolio Controller Session/)
+    assert.match(refused.text ?? '', /not bound to any conversation/)
+    await assert.rejects(readFile(f.notificationsFile), 'an unbound controller wrote no subscription')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the workspace command grammar accepts the notify actions and requires their fields', () => {
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'notify-status',
+    workspace: '/w/one',
+  })), {
+    action: 'notify-status',
+    workspace: '/w/one',
+  })
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'notify-on',
+    workspace: '/w/one',
+    feature: 'demo',
+    chatId: 'oc_a',
+    threadId: 'om_b',
+  })), {
+    action: 'notify-on',
+    workspace: '/w/one',
+    feature: 'demo',
+    chatId: 'oc_a',
+    threadId: 'om_b',
+  })
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'notify-off',
+    workspace: '/w/one',
+    feature: 'demo',
+  })), {
+    action: 'notify-off',
+    workspace: '/w/one',
+    feature: 'demo',
+  })
+
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-on","workspace":"/w/one"}'),
+    /feature is required for notify-on/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-off","workspace":"/w/one"}'),
+    /feature is required for notify-off/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-on","feature":"demo"}'),
+    /workspace is required for notify-on/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-status"}'),
+    /workspace is required for notify-status/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-on","workspace":"/w/one","feature":"demo","threadId":"om_b"}'),
+    /threadId requires chatId/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-on","workspace":"/w/one","feature":"demo","answer":"Yes"}'),
+    /notify-on accepts only/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"notify-status","workspace":"/w/one","path":"/w/two"}'),
+    /notify-status accepts only/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"list","chatId":"oc_a"}'),
+    /chatId is only supported for notify-status, notify-on or notify-off/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"answer-task","feature":"demo","task":"demo/01","answer":"Yes","chatId":"oc_a"}'),
+    /chatId is only supported for notify-status, notify-on or notify-off/u,
   )
 })

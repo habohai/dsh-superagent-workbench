@@ -130,6 +130,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     const command = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(command)
     assert.match(command.description, CJK)
+    assert.match(command.description, /通知订阅/u, 'the command description names the notify actions')
 
     const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
     assert.ok(authorityCommand, 'the human-only authority command is registered')
@@ -180,6 +181,9 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
     assert.match(portfolio.description, /owner/i)
 
+    const workspaceCommand = host.ctx.commands.find(undefined, 'superagent-workspace')
+    assert.ok(workspaceCommand)
+    assert.match(workspaceCommand.description, /notification/i, 'the command description names the notify actions')
     const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
     assert.ok(authorityCommand, 'the human-only authority command is registered')
     assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')

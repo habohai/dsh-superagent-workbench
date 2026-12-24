@@ -18,7 +18,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { HostLanguage } from './host-language.js'
 import { NotifyOperationError } from './notify-operations.js'
-import type { NotifyOperations } from './notify-operations.js'
+import type { NotifyOperations, NotifyTarget, NotifyUnboundReason } from './notify-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { NotificationSubscription, NotifyEventKind } from './notification-store.js'
@@ -33,7 +33,7 @@ export const NOTIFY_TOOL_ACTIONS = ['on', 'off', 'status'] as const
 export type NotifyToolAction = (typeof NOTIFY_TOOL_ACTIONS)[number]
 
 /** Chinese text for the `superagent_notify` tool description. */
-export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理 Superagent 进度通知的订阅，只做数据层：不检测事件、不渲染、也不发送任何消息。action=on 由人类显式要求时，为当前会话绑定的 Workspace + 指定 feature 开启通知；只有人类可以订阅，Host 检测到非人类来源（例如 subagent 会话，或 by 不是 human）时会拒绝并给出可读原因，agent 不能自己订阅。action=off 关闭该 feature 的订阅（可用 chatId/threadId 只关一个群/话题）。action=status 只读返回当前订阅与最近一次各事件记录的发送状态版本；没有任何订阅时通知保持默认关闭。订阅里只保存 { chatId, threadId }，会话是否可用一律通过 ConversationDirectory 解析：当前会话未绑定群/话题、或指定群未绑定到当前会话时，on 报可读错误。通知默认关闭；去重按 (chatId, workspace, feature, eventKind) 的状态版本判断，同一版本不会重发，重启后仍然成立。"
+export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理 Superagent 进度通知的订阅，只做数据层：不检测事件、不渲染、也不发送任何消息。action=on 由人类显式要求时，为调用会话绑定的 Workspace + 指定 feature 开启通知；只有人类可以订阅，Host 检测到非人类来源（例如 subagent 会话，或 by 不是 human）时会拒绝并给出可读原因，agent 不能自己订阅。action=off 关闭该 feature 的订阅（可用 chatId/threadId 只关一个群/话题）。action=status 只读返回当前订阅、最近一次各事件记录的发送状态版本、通知目标会话与未绑定原因；没有任何订阅时通知保持默认关闭。通知目标一律按总控 Session（portfolio-controller.json 的 controller.sessionId）的 gateway bot p2p 绑定解析，不是调用会话自己的绑定：总控未绑定、或绑定了多个 p2p 而未指定 chatId 时，on 报可读错误（多个 p2p 会列出候选）且不写订阅。订阅里只保存 { chatId, threadId }，会话是否可用一律通过 ConversationDirectory 解析。通知默认关闭；去重按 (chatId, workspace, feature, eventKind) 的状态版本判断，同一版本不会重发，重启后仍然成立。"
 
 const NOTIFY_SUBSCRIPTION_SCHEMA = {
   type: 'object',
@@ -61,6 +61,34 @@ const NOTIFY_LAST_SENT_SCHEMA = {
   },
 } as const
 
+const NOTIFY_TARGET_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    sessionId: { type: 'string', required: true },
+    conversation: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        chatId: { type: 'string', required: true },
+        threadId: { type: 'string' },
+      },
+    },
+  },
+} as const
+
+const NOTIFY_UNBOUND_REASON_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    code: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+    sessionId: { type: 'string' },
+    candidates: { type: 'array', items: { type: 'string' } },
+  },
+} as const
+
 const NOTIFY_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: true,
@@ -74,6 +102,9 @@ const NOTIFY_RESULT_SCHEMA = {
     subscription: NOTIFY_SUBSCRIPTION_SCHEMA,
     subscriptions: { type: 'array', required: true, items: NOTIFY_SUBSCRIPTION_SCHEMA },
     lastSent: { type: 'array', required: true, items: NOTIFY_LAST_SENT_SCHEMA },
+    bound: { type: 'boolean' },
+    target: NOTIFY_TARGET_SCHEMA,
+    unboundReason: NOTIFY_UNBOUND_REASON_SCHEMA,
   },
 } as const
 
@@ -105,6 +136,9 @@ interface NotifyToolResult {
     feature?: string
     eventKind?: NotifyEventKind
   }>
+  bound?: boolean
+  target?: NotifyTarget
+  unboundReason?: NotifyUnboundReason
 }
 
 /**
@@ -131,8 +165,9 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
       + 'action=on enables notifications for the current Session\'s bound Workspace plus one feature when a human explicitly asks for it. '
       + 'Only a human may subscribe: the Host refuses a Session it observed as subagent and any source other than human with a readable reason, so an agent cannot subscribe itself. '
       + 'action=off turns the feature\'s subscription off (name chatId/threadId to close one chat or thread only). '
-      + 'action=status is read-only and returns the current subscriptions plus the last state version recorded per event; with no subscription notifications stay off by default. '
-      + 'A subscription stores only { chatId, threadId } and every conversation question is resolved through ConversationDirectory: an unbound Session or a chat not bound to this Session makes on fail with a readable error. '
+      + 'action=status is read-only and returns the current subscriptions, the last state version recorded per event, the notification target and any unbound reason; with no subscription notifications stay off by default. '
+      + 'The notification target is always the gateway-bot p2p binding of the Portfolio Controller Session (portfolio-controller.json\'s controller.sessionId), never the calling Session\'s own binding: an unbound controller or several p2p candidates makes on fail with a readable error, listing the candidates when there are several, and no subscription is written. '
+      + 'A subscription stores only { chatId, threadId } and every conversation question is resolved through ConversationDirectory. '
       + 'Dedupe is keyed by the state version of (chatId, workspace, feature, eventKind): an unchanged version is not re-sent, including after a Host restart.', NOTIFY_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
@@ -151,7 +186,7 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
       },
       chatId: {
         type: 'string',
-        description: localizeHostText(ctx, 'Chat to subscribe when the Session is bound to several conversations; defaults to the Session\'s single binding.', '当会话绑定多个群时，指定要订阅的 chatId；省略时使用会话唯一的绑定。'),
+        description: localizeHostText(ctx, 'Chat to subscribe when the Portfolio Controller Session is bound to several p2p conversations; defaults to its single binding.', '当总控会话绑定多个 p2p 私聊时，指定要订阅的 chatId；省略时使用总控唯一的绑定。'),
       },
       threadId: {
         type: 'string',
@@ -277,6 +312,9 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
         ...(result.feature === undefined ? {} : { feature: result.feature }),
         subscriptions: result.subscriptions,
         lastSent: result.lastSent,
+        bound: result.bound,
+        ...(result.target === undefined ? {} : { target: result.target }),
+        ...(result.unboundReason === undefined ? {} : { unboundReason: result.unboundReason }),
       } satisfies NotifyToolResult)
     },
   }))

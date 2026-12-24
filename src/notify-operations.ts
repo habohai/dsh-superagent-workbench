@@ -28,7 +28,7 @@ import {
   conversationKey,
   conversationLabel,
 } from './conversation-directory.js'
-import type { ConversationBinding, ConversationDirectory, ConversationRef } from './conversation-directory.js'
+import type { ConversationDirectory, ConversationRef } from './conversation-directory.js'
 import type { HostLanguage } from './host-language.js'
 import {
   findSubscription,
@@ -47,6 +47,9 @@ import type {
   NotifyEventKind,
 } from './notification-store.js'
 import { normalizeTaskFeature } from './task-operations.js'
+
+/** Host service name under which the plugin publishes the notification operations. */
+export const NOTIFY_OPERATIONS_SERVICE_NAME = 'superagentNotifyOperations'
 
 /** Stable machine codes for notification policy refusals. */
 export type NotifyOperationCode =
@@ -73,6 +76,11 @@ export class NotifyOperationError extends Error {
   }
 }
 
+/** The Portfolio Controller Session id, or a lazy reader of it. */
+export type NotifyControllerSessionResolver =
+  | string
+  | (() => string | undefined | Promise<string | undefined>)
+
 /** Dependencies of the notification operations. */
 export interface NotifyOperationsDeps {
   /** Durable notification state. */
@@ -83,16 +91,57 @@ export interface NotifyOperationsDeps {
   language?: HostLanguage
   /** Injectable clock, used by tests and deterministic callers. */
   now?: () => number
+  /**
+   * The Portfolio Controller Session whose gateway-bot p2p binding is the
+   * one notification target (`portfolio-controller.json`'s
+   * `controller.sessionId`). Every `on` / `status` resolution asks the
+   * directory for this Session's bindings, never the caller's. When omitted
+   * (single-Session fixtures with a memory directory) the request's
+   * `sessionId` is treated as the controller Session.
+   */
+  controllerSessionId?: NotifyControllerSessionResolver
 }
 
 /** Common input of `on` / `off` / `status`. */
 export interface NotifyRequestBase {
-  /** Session that owns the conversation binding (`superagent_notify` caller). */
+  /**
+   * Session that asks (`superagent_notify` caller or the panel command's
+   * acting Session). It is only a fallback target owner when no
+   * `controllerSessionId` dependency is configured.
+   */
   sessionId: string
   /** Absolute bound Workspace root. */
   workspace: string
-  /** Optional explicit conversation; otherwise the Session's single bound one is used. */
+  /** Optional explicit conversation; otherwise the controller's single p2p binding is used. */
   conversation?: ConversationRef
+}
+
+/** The conversation a new subscription will be written to. */
+export interface NotifyTarget {
+  /** Portfolio Controller Session that owns the binding. */
+  sessionId: string
+  /** Its single gateway-bot p2p conversation. */
+  conversation: ConversationRef
+}
+
+/** Machine kind of a missing notification target. */
+export type NotifyUnboundKind =
+  | 'controller-unconfigured'
+  | 'conversation-unbound'
+  | 'conversation-ambiguous'
+
+/** Why no notification target can be resolved; a read never throws for it. */
+export interface NotifyUnboundReason {
+  /** Stable policy code that matches the refusal an `on` throws. */
+  code: 'notify-conversation-unbound' | 'notify-conversation-ambiguous'
+  /** Machine-readable kind of the missing target. */
+  kind: NotifyUnboundKind
+  /** Readable, already localized reason. */
+  message: string
+  /** Controller Session whose bindings were consulted, when one is configured. */
+  sessionId?: string
+  /** Readable candidate labels when several p2p bindings compete. */
+  candidates?: string[]
 }
 
 /** Input for `on`. */
@@ -159,6 +208,12 @@ export interface NotifyStatusResult {
   feature?: string
   subscriptions: NotificationSubscription[]
   lastSent: NotifyLastSentEntry[]
+  /** True when one conversation can be written to right now. */
+  bound: boolean
+  /** The notification target: the controller's single gateway-bot p2p binding. */
+  target?: NotifyTarget
+  /** Why no target resolves; present exactly when `bound` is false. */
+  unboundReason?: NotifyUnboundReason
   message: string
 }
 
@@ -203,7 +258,9 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
           { workspace, feature, available },
         )
       }
-      const selected = await resolveConversation(deps.directory, sessionId, input.conversation, language)
+      const resolution = await resolveTarget(deps, sessionId, input.conversation, language)
+      if (resolution.unboundReason !== undefined) throw unboundRefusal(resolution.unboundReason)
+      const selected = resolution.target as NotifyTarget
       const at = new Date(now()).toISOString()
       const result = await deps.store.run(state => subscribe(state, {
         chatId: selected.conversation.chatId,
@@ -280,6 +337,7 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
       const conversation = input.conversation === undefined
         ? undefined
         : requireConversation(input.conversation, language)
+      const resolution = await resolveTarget(deps, input.sessionId, conversation, language)
       const state = await deps.store.read()
       const chatFilter = conversation?.chatId
       const threadFilter = conversation?.threadId
@@ -316,6 +374,11 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
             lines.push(`  - feature ${JSON.stringify(subscription.feature)} → ${conversationLabel(subscription, language)}（${subscription.at}）`)
           }
         }
+        if (resolution.target !== undefined) {
+          lines.push(`- 目标会话：${conversationLabel(resolution.target.conversation, language)}（总控会话 ${resolution.target.sessionId} 的 gateway bot p2p 绑定）。`)
+        } else if (resolution.unboundReason !== undefined) {
+          lines.push(`- 目标会话：未绑定 — ${resolution.unboundReason.message}`)
+        }
         if (lastSent.length === 0) {
           lines.push('- 最近发送记录：无（去重表为空）。')
         } else {
@@ -334,6 +397,11 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
             lines.push(`  - feature ${JSON.stringify(subscription.feature)} -> ${conversationLabel(subscription, language)} (${subscription.at})`)
           }
         }
+        if (resolution.target !== undefined) {
+          lines.push(`- Target: ${conversationLabel(resolution.target.conversation, language)} (the gateway-bot p2p binding of Portfolio Controller Session ${resolution.target.sessionId}).`)
+        } else if (resolution.unboundReason !== undefined) {
+          lines.push(`- Target: unbound — ${resolution.unboundReason.message}`)
+        }
         if (lastSent.length === 0) {
           lines.push('- Recent sends: none (the dedupe table is empty).')
         } else {
@@ -349,6 +417,9 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
         ...(feature === undefined ? {} : { feature }),
         subscriptions,
         lastSent,
+        bound: resolution.target !== undefined,
+        ...(resolution.target === undefined ? {} : { target: resolution.target }),
+        ...(resolution.unboundReason === undefined ? {} : { unboundReason: resolution.unboundReason }),
         message: lines.join('\n'),
       }
     },
@@ -370,64 +441,154 @@ export function createNotifyOperations(deps: NotifyOperationsDeps): NotifyOperat
   }
 }
 
+/** Result of resolving the one notification target for a request. */
+interface TargetResolution {
+  bound: boolean
+  target?: NotifyTarget
+  unboundReason?: NotifyUnboundReason
+}
+
 /**
- * Resolve the delivery conversation for `on` through the directory.
+ * Resolve the notification target through the directory.
  *
- * An explicit chat/thread must be one of the calling Session's bindings; with
- * no explicit choice the Session must have exactly one binding, so an
- * ambiguous Session is asked to name it instead of guessing a recipient.
+ * The target is always the Portfolio Controller Session's gateway-bot p2p
+ * binding, never the calling Session's. An explicit chat/thread must be one
+ * of the controller's bindings; with no explicit choice the controller must
+ * have exactly one usable binding, so an ambiguous controller is asked to
+ * name the recipient instead of guessing one.
  */
-async function resolveConversation(
-  directory: ConversationDirectory,
-  sessionId: string,
+async function resolveTarget(
+  deps: NotifyOperationsDeps,
+  fallbackSessionId: string,
   requested: ConversationRef | undefined,
   language: HostLanguage,
-): Promise<ConversationBinding> {
-  const bindings = await directory.listBySession(sessionId)
-  if (bindings.length === 0) {
-    throw new NotifyOperationError(
-      'notify-conversation-unbound',
-      language === 'zh'
-        ? `当前会话（${sessionId}）没有绑定任何群/话题，无法开启通知。请先把该会话绑定到一个群或话题，再由人显式要求开启通知。`
-        : `Session ${sessionId} is not bound to any conversation, so notifications cannot be enabled. Bind this Session to a chat or thread first, then ask a human to enable notifications explicitly.`,
-      { sessionId },
-    )
+): Promise<TargetResolution> {
+  const controller = await controllerSessionId(deps, fallbackSessionId)
+  if (controller === undefined) {
+    return { bound: false, unboundReason: controllerUnconfiguredReason(language) }
   }
+  const bindings = await deps.directory.listBySession(controller)
   const labels = bindings.map(binding => conversationLabel(binding.conversation, language))
-  if (requested === undefined) {
-    if (bindings.length > 1) {
-      throw new NotifyOperationError(
-        'notify-conversation-ambiguous',
-        language === 'zh'
-          ? `当前会话绑定了多个群/话题（${labels.join('、')}），请用 chatId（和 threadId）指定要通知哪一个。`
-          : `Session ${sessionId} is bound to several conversations (${labels.join(', ')}); name chatId (and threadId) to choose the one to notify.`,
-        { sessionId, conversations: labels },
-      )
+  if (requested !== undefined) {
+    const conversation = requireConversation(requested, language)
+    const match = bindings.find(binding => conversationKey(binding.conversation) === conversationKey(conversation))
+    if (match === undefined || !(await deps.directory.canSend(conversation))) {
+      return {
+        bound: false,
+        unboundReason: notBoundToControllerReason(controller, conversation, labels, language),
+      }
     }
-    const only = bindings[0]
-    if (!(await directory.canSend(only.conversation))) {
-      throw new NotifyOperationError(
-        'notify-conversation-unbound',
-        language === 'zh'
-          ? `会话绑定的 ${conversationLabel(only.conversation, language)} 当前不可发送，无法开启通知。`
-          : `The Session's bound ${conversationLabel(only.conversation, language)} is not sendable right now, so notifications cannot be enabled.`,
-        { sessionId, ...only.conversation },
-      )
-    }
-    return only
+    return { bound: true, target: { sessionId: controller, conversation: { ...match.conversation } } }
   }
-  const conversation = requireConversation(requested, language)
-  const match = bindings.find(binding => conversationKey(binding.conversation) === conversationKey(conversation))
-  if (match === undefined || !(await directory.canSend(conversation))) {
-    throw new NotifyOperationError(
-      'notify-conversation-unbound',
-      language === 'zh'
-        ? `${conversationLabel(conversation, language)} 未绑定到当前会话（${sessionId}），无法开启通知。当前会话绑定：${labels.join('、') || '（无）'}。`
-        : `${conversationLabel(conversation, language)} is not bound to Session ${sessionId}, so notifications cannot be enabled. Current bindings: ${labels.join(', ') || '(none)'}.`,
-      { sessionId, ...conversation, conversations: labels },
-    )
+  if (bindings.length === 0) {
+    return { bound: false, unboundReason: controllerUnboundReason(controller, language) }
   }
-  return match
+  if (bindings.length > 1) {
+    return { bound: false, unboundReason: controllerAmbiguousReason(controller, labels, language) }
+  }
+  const only = bindings[0] as (typeof bindings)[number]
+  if (!(await deps.directory.canSend(only.conversation))) {
+    return { bound: false, unboundReason: controllerNotSendableReason(controller, only.conversation, language) }
+  }
+  return { bound: true, target: { sessionId: controller, conversation: { ...only.conversation } } }
+}
+
+/**
+ * Read the configured Portfolio Controller Session id.
+ * @returns the non-empty id, or undefined when no controller is configured / readable.
+ */
+async function controllerSessionId(
+  deps: NotifyOperationsDeps,
+  fallbackSessionId: string,
+): Promise<string | undefined> {
+  const value = deps.controllerSessionId
+  if (value === undefined) return nonEmptyText(fallbackSessionId)
+  try {
+    return nonEmptyText(typeof value === 'function' ? await value() : value)
+  } catch {
+    // An unreadable controller record reads as "no target", never as a throw.
+    return undefined
+  }
+}
+
+function unboundRefusal(reason: NotifyUnboundReason): NotifyOperationError {
+  return new NotifyOperationError(reason.code, reason.message, {
+    kind: reason.kind,
+    ...(reason.sessionId === undefined ? {} : { sessionId: reason.sessionId }),
+    ...(reason.candidates === undefined ? {} : { conversations: reason.candidates }),
+  })
+}
+
+function controllerUnconfiguredReason(language: HostLanguage): NotifyUnboundReason {
+  return {
+    code: 'notify-conversation-unbound',
+    kind: 'controller-unconfigured',
+    message: language === 'zh'
+      ? '还没有可用的通知目标：总控会话未配置（portfolio-controller.json 中没有 controller.sessionId）。请先配置总控会话，并把它绑定到 gateway bot 的私聊（p2p）。'
+      : 'No notification target is available: the Portfolio Controller Session is not configured (portfolio-controller.json has no controller.sessionId). Configure the controller Session and bind it to the gateway bot\'s p2p chat first.',
+  }
+}
+
+function controllerUnboundReason(controllerSessionId: string, language: HostLanguage): NotifyUnboundReason {
+  return {
+    code: 'notify-conversation-unbound',
+    kind: 'conversation-unbound',
+    sessionId: controllerSessionId,
+    message: language === 'zh'
+      ? `总控会话（${controllerSessionId}）没有绑定任何 gateway bot 私聊（p2p），无法开启通知。请先把总控会话绑定到机器人的 p2p 私聊，再由人重试。`
+      : `The Portfolio Controller Session ${controllerSessionId} is not bound to any conversation: no gateway-bot p2p chat is bound to it, so notifications cannot be enabled. Bind the controller Session's p2p chat first, then try again.`,
+  }
+}
+
+function controllerAmbiguousReason(
+  controllerSessionId: string,
+  labels: readonly string[],
+  language: HostLanguage,
+): NotifyUnboundReason {
+  return {
+    code: 'notify-conversation-ambiguous',
+    kind: 'conversation-ambiguous',
+    sessionId: controllerSessionId,
+    candidates: [...labels],
+    message: language === 'zh'
+      ? `总控会话绑定了多个 gateway bot 私聊（${labels.join('、')}），通知目标不唯一；请用 chatId（和 threadId）指定要通知哪一个。`
+      : `The Portfolio Controller Session ${controllerSessionId} is bound to several gateway-bot p2p conversations (${labels.join(', ')}); name chatId (and threadId) to choose the one to notify.`,
+  }
+}
+
+function notBoundToControllerReason(
+  controllerSessionId: string,
+  conversation: ConversationRef,
+  labels: readonly string[],
+  language: HostLanguage,
+): NotifyUnboundReason {
+  return {
+    code: 'notify-conversation-unbound',
+    kind: 'conversation-unbound',
+    sessionId: controllerSessionId,
+    message: language === 'zh'
+      ? `${conversationLabel(conversation, language)} 未绑定到总控会话（${controllerSessionId}），无法开启通知。当前通知目标：${labels.join('、') || '（无）'}。`
+      : `${conversationLabel(conversation, language)} is not bound to Session ${controllerSessionId} (the Portfolio Controller Session), so notifications cannot be enabled. Current notification targets: ${labels.join(', ') || '(none)'}.`,
+  }
+}
+
+function controllerNotSendableReason(
+  controllerSessionId: string,
+  conversation: ConversationRef,
+  language: HostLanguage,
+): NotifyUnboundReason {
+  return {
+    code: 'notify-conversation-unbound',
+    kind: 'conversation-unbound',
+    sessionId: controllerSessionId,
+    message: language === 'zh'
+      ? `总控会话绑定的 ${conversationLabel(conversation, language)} 当前不可发送，无法开启通知。`
+      : `The Portfolio Controller Session's bound ${conversationLabel(conversation, language)} is not sendable right now, so notifications cannot be enabled.`,
+  }
+}
+
+function nonEmptyText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
 function nonHumanRefusal(
