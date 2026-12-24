@@ -11,6 +11,7 @@ import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationSender,
   NOTIFY_SENDER_SERVICE_NAME,
+  renderCoalescedNotification,
   renderNotification,
 } from '../src/notification-send.js'
 import type { NotificationSender } from '../src/notification-send.js'
@@ -314,32 +315,49 @@ test('the dispatch-failed template renders the stop reason and the feature entry
   assert.match(text, /no ticket needs to change/u)
 })
 
-test('the orchestrator-failed template never calls the summarizer and dedupes by state version', async () => {
+test('the orchestrator-failed template is the fixed template and dedupes by state version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const transport = recordingTransport()
-    let summaryCalls = 0
-    const notifications = createNotificationSender({
-      store: h.store,
-      operations: h.operations,
-      transport: transport.transport,
-      language: 'en',
-      summary: async () => {
-        summaryCalls += 1
-        return 'polished sentence'
-      },
-    })
+    const notifications = sender(h, transport.transport)
     const event = orchestratorFailedEvent(h.workspace)
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
-    assert.equal(summaryCalls, 0, 'the urgent orchestrator failure is a pure template')
-    assert.doesNotMatch(transport.sent[0].text, /polished sentence/u)
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
     assert.match(transport.sent[0].text, /orchestrator failed \(model-error\)/u)
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
     assert.equal(transport.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('send, sendMany and publish deliver exactly the fixed templates', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+
+    const direct = recordingTransport()
+    const event = completedEvent(h.workspace)
+    const sent = await sender(h, direct.transport).send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(sent.outcome, 'sent')
+    assert.equal(direct.sent[0].text, renderNotification(event, 'en'))
+
+    const grouped = recordingTransport()
+    const first = completedEvent(h.workspace, { stateVersion: 'completed:review-3' })
+    const second = completedEvent(h.workspace, { stateVersion: 'completed:review-4' })
+    const many = await sender(h, grouped.transport).sendMany([first, second], { chatId: CHAT, threadId: THREAD })
+    assert.equal(many.outcome, 'sent')
+    assert.equal(grouped.sent[0].text, renderCoalescedNotification([first, second], 'en'))
+
+    const published = recordingTransport()
+    const publishedEvent = completedEvent(h.workspace, { stateVersion: 'completed:review-5' })
+    const result = await sender(h, published.transport).publish(publishedEvent)
+    assert.equal(result.results[0].outcome, 'sent')
+    assert.equal(published.sent[0].text, renderNotification(publishedEvent, 'en'))
   } finally {
     await h.close()
   }

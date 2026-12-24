@@ -46,7 +46,6 @@ before(async () => {
     policy: await load('notification-policy.js'),
     render: await load('notification-render.js'),
     send: await load('notification-send.js'),
-    summary: await load('notification-summary.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
   }
@@ -80,7 +79,6 @@ async function createRuntime(workspace, options = {}) {
     operations,
     transport,
     language: 'en',
-    ...(options.summary === undefined ? {} : { summary: options.summary }),
     warn: message => warnings.push(message),
   })
   const policy = modules.policy.createNotificationPolicy({
@@ -304,33 +302,18 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
   }
 })
 
-test('a completed message splices one model sentence into the template and still sends', async () => {
+test('a completed message is delivered as the fixed template with no model step', async () => {
   const calls = []
   const dispose = await fakeGateway(calls)
-  const sentence = '这批票都做完了，评审通过，可以切到下一批'
-  const requests = []
-  const summary = modules.summary.createNotificationSummaryGenerator({
-    runner: {
-      async run(request) {
-        requests.push(request)
-        return sentence
-      },
-    },
-    warn: message => host.ctx.logger.warn(message),
-  })
-  const { workspace } = await createFeatureWorkspace('summary-splice')
-  const runtime = await createRuntime(workspace, { summary })
+  const { workspace } = await createFeatureWorkspace('completed-template')
+  const runtime = await createRuntime(workspace)
   try {
     await subscribe(runtime, workspace)
-    const result = await runtime.sender.publish(completedEvent(workspace, 'completed:review-1'))
+    const event = completedEvent(workspace, 'completed:review-1')
+    const result = await runtime.sender.publish(event)
     assert.equal(result.results[0].outcome, 'sent')
-    assert.equal(requests.length, 1, 'the cheap helper ran once')
     assert.equal(calls.length, 1)
-    assert.ok(calls[0].text.includes(sentence), 'the delivered message carries the model sentence')
-    assert.ok(
-      calls[0].text.indexOf(sentence) < calls[0].text.indexOf('feature: demo'),
-      'the sentence precedes the template facts',
-    )
+    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'), 'the message is exactly the fixed template')
     assert.match(calls[0].text, /all 1 tickets of this feature are done/u)
     assert.match(calls[0].text, /overall review cycle 1 passed/u)
   } finally {
@@ -445,34 +428,6 @@ test('the coalescing window sends one message containing every event of one feat
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
     assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
-  } finally {
-    dispose()
-    await rm(runtime.root, { recursive: true, force: true })
-  }
-})
-
-test('a failing summary degrades to the plain template and the message is still delivered', async () => {
-  const calls = []
-  const dispose = await fakeGateway(calls)
-  const summaryWarnings = []
-  const summary = modules.summary.createNotificationSummaryGenerator({
-    runner: {
-      async run() {
-        throw new Error('the cheap model is unavailable')
-      },
-    },
-    warn: message => summaryWarnings.push(message),
-  })
-  const { workspace } = await createFeatureWorkspace('summary-fallback')
-  const runtime = await createRuntime(workspace, { summary })
-  try {
-    await subscribe(runtime, workspace)
-    const event = completedEvent(workspace, 'completed:review-1')
-    const result = await runtime.sender.publish(event)
-    assert.equal(result.results[0].outcome, 'sent', 'a failed polish never suppresses the delivery')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'))
-    assert.ok(summaryWarnings.some(message => /cheap model is unavailable/u.test(message)))
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })

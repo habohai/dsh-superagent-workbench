@@ -64,10 +64,6 @@ import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
-import {
-  createNotificationSummaryGenerator,
-  createSubagentNotificationSummaryRunner,
-} from './notification-summary.js'
 import { createNotificationPolicy, createNotificationPolicyTickThrottle, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 import {
   createNotificationObserver,
@@ -90,7 +86,6 @@ export * from './notification-observer.js'
 export * from './notification-policy.js'
 export * from './notification-render.js'
 export * from './notification-send.js'
-export * from './notification-summary.js'
 export * from './notification-transport.js'
 
 /** Cordis plugin name. */
@@ -258,34 +253,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         : ctx.agents.get(SessionId(controllerSessionId))
     },
   })
-  // `run.completed` / `batch.advanced` may carry one sentence written by a
-  // cheap subagent. The helper is a read-only auxiliary child with an empty
-  // tool allowlist (no Feishu send tool, no `superagent_notify`), it only
-  // returns text, and every failure degrades to the plain template. It is
-  // parented to the feature's bound Domain Lead; with no live Domain Lead the
-  // template is sent instead of waking another Session.
-  const notificationSummary = createNotificationSummaryGenerator({
-    runner: createSubagentNotificationSummaryRunner({
-      subagents: ctx.subagents,
-      policies: requireTasksRegistration(shared).workerPolicies,
-      parent: async (facts) => {
-        const state = await shared.store.read()
-        const record = state.workspaces[facts.workspace]
-          ?? Object.values(state.workspaces).find(entry => entry.root === facts.workspace)
-        const sessionId = record?.planningSessionId
-        if (sessionId === undefined || sessionId === '') return undefined
-        return ctx.agents.get(SessionId(sessionId))
-      },
-      warn: (message, detail) => ctx.logger.warn(message, detail),
-    }),
-    warn: (message, detail) => ctx.logger.warn(message, detail),
-  })
   const notificationSender = createNotificationSender({
     store: notificationStore,
     operations: notificationOperations,
     transport: notificationTransport,
     language,
-    summary: notificationSummary,
     warn: (message, detail) => ctx.logger.warn(message, detail),
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
