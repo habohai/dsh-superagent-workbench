@@ -2363,3 +2363,69 @@ test('the authority command grammar accepts a union grant and a scoped revoke bu
     /scope is only supported for grant or revoke/u,
   )
 })
+
+
+/** One archived feature as the Host's read-only archive list returns it. */
+function archivedFeatureOption(feature: string) {
+  return {
+    feature,
+    hasSpec: true,
+    stage: 'done',
+    flags: ['archived'],
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+  }
+}
+
+test('the effective scope list hides archived features from the read-only archived projection', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([
+      { workspace: '/w/one', feature: 'archived-one' },
+      { workspace: '/w/one', feature: 'alpha' },
+      { workspace: '/w/two', feature: 'archived-two' },
+    ]),
+    workspaces: [
+      {
+        root: '/w/one',
+        title: 'One',
+        features: ['alpha'],
+        archived: [archivedFeatureOption('archived-one')],
+      },
+      {
+        root: '/w/two',
+        title: 'Two',
+        features: [],
+        archived: [archivedFeatureOption('archived-two')],
+      },
+    ],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    const items = Array.from(status.querySelectorAll<HTMLElement>('[data-authority-scope-item]'))
+      .map(item => item.textContent)
+    assert.deepEqual(items, ['One.alpha'],
+      'a stale selected scope is shown without its archived (workspace, feature) pairs')
+    assert.equal(status.textContent?.includes('archived-one') ?? false, false)
+    assert.equal(status.textContent?.includes('archived-two') ?? false, false)
+  })
+})
+
+test('a selected scope whose pairs are all archived reads as the empty-scope fallback', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([{ workspace: '/w/one', feature: 'archived-one' }]),
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: [],
+      archived: [archivedFeatureOption('archived-one')],
+    }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    assert.equal(section.querySelectorAll('[data-authority-scope-item]').length, 0,
+      'no archived pair is rendered as an effective scope item')
+    const fallback = section.querySelector<HTMLElement>('[data-authority-scope-fallback]')
+    assert.ok(fallback, 'the fully filtered selected scope shows the empty-scope fallback')
+    assert.match(fallback.textContent ?? '', /no pair selected/u)
+  })
+})
