@@ -10,7 +10,11 @@
  *    default). When the window expires, or the buffer reaches its safety cap,
  *    the events are rendered as one message that still names every event.
  *    `run.needs-human`, `run.failed` and `run.orchestrator-failed` bypass the
- *    window and are sent immediately: a person is waiting on them.
+ *    window and are sent immediately: a person is waiting on them. A
+ *    `run.needs-human` event marked `deferred` is the exception: overall review
+ *    findings and draft tickets awaiting finalisation still need a person, but
+ *    they take the same coalescing window / quiet-hours pending path as the
+ *    other non-urgent kinds.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -158,6 +162,27 @@ const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
 ]
 
 /**
+ * Whether an event kind is in the immediate set.
+ *
+ * A `run.needs-human` event marked `deferred` covers the human-waiting states
+ * that are not blockers (overall review findings, draft tickets awaiting
+ * finalisation): it stays on the coalescing-window / quiet-hours pending path
+ * instead of bypassing the window.
+ */
+function kindIsImmediate(kind: NotifyEventKind, deferred: boolean | undefined): boolean {
+  return deferred !== true && IMMEDIATE_KINDS.includes(kind)
+}
+
+/** Whether the chat's quiet-hours `allow` list lets this event through now. */
+function quietHoursLetsEventThrough(
+  allow: readonly string[],
+  kind: NotifyEventKind,
+  deferred: boolean | undefined,
+): boolean {
+  return deferred !== true && quietHoursAllowsKind(allow, kind)
+}
+
+/**
  * Fill every omitted policy value from the spec defaults.
  *
  * The plugin's Config schema already fills them; this keeps a hand-built
@@ -285,7 +310,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
    * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
-   * window otherwise).
+   * window otherwise). A `deferred` `run.needs-human` event is windowed even
+   * though its kind is normally immediate.
    */
   async function submitOne(
     event: NotifyEvent,
@@ -307,10 +333,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     const windowTargets: NotificationDeliveryTarget[] = []
     for (const target of needed) {
       const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
-      if (assessment.quiet && !quietHoursAllowsKind(assessment.resolved.allow, event.kind)) {
+      if (assessment.quiet
+        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred)) {
         quietTargets.push(target)
         quietDueAt.set(target.chatId, assessment.digestAtMs)
-      } else if (IMMEDIATE_KINDS.includes(event.kind)) {
+      } else if (kindIsImmediate(event.kind, event.deferred)) {
         immediateTargets.push(target)
       } else {
         windowTargets.push(target)
@@ -539,10 +566,12 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       // next digest instead of leaking out at night.
       const rateLimitEntries = entries.filter(entry => entry.reason === 'rate-limit')
       const allowedRateLimit = quietNow
-        ? rateLimitEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? rateLimitEntries.filter(entry => quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : rateLimitEntries
       const deferredRateLimit = quietNow
-        ? rateLimitEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? rateLimitEntries.filter(entry => !quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : []
       const digestEntries = entries.filter(entry => allowedRateLimit.includes(entry)
         || (entry.reason === 'quiet-hours' && !quietNow))
@@ -550,10 +579,12 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit'
         && entry.reason !== 'quiet-hours')
       const quietWindows = quietNow
-        ? windowEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? windowEntries.filter(entry => !quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : []
       const sendableWindows = quietNow
-        ? windowEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? windowEntries.filter(entry => quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : windowEntries
       for (const entry of deferredQuiet) {
         reschedules.set(pendingKey(entry), {
