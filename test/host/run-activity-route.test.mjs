@@ -502,7 +502,7 @@ test('the activity read keeps the read-route admission and rejects malformed que
 
   const unknownField = await readRoute({ sessionId: agent.id, action: 'activity', feature: 'demo' })
   assert.equal(unknownField.status, 400)
-  assert.match(unknownField.value.error.message, /Unsupported read query field/)
+  assert.match(unknownField.value.error.message, /activity read accepts no workspace, feature, chatId, or threadId/)
 
   const unbound = await newAgent('run-activity-unbound-agent', base)
   const unboundRoute = await readRoute({ sessionId: unbound.id, action: 'activity' })
