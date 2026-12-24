@@ -9,8 +9,10 @@ import { ensureTestController, writeTestSpec } from './helpers/test-controller.m
 import {
   deferred,
   emitText,
+  emitToolCall,
   runPlan,
   scriptedWorker,
+  ticketBody,
 } from './helpers/workspace-run-script.mjs'
 import {
   BRIEF_TOOL,
@@ -30,10 +32,12 @@ import {
   errorCode,
   followupUser,
   grantModule,
+  lastToolMessageText,
   messageText,
   nextProvider,
   orchestratorModule,
   registerAdapter,
+  runModule,
   waitUntil,
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
@@ -372,4 +376,124 @@ test('a restored orchestrator Session keeps its whitelist from the durable grant
   } finally {
     await secondHost.close()
   }
+})
+
+test('a controller model switch reaches the fixed orchestrator while an explicit plan.permissions.modelRoute still overrides the Worker', async () => {
+  const provider = nextProvider('model-route-override')
+  const standbyGate = deferred()
+  const startedGrants = new Set()
+  const reviewedGrants = new Set()
+  let activeGrantId = ''
+  const workerCalls = []
+  const worker = scriptedWorker()
+  const director = {
+    worker: async function* (options) {
+      workerCalls.push(options)
+      yield* worker(options)
+    },
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (grantId === undefined) {
+        // The first finalisation standby turn holds here so the Session is
+        // already created on the controller's original model before switching.
+        await standbyGate.promise
+        yield* emitText('standing by for a run grant')
+        return
+      }
+      if (!startedGrants.has(grantId)) {
+        startedGrants.add(grantId)
+        activeGrantId = grantId
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!reviewedGrants.has(grantId) && lastToolMessageText(options).includes('waiting-review')) {
+        reviewedGrants.add(grantId)
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The fixed orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      yield* emitText(`SUPERAGENT_REPORT completed\nRun completed under grant ${activeGrantId}.`)
+    },
+  }
+  const { orchestratorCalls } = registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-model-route', ['repo-a'], provider)
+  // A draft ticket lets first finalisation create the fixed orchestrator while
+  // the controller is still on the old model.
+  const draft = ticketBody('01', 'Build widget').replace('**Execution:** pending', '**Execution:** draft')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', draft)
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed?.sessionId, 'first finalisation created the old-model fixed orchestrator')
+  const orchestratorId = fixed.sessionId
+  standbyGate.resolve()
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the finalisation standby turn to settle')
+  assert.ok(orchestratorCalls.length > 0)
+  assert.equal(orchestratorCalls[0].model, 'fake-model', 'the fixed orchestrator was created on the old controller model')
+  const callsBeforeSwitch = orchestratorCalls.length
+
+  controller.model.select({ provider, model: 'fake-model-next' })
+  const routePlan = runPlan('demo', '01')
+  routePlan.permissions = {
+    ...routePlan.permissions,
+    modelRoute: { provider, model: 'fake-model-route' },
+  }
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [routePlan],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.equal(value.orchestrator, orchestratorId, 'the delegate reuses the finalisation-created fixed orchestrator')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed' && record?.grantId === value.grantId
+  }, 'the model-route run to complete')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[value.grantId]?.status === 'revoked',
+    'the model-route grant to be revoked at the terminal run')
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the fixed orchestrator to settle')
+
+  const events = (await ctx.sessionQuery.readSession(orchestratorId)).events
+  const selections = events.filter(event => event.type === 'model/selection')
+  assert.equal(selections.at(-1).data.model, 'fake-model-next',
+    'the reused fixed orchestrator records the controller current model')
+  assert.equal(
+    orchestratorCalls.slice(callsBeforeSwitch).every(call => call.model === 'fake-model-next'),
+    true,
+    'the orchestrator runs on the controller current model after the switch',
+  )
+
+  assert.equal(workerCalls.length, 1)
+  assert.equal(workerCalls[0].provider, provider)
+  assert.equal(workerCalls[0].model, 'fake-model-route',
+    'a non-empty plan.permissions.modelRoute still overrides the inherited orchestrator model')
+  const workerHeaders = (await ctx.sessionQuery.readSession(workerCalls[0].sessionId)).events
+    .filter(event => event.type === 'request/header')
+  assert.ok(workerHeaders.length > 0)
+  assert.equal(workerHeaders.at(-1).data.header.config.model, 'fake-model-route',
+    'the Worker request/header carries the explicit modelRoute')
 })

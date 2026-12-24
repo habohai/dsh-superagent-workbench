@@ -498,6 +498,11 @@ function installOrchestratorScopeLifecycle(ctx: Context, shared: RegisterShared)
     // Session with a message and it must still resolve its grant/plan and keep
     // its scheduling-only tool policy. Release once the run is terminal.
     void shared.runStore.read().then((state) => {
+      // A delegate may have registered a newer grant-bearing scope while this
+      // asynchronous read was in flight (for example after the cold model sync
+      // restored and disposed the child for maintenance). The old Agent's
+      // disposal must never release that newer scope.
+      if (orchestratorScopes.get(sessionId) !== scope) return
       const record = state.runs[workspaceRunStateKey(scope.workspace, scope.feature)]
       const keep = record !== undefined
         && record.grantId === scope.grantId
@@ -507,7 +512,7 @@ function installOrchestratorScopeLifecycle(ctx: Context, shared: RegisterShared)
           || record.status === 'running')
       if (!keep) orchestratorScopes.release(sessionId)
     }).catch(() => {
-      orchestratorScopes.release(sessionId)
+      if (orchestratorScopes.get(sessionId) === scope) orchestratorScopes.release(sessionId)
     })
     return undefined
   }, { global: true })

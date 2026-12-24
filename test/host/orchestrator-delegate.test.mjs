@@ -698,3 +698,147 @@ test('a materialised fixed orchestrator is not replaced by a newer legacy grant'
   assert.equal(report.archivedSessionIds.includes(legacyOrchestrator), true)
   assert.equal(report.archivedSessionIds.includes(fixedOrchestrator), false)
 })
+
+test('a reused fixed orchestrator follows the controller current model, its Worker inherits it, and identical selections are not rewritten', async () => {
+  const provider = nextProvider('model-follow')
+  const startedGrants = new Set()
+  const reviewedGrants = new Set()
+  let activeGrantId = ''
+  const workerCalls = []
+  const scripted = scriptedWorker()
+  const director = {
+    worker: async function* (options) {
+      workerCalls.push(options)
+      yield* scripted(options)
+    },
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (grantId !== undefined && !startedGrants.has(grantId)) {
+        startedGrants.add(grantId)
+        activeGrantId = grantId
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (activeGrantId !== '' && !reviewedGrants.has(activeGrantId)
+        && lastToolMessageText(options).includes('waiting-review')) {
+        reviewedGrants.add(activeGrantId)
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The fixed orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      yield* emitText(`SUPERAGENT_REPORT completed\nRun completed under grant ${activeGrantId}.`)
+    },
+  }
+  const { orchestratorCalls } = registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-model-follow', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  // The fixed orchestrator is created on demand while the controller is on
+  // its original model. This is the old-model fixed orchestrator from the bug.
+  const first = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(first.isError, false, first.text)
+  const firstValue = first.result.value
+  const orchestratorId = firstValue.orchestrator
+  assert.ok(orchestratorId)
+
+  const waitRunCompleted = async (grantId) => {
+    await waitUntil(async () => {
+      const record = (await new runModule.WorkspaceRunStore().read())
+        .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+      return record?.status === 'completed' && record?.grantId === grantId
+    }, `the run under grant ${grantId} to complete`)
+    await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[grantId]?.status === 'revoked',
+      `grant ${grantId} to be revoked after the terminal run`)
+    await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the fixed orchestrator to settle')
+  }
+  const modelSelectionEvents = async () => (await ctx.sessionQuery.readSession(orchestratorId)).events
+    .filter(event => event.type === 'model/selection')
+
+  await waitRunCompleted(firstValue.grantId)
+  assert.ok(orchestratorCalls.length > 0)
+  assert.equal(orchestratorCalls[0].model, 'fake-model')
+  assert.equal(workerCalls[0].model, 'fake-model')
+  const initialSelections = await modelSelectionEvents()
+  assert.equal(initialSelections.length, 1, 'creating the fixed orchestrator records its initial model selection once')
+  assert.equal(initialSelections[0].data.model, 'fake-model')
+  const callsAfterFirstRun = orchestratorCalls.length
+
+  // The controller switches models. The next delegate must carry that choice
+  // onto the cold fixed orchestrator before its new grant prompt runs.
+  controller.model.select({ provider, model: 'fake-model-next' })
+  assert.equal(controller.model.current()?.model, 'fake-model-next')
+
+  await writeTicket(workspace, 'demo', '02-build-second.md')
+  const second = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '02')],
+  })
+  assert.equal(second.isError, false, second.text)
+  const secondValue = second.result.value
+  assert.equal(secondValue.orchestrator, orchestratorId, 'the same fixed orchestrator is reused')
+
+  const selectionAfterDelegate = await modelSelectionEvents()
+  assert.equal(selectionAfterDelegate.length, 2, 'the reused fixed orchestrator records the new model selection once')
+  assert.deepEqual(selectionAfterDelegate.at(-1).data, { provider, model: 'fake-model-next' })
+  const syncSeq = selectionAfterDelegate.at(-1).seq
+
+  await waitRunCompleted(secondValue.grantId)
+
+  assert.notEqual(orchestratorCalls.length, callsAfterFirstRun)
+  assert.equal(
+    orchestratorCalls.slice(callsAfterFirstRun).every(call => call.model === 'fake-model-next'
+      && call.provider === provider),
+    true,
+    'every orchestrator request after the controller switch uses the current model',
+  )
+  const orchestratorHeaders = (await ctx.sessionQuery.readSession(orchestratorId)).events
+    .filter(event => event.type === 'request/header' && event.seq > syncSeq)
+  assert.ok(orchestratorHeaders.length > 0)
+  assert.equal(orchestratorHeaders.at(-1).data.header.config.model, 'fake-model-next',
+    'the reused orchestrator request/header carries the controller current model')
+
+  assert.equal(workerCalls.length, 2)
+  assert.equal(workerCalls[1].model, 'fake-model-next', 'the Worker inherits the synced orchestrator model')
+  const workerHeaders = (await ctx.sessionQuery.readSession(workerCalls[1].sessionId)).events
+    .filter(event => event.type === 'request/header')
+  assert.ok(workerHeaders.length > 0)
+  assert.equal(workerHeaders.at(-1).data.header.config.model, 'fake-model-next',
+    'the Worker request/header uses the controller current model inherited through the orchestrator')
+
+  // With no further controller switch, the next delegate restates the same
+  // selection: it must not append another model/selection event.
+  await writeTicket(workspace, 'demo', '03-build-third.md')
+  const third = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '03')],
+  })
+  assert.equal(third.isError, false, third.text)
+  assert.equal((await modelSelectionEvents()).length, 2,
+    'an identical selection is not rewritten again on a repeated delegate')
+  await waitRunCompleted(third.result.value.grantId)
+  assert.equal(workerCalls.length, 3)
+  assert.equal(workerCalls[2].model, 'fake-model-next')
+})
