@@ -356,3 +356,7 @@ pump 的异常路径（`schedule()` 的 catch，以及 `queue.start()` 失败的
 - 新增 human-only 的 `/workspace-retro` skill（`assets/skills/workspace-retro.md`，`disable-model-invocation: true`），在 `src/skills.ts` 与 `src/index.ts` 注册，并加入 `PLUGIN_SKILL_IDS`（Worker 拿不到）。skill 先读 `superagent_status` 的 `retro` 读模型，再按 `--since` / `--feature`（默认自 `lastRetroAt` 以来、全部 feature）/ `--show` / `--all` 读 `superagent_retro` 的窗口与候选历史；只读工作台已有记录并复用 `superagent_hygiene` 的 `unconvertedCandidates`，不读 session 日志、不调用全局 retro、不改台账以外的文件。一次 ≤5 条候选，每条证据 / 落点 / 代价，无落点不写，逐条 `ask_user_question` 记 accepted / rejected 及理由；accepted 的落地仍走正常流程。
 - 新增 Domain-Lead-only 的 `superagent_retro`（`src/retro-tools.ts`）：`read` 默认从 `lastRetroAt` 起读跨 feature 窗口（`since` / `feature` / `show` / `all` 过滤，返回 `dueFeatures` 与同一 `retro` 读模型）；`record` 记候选决定并对同 fingerprint 去重——已有决定且无新实例返回 `duplicate`，出现新实例（`instances` 新增）则 `re-raised` 并附上次决定与理由；`finish` 原子地把 `lastRetroAt` 置为当前时间。台账候选新增可选 `instances` / `reRaisedFrom`，旧台账仍可读。
 - 测试：新增 `test/retro-tool.test.ts` 与 `test/host/retro.test.mjs`；`test/skill-frontmatter.test.ts`、`test/workflow-skills.test.ts`、`test/host/host-i18n.test.mjs` 随之更新。
+
+### 通知冒烟测试（notify-smoke-test/01）
+
+这一节是 `run.completed` 通知链路的一次真实冒烟记录：一张最小的 docs 票走完 Worker → 集成 → closeout 验证 → 整体 review pass，用来验证整体评审 pass 之后的通知链路（整体评审 pass → `detectNotificationEvents` → `notificationPolicy.submitAll` → 合并窗口 → 飞书）。本次只留下这份记录，不改代码，也不改通知行为。
