@@ -735,7 +735,16 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
         id={listId}
         data-run-wait-dock-progress=""
         hidden={!expanded}
-        style={{ minWidth: 0, marginTop: 2 }}
+        style={{
+          minWidth: 0,
+          marginTop: 2,
+          // The list can contain hundreds of progress entries. Cap it at half
+          // of the conversation viewport and scroll inside it, so an expanded
+          // dock never takes over the whole conversation box.
+          maxHeight: 'calc(var(--dsh-conversation-viewport-height, 100vh) / 2)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+        }}
       >
         {!expanded
           ? null
