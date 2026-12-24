@@ -750,6 +750,8 @@ export interface WorkspaceRequest {
     | 'notify-status'
     | 'notify-on'
     | 'notify-off'
+    | 'notify-quiet-hours'
+    | 'notify-quiet-hours-set'
   path?: string
   title?: string
   takeover?: boolean
@@ -794,6 +796,12 @@ export interface WorkspaceRequest {
   chatId?: string
   /** Optional thread/topic inside chatId for the notify actions. */
   threadId?: string
+  /** Global quiet-hours switch for the notify-quiet-hours-set action. */
+  enabled?: boolean
+  /** Local HH:MM window start for the notify-quiet-hours-set action. */
+  start?: string
+  /** Local HH:MM window end for the notify-quiet-hours-set action. */
+  end?: string
 }
 
 /** The 定稿 Workspace request of one draft ticket. */

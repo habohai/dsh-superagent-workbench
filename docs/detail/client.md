@@ -392,3 +392,12 @@ cycle 11 的整体评审发现 agent-robustness/42 定下的「非终态在前�
 3. **可读校验。** 本地先校验：`start` / `end` 必须是 24 小时制 `HH:MM`（`00:00–23:59`，一个数字的小时会被补零），否则显示 `quietHours.error.startFormat` / `quietHours.error.endFormat`；`start === end` 显示 `quietHours.error.same`（说明开始晚于结束表示跨零点）且不发命令。`start > end`（如 22:00–08:00）是合法窗口。Host 另有一次同样的校验，其错误原文显示在 `[data-quiet-hours-error]`（`role="alert"`）。
 4. **读写命令。** 新 action `notify-quiet-hours`（读）与 `notify-quiet-hours-set`（写；`enabled` + `start` + `end` 必填），只允许 durable Portfolio Controller。表单从 `settings` 读值；保存成功后回填 Host 返回的规范值并显示 `[data-quiet-hours-notice]`（`quietHours.saved`），失败显示 Host 原文且保留当前输入。设置存在插件数据目录的 `notification-quiet-hours.json`（不是 profile 的 `cordis.patch.yml`）；policy 下一次 submit / tick 立即使用，不用重启（见 `docs/detail/runs.md` 的 notify-ui/03 节）。
 5. **文案与测试。** zh/en 新增 `quietHours.*`（title / hint / enabled / start / end / aria / crossesMidnight / digestAt / loading / save / saving / saved / unavailable / error.*）。`test/client-panel.test.ts` 断言总控表单的默认值、跨零点与 digest 文案、关掉 enabled 并保存跨零点窗口的请求载荷（`enabled: false` + 两个时间）、格式 / 相等错误不发命令、Host 错误原文、英文文案，以及领域主责不渲染表单、不发 quiet-hours 命令。
+
+#### 决策记录：勿扰时段的读写进入 WorkspaceRequest 类型契约（notify-ui/05）
+
+notify-ui/03 的 `QuietHoursSection` 已在发 `notify-quiet-hours` / `notify-quiet-hours-set`，但 `WorkspaceRequest` 还没有这两个 action 与它们携带的字段，源码只能用 `as unknown as WorkspaceRequest` 强转。本票只补 Client 类型契约与文档，不改勿扰运行时行为。
+
+1. **action 与字段。** `src/client/api.ts` 的 `WorkspaceRequest.action` 加入 `notify-quiet-hours`（读）和 `notify-quiet-hours-set`（写），并声明 `enabled?: boolean`、`start?: string`、`end?: string`。读请求为 `{ action: 'notify-quiet-hours' }`，不带字段；写请求为 `{ action: 'notify-quiet-hours-set', enabled, start, end }`，三个字段都必填（`enabled` 是开关，`start` / `end` 是本地 `HH:MM`）。两条 action 都仍走 `superagent-workspace` 会话命令，没有新增只读 route；Host 的 `parseWorkspaceCommandInput` 仍校验 action 与字段，`executeQuietHoursCommand` 仍负责仅总控的角色检查与落盘。
+2. **类型化调用。** `src/client/panel.tsx` 的 `QuietHoursSection` 读取（`useEffect`）与保存（`save`）直接把请求对象传给 `run(sessionId, …)`，删除两处 `as unknown as WorkspaceRequest`，由 `WorkspaceRequest` 在编译期检查。响应的 `settings` 仍由 `readQuietHoursSettings` 防御性读取（旧 Host 缺 `settings` 时显示不可用）；运行时行为、本地校验、文案和授权边界都不变，见上面 notify-ui/03 记录。
+3. **测试。** `test/client-panel.test.ts` 的 quiet-hours 用例继续断言读 action、`notify-quiet-hours-set` 的 `enabled` / `start` / `end` 载荷、本地校验不发命令与领域主责不发 quiet-hours 命令；新增的 action 与字段由 `pnpm typecheck` 和 `pnpm build` 的 Client 编译检查。
+

@@ -1478,7 +1478,7 @@ function QuietHoursSection({ sessionId, run, t }: {
     setNotice(undefined)
     void (async () => {
       try {
-        const value = await run(sessionId, { action: 'notify-quiet-hours' } as unknown as WorkspaceRequest)
+        const value = await run(sessionId, { action: 'notify-quiet-hours' })
         if (!active) return
         const settings = readQuietHoursSettings(value)
         if (settings === undefined) setError({ key: 'quietHours.unavailable' })
@@ -1521,7 +1521,7 @@ function QuietHoursSection({ sessionId, run, t }: {
         enabled: form.enabled,
         start,
         end,
-      } as unknown as WorkspaceRequest)
+      })
       const settings = readQuietHoursSettings(value)
       if (settings === undefined) {
         setError({ key: 'quietHours.unavailable' })
