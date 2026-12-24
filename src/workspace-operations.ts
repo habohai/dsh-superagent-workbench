@@ -42,7 +42,7 @@ import type { TaskOperations, TaskView } from './task-operations.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
-import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
+import type { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
 import { removeArchivedFeatureFromPortfolioRunAuthority } from './portfolio-run-authority-operations.js'
 import {
   ensureFixedOrchestratorSession,
@@ -672,19 +672,22 @@ function describeVerifyConfig(config: VerificationConfig): string {
 }
 
 /**
- * Serialized access to the durable Portfolio Controller run authority for the
- * archive write path. The store reads the file on every call, so one instance
- * is enough; its promise tail serializes the removals with each other.
- */
-const archiveRunAuthorityStore = new PortfolioRunAuthorityStore()
-
-/**
  * Create the plugin's Workspace operation surface.
  * @param ctx - real DSH Host context.
  * @param store - plugin-owned binding store shared by all Workspace operations.
+ * @param git - git runner shared with the other domains.
+ * @param runAuthorityStore - the shared Portfolio Controller run authority
+ * store that grant / revoke also write through. `registerWorkspace` passes
+ * `shared.runAuthorityStore`; standalone callers that omit it get an isolated
+ * store for the archive cleanup.
  * @returns shared Workspace operations.
  */
-export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, git?: GitRunner): WorkspaceOperations {
+export function createWorkspaceOperations(
+  ctx: Context,
+  store: WorkspaceStore,
+  git?: GitRunner,
+  runAuthorityStore?: Pick<PortfolioRunAuthorityStore, 'run'>,
+): WorkspaceOperations {
   const boundListeners = new Set<(agent: Agent) => void | Promise<void>>()
 
   async function notifyBoundListeners(agent: Agent): Promise<void> {
@@ -1174,11 +1177,15 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
    * Drop one successfully archived feature from the selected Portfolio
    * Controller run authority scope.
    *
-   * The archive is the trigger, so no human command record is needed here; the
-   * write goes through the same serialized authority store as the command.
-   * An `all` scope, a revoked-or-missing record, or a record that does not
-   * name this pair is left untouched. A failure is reported in the archive
-   * message instead of turning the already durable archive into a failure.
+   * The archive is the trigger, so no human command record is needed here.
+   * The mutation goes through `shared.runAuthorityStore`, the same serialized
+   * store instance grant / revoke use, and the existence check happens inside
+   * its `run` callback so a concurrent grant or revoke cannot be overwritten.
+   * An `all` scope, a missing record, or a record that does not name this pair
+   * is not rewritten. A revoked selected record that still names the pair
+   * loses the pair but keeps its revoked status and revocation fields. A
+   * failure is reported in the archive message instead of turning the already
+   * durable archive into a failure.
    * @param root - canonical Workspace root.
    * @param feature - feature directory name under `.scratch/`.
    * @returns one readable note, or the empty string when nothing changed.
@@ -1189,7 +1196,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
   ): Promise<string> {
     try {
       const removed = await removeArchivedFeatureFromPortfolioRunAuthority(
-        archiveRunAuthorityStore,
+        runAuthorityStore,
         root,
         feature,
       )
