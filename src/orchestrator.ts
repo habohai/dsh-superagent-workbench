@@ -37,6 +37,7 @@ import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 
 /**
  * The Host subagent recursion budget an orchestrator needs: Portfolio Controller
@@ -817,6 +818,9 @@ export async function recordOrchestratorFailure(record: OrchestratorFailureRecor
   await failureStore.run(async (state) => {
     state.failures[orchestratorFailureKey(record.workspace, record.feature)] = record
   })
+  // Every one of the five failure kinds is an event-triggered
+  // `run.orchestrator-failed` observation. Observe after the row is durable.
+  notifyFeatureChanged(record.workspace, record.feature)
 }
 
 /**

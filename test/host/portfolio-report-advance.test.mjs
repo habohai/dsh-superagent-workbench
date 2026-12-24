@@ -422,6 +422,17 @@ function failingOrchestrator(feature, workspace) {
 
 test('a feature that passed review is reported to the human and the batch advances; the Host records the report on the batch', async () => {
   const controller = await ensureController()
+  const observer = ctx.get('superagentNotifyObserver')
+  assert.ok(observer, 'the plugin installed the notification observer')
+  const observedBatchAdvances = []
+  const rawObserveBatchAdvance = observer.observeBatchAdvance
+  observer.observeBatchAdvance = async function (input) {
+    observedBatchAdvances.push({
+      batchId: input.batchId,
+      passed: input.newlyPassed.map(item => item.feature),
+    })
+    return await rawObserveBatchAdvance.call(this, input)
+  }
   const bound = await createBoundWorkspace('report-advance')
   await seedReadyFeature(bound.workspace, 'alpha')
   await seedReadyFeature(bound.workspace, 'beta')
@@ -595,6 +606,15 @@ test('a feature that passed review is reported to the human and the batch advanc
   assert.equal(reportEvents.filter(text => text.includes('feature: alpha')).length, 1,
     'alpha\'s completed report reached the controller exactly once')
   assert.equal(reportEvents.filter(text => text.includes('feature: beta')).length, 1)
+
+  // The batch_advance call site handed the transient newlyPassed rows to the
+  // notification observer once per real pass; the repeated advance above
+  // reported no newlyPassed and therefore called it no further time.
+  assert.deepEqual(observedBatchAdvances, [
+    { batchId: activeBatchId, passed: ['alpha'] },
+    { batchId: activeBatchId, passed: ['beta'] },
+  ], 'each real advance submits its newlyPassed facts to the notification observer')
+  observer.observeBatchAdvance = rawObserveBatchAdvance
 })
 
 test('a feature waiting for a human does not stop the others; the controller aggregates and surfaces its need_you item across Workspaces', async () => {

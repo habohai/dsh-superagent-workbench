@@ -16,7 +16,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callPanel, callTool } from './helpers/workspace-fixture.mjs'
+import { callPanel, callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { ticketBody, waitFor } from './helpers/workspace-run-script.mjs'
 
 const CHAT = 'oc_progress_notify'
 const THREAD = 'om_progress_notify'
@@ -40,6 +41,7 @@ before(async () => {
   modules = {
     directory: await load('conversation-directory.js'),
     events: await load('notification-events.js'),
+    observer: await load('notification-observer.js'),
     operations: await load('notify-operations.js'),
     policy: await load('notification-policy.js'),
     render: await load('notification-render.js'),
@@ -881,5 +883,221 @@ test('the read route serves notification reads through the real service without 
   } finally {
     await controllerHandle.dispose()
     await dlHandle.dispose()
+  }
+})
+
+
+test('the Host notification observer assembles the real ticket, run and review state', async () => {
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  assert.ok(observer, 'the plugin provides the notification observer service')
+  assert.equal(typeof observer.buildObservation, 'function')
+  assert.equal(typeof observer.observe, 'function')
+  assert.equal(typeof observer.reconcile, 'function')
+
+  const { workspace } = await createFeatureWorkspace('observer-assemble')
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '01-first.md'),
+    ticketBody('01', 'first ticket').replace('**Execution:** pending', '**Execution:** done'),
+    'utf8',
+  )
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const key = `${workspace}\u0000${FEATURE}`
+  await writeFile(join(dataDir, 'runs.json'), JSON.stringify({
+    version: 1,
+    sessions: {},
+    leases: {},
+    runs: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        planningSessionId: 'observer-main',
+        status: 'completed',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:01:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+    version: 1,
+    reviews: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        reviewer: 'main-controller',
+        reviewerKind: 'main-controller',
+        verdict: 'pass',
+        summary: 'the feature meets the spec',
+        findings: [],
+        findingTaskIds: [],
+        reviewedTaskIds: ['demo/01'],
+        cycle: 1,
+        recordedAt: '2026-12-22T00:02:00.000Z',
+        file: `.scratch/${FEATURE}/reviews/main-controller.md`,
+        referenceTaskId: 'demo/01',
+        requestFingerprint: 'fingerprint-1',
+      },
+    },
+  }), 'utf8')
+
+  const observation = await observer.buildObservation(workspace, FEATURE)
+  assert.equal(observation.workspace, workspace)
+  assert.deepEqual(observation.tickets.map(ticket => [ticket.id, ticket.execution]), [['demo/01', 'done']])
+  assert.equal(observation.run?.status, 'completed')
+  assert.equal(observation.review?.verdict, 'pass')
+  assert.equal(observation.review?.cycle, 1)
+  assert.deepEqual(
+    modules.events.detectNotificationEvents(observation).map(event => event.kind),
+    ['run.completed'],
+  )
+
+  const observed = await observer.observe(workspace, FEATURE)
+  assert.deepEqual(observed.events.map(event => event.kind), ['run.completed'])
+  assert.equal(observed.results.length, 1)
+})
+
+test('a ticket blocked transition calls the installed observer after the write succeeded', async () => {
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observed = []
+  const rawObserve = observer.observe
+  observer.observe = async function (workspace, feature, options) {
+    observed.push({ workspace, feature })
+    return await rawObserve.call(this, workspace, feature, options)
+  }
+
+  const base = await mkdtemp(join(host.home, 'observer-hook-'))
+  const workspace = join(base, 'workspace')
+  await createWorkbenchWorkspace(workspace, {
+    title: 'observer hook workbench',
+    repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/observer-hook' }],
+  })
+  const handle = await host.ctx.agents.create({
+    sessionId: 'observer-hook-main',
+    meta: { cwd: base },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  try {
+    const entered = await callTool(host.ctx, handle.agent, 'superagent_workspace', {
+      action: 'enter',
+      path: workspace,
+    })
+    assert.equal(entered.isError, false, entered.text)
+    const issues = join(workspace, '.scratch', FEATURE, 'issues')
+    await mkdir(issues, { recursive: true })
+    await writeFile(join(issues, '01-first.md'), ticketBody('01', 'first ticket')
+      .replace('**Execution:** pending', '**Execution:** running\n\n**Worker:** worker-1'), 'utf8')
+
+    const blocked = await callTool(host.ctx, handle.agent, 'superagent_task', {
+      action: 'set_execution',
+      feature: FEATURE,
+      task: 'demo/01',
+      state: 'blocked',
+    })
+    assert.equal(blocked.isError, false, blocked.text)
+    await waitFor(
+      () => observed.some(call => call.workspace === workspace && call.feature === FEATURE),
+      'the blocked ticket transition to call the notification observer',
+    )
+  } finally {
+    observer.observe = rawObserve
+    await handle.dispose()
+  }
+})
+
+test('the first Host boot silently seeds the completed baseline; a restart stays quiet and a change is submitted', async () => {
+  const home = await mkdtemp(join(host.home, 'observer-reconcile-home-'))
+  const workspace = join(home, 'workspace')
+  await mkdir(join(workspace, '.scratch', FEATURE, 'issues'), { recursive: true })
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '01-first.md'),
+    ticketBody('01', 'first ticket').replace('**Execution:** pending', '**Execution:** done'),
+    'utf8',
+  )
+  const dataDir = join(home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const key = `${workspace}\u0000${FEATURE}`
+  const chatId = 'oc_observer_seed_chat'
+  const at = '2026-12-22T00:00:00.000Z'
+  await writeFile(join(dataDir, 'notifications.json'), JSON.stringify({
+    version: 1,
+    subscriptions: [{ chatId, workspace, feature: FEATURE, by: 'human', at }],
+    workspaceSwitches: [{ workspace, enabled: true, chatId }],
+    featureSwitches: [],
+    lastSent: {},
+    bucket: {},
+    pending: [],
+  }), 'utf8')
+  await writeFile(join(dataDir, 'runs.json'), JSON.stringify({
+    version: 1,
+    sessions: {},
+    leases: {},
+    runs: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        planningSessionId: 'observer-seed-main',
+        status: 'completed',
+        startedAt: at,
+        updatedAt: '2026-12-22T00:01:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      },
+    },
+  }), 'utf8')
+  const passReview = (cycle) => ({
+    workspace,
+    feature: FEATURE,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'the feature meets the spec',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['demo/01'],
+    cycle,
+    recordedAt: '2026-12-22T00:02:00.000Z',
+    file: `.scratch/${FEATURE}/reviews/main-controller.md`,
+    referenceTaskId: 'demo/01',
+    requestFingerprint: `fingerprint-${cycle}`,
+  })
+  await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+    version: 1,
+    reviews: { [key]: passReview(1) },
+  }), 'utf8')
+
+  let seededBaseline
+  const first = await openRealHost({ bundle: true, home, keepHome: true })
+  try {
+    seededBaseline = JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(seededBaseline.lastSent, {
+      [JSON.stringify([chatId, workspace, FEATURE, 'run.completed'])]: 'completed:review-1',
+    }, 'the first wiring run records the baseline state version as seen')
+    assert.equal(seededBaseline.pending.length, 0, 'the baseline seed sends and buffers nothing')
+    assert.deepEqual(seededBaseline.bucket, {})
+  } finally {
+    await first.close()
+  }
+
+  const second = await openRealHost({ bundle: true, home })
+  try {
+    const restarted = JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(restarted.lastSent, seededBaseline.lastSent, 'a restart does not treat the baseline as new')
+    assert.equal(restarted.pending.length, 0)
+
+    // A real change is the only thing reconcile may submit after the seed.
+    await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+      version: 1,
+      reviews: { [key]: passReview(2) },
+    }), 'utf8')
+    const observer = second.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+    assert.ok(observer)
+    const changed = await observer.reconcile()
+    assert.equal(changed.seeded, false)
+    assert.equal(changed.seededVersions, 0)
+    assert.equal(changed.submitted, 1, 'the changed state version is submitted to the policy')
+  } finally {
+    await second.close()
   }
 })

@@ -40,6 +40,7 @@ import {
   schedulingWakeKey,
 } from '../scheduling-wake.js'
 import type { AbsorbableTicket, SchedulingGraphSnapshot } from '../scheduling-wake.js'
+import { notifyFeatureChanged } from '../notification-observer.js'
 import { inspectWorkspaceLayout } from '../workspace-layout.js'
 import type {
   WorkspaceRunPendingRequest,
@@ -943,6 +944,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               delete record.stopMessage
             }
           })
+          // The run record just reached its terminal state (completed, stopped
+          // or needs-decision). A `completed` run with a covering pass review is
+          // the `run.completed` event; a `dispatch-failed` stop is the
+          // `run.needs-human` one. Observe after the durable write succeeded.
+          notifyFeatureChanged(root, feature)
           await grants.run(async (grantState) => {
             revokeRunGrant(grantState, runGrantId, {
               at: now,

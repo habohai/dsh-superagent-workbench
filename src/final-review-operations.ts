@@ -42,6 +42,7 @@ import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { TICKET_DOCS_DOMAINS, isBugKind } from './task-tickets.js'
 import { clearOrchestratorFailures } from './orchestrator.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 import { partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -1507,6 +1508,7 @@ export function createFinalReviewOperations(
         // A retried record can arrive after a crash between writing the review
         // and closing the owning waiting-review run: settle it here too.
         await settleRunAfterReview(root, feature, existing, taskIds)
+        notifyFeatureChanged(root, feature)
         const status = await statusFor(root, feature, agent, tasksNow, existing, options.signal)
         return {
           ...status,
@@ -1588,6 +1590,10 @@ export function createFinalReviewOperations(
       current.reviews[key] = record
     })
     await settleRunAfterReview(root, feature, record, taskIds)
+    // The recorded overall review is one of the notification triggers: a pass
+    // covering every done Task is the `run.completed` observation; a findings
+    // verdict yields no event but is still folded into the same observation.
+    notifyFeatureChanged(root, feature)
     const refreshed = await tasks.list({
       agent,
       feature,
