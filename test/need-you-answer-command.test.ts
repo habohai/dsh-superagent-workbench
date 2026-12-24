@@ -797,6 +797,47 @@ test('the notify command reads the unbound reason and notify-on writes no subscr
   }
 })
 
+test('the panel notify-status refuses an unknown feature with a readable feature-not-found reason and writes nothing', async () => {
+  const f = await notifyCommandFixture('notify-command-missing-feature')
+  try {
+    const read = await f.run(JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: 'missing-feature',
+    }))
+    assert.equal(read.kind, 'error', read.text)
+    assert.match(read.text ?? '', /Feature "missing-feature" was not found/)
+    assert.match(read.text ?? '', /no \.scratch\/missing-feature directory/)
+    assert.match(read.text ?? '', /Existing features: demo/)
+    await assert.rejects(readFile(f.notificationsFile), 'a refused status read wrote no state')
+
+    // A status read for an existing feature (even with no subscription) is
+    // still a success: only the unknown-feature path is refused.
+    const existing = await f.run(JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: NOTIFY_FEATURE,
+    }))
+    assert.equal(existing.kind, 'success', existing.text)
+    const status = JSON.parse(existing.text ?? '{}') as { subscriptions: unknown[]; message: string }
+    assert.deepEqual(status.subscriptions, [])
+    assert.match(status.message, /Subscriptions: none/)
+    await assert.rejects(readFile(f.notificationsFile), 'status stays read-only')
+
+    // The controller workbench goes through the same status read path.
+    const controllerRead = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-status',
+      workspace: f.root,
+      feature: 'missing-feature',
+    }))
+    assert.equal(controllerRead.kind, 'error', controllerRead.text)
+    assert.match(controllerRead.text ?? '', /Feature "missing-feature" was not found/)
+    assert.match(controllerRead.text ?? '', /Existing features: demo/)
+  } finally {
+    await f.cleanup()
+  }
+})
+
 test('the workspace command grammar accepts the notify actions and requires their fields', () => {
   assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
     action: 'notify-status',

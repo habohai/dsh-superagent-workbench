@@ -243,6 +243,60 @@ test('on refuses an unknown feature and lists the available ones', async () => {
   }
 })
 
+test('status refuses an unknown feature with a readable feature-not-found reason and writes nothing', async () => {
+  const fixture = await harness()
+  try {
+    await assert.rejects(fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: 'missing-feature',
+    }), (error: unknown) => {
+      assert.ok(error instanceof NotifyOperationError)
+      assert.equal(error.code, 'notify-feature-not-found')
+      assert.equal(error.details.feature, 'missing-feature')
+      assert.equal(error.details.workspace, fixture.workspace)
+      assert.deepEqual(error.details.available, ['demo', 'other'])
+      assert.match(error.message, /Feature "missing-feature" was not found/)
+      assert.match(error.message, /no \.scratch\/missing-feature directory/)
+      assert.match(error.message, /Existing features: demo, other/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false, 'a refused status read wrote no state')
+
+    // An existing feature with no subscription still reads as a successful,
+    // empty status: only the unknown-feature read path changed.
+    const existing = await fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: FEATURE,
+    })
+    assert.equal(existing.action, 'status')
+    assert.deepEqual(existing.subscriptions, [])
+    assert.match(existing.message, /Subscriptions: none/)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('status localizes the unknown-feature reason to Chinese', async () => {
+  const fixture = await harness({ language: 'zh' })
+  try {
+    await assert.rejects(fixture.operations.status({
+      sessionId: SESSION,
+      workspace: fixture.workspace,
+      feature: 'missing-feature',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-feature-not-found')
+      assert.match((error as Error).message, /未找到 feature "missing-feature"/)
+      assert.match((error as Error).message, /现有 feature：demo、other/)
+      return true
+    })
+    assert.equal(await exists(fixture.file), false)
+  } finally {
+    await fixture.close()
+  }
+})
+
 test('on with several bindings is ambiguous unless chatId selects one', async () => {
   const second: ConversationBinding = {
     conversation: { chatId: 'oc_second_chat' },
@@ -927,6 +981,40 @@ test('superagent_notify status reports the controller unbound reason to a Domain
       },
     )
     assert.equal(await exists(notificationStatePath()), false, 'an unbound controller writes no subscription')
+  })
+})
+
+test('superagent_notify status refuses an unknown feature with a readable reason and writes nothing', async () => {
+  await withHome('notify-tool-status-missing-feature', async (root) => {
+    const fixture = await toolFixture(root)
+    const exec = execFor(fixture.agent)
+    await assert.rejects(
+      fixture.definition.execute({ action: 'status', feature: 'missing-feature' }, exec),
+      (error: unknown) => {
+        assert.ok(error instanceof NotifyOperationError)
+        assert.equal(error.code, 'notify-feature-not-found')
+        assert.equal(error.details.feature, 'missing-feature')
+        assert.equal(error.details.workspace, fixture.workspace)
+        assert.deepEqual(error.details.available, [FEATURE])
+        assert.match(error.message, /Feature "missing-feature" was not found/)
+        assert.match(error.message, /no \.scratch\/missing-feature directory/)
+        assert.match(error.message, new RegExp(`Existing features: ${FEATURE}`))
+        return true
+      },
+    )
+    assert.equal(await exists(notificationStatePath()), false, 'a refused status read wrote no state')
+
+    // The same tool still reads an existing feature with nothing subscribed.
+    const existing = await fixture.definition.execute({ action: 'status', feature: FEATURE }, exec) as {
+      action: string
+      feature?: string
+      subscriptions: unknown[]
+      message: string
+    }
+    assert.equal(existing.action, 'status')
+    assert.equal(existing.feature, FEATURE)
+    assert.deepEqual(existing.subscriptions, [])
+    assert.match(existing.message, /Subscriptions: none/)
   })
 })
 
