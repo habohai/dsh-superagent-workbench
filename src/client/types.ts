@@ -156,8 +156,42 @@ export interface ClientSessionPanelActivities {
 }
 
 /** Client plugin context: services declared in the client `inject` list. */
+/** One Session row subset: origin plus the summary projection values. */
+export interface ClientSessionSummary {
+  readonly id: string
+  readonly origin?: string
+  readonly projectionValues?: Readonly<Record<string, unknown>>
+}
+
+/** The Session list snapshot subset the composer-block registration reads. */
+export interface ClientSessionListSnapshot {
+  readonly byId: Readonly<Record<string, ClientSessionSummary>>
+}
+
+/** The Session list observable (`ctx.sessions.list`). */
+export interface ClientSessionList {
+  readonly list: ClientObservableSnapshot<ClientSessionListSnapshot>
+}
+
+/** One plugin-raised composer block (the official ComposerBlock contract). */
+export interface ClientConversationBlock {
+  readonly reason: string
+}
+
+/** The composer-block registry (`ctx.conversation.blocks`). */
+export interface ClientConversationBlocks {
+  set(sessionId: string, block: ClientConversationBlock | undefined): void
+}
+
+/** Conversation service subset used to make an internal Session's composer inert. */
+export interface ClientConversation {
+  readonly blocks: ClientConversationBlocks
+}
+
 export interface ClientContext {
   readonly slots: ClientSlots
+  readonly sessions?: ClientSessionList
+  readonly conversation?: ClientConversation
   readonly sidebarRight?: ClientSidebarRight
   readonly sidebarRightTabs?: ClientSidebarRightTabs
   readonly uiWorkspace?: ClientWorkspaceNavigation

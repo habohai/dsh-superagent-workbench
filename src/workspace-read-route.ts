@@ -4,13 +4,18 @@
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
  * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`,
- * `state`, `authority`, `notify-status` and `notify-quiet-hours` reads,
- * resolves the live Agent from the request's current Session id, and calls the
+ * `state`, `authority`, `controller-session`, `notify-status` and
+ * `notify-quiet-hours` reads, resolves the live Agent from the request's
+ * current Session id, and calls the
  * same Workspace/Init/Task/notification operations the panel session command
  * uses. `notify-status` carries the same explicit Workspace, optional feature
  * and optional conversation fields as the command and the same role
  * admission: the controller may read every registered Workspace, a Domain
- * Lead only its bound one and other roles are refused. `notify-quiet-hours`
+ * Lead only its bound one and other roles are refused. `controller-session`
+ * is the panel entry's read of the one recorded controller Session: it
+ * returns that Session's payload and `null` when no controller has been
+ * recorded yet, never creates, primes or groups anything, and admits every
+ * live Session with the same boundary as the write command. `notify-quiet-hours`
  * is the controller-only read of the global setting. `state` is the same
  * feature-state projection the
  * `superagent_status` tool returns; both call `createFeatureStateReader`
@@ -80,17 +85,18 @@ const DEFAULT_READ_GIT_LIMITS = { timeoutMs: 30_000, concurrency: 2 } as const
 /**
  * The read actions this route accepts. They are the shared panel contract
  * actions (including `activity`) plus `state`, which this route adds for the
- * feature-state read and which the Client itself does not request directly.
+ * feature-state read, and `controller-session`, the panel entry's read of the
+ * recorded controller Session.
  */
-type WorkspaceReadRouteAction = WorkspacePanelReadQuery['action'] | 'state'
+type WorkspaceReadRouteAction = WorkspacePanelReadQuery['action'] | 'state' | 'controller-session'
 
-/** One validated read query, including this route's `state` action. */
+/** One validated read query, including this route's `state` and `controller-session` actions. */
 type WorkspaceReadRouteQuery = Omit<WorkspacePanelReadQuery, 'action'> & {
   action: WorkspaceReadRouteAction
 }
 
 function isWorkspaceReadRouteAction(value: unknown): value is WorkspaceReadRouteAction {
-  return value === 'state' || isWorkspacePanelReadAction(value)
+  return value === 'state' || value === 'controller-session' || isWorkspacePanelReadAction(value)
 }
 
 /** Minimal WebServer face used here; the installed package remains the authority. */
@@ -182,6 +188,9 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   }
   if (action === 'state' && path !== null) {
     throw invalidRequest('The state read accepts no path.')
+  }
+  if (action === 'controller-session' && path !== null) {
+    throw invalidRequest('The controller-session read accepts no path.')
   }
   if (action === 'activity' && path !== null) {
     throw invalidRequest('The activity read accepts no path.')
@@ -627,6 +636,15 @@ async function executeRead(
       `Session ${query.sessionId} is not live on the Host; it was not found and no Agent was created.`,
     )
   }
+  if (query.action === 'controller-session') {
+    // The controller entry's read: return the recorded persistent Session
+    // payload without creating, priming or grouping it. `null` tells the
+    // Client that no controller exists yet, so it falls back to the write
+    // command that ensures (creates) the Session; an existing controller is
+    // opened through this route with no command record. Every live Session
+    // may ask, the same boundary as the command itself.
+    return await controller.readSession({ agent, signal }) ?? null
+  }
   if (query.action === 'overview') {
     // The overview read is role-scoped: it tells the Client which of the five
     // roles this Session has and returns only what that role may see (all
@@ -719,7 +737,8 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  * @param taskOperations - shared Task operations for the read-only need-you query.
  * @param authority - the human-only authority operations, read only.
  * @param controller - the Portfolio Controller operations; the route only
- *   calls its read-only cross-Workspace `needYou` and only for the controller.
+ *   calls its read-only cross-Workspace `needYou` (for the controller), its
+ *   `readSession` for `controller-session`, and nothing that writes.
  * @param request - admitted Fetch request from WebServer.
  * @param featureStates - shared reader for the `state` action; defaults to the
  *   same reader the tool registration uses.
@@ -781,7 +800,7 @@ export async function handleWorkspaceReadRequest(
  * @param authority - the human-only authority operations; the route only calls
  *   its read-only `status` / `options` and only for the allowed roles.
  * @param controller - the Portfolio Controller operations; the route only calls
- *   its read-only cross-Workspace `needYou` and only for the controller role.
+ *   its read-only cross-Workspace `needYou` and `readSession`, never a write.
  * @param git - shared local Git runner; defaults to a conservative runner when
  *   the registration is called directly without the plugin's configured one.
  */

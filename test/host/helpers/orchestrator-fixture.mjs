@@ -163,6 +163,12 @@ export function registerAdapter(provider, director) {
   const mainCalls = []
   const orchestratorCalls = []
   class ScriptedAdapter extends LlmAdapter {
+    async resolveModel(provider, model) {
+      // A model switch needs a context window to compact the conversation
+      // into; without one DSH refuses the switch before the next request.
+      return { provider, id: model, name: model, context: { contextWindow: 1_000_000 } }
+    }
+
     async *stream(options) {
       if (options.purpose === 'session-title') {
         // The Host's auxiliary title call is not a Session task turn.

@@ -666,6 +666,7 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
     feature: run.feature,
     elapsed: elapsedLabel(seconds, t),
     activity: waitDockWhatOf(run, t),
+    now: t('activity.dock.now', { clock: progressClock(new Date(now).toISOString()) }),
   })
   return (
     <section

@@ -227,8 +227,10 @@ test('the run wait dock and its progress list are localized in zh and en without
     assert.equal(/\[queue\]|→|elapsed|fallback/i.test(`${en[key]} ${zh[key]}`), false, `${key} never shows raw log text`)
   }
 
-  assert.equal(zh['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity}')
-  assert.equal(en['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity}')
+  assert.equal(zh['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity} · {now}')
+  assert.equal(en['activity.dock.headline'], '{state} · {feature} · {elapsed} — {activity} · {now}')
+  assert.equal(zh['activity.dock.now'], '现在 {clock}')
+  assert.equal(en['activity.dock.now'], 'now {clock}')
   assert.equal(zh['activity.dock.state.waiting-review'], '等待验收')
   assert.match(en['activity.dock.state.waiting-review'], /review/i)
   assert.match(zh['activity.progress.preparing'], /正在准备 \{task\} 的 \{kind\}/)

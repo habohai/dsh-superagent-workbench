@@ -41,6 +41,7 @@ import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
 import { hostLanguage } from './host-language.js'
 import {
   orchestratorScopes,
+  readOrchestratorFailures,
   refreshOrchestratorScopesFromGrants,
   restoreOrchestratorScope,
 } from './orchestrator.js'
@@ -68,6 +69,11 @@ import {
   createSubagentNotificationSummaryRunner,
 } from './notification-summary.js'
 import { createNotificationPolicy, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
+import {
+  createNotificationObserver,
+  installNotificationObserver,
+  NOTIFY_OBSERVER_SERVICE_NAME,
+} from './notification-observer.js'
 import { renderRtkBashEnvScript } from './rtk-bash-env.js'
 
 export { Config } from './config.js'
@@ -80,6 +86,7 @@ export * from './feature-state-tools.js'
 export * from './retro-ledger.js'
 export * from './retro-tools.js'
 export * from './notification-events.js'
+export * from './notification-observer.js'
 export * from './notification-policy.js'
 export * from './notification-render.js'
 export * from './notification-send.js'
@@ -300,12 +307,44 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   ctx.provide(NOTIFY_POLICY_SERVICE_NAME, notificationPolicy)
 
+  // The event-detection half of the notification runtime: it assembles the
+  // observation from the durable Task / run / review / orchestrator-failure
+  // state, detects the events and hands them to the policy above. The Host's
+  // state-transition hooks call this installed observer directly (there is no
+  // periodic event scan). The startup reconcile is the one scan the feature
+  // does: it silently seeds the first wiring run's baseline and afterwards
+  // submits only state versions that `lastSent` has not seen.
+  const notificationObserver = createNotificationObserver({
+    tasks: requireTasksRegistration(shared).taskOperations,
+    runs: shared.runStore,
+    reviews: shared.finalReviewStore,
+    workspaces: shared.store,
+    notifications: notificationStore,
+    policy: notificationPolicy,
+    failures: () => readOrchestratorFailures(),
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(NOTIFY_OBSERVER_SERVICE_NAME, notificationObserver)
+  ctx.effect(() => installNotificationObserver(notificationObserver), 'superagent: notification observer')
+
   // The auto-scheduler reads all four domains' operations, so it starts after
   // they registered; the portfolio operations read its snapshot on demand. Its
   // existing tick also drives the notification policy, which is why the policy
   // never creates a timer.
   startPortfolioAutoScheduler(ctx, shared, () => notificationPolicy.tick())
   installOrchestratorScopeLifecycle(ctx, shared)
+
+  try {
+    const reconciled = await notificationObserver.reconcile()
+    if (reconciled.seededVersions > 0) {
+      ctx.logger.info(
+        'superagent: seeded %d notification baseline state version(s) without sending',
+        reconciled.seededVersions,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: the notification startup reconcile failed: %o', error)
+  }
 }
 
 /**
@@ -459,6 +498,11 @@ function installOrchestratorScopeLifecycle(ctx: Context, shared: RegisterShared)
     // Session with a message and it must still resolve its grant/plan and keep
     // its scheduling-only tool policy. Release once the run is terminal.
     void shared.runStore.read().then((state) => {
+      // A delegate may have registered a newer grant-bearing scope while this
+      // asynchronous read was in flight (for example after the cold model sync
+      // restored and disposed the child for maintenance). The old Agent's
+      // disposal must never release that newer scope.
+      if (orchestratorScopes.get(sessionId) !== scope) return
       const record = state.runs[workspaceRunStateKey(scope.workspace, scope.feature)]
       const keep = record !== undefined
         && record.grantId === scope.grantId
@@ -468,7 +512,7 @@ function installOrchestratorScopeLifecycle(ctx: Context, shared: RegisterShared)
           || record.status === 'running')
       if (!keep) orchestratorScopes.release(sessionId)
     }).catch(() => {
-      orchestratorScopes.release(sessionId)
+      if (orchestratorScopes.get(sessionId) === scope) orchestratorScopes.release(sessionId)
     })
     return undefined
   }, { global: true })

@@ -32,11 +32,13 @@ import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { agentModelOptions } from './agent-model.js'
 import { orchestratorActivationLabel } from './subagent-labels.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 
 /**
  * The Host subagent recursion budget an orchestrator needs: Portfolio Controller
@@ -817,6 +819,9 @@ export async function recordOrchestratorFailure(record: OrchestratorFailureRecor
   await failureStore.run(async (state) => {
     state.failures[orchestratorFailureKey(record.workspace, record.feature)] = record
   })
+  // Every one of the five failure kinds is an event-triggered
+  // `run.orchestrator-failed` observation. Observe after the row is durable.
+  notifyFeatureChanged(record.workspace, record.feature)
 }
 
 /**
@@ -1142,6 +1147,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
     startedAt: new Date().toISOString(),
     started: false,
   })
+  const modelOptions = agentModelOptions(parent)
   let activation
   try {
     activation = await ctx.subagents.startActivation({
@@ -1154,6 +1160,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
       cwd: orchestratorWorkingDirectory(workspace, feature),
       prompt: [{ type: 'text', text: fixedOrchestratorStandbyPrompt({ workspace, feature }) }],
       delivery: 'caller',
+      ...(modelOptions === undefined ? {} : { agentOptions: modelOptions }),
       ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
     })
   } catch (error) {

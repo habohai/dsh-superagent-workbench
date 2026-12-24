@@ -12,7 +12,7 @@
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { WorkspaceVerifyVisibility } from '../workspace-verify-config.js'
 import type { ClientCommandsRemote } from './types.js'
-import { readWorkspacePanel } from './remote-read.js'
+import { readWorkspaceControllerSession, readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
 import type { FeatureFlag, FeatureStage, FeatureStateCounts, FeatureStateTask } from '../feature-state.js'
 import type {
@@ -989,8 +989,12 @@ export async function runPortfolioAuthorityCommand(
  * Run one panel request. Read-only `overview`, `init-status`, `need-you`,
  * `notify-status` and `notify-quiet-hours` requests first use the Host's read
  * route when the Client has a transport; every write and `init-claim` never
- * goes through that route. A missing route or an unreachable transport falls
- * back to the same session command, while a real route error is surfaced.
+ * goes through that route. `controller-session` is also read first so opening
+ * an existing controller Session leaves no command record: the read route
+ * returns its payload, or `null` when no controller exists yet. Only that
+ * `null` (or a missing route / unreachable transport) falls back to the same
+ * session command, whose `ensure` creates the controller when needed. A real
+ * route error is surfaced.
  * @param commands - Client `remote.commands` face.
  * @param sessionId - Session the panel belongs to.
  * @param request - explicit operation and its user-provided fields.
@@ -1005,6 +1009,17 @@ export async function runWorkspaceRequest(
 ): Promise<unknown> {
   if (sessionId === undefined || sessionId === '') {
     throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
+  }
+  if (readTransport !== undefined && request.action === 'controller-session') {
+    const outcome = await readWorkspaceControllerSession(readTransport, sessionId)
+    if (outcome.kind === 'value') {
+      // `null` means the Host has recorded no controller yet, so the write
+      // command below is the one branch that must ensure (create) it. Any
+      // other value goes to the caller's readControllerSession validation.
+      if (outcome.value !== null) return outcome.value
+    } else if (outcome.kind === 'error') {
+      throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+    }
   }
   if (readTransport !== undefined
     && (request.action === 'overview'

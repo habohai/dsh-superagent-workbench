@@ -716,3 +716,122 @@ test('verify lane claims a blocked-ticket retry before an earlier closeout, and 
   assert.deepEqual(agingSeen, ['demo/20', 'demo/23', 'demo/21'],
     'a closeout that waited the full aging interval is claimed before a fresh retry')
 })
+
+test('ensureScheduled picks up a queued request with no live pump and never runs it twice', async () => {
+  const workspace = uniqueWorkspace('ensure-scheduled')
+  const seen = []
+  const gate = deferred()
+  const queue = new queueModule.IntegrationQueue({
+    runner: async (request) => {
+      seen.push(request.task)
+      await gate.promise
+      return { status: 'done', result: { outcome: 'passed', message: `finished ${request.task}` } }
+    },
+  })
+  await queue.start()
+
+  // A persisted queued request (attempts 0) whose in-memory pump is gone: the
+  // state a consumer that threw / never ran leaves behind. Seeding it directly
+  // bypasses submit(), so no pump is created for it.
+  const seeded = await new queueModule.IntegrationQueueStore().run((state) => {
+    const at = new Date().toISOString()
+    const request = {
+      id: 'req-lost-pump',
+      kind: 'integrate',
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      submitter: 'session-ensure-scheduled',
+      status: 'queued',
+      attempts: 0,
+      result: null,
+      createdAt: at,
+      updatedAt: at,
+    }
+    state.workspaces[workspace] = { requests: [request] }
+    return request
+  })
+  assert.equal((await queue.get(seeded.id)).attempts, 0, 'nothing claimed the seeded request yet')
+
+  await queue.ensureScheduled(workspace, 'integration')
+  await waitFor(() => seen.length === 1, 'the re-armed pump to claim the queued request')
+  const running = await queue.get(seeded.id)
+  assert.equal(running.status, 'running')
+  assert.equal(running.attempts, 1, 'the re-scheduled pump claims the request exactly once')
+
+  // Idempotent while the pump is alive: repeated ensure calls start no second
+  // consumer and claim the same request no second time.
+  await queue.ensureScheduled(workspace, 'integration')
+  await queue.ensureScheduled(workspace, 'integration')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.deepEqual(seen, ['demo/01'], 'no second consumer claimed the same request')
+  assert.equal((await queue.get(seeded.id)).attempts, 1)
+
+  gate.resolve()
+  const done = await waitForRequest(queue, seeded.id)
+  assert.equal(done.status, 'done')
+  assert.equal(done.attempts, 1, 'the request ran exactly once')
+  assert.deepEqual(seen, ['demo/01'])
+  await queue.ensureScheduled(workspace, 'integration')
+  assert.deepEqual(seen, ['demo/01'], 'a terminal request is not scheduled again')
+  queue.stop()
+})
+
+test('a pump exception is written to the bounded data-dir log and ensureScheduled re-arms the consumer', async () => {
+  const workspace = uniqueWorkspace('pump-exception')
+  class FailOnceClaimStore extends queueModule.IntegrationQueueStore {
+    constructor() {
+      super()
+      this.calls = 0
+    }
+
+    async run(mutate) {
+      this.calls += 1
+      if (this.calls === 2) throw new Error('injected queue state write failure')
+      return await super.run(mutate)
+    }
+  }
+  const warnings = []
+  const queue = new queueModule.IntegrationQueue({
+    store: new FailOnceClaimStore(),
+    log: message => warnings.push(message),
+    runner: async () => ({ status: 'done', result: { outcome: 'passed', message: 'finished' } }),
+  })
+  const { request } = await queue.submit({
+    kind: 'integrate',
+    workspace,
+    feature: 'demo',
+    task: 'demo/01',
+    submitter: 'session-pump-exception',
+  })
+  await waitFor(
+    () => warnings.some(message => message.includes('integration queue consumer')),
+    'the failed pump to be reported',
+  )
+  const failed = await queue.get(request.id)
+  assert.equal(failed.status, 'queued', 'the thrown claim leaves the request queued')
+  assert.equal(failed.attempts, 0, 'the claim never counted an attempt')
+
+  const logPath = queueModule.integrationQueueErrorLogPath()
+  let logText = ''
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline) {
+    try {
+      logText = await readFile(logPath, 'utf8')
+      if (logText.includes('injected queue state write failure')) break
+    } catch {
+      // The log is written asynchronously after the failure was reported.
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.match(logText, /integration queue consumer for /)
+  assert.match(logText, /injected queue state write failure/)
+  assert.ok((await stat(logPath)).size <= queueModule.INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES,
+    'the data-dir failure log stays bounded')
+
+  await queue.ensureScheduled(workspace, 'integration')
+  const done = await waitForRequest(queue, request.id)
+  assert.equal(done.status, 'done')
+  assert.equal(done.attempts, 1, 'the re-armed consumer claimed the request once')
+  queue.stop()
+})

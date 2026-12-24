@@ -534,6 +534,28 @@ export function createIntegrationQueue(
   }
 
   /**
+   * Ask the Host-side queue to re-arm the lane consumer of every request this
+   * run still waits for. The waiting-integration tick calls it on every poll so
+   * a request left `queued` with `attempts === 0` because its pump was lost
+   * (for example an exception while claiming) is picked up again without a
+   * Host restart. Idempotent: a lane whose pump is alive is left alone.
+   */
+  const ensurePendingScheduled = async (): Promise<void> => {
+    for (const op of pendingOps) {
+      try {
+        await integration.ensureQueueScheduled?.(op.requestId)
+      } catch (error) {
+        // A failed self-heal attempt must not abort the wait; the next tick retries.
+        rt.ctx.logger.warn(
+          'superagent: ensuring the integration queue consumer for request %s failed: %o',
+          op.requestId,
+          error,
+        )
+      }
+    }
+  }
+
+  /**
    * Wait until one pending integration queue request reaches a terminal
    * status, or until a stop / abort interrupts the wait.
    *
@@ -578,7 +600,10 @@ export function createIntegrationQueue(
           intervalMs: rt.heartbeatIntervalMs > 0
             ? rt.heartbeatIntervalMs
             : DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
-          poll: options.pollWake,
+          poll: async () => {
+            await ensurePendingScheduled()
+            return await options.pollWake!()
+          },
           ...(options.clock === undefined ? {} : { clock: options.clock }),
         })
     try {

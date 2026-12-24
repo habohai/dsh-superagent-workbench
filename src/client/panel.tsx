@@ -2783,6 +2783,13 @@ export function WorkspacePanel({
     }
   }
 
+  /**
+   * Open the one persistent Portfolio Controller Session. `run` reads the
+   * recorded Session through the read-only route when one exists, so this
+   * navigation leaves no command record in the Session timeline; only the
+   * missing-controller branch falls back to the `controller-session` command
+   * ensure (write), then the same readControllerSession validation opens it.
+   */
   const openController = async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '' || openSession === undefined) return
     setControllerBusy(true)

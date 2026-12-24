@@ -58,7 +58,7 @@ import type {
   TaskReportCommitCheck,
 } from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
-import { IntegrationQueue } from './integration-queue.js'
+import { IntegrationQueue, appendIntegrationQueueErrorLog, integrationQueueLane } from './integration-queue.js'
 import type {
   IntegrationQueueProgressReporter,
   IntegrationQueueRequest,
@@ -290,6 +290,13 @@ export interface TaskIntegrationOperations {
   queueRequest(id: string): Promise<IntegrationQueueRequest | undefined>
   /** Wait until one queue request reaches a terminal status (the Host consumer keeps draining). */
   waitQueueRequest(id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest>
+  /**
+   * Re-arm the Workspace-lane consumer that owns this request when the request
+   * is still queued/running but the lane has no live in-memory pump. Idempotent:
+   * a live pump is left alone and a request is never claimed twice. The
+   * waiting-integration wait tick calls it so a lost consumer self-heals.
+   */
+  ensureQueueScheduled(id: string): Promise<void>
   /**
    * One queued request's position in its lane's non-terminal FIFO order, or
    * undefined when it is running / unknown. Read-only: the panel and the run
@@ -2040,6 +2047,11 @@ export function createTaskIntegrationOperations(
 
   void queue.start().catch((error) => {
     ctx.logger.warn('superagent: starting the integration queue consumer failed: %o', error)
+    // Keep the failure readable after a restart: the warning sink is not durable.
+    void appendIntegrationQueueErrorLog(
+      'superagent: starting the integration queue consumer failed',
+      error,
+    ).catch(() => undefined)
   })
 
   ctx.effect(() => () => {
@@ -2158,6 +2170,12 @@ export function createTaskIntegrationOperations(
     },
     async waitQueueRequest(id, signal) {
       return await queue.wait(id, signal === undefined ? {} : { signal })
+    },
+    async ensureQueueScheduled(id) {
+      const request = await queue.get(id)
+      if (request === undefined) return
+      if (request.status !== 'queued' && request.status !== 'running') return
+      await queue.ensureScheduled(request.workspace, integrationQueueLane(request.kind))
     },
     async queuePosition(id) {
       const position = await queue.position(id)
