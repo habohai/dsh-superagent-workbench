@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES,
   IntegrationQueue,
   IntegrationQueueStore,
   VERIFY_AGING_INTERVAL_MS,
+  appendIntegrationQueueErrorLog,
+  integrationQueueErrorLogPath,
+  integrationQueueLane,
   integrationQueueOutputTail,
   isIntegrationQueueTerminal,
 } from '../src/integration-queue.js'
 import type {
   IntegrationQueueProgressReporter,
   IntegrationQueueRequest,
+  IntegrationQueueState,
   IntegrationQueueStatus,
 } from '../src/integration-queue.js'
 import {
@@ -260,11 +265,12 @@ function fakeStore(key: string, grantId: string) {
 }
 
 /** Build one run execution whose only pending work is a verification request. */
-function pendingVerificationRun() {
+function pendingVerificationRun(overrides: { integration?: unknown; requestId?: string } = {}) {
   const key = 'ws\u0000demo'
   const grantId = 'grant-1'
   const task = blockedTask()
   const queue = new FakeQueue(task.id)
+  const requestId = overrides.requestId ?? 'req-1'
   const runControl: ActiveRunControl = {
     workspace: '/ws',
     feature: 'demo',
@@ -277,7 +283,7 @@ function pendingVerificationRun() {
     taskWorkers: new Map<string, string>(),
   }
   const progress = emptyRunProgress()
-  progress.pending = [{ requestId: 'req-1', purpose: 'verify', taskId: task.id }]
+  progress.pending = [{ requestId, purpose: 'verify', taskId: task.id }]
   const run = {
     rt: {
       ctx: { logger: { warn: () => undefined } },
@@ -290,7 +296,7 @@ function pendingVerificationRun() {
         },
       },
       store: fakeStore(key, grantId),
-      integration: queue,
+      integration: (overrides.integration ?? queue) as never,
       context: { async append() { return { id: 'ctx-1' } } },
       verifyTiming: 'each',
       heartbeatIntervalMs: 1_000,
@@ -431,6 +437,200 @@ async function withQueueHome<T>(run: () => Promise<T>): Promise<T> {
     else process.env.DSH_HOME = previous
   }
 }
+
+/** Adapt a real IntegrationQueue to the operations slice the run loop waits on. */
+function queueAdapter(queue: IntegrationQueue) {
+  return {
+    queueRequest: (id: string) => queue.get(id),
+    queuePosition: async (id: string) => {
+      const position = await queue.position(id)
+      return position === undefined ? undefined : { position: position.position, ahead: position.ahead }
+    },
+    waitQueueRequest: (id: string, signal?: AbortSignal) =>
+      queue.wait(id, signal === undefined ? {} : { signal }),
+    onQueueProgress: (listener: (request: IntegrationQueueRequest) => void) => queue.onProgress(listener),
+    ensureQueueScheduled: async (id: string) => {
+      const request = await queue.get(id)
+      if (request === undefined) return
+      if (request.status !== 'queued' && request.status !== 'running') return
+      await queue.ensureScheduled(request.workspace, integrationQueueLane(request.kind))
+    },
+  }
+}
+
+/** Seed one persisted request directly, bypassing submit() so no pump is created for it. */
+async function seedQueuedRequest(
+  workspace: string,
+  patch: Partial<IntegrationQueueRequest> = {},
+): Promise<IntegrationQueueRequest> {
+  return await new IntegrationQueueStore().run((state) => {
+    const at = new Date().toISOString()
+    const request: IntegrationQueueRequest = {
+      id: 'req-lost-pump',
+      kind: 'integrate',
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      submitter: 's-seed',
+      status: 'queued',
+      attempts: 0,
+      result: null,
+      createdAt: at,
+      updatedAt: at,
+      ...patch,
+    }
+    state.workspaces[workspace] = { requests: [request] }
+    return request
+  })
+}
+
+/** A store whose second `run` call (the pump's claim write) fails once. */
+class FailOnceClaimStore extends IntegrationQueueStore {
+  private calls = 0
+  override async run<T>(mutate: (state: IntegrationQueueState) => Promise<T> | T): Promise<T> {
+    this.calls += 1
+    if (this.calls === 2) throw new Error('injected queue state write failure')
+    return await super.run(mutate)
+  }
+}
+
+test('ensureScheduled picks up a queued request with no live pump, without running it twice', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/ensure-scheduled'
+    let runs = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      runner: async () => {
+        runs += 1
+        await gate
+        return { status: 'done', result: { outcome: 'passed', message: 'done' } }
+      },
+    })
+    await queue.start()
+    const seeded = await seedQueuedRequest(workspace)
+
+    await queue.ensureScheduled(workspace, 'verify')
+    await settle()
+    assert.equal((await queue.get(seeded.id))?.status, 'queued',
+      'a request of another lane does not wake the integration lane')
+
+    await queue.ensureScheduled(workspace, 'integration')
+    await waitForStatus(queue, seeded.id, 'running')
+    assert.equal(runs, 1, 'the re-armed pump claims the queued request')
+
+    // Idempotent while the pump is alive: no second consumer, no second claim.
+    await queue.ensureScheduled(workspace, 'integration')
+    await queue.ensureScheduled(workspace, 'integration')
+    await settle()
+    assert.equal(runs, 1)
+    assert.equal((await queue.get(seeded.id))?.attempts, 1)
+
+    release()
+    const done = await waitForStatus(queue, seeded.id, 'done')
+    assert.equal(done.attempts, 1, 'the request ran exactly once')
+    assert.equal(runs, 1)
+    await queue.ensureScheduled(workspace, 'integration')
+    await settle()
+    assert.equal(runs, 1, 'a terminal request is not scheduled again')
+    queue.stop()
+  })
+})
+
+test('the waiting-integration tick self-heals a queued request whose pump is gone', async () => {
+  await withQueueHome(async () => {
+    const realQueue = new IntegrationQueue({
+      runner: async () => ({ status: 'done', result: { outcome: 'passed', message: 'passed' } }),
+    })
+    await realQueue.start()
+    const seeded = await seedQueuedRequest('/ws', { id: 'req-self-heal' })
+    const { run, queueOperations } = pendingVerificationRun({
+      integration: queueAdapter(realQueue),
+      requestId: seeded.id,
+    })
+    const abort = new AbortController()
+    ;(run.input as { signal?: AbortSignal }).signal = abort.signal
+    const clock = new FakeClock()
+    const waiting = queueOperations.suspendOrWait({ clock, pollWake: async () => false })
+    await settle()
+    assert.equal((await realQueue.get(seeded.id))?.status, 'queued')
+    assert.equal((await realQueue.get(seeded.id))?.attempts, 0,
+      'no pump claims the request before the wait tick')
+
+    await clock.advance(1_000)
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve('timeout'), 2_000)
+    })
+    const outcome = await Promise.race([waiting, timeout])
+    clearTimeout(timeoutHandle)
+    if (outcome === 'timeout') {
+      abort.abort()
+      await waiting
+    }
+    assert.equal(outcome, 'continue', 'the tick re-armed the lane consumer and the request went terminal')
+    const settled = await realQueue.get(seeded.id)
+    assert.equal(settled?.status, 'done')
+    assert.equal(settled?.attempts, 1, 'the self-healed request was claimed exactly once')
+    realQueue.stop()
+  })
+})
+
+test('a pump exception is logged to the bounded data-dir log and ensureScheduled re-arms the consumer', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/pump-exception'
+    const warnings: string[] = []
+    const queue = new IntegrationQueue({
+      store: new FailOnceClaimStore(),
+      log: (message) => { warnings.push(message) },
+      runner: async () => ({ status: 'done', result: { outcome: 'passed', message: 'done' } }),
+    })
+    const { request } = await queue.submit({
+      kind: 'integrate', workspace, feature: 'demo', task: 'demo/01', submitter: 's-pump-error',
+    })
+    await waitUntil(
+      () => warnings.some(message => message.includes('integration queue consumer')),
+      'the failed pump to be reported',
+    )
+    const failed = await queue.get(request.id)
+    assert.equal(failed?.status, 'queued', 'the thrown claim leaves the request queued')
+    assert.equal(failed?.attempts, 0)
+
+    let logText = ''
+    const deadline = Date.now() + 2_000
+    while (Date.now() < deadline) {
+      try {
+        logText = await readFile(integrationQueueErrorLogPath(), 'utf8')
+        if (logText.includes('injected queue state write failure')) break
+      } catch {
+        // The log is written asynchronously after the failure was reported.
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 5))
+    }
+    assert.match(logText, /integration queue consumer for \/workspace\/pump-exception stopped/u)
+    assert.match(logText, /injected queue state write failure/u)
+
+    await queue.ensureScheduled(workspace, 'integration')
+    const done = await waitForStatus(queue, request.id, 'done')
+    assert.equal(done.attempts, 1, 'the re-armed consumer claimed the request once')
+    queue.stop()
+  })
+})
+
+test('the consumer error log is bounded and keeps the newest record', async () => {
+  await withQueueHome(async () => {
+    for (let index = 0; index < 40; index += 1) {
+      await appendIntegrationQueueErrorLog(`pump failure ${index} ${'x'.repeat(3_000)}`, new Error('boom'))
+    }
+    const logPath = integrationQueueErrorLogPath()
+    const { size } = await stat(logPath)
+    assert.ok(size <= INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES,
+      `the log stays within ${INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES} bytes (was ${size})`)
+    const text = await readFile(logPath, 'utf8')
+    assert.match(text, /pump failure 39 /u, 'the newest record is kept')
+    assert.equal(text.includes('pump failure 0 '), false, 'the oldest records were trimmed')
+  })
+})
 
 test('a running queue item records its phase, refreshes the heartbeat on output and keeps a bounded tail', async () => {
   await withQueueHome(async () => {
