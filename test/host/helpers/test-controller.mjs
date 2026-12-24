@@ -22,12 +22,12 @@ export async function createTestController(ctx, host, provider = 'harness-fake')
   const { PortfolioControllerStore, portfolioControllerScopes } = await import(libUrl('portfolio-controller.js'))
   const sessionId = `test-controller-${randomUUID().slice(0, 8)}`
   const base = await mkdtemp(join(host.home ?? process.env.DSH_HOME ?? '/tmp', 'controller-'))
-  const handle = await ctx.agents.create({
-    sessionId,
-    meta: { cwd: base },
-    agentOptions: { provider, model: 'fake-model' },
-  })
   const now = new Date().toISOString()
+  // Record the durable controller identity and the in-memory scope BEFORE
+  // creating the Agent. The agent/created listeners refresh the scope from
+  // the durable record; creating first opened a window where a late refresh
+  // read the previous controller and overwrote this test's session id
+  // (flaky not-main-session on superagent_portfolio delegate).
   await new PortfolioControllerStore().run(async (state) => {
     state.controller = {
       sessionId,
@@ -38,6 +38,11 @@ export async function createTestController(ctx, host, provider = 'harness-fake')
     }
   })
   portfolioControllerScopes.set(sessionId)
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd: base },
+    agentOptions: { provider, model: 'fake-model' },
+  })
   return { agent: handle.agent, handle, sessionId }
 }
 
