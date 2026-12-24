@@ -11,6 +11,7 @@ import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationPolicy,
+  createNotificationPolicyTickThrottle,
   normalizeNotifyConfig,
   refillNotificationBucket,
 } from '../src/notification-policy.js'
@@ -606,6 +607,75 @@ test('a deferred needs-human window that comes due inside quiet hours is deferre
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0].text, /folded into this single digest/u)
     assert.match(h.sent[0].text, /02-draft/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the scheduler policy tick throttle calls immediately, skips inside 60s and calls again at 60s', async () => {
+  let clock = NOW
+  const calls: Array<number | undefined> = []
+  const throttle = createNotificationPolicyTickThrottle(async (input) => {
+    calls.push(input?.now)
+    return {
+      now: new Date(input?.now ?? clock).toISOString(),
+      sent: [],
+      digests: [],
+      pending: 0,
+      buckets: {},
+    }
+  }, { now: () => clock, intervalMs: MINUTE })
+
+  await throttle()
+  assert.deepEqual(calls, [NOW], 'the first scheduler tick calls the policy immediately')
+
+  clock = NOW + MINUTE - 1
+  assert.equal(await throttle(), undefined)
+  assert.deepEqual(calls, [NOW], 'a scheduler tick inside the minute does not reach the policy')
+
+  clock = NOW + MINUTE
+  await throttle()
+  assert.deepEqual(calls, [NOW, NOW + MINUTE], 'the tick at exactly 60 seconds reaches the policy again')
+
+  clock = NOW + 2 * MINUTE - 1
+  assert.equal(await throttle(), undefined)
+  assert.deepEqual(calls, [NOW, NOW + MINUTE], 'each allowed call starts a fresh 60-second window')
+
+  clock = NOW + 2 * MINUTE
+  await throttle()
+  assert.deepEqual(calls, [NOW, NOW + MINUTE, NOW + 2 * MINUTE])
+})
+
+test('the throttled scheduler tick delivers a due coalesced window at most one minute late', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    let clock = NOW
+    h.setNow(clock)
+    const event = completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first'])
+    assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+
+    const throttle = createNotificationPolicyTickThrottle(input => h.policy.tick(input), { now: () => clock })
+    await throttle()
+    assert.equal(h.sent.length, 0, 'the first scheduler tick is immediate but the window is not due yet')
+
+    clock = NOW + 10 * MINUTE - 30_000
+    h.setNow(clock)
+    await throttle()
+    assert.equal(h.sent.length, 0, 'the window is still not due')
+
+    clock = NOW + 10 * MINUTE
+    h.setNow(clock)
+    assert.equal(await throttle(), undefined, 'the due window waits for the 60-second throttle')
+    assert.equal(h.sent.length, 0, 'no message inside the same throttle minute')
+
+    clock = NOW + 10 * MINUTE + 30_000
+    h.setNow(clock)
+    const flush = await throttle()
+    assert.equal(flush?.sent.length, 1)
+    assert.equal(h.sent.length, 1, 'the message goes out at the next allowed tick, 30 seconds after dueAt')
+    assert.match(h.sent[0].text, /01-first/u)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
