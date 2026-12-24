@@ -13,6 +13,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -63,6 +66,7 @@ import {
   createSubagentNotificationSummaryRunner,
 } from './notification-summary.js'
 import { createNotificationPolicy, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
+import { renderRtkBashEnvScript } from './rtk-bash-env.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -111,6 +115,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         + `got ${effective.run.heartbeatIntervalMs}ms and ${effective.run.heartbeatTimeoutMs}ms.`,
     )
   }
+
+  if (effective.rtk.enabled) await installRtkBashEnv(ctx)
 
   // One-off rewrite of the old Domain Lead field name in the two plugin
   // data files. Every read below uses only `planningSessionId`; this keeps the
@@ -284,6 +290,54 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // never creates a timer.
   startPortfolioAutoScheduler(ctx, shared, () => notificationPolicy.tick())
   installOrchestratorScopeLifecycle(ctx, shared)
+}
+
+/**
+ * Install the rtk BASH_ENV hook for the lifetime of this plugin fiber.
+ *
+ * The script is written under the plugin data directory and the Host
+ * process's own `BASH_ENV` is pointed at it, so every DSH bash child (domain
+ * lead, controller, orchestrator and Worker) inherits the hook. The script
+ * sources the `BASH_ENV` that was active before this apply, keeping any
+ * existing startup file's behaviour. An existing value that already points at
+ * this plugin's script is not chained to itself.
+ * @param ctx - real DSH Host context.
+ */
+async function installRtkBashEnv(ctx: Context): Promise<void> {
+  const scriptPath = dshPath('data', 'dsh-superagent-workbench', 'rtk-bash-env.sh')
+  const previousBashEnv = process.env.BASH_ENV
+  const chained = previousBashEnv === undefined || previousBashEnv === '' || previousBashEnv === scriptPath
+    ? undefined
+    : previousBashEnv
+  const script = renderRtkBashEnvScript({ previousBashEnv: chained })
+  // Write through a sibling temp file so a bash child never sources a
+  // half-written hook while the Host is applying or reloading the plugin.
+  await mkdir(dirname(scriptPath), { recursive: true })
+  const temporaryPath = `${scriptPath}.${process.pid}.tmp`
+  await writeFile(temporaryPath, script, 'utf8')
+  await rename(temporaryPath, scriptPath)
+
+  process.env.BASH_ENV = scriptPath
+
+  // macOS bash 3.2 skips BASH_ENV for a socket stdin when the shell level is
+  // below 2 after its own increment (an inherited SHLVL of 0 or absent). Node's
+  // stdio pipes are sockets and an Electron Host commonly has no SHLVL, so
+  // raise it for the children while the hook is installed.
+  const previousShlvl = process.env.SHLVL
+  const numericShlvl = previousShlvl === undefined || previousShlvl === '' ? Number.NaN : Number(previousShlvl)
+  const raisedShlvl = !(Number.isFinite(numericShlvl) && numericShlvl >= 1)
+  if (raisedShlvl) process.env.SHLVL = '1'
+
+  ctx.effect(() => () => {
+    if (process.env.BASH_ENV === scriptPath) {
+      if (previousBashEnv === undefined) delete process.env.BASH_ENV
+      else process.env.BASH_ENV = previousBashEnv
+    }
+    if (raisedShlvl && process.env.SHLVL === '1') {
+      if (previousShlvl === undefined) delete process.env.SHLVL
+      else process.env.SHLVL = previousShlvl
+    }
+  }, 'superagent: rtk BASH_ENV hook')
 }
 
 /**

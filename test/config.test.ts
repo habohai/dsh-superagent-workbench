@@ -22,6 +22,7 @@ const validate = Config as unknown as (value: unknown) => {
       perChat: Record<string, { enabled?: boolean; start?: string; end?: string; allow?: QuietHoursAllowValue[] }>
     }
   }
+  rtk: { enabled: boolean }
 }
 
 describe('Config', () => {
@@ -32,7 +33,24 @@ describe('Config', () => {
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
       notify: DEFAULT_NOTIFY_CONFIG,
+      rtk: { enabled: true },
     })
+  })
+
+  test('enables the rtk BASH_ENV hook by default', () => {
+    assert.equal(validate({}).rtk.enabled, true)
+    assert.equal(validate({ rtk: {} }).rtk.enabled, true)
+  })
+
+  test('accepts turning the rtk BASH_ENV hook off', () => {
+    assert.equal(validate({ rtk: { enabled: false } }).rtk.enabled, false)
+  })
+
+  test('rejects a non-boolean rtk BASH_ENV switch', () => {
+    assert.throws(
+      () => validate({ rtk: { enabled: 'no' } }),
+      /rtk\.enabled/,
+    )
   })
 
   test('accepts explicit valid values', () => {
@@ -46,6 +64,7 @@ describe('Config', () => {
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
       notify: DEFAULT_NOTIFY_CONFIG,
+      rtk: { enabled: true },
     })
   })
 
