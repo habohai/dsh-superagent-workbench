@@ -548,6 +548,22 @@ test('the archive section stays available when the removed run-requirement block
     )
     assert.equal(container.querySelector('[data-feature-archive-button="done-one"]')?.textContent?.trim(), '归档')
     assert.equal(container.querySelector('[data-feature-archive-button="ready-one"]'), null)
+    const pending = container.querySelector<HTMLElement>('[data-feature-archive-pending]')
+    assert.ok(pending, 'the non-done active feature is listed in the cannot-archive group')
+    assert.deepEqual(
+      Array.from(pending!.querySelectorAll<HTMLElement>('[data-feature-archive-pending-row]'))
+        .map(row => row.getAttribute('data-feature-archive-pending-row')),
+      ['ready-one'],
+    )
+    assert.equal(
+      pending!.querySelector('[data-feature-archive-pending-title]')?.textContent?.trim(),
+      '还不能归档 (1)',
+    )
+    assert.equal(
+      pending!.querySelector('[data-feature-archive-pending-action]'),
+      null,
+      'no schedulability verdict means no schedulability row and no Go handle button',
+    )
 
     await rerender(en)
     assert.match(
@@ -555,6 +571,10 @@ test('the archive section stays available when the removed run-requirement block
       /Requirement archive/u,
     )
     assert.equal(container.querySelector('[data-feature-archive-button="done-one"]')?.textContent?.trim(), 'Archive')
+    assert.equal(
+      container.querySelector('[data-feature-archive-pending-title]')?.textContent?.trim(),
+      'Cannot archive yet (1)',
+    )
   })
 })
 
