@@ -1101,3 +1101,148 @@ test('the first Host boot silently seeds the completed baseline; a restart stays
     await second.close()
   }
 })
+
+async function findingsWorkspace(label) {
+  const { workspace } = await createFeatureWorkspace(label)
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '01-first.md'),
+    ticketBody('01', 'first ticket').replace('**Execution:** pending', '**Execution:** done'),
+    'utf8',
+  )
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '02-draft.md'),
+    ticketBody('02', 'draft follow-up').replace('**Execution:** pending', '**Execution:** draft'),
+    'utf8',
+  )
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const key = `${workspace}\u0000${FEATURE}`
+  await writeFile(join(dataDir, 'runs.json'), JSON.stringify({
+    version: 1,
+    sessions: {},
+    leases: {},
+    runs: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        planningSessionId: 'findings-main',
+        status: 'needs-decision',
+        stopReason: 'review-findings',
+        stopMessage: 'the overall review recorded findings; a human decision is needed',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:01:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+    version: 1,
+    reviews: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        reviewer: 'main-controller',
+        reviewerKind: 'main-controller',
+        verdict: 'findings',
+        summary: 'the feature still needs one follow-up ticket',
+        findings: ['the draft follow-up is not finalised'],
+        findingTaskIds: ['demo/02'],
+        reviewedTaskIds: ['demo/01'],
+        cycle: 3,
+        recordedAt: '2026-12-22T00:02:00.000Z',
+        file: `.scratch/${FEATURE}/reviews/main-controller.md`,
+        referenceTaskId: 'demo/01',
+        requestFingerprint: 'findings-fingerprint-3',
+      },
+    },
+  }), 'utf8')
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observation = await observer.buildObservation(workspace, FEATURE)
+  return { workspace, events: modules.events.detectNotificationEvents(observation) }
+}
+
+test('review findings and draft tickets are observed as one deferred needs-human event, windowed and deduped', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace, events } = await findingsWorkspace('findings-window')
+  const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
+  try {
+    assert.equal(events.length, 1)
+    assert.equal(events[0].kind, 'run.needs-human')
+    assert.equal(events[0].deferred, true)
+    assert.equal(events[0].review?.verdict, 'findings')
+    assert.equal(events[0].review?.cycle, 3)
+    assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/02'])
+    assert.deepEqual(events[0].tickets.map(ticket => ticket.execution), ['draft'])
+    assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
+    assert.match(events[0].stateVersion, /demo\/02@draft#0/u)
+
+    await subscribe(runtime, workspace)
+    const submitted = await runtime.policy.submit(events[0])
+    assert.equal(submitted.outcome, 'buffered')
+    assert.equal(calls.length, 0, 'the deferred needs-human state is not sent immediately by day')
+
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].eventKind, 'run.needs-human')
+    assert.equal(waiting.pending[0].stateVersion, events[0].stateVersion)
+    assert.equal(waiting.pending[0].dueAt, new Date(Date.parse(NOW) + 10 * 60_000).toISOString())
+
+    const repeated = await runtime.policy.submit(events[0])
+    assert.equal(repeated.buffered, 0, 'the same deferred needs-human state does not buffer twice')
+    assert.equal((await runtime.store.read()).pending.length, 1)
+
+    const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
+    assert.equal(due.sent.length, 1)
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /demo\/02/u)
+    assert.match(calls[0].text, /draft follow-up/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
+
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the sent state version is not re-sent')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('review findings and draft tickets wait for the morning digest in quiet hours on the Host', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace, events } = await findingsWorkspace('findings-quiet-hours')
+  const night = Date.parse('2026-12-22T23:30:00+08:00')
+  const morning = Date.parse('2026-12-23T08:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: night })
+  try {
+    assert.equal(events.length, 1)
+    assert.equal(events[0].kind, 'run.needs-human')
+    assert.equal(events[0].deferred, true)
+    await subscribe(runtime, workspace)
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'buffered')
+    assert.equal(calls.length, 0, 'nothing is sent immediately during quiet hours')
+
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'quiet-hours')
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+
+    const early = await runtime.policy.tick({ now: morning - 60_000 })
+    assert.equal(early.sent.length + early.digests.length, 0, 'nothing goes out before digestAt')
+    assert.equal(calls.length, 0)
+
+    const due = await runtime.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 1, 'exactly one morning digest covers the waiting state')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /folded into this single digest/u)
+    assert.match(calls[0].text, /demo\/02/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
+
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the morning digest state version is not re-sent')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})

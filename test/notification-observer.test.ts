@@ -473,3 +473,175 @@ test('the installed observer is what the state-transition helpers call, and the 
   assert.equal(calls.length, 2, 'after the disposer the transition helpers are inert')
   assert.equal(batchCalls.length, 1)
 })
+
+test('observe detects review findings and draft tickets as one deferred needs-human event and dedupes it', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      findings: ['the follow-up is still a draft'],
+      cycle: 3,
+      reviewedTaskIds: ['01-first'],
+    })
+    h.runs[workspaceRunStateKey(h.workspace, FEATURE)] = runRecord(h.workspace, {
+      status: 'needs-decision',
+      stopReason: 'review-findings',
+      stopMessage: 'the overall review recorded findings; a human decision is needed',
+    })
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].deferred, true, 'review findings and drafts use the coalescing window by day')
+    assert.equal(first.events[0].review?.verdict, 'findings')
+    assert.equal(first.events[0].review?.cycle, 3)
+    assert.deepEqual(first.events[0].tickets.map(candidate => candidate.id), ['02-draft'])
+    assert.match(first.events[0].stateVersion, /review@findings@cycle-3/u)
+    assert.match(first.events[0].stateVersion, /02-draft@draft#0/u)
+    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
+    assert.equal(h.sent.length, 0, 'the deferred needs-human state uses the coalescing window by day')
+
+    let state = await h.store.read()
+    assert.equal(state.pending.length, 1)
+    assert.equal(state.pending[0].eventKind, 'run.needs-human')
+    assert.equal(state.pending[0].stateVersion, first.events[0].stateVersion)
+    assert.equal(state.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+
+    const repeated = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(repeated.results.map(result => result.outcome), ['buffered'])
+    assert.equal(repeated.results[0].buffered, 0)
+    state = await h.store.read()
+    assert.equal(state.pending.length, 1, 'the same deferred needs-human state never buffers twice')
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /02-draft/u)
+    assert.match(h.sent[0].text, /Draft follow-up/u)
+
+    const after = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(after.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('review findings and draft tickets wait for the morning digest in quiet hours', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      findings: ['the follow-up is still a draft'],
+      cycle: 3,
+      reviewedTaskIds: ['01-first'],
+    })
+    h.runs[workspaceRunStateKey(h.workspace, FEATURE)] = runRecord(h.workspace, {
+      status: 'needs-decision',
+      stopReason: 'review-findings',
+      stopMessage: 'the overall review recorded findings; a human decision is needed',
+    })
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(observed.events[0].deferred, true)
+    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'])
+    assert.equal(h.sent.length, 0, 'nothing is sent immediately during quiet hours')
+
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+
+    const early = await h.tick(morning - MINUTE)
+    assert.equal(early.sent.length, 0)
+    assert.equal(early.digests.length, 0)
+    assert.equal(h.sent.length, 0, 'nothing goes out before digestAt')
+
+    const due = await h.tick(morning)
+    assert.equal(due.digests.length, 1, 'the waiting state goes out as exactly one morning digest')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /02-draft/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    const after = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(after.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the digest sent state version is not re-sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('finalising a draft before the window expires retracts its buffered deferred needs-human notification', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].deferred, true)
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    // The human finalises the draft before the ten-minute window is due.
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
+    ]
+    const after = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(after.events, [], 'a finalised draft no longer produces a needs-human event')
+    assert.equal((await h.store.read()).pending.length, 0, 'the buffered snapshot is retracted')
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 0)
+    assert.equal(h.sent.length, 0, 'the finalised draft notification is never sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a changed draft replaces its buffered deferred needs-human snapshot with the new version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    const firstVersion = first.events[0].stateVersion
+
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up (revised)', execution: 'draft' }),
+    ]
+    const changed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(changed.events.length, 1)
+    assert.notEqual(changed.events[0].stateVersion, firstVersion)
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1, 'the stale snapshot is replaced, not kept beside the new one')
+    assert.equal(pending[0].stateVersion, changed.events[0].stateVersion)
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /Draft follow-up \(revised\)/u)
+  } finally {
+    await h.close()
+  }
+})

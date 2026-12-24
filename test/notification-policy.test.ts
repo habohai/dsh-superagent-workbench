@@ -7,6 +7,7 @@ import { DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
 import type { NotifyConfigInput } from '../src/notification-policy.js'
 import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
 import type { MemoryConversationDirectory } from '../src/conversation-directory.js'
+import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationPolicy,
@@ -479,4 +480,133 @@ test('the coalesced template names every event and the digest caps each feature 
   assert.match(digest, /3 more event\(s\) were folded into this single digest/u)
   assert.match(digest, /1 more event\(s\) of this feature were folded/u)
   assert.equal((digest.match(/^- \[/gmu) ?? []).length, 2, 'a feature shows at most two event lines')
+})
+
+function deferredHumanEvent(workspace: string, cycle: number): NotifyEvent {
+  const events = detectNotificationEvents({
+    workspace,
+    feature: FEATURE,
+    tickets: [
+      { id: '01-first', title: 'First ticket', execution: 'done', lastExecution: 4 },
+      { id: '02-draft', title: 'Draft follow-up', execution: 'draft' },
+    ],
+    review: { verdict: 'findings', cycle, reviewedTaskIds: ['01-first'] },
+    run: { status: 'needs-decision', stopReason: 'review-findings' },
+  })
+  assert.equal(events.length, 1)
+  return events[0]
+}
+
+test('deferred needs-human states use the coalescing window by day and dedupe by state version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const event = deferredHumanEvent(h.workspace, 3)
+    assert.equal(event.kind, 'run.needs-human')
+    assert.equal(event.deferred, true)
+    assert.match(event.stateVersion, /review@findings@cycle-3/u)
+    assert.match(event.stateVersion, /02-draft@draft#0/u)
+
+    const first = await h.policy.submit(event)
+    assert.equal(first.outcome, 'buffered', 'a deferred needs-human state waits for the coalescing window')
+    assert.equal(h.sent.length, 0, 'it is not sent immediately by day')
+
+    let state = await h.store.read()
+    assert.equal(state.pending.length, 1)
+    assert.equal(state.pending[0].eventKind, 'run.needs-human')
+    assert.equal(state.pending[0].stateVersion, event.stateVersion)
+    assert.equal(state.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+
+    const repeat = await h.policy.submit(event)
+    assert.equal(repeat.outcome, 'buffered')
+    assert.equal(repeat.buffered, 0, 'the same deferred needs-human state does not buffer twice')
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
+    assert.equal(early.sent.length, 0)
+    assert.equal(h.sent.length, 0)
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /02-draft/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
+    assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
+
+    const nextCycle = deferredHumanEvent(h.workspace, 4)
+    assert.notEqual(nextCycle.stateVersion, event.stateVersion)
+    assert.equal((await h.policy.submit(nextCycle)).outcome, 'buffered', 'a new review cycle notifies again')
+    await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('deferred needs-human states wait for the morning digest during quiet hours', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+    const event = deferredHumanEvent(h.workspace, 3)
+
+    const result = await h.policy.submit(event)
+    assert.equal(result.outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'the deferred needs-human state is not pushed immediately at night')
+
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'quiet-hours')
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+
+    const early = await h.policy.tick({ now: morning - MINUTE })
+    assert.equal(early.sent.length, 0)
+    assert.equal(early.digests.length, 0)
+    assert.equal(h.sent.length, 0, 'nothing goes out before digestAt')
+    const due = await h.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 1)
+    assert.equal(due.sent.length, 0)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /02-draft/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
+    assert.equal(h.sent.length, 1, 'the morning digest state version is not re-sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a deferred needs-human window that comes due inside quiet hours is deferred to the morning digest', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const evening = Date.parse('2026-12-21T21:55:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(evening)
+    const event = deferredHumanEvent(h.workspace, 3)
+    assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    assert.equal(h.sent.length, 0)
+
+    const insideQuiet = await h.policy.tick({ now: evening + 15 * MINUTE })
+    assert.equal(insideQuiet.sent.length, 0, 'an allowed kind name never lets a deferred needs-human event out at night')
+    assert.equal(insideQuiet.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'quiet-hours')
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+
+    const due = await h.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /02-draft/u)
+  } finally {
+    await h.close()
+  }
 })
