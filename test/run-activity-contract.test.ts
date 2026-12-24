@@ -121,6 +121,40 @@ test('the activity read carries bounded queue-progress fallback entries and reje
     runs: [{ ...validRead.runs[0], activity: [entry] }],
   }
   assert.equal(isWorkspaceRunActivityRead(withActivity), true)
+  const structured = {
+    ...entry,
+    kind: 'integrate',
+    task: '02',
+    detail: 'pnpm check',
+    output: '✓ 512 tests passed',
+    position: 3,
+    ahead: 2,
+  }
+  assert.equal(
+    isWorkspaceRunActivityRead({
+      ...validRead,
+      runs: [{ ...validRead.runs[0], activity: [structured] }],
+    }),
+    true,
+    'the structured display fields of one progress line are part of the contract',
+  )
+  for (const [key, value] of [
+    ['kind', 3],
+    ['task', 3],
+    ['detail', 3],
+    ['output', 3],
+    ['position', '3'],
+    ['ahead', Number.NaN],
+  ] as const) {
+    assert.equal(
+      isWorkspaceRunActivityRead({
+        ...validRead,
+        runs: [{ ...validRead.runs[0], activity: [{ ...structured, [key]: value }] }],
+      }),
+      false,
+      `a half-understood progress ${key} is rejected rather than rendered`,
+    )
+  }
   assert.equal(
     isWorkspaceRunActivityRead({
       ...validRead,

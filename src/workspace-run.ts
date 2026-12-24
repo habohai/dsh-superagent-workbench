@@ -93,8 +93,25 @@ export interface WorkspaceRunProgressActivity {
   requestId: string
   /** Queue stage the line describes (`preparing` / `merging` / `verifying` / `cleanup` / `done`). */
   phase: string
-  /** Human-readable line, for example `[queue] integrate demo/01 → verifying (pnpm check)`. */
+  /**
+   * Human-readable diagnostic line, for example
+   * `[queue] integrate demo/01 → verifying (pnpm check)`. This stays the
+   * durable record; the Client localizes the structured fields below and
+   * never renders this text.
+   */
   text: string
+  /** Queue request kind the line describes (`worktree` / `integrate` / `verify` / `closeout`). */
+  kind?: string
+  /** Task the queue request works on. */
+  task?: string
+  /** Short detail of the stage, for example the verification command. */
+  detail?: string
+  /** Last output line recorded while a verification request ran. */
+  output?: string
+  /** 1-based queue position while the request waited in its lane. */
+  position?: number
+  /** Number of requests ahead in the lane while the request was queued. */
+  ahead?: number
 }
 
 /**

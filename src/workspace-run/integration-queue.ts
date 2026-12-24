@@ -643,6 +643,9 @@ export function createIntegrationQueue(
               at,
               requestId: request.id,
               phase: request.phase,
+              kind: request.kind,
+              task: request.task,
+              ...(request.detail === undefined ? {} : { detail: request.detail }),
               text: `[queue] ${request.kind} ${request.task} → ${request.phase}`
                 + `${request.detail === undefined ? '' : ` (${request.detail})`}${elapsedText}`,
             }) || changed
@@ -655,6 +658,8 @@ export function createIntegrationQueue(
                 at,
                 requestId: request.id,
                 phase: request.phase ?? 'verifying',
+                task: request.task,
+                output: lastLine,
                 text: `[queue] ${request.task} output: ${lastLine}${elapsedText}`,
               }) || changed
             }
@@ -665,6 +670,9 @@ export function createIntegrationQueue(
               at,
               requestId: request.id,
               phase: request.phase ?? 'preparing',
+              task: request.task,
+              position: position.position,
+              ahead: position.ahead,
               text: `[queue] ${request.task} is at queue position ${position.position}`
                 + `${position.ahead === 0 ? '' : ` (${position.ahead} ahead)`}`,
             }) || changed

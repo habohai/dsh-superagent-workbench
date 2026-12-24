@@ -154,9 +154,23 @@ function progressActivityOf(run: WorkspaceRunRecord): RunActivityProgressEntry[]
   const entries: RunActivityProgressEntry[] = []
   for (const entry of raw) {
     if (entry === null || typeof entry !== 'object') continue
-    const { at, requestId, phase, text } = entry as Partial<RunActivityProgressEntry>
+    const rawEntry = entry as Partial<RunActivityProgressEntry>
+    const { at, requestId, phase, text } = rawEntry
     if (typeof at !== 'string' || typeof requestId !== 'string' || typeof phase !== 'string' || typeof text !== 'string') continue
-    entries.push({ at, requestId, phase, text })
+    // The structured display fields are optional (older records carry only
+    // `text`); copy the ones that are well-formed and never pass garbage on.
+    entries.push({
+      at,
+      requestId,
+      phase,
+      text,
+      ...(typeof rawEntry.kind === 'string' ? { kind: rawEntry.kind } : {}),
+      ...(typeof rawEntry.task === 'string' ? { task: rawEntry.task } : {}),
+      ...(typeof rawEntry.detail === 'string' ? { detail: rawEntry.detail } : {}),
+      ...(typeof rawEntry.output === 'string' ? { output: rawEntry.output } : {}),
+      ...(typeof rawEntry.position === 'number' && Number.isFinite(rawEntry.position) ? { position: rawEntry.position } : {}),
+      ...(typeof rawEntry.ahead === 'number' && Number.isFinite(rawEntry.ahead) ? { ahead: rawEntry.ahead } : {}),
+    })
   }
   return entries.slice(-RUN_PROGRESS_ACTIVITY_LIMIT)
 }

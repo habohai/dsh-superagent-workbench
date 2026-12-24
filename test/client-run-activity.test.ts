@@ -1185,20 +1185,33 @@ test('a Host failure on a draft operation is shown inline in the run activity an
   unsubscribe()
 })
 
-test('the expanded Runs body renders the progress.activity fallback entries with zh and en copy', async () => {
+test('the expanded Runs body renders every localized progress.activity entry and drops the fallback copy', async () => {
   const clock = createClock()
   const activity: NonNullable<RunActivityRun['activity']> = [
     {
       at: iso(clock.now() - 4_000),
       requestId: 'queue-1',
       phase: 'verifying',
+      kind: 'integrate',
+      task: '02',
+      detail: 'pnpm check',
       text: '[queue] integrate 02 → verifying (pnpm check) · 4s elapsed',
     },
     {
       at: iso(clock.now() - 3_000),
       requestId: 'queue-1',
       phase: 'verifying',
+      task: '02',
+      output: '✓ 512 tests passed',
       text: '[queue] 02 output: ✓ 512 tests passed · 5s elapsed',
+    },
+    {
+      at: iso(clock.now() - 2_000),
+      requestId: 'queue-1',
+      phase: 'preparing',
+      kind: 'worktree',
+      task: '03',
+      text: '[queue] worktree 03 → preparing (create task worktree) · 0s elapsed',
     },
   ]
   const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
@@ -1209,22 +1222,48 @@ test('the expanded Runs body renders the progress.activity fallback entries with
   const item = snapshot.getSnapshot()[0]!
   assert.equal(item.text.includes('✓ 512 tests passed'), false, 'the one-line summary still never names the output tail')
 
-  for (const [language, title, fallbackPattern] of [
-    ['en', 'Waiting progress (fallback)', /not written to the Session event stream/i],
-    ['zh', '等待进度（fallback）', /未写入 Session 事件流/],
+  for (const [language, title, phrases] of [
+    [
+      'en',
+      'Waiting progress',
+      ['Verifying pnpm check', 'Verification output: ✓ 512 tests passed', 'Preparing the worktree for 03'],
+    ],
+    [
+      'zh',
+      '等待进度',
+      ['正在验证 pnpm check', '验证输出：✓ 512 tests passed', '正在准备 03 的 worktree'],
+    ],
   ] as const) {
     await renderContent(
       harness,
       { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages[language]) },
       (container) => {
-        assert.ok(container.querySelector('[data-run-activity-progress]'), 'the expanded body shows the fallback log')
+        assert.ok(container.querySelector('[data-run-activity-progress]'), 'the expanded body shows the progress log')
         assert.equal(container.querySelector('[data-run-activity-progress-title]')?.textContent, title)
-        assert.match(container.querySelector('[data-run-activity-progress-fallback]')?.textContent ?? '', fallbackPattern)
+        assert.equal(
+          container.querySelector('[data-run-activity-progress-fallback]'),
+          null,
+          'the internal fallback note is gone',
+        )
+        assert.equal(
+          /fallback|未写入 Session 事件流|not written to the Session event stream/i.test(container.textContent ?? ''),
+          false,
+        )
         const entries = Array.from(container.querySelectorAll('[data-run-activity-progress-entry]'))
-        assert.equal(entries.length, 2, 'every recorded progress.activity entry is rendered')
-        assert.deepEqual(entries.map(entry => entry.getAttribute('data-progress-phase')), ['verifying', 'verifying'])
-        assert.match(entries[0]!.textContent ?? '', /integrate 02 → verifying \(pnpm check\) · 4s elapsed/)
-        assert.match(entries[1]!.textContent ?? '', /✓ 512 tests passed/)
+        assert.equal(entries.length, 3, 'every recorded progress.activity entry is rendered')
+        assert.deepEqual(entries.map(entry => entry.getAttribute('data-progress-phase')), ['verifying', 'verifying', 'preparing'])
+        for (const [index, entry] of entries.entries()) {
+          const time = entry.querySelector('time')
+          assert.ok(time, 'every progress line has its recorded time')
+          assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+          assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
+          assert.equal(entry.querySelector('[data-run-activity-progress-text]')?.textContent, phrases[index])
+        }
+        assert.equal(
+          /\[queue\]|→|0s elapsed|4s elapsed/.test(container.querySelector('[data-run-activity-progress]')?.textContent ?? ''),
+          false,
+          'the raw diagnostic text is never rendered',
+        )
       },
     )
   }
@@ -1379,23 +1418,60 @@ test('readTickets orders non-terminal tickets first, then ticket number descendi
   )
 })
 
-test('the conversation dock shows the owned active run’s latest wait activity, state, and elapsed time', async () => {
+test('the conversation dock is one localized line that expands in place to the full localized wait progress', async () => {
   const clock = createClock()
   const activity: NonNullable<RunActivityRun['activity']> = [
     {
       at: iso(clock.now() - 5_000),
       requestId: 'queue-1',
       phase: 'verifying',
-      text: '[queue] integrate 45 → verifying (pnpm check) · 5s elapsed',
+      kind: 'integrate',
+      task: '02',
+      detail: 'pnpm check',
+      text: '[queue] integrate 02 → verifying (pnpm check) · 5s elapsed',
+    },
+    {
+      at: iso(clock.now() - 4_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      task: '02',
+      output: '✓ 512 tests passed',
+      text: '[queue] 02 output: ✓ 512 tests passed · 4s elapsed',
     },
     {
       at: iso(clock.now() - 3_000),
       requestId: 'queue-1',
-      phase: 'cleanup',
-      text: '[queue] integrate 45 → cleanup · 3s elapsed — a very long detail that must be truncated with an ellipsis in the dock',
+      phase: 'preparing',
+      kind: 'worktree',
+      task: '03',
+      text: '[queue] worktree 03 → preparing (create task worktree) · 0s elapsed',
+    },
+    // A record written before the queue recorder stored structured fields:
+    // the known line shape is parsed into the same localized phrase.
+    {
+      at: iso(clock.now() - 2_000),
+      requestId: 'queue-1',
+      phase: 'preparing',
+      text: '[queue] worktree 04 → preparing (create task worktree) · 0s elapsed',
     },
   ]
-  const run = waitingRun({ orchestrator: 'session-1', activity })
+  const run = waitingRun({
+    orchestrator: 'session-1',
+    startedAt: iso(clock.now() - 12_000),
+    activity,
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'integrate',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 7_000),
+        phase: 'verifying',
+        detail: 'pnpm check',
+      }],
+    },
+  })
   const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
   const harness = createClientContext(mod, 'en')
 
@@ -1404,38 +1480,103 @@ test('the conversation dock shows the owned active run’s latest wait activity,
   assert.equal(harness.dock.spec.order, 30, 'the dock sits after todo / goal / queue')
   assert.equal(harness.dock.spec.locale, 'superagent-workbench')
   assert.equal(harness.dock.spec.label?.(), 'Run wait progress')
-  assert.ok(mod.messages.en['activity.dock.state.waiting-integration'])
-  assert.ok(mod.messages.zh['activity.dock.state.waiting-integration'])
+  for (const key of ['activity.dock.state.running', 'activity.dock.state.waiting-integration', 'activity.dock.state.waiting-review']) {
+    assert.ok(mod.messages.en[key], `en has ${key}`)
+    assert.ok(mod.messages.zh[key], `zh has ${key}`)
+  }
 
-  for (const [language, stateCopy, elapsedCopy] of [
-    ['zh', '等待集成', '7 秒'],
-    ['en', 'Waiting for integration', '7s'],
+  for (const [language, headlineCopy, phrases] of [
+    [
+      'zh',
+      '等待集成 · demo · 12 秒 — 正在验证 pnpm check',
+      [
+        '正在验证 pnpm check',
+        '验证输出：✓ 512 tests passed',
+        '正在准备 03 的 worktree',
+        '正在准备 04 的 worktree',
+      ],
+    ],
+    [
+      'en',
+      'Waiting for integration · demo · 12s — Verifying pnpm check',
+      [
+        'Verifying pnpm check',
+        'Verification output: ✓ 512 tests passed',
+        'Preparing the worktree for 03',
+        'Preparing the worktree for 04',
+      ],
+    ],
   ] as const) {
-    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, (container) => {
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, async (container) => {
       const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
       assert.ok(section, `the dock renders (${language})`)
       assert.equal(section.getAttribute('data-run-wait-dock'), 'run:demo')
       assert.equal(section.getAttribute('data-run-wait-dock-state'), 'waiting-integration')
-      const headline = section.querySelector('[data-run-wait-dock-headline]')?.textContent ?? ''
-      assert.match(headline, new RegExp(stateCopy))
-      assert.match(headline, /demo/)
-      assert.match(headline, new RegExp(elapsedCopy))
-      const latest = section.querySelector<HTMLElement>('[data-run-wait-dock-activity]')
-      assert.ok(latest, 'the latest progress.activity line is rendered')
-      assert.match(latest.textContent ?? '', /integrate 45 → cleanup/)
-      assert.equal(latest.getAttribute('title'), activity[1]!.text)
-      assert.equal(latest.style.whiteSpace, 'nowrap')
-      assert.equal(latest.style.overflow, 'hidden')
-      assert.equal(latest.style.textOverflow, 'ellipsis')
-      const history = section.querySelectorAll('[data-run-wait-dock-history-entry]')
-      assert.equal(history.length, 1, 'earlier activity lines fold into the details list')
-      assert.match(history[0]!.textContent ?? '', /verifying \(pnpm check\)/)
+      const button = section.querySelector<HTMLButtonElement>('[data-run-wait-dock-toggle]')
+      assert.ok(button, 'the whole line is a button')
+      assert.equal(button.type, 'button')
+      assert.equal(button.getAttribute('aria-expanded'), 'false', 'collapsed by default')
+      assert.ok(button.getAttribute('aria-controls'), 'the toggle names the list it controls')
+      const headline = section.querySelector<HTMLElement>('[data-run-wait-dock-headline]')
+      assert.ok(headline)
+      assert.equal(headline.textContent, headlineCopy)
+      assert.equal(button.getAttribute('title'), headlineCopy, 'the hover tooltip carries the full line')
+      assert.equal(headline.style.whiteSpace, 'nowrap')
+      assert.equal(headline.style.overflow, 'hidden')
+      assert.equal(headline.style.textOverflow, 'ellipsis')
+      assert.equal(section.style.fontSize, '12px')
+      assert.equal(section.style.color, 'var(--dsw-alias-label-secondary)')
+      assert.equal(section.style.border, '', 'the dock has no border')
+      assert.equal(section.style.background, '', 'the dock has no background')
+      assert.equal(button.style.borderWidth, '0px', 'the button adds no border')
+      assert.equal(button.style.backgroundColor, 'transparent', 'the button adds no background')
+      assert.equal(button.style.whiteSpace, 'nowrap')
+      assert.equal(button.style.overflow, 'hidden')
+      assert.equal(button.style.textOverflow, 'ellipsis')
+      assert.equal(section.querySelector('[data-run-wait-dock-activity]'), null, 'no raw activity line is shown')
+      assert.equal(section.querySelector('[data-run-wait-dock-history]'), null, 'no earlier-progress fold is shown')
+      const collapsedList = section.querySelector<HTMLElement>('[data-run-wait-dock-progress]')
+      assert.ok(collapsedList)
+      assert.equal(collapsedList.hidden, true, 'the list is collapsed by default')
+      assert.equal(section.querySelectorAll('[data-run-wait-dock-progress-entry]').length, 0)
+      assert.equal(
+        /\[queue\]|→|0s elapsed|更早的等待进度|Earlier waiting progress/.test(section.textContent ?? ''),
+        false,
+        'the raw diagnostic text never reaches the dock',
+      )
+      assert.equal(/7s|7 秒/.test(headlineCopy), false, 'elapsed does not come from the queue request')
+
+      await click(button)
+      assert.equal(button.getAttribute('aria-expanded'), 'true', 'clicking the line expands it in place')
+      const list = section.querySelector<HTMLElement>('[data-run-wait-dock-progress]')
+      assert.ok(list, 'the expanded list is in place under the line')
+      assert.equal(list.hidden, false, 'the list is now visible')
+      assert.equal(list.id, button.getAttribute('aria-controls'), 'aria-controls names the list')
+      const entries = Array.from(section.querySelectorAll('[data-run-wait-dock-progress-entry]'))
+      assert.equal(entries.length, 4, 'every recorded entry is shown, including earlier ones')
+      for (const [index, entry] of entries.entries()) {
+        const time = entry.querySelector('time')
+        assert.ok(time)
+        assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+        assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
+        assert.equal(entry.querySelector('[data-run-wait-dock-progress-text]')?.textContent, phrases[index])
+      }
+      assert.equal(
+        /\[queue\]|→|0s elapsed|更早的等待进度|Earlier waiting progress/.test(list.textContent ?? ''),
+        false,
+        'the expanded list shows localized phrases, not the raw text',
+      )
+
+      await click(button)
+      assert.equal(button.getAttribute('aria-expanded'), 'false', 'clicking the line again collapses it')
+      assert.equal(list.hidden, true, 'the list is hidden again')
+      assert.equal(section.querySelectorAll('[data-run-wait-dock-progress-entry]').length, 0)
     })
   }
   assert.equal(harness.commandCalls.length, 0, 'the dock never sends a Host command')
 })
 
-test('the conversation dock renders nothing without an owned active run', async () => {
+test('the conversation dock renders nothing for a terminal, archived or non-owned run', async () => {
   const clock = createClock()
   const archived = runFixture({
     orchestrator: 'session-1',
@@ -1444,12 +1585,6 @@ test('the conversation dock renders nothing without an owned active run', async 
   const cases: Array<[string, readonly RunActivityRun[]]> = [
     ['no run', []],
     ['another Session owns the run', [runFixture({ orchestrator: 'someone-else' })]],
-    ['waiting for review', [waitingRun({
-      orchestrator: 'session-1',
-      status: 'waiting',
-      runStatus: 'waiting-review',
-      waiting: { reason: 'waiting-review', requests: [] },
-    })]],
     ['a completed run', [runFixture({ orchestrator: 'session-1', status: 'done', runStatus: 'completed' })]],
     ['a stopped run', [runFixture({
       orchestrator: 'session-1',
@@ -1473,7 +1608,35 @@ test('the conversation dock renders nothing without an owned active run', async 
   }
 })
 
-test('the conversation dock shows a running owned run and falls back to the wait summary before any activity is recorded', async () => {
+test('the conversation dock shows a waiting-review run and anchors elapsed at run.startedAt', async () => {
+  const clock = createClock()
+  const run = runFixture({
+    orchestrator: 'session-1',
+    status: 'waiting',
+    runStatus: 'waiting-review',
+    startedAt: iso(clock.now() - 65_000),
+    updatedAt: iso(clock.now() - 1_000),
+    waiting: { reason: 'waiting-review', requests: [] },
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'en')
+
+  for (const [language, copy] of [
+    ['zh', '等待验收 · demo · 1 分 5 秒 — 正在等待整体验收'],
+    ['en', 'Waiting for review · demo · 1m 5s — Waiting for the overall review'],
+  ] as const) {
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, (container) => {
+      const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
+      assert.ok(section, `the waiting-review dock renders (${language})`)
+      assert.equal(section.getAttribute('data-run-wait-dock-state'), 'waiting-review')
+      assert.equal(section.querySelector('[data-run-wait-dock-headline]')?.textContent, copy)
+      assert.equal(section.querySelector('[data-run-wait-dock-toggle]')?.getAttribute('title'), copy)
+    })
+  }
+  assert.equal(harness.commandCalls.length, 0)
+})
+
+test('the conversation dock shows a running owned run as one line with its localized Worker summary', async () => {
   const clock = createClock()
   const run = runFixture({
     orchestrator: 'session-1',
@@ -1483,20 +1646,25 @@ test('the conversation dock shows a running owned run and falls back to the wait
   const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
   const harness = createClientContext(mod, 'zh')
 
-  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.zh) }, (container) => {
-    const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
-    assert.ok(section)
-    assert.equal(section.getAttribute('data-run-wait-dock-state'), 'running')
-    const headline = section.querySelector('[data-run-wait-dock-headline]')?.textContent ?? ''
-    assert.match(headline, /运行中/)
-    assert.match(headline, /12 秒/, 'a running run anchors elapsed at its startedAt')
-    assert.match(
-      section.querySelector('[data-run-wait-dock-activity]')?.textContent ?? '',
-      /等 Worker · 1 个在跑/,
-      'with no recorded activity the panel wait summary is the readable line',
-    )
-    assert.equal(section.querySelector('[data-run-wait-dock-history]'), null)
-  })
+  for (const [language, copy, emptyCopy] of [
+    ['zh', '运行中 · demo · 12 秒 — 等 Worker · 1 个在跑', '暂无等待进度'],
+    ['en', 'Running · demo · 12s — Waiting for Workers · 1 running', 'No waiting progress yet'],
+  ] as const) {
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, async (container) => {
+      const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
+      assert.ok(section)
+      assert.equal(section.getAttribute('data-run-wait-dock-state'), 'running')
+      assert.equal(section.querySelector('[data-run-wait-dock-headline]')?.textContent, copy)
+      assert.equal(section.querySelector('[data-run-wait-dock-activity]'), null)
+      assert.equal(section.querySelector('[data-run-wait-dock-history]'), null)
+      assert.equal(section.querySelector<HTMLElement>('[data-run-wait-dock-progress]')?.hidden, true)
+      const button = section.querySelector<HTMLButtonElement>('[data-run-wait-dock-toggle]')
+      assert.ok(button)
+      await click(button)
+      assert.equal(button.getAttribute('aria-expanded'), 'true')
+      assert.equal(section.querySelector('[data-run-wait-dock-empty]')?.textContent, emptyCopy)
+    })
+  }
 })
 
 test('the dock reads the shared activity route lazily and its registration disposer clears the timer', async () => {
@@ -1507,6 +1675,9 @@ test('the dock reads the shared activity route lazily and its registration dispo
       at: iso(clock.now() - 2_000),
       requestId: 'queue-1',
       phase: 'verifying',
+      kind: 'integrate',
+      task: '45',
+      detail: 'pnpm check',
       text: '[queue] integrate 45 → verifying',
     },
   ]
@@ -1533,7 +1704,8 @@ test('the dock reads the shared activity route lazily and its registration dispo
     assert.equal(clock.pending(), 1, 'one shared refresh timer while mounted')
     assert.match(
       mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
-      /7s/,
+      /5s/,
+      'the elapsed label counts from the run startedAt',
     )
 
     await act(async () => {
@@ -1542,7 +1714,7 @@ test('the dock reads the shared activity route lazily and its registration dispo
     await settle()
     assert.match(
       mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
-      /8s/,
+      /6s/,
       'the shared tick refreshes the elapsed label',
     )
   } finally {
