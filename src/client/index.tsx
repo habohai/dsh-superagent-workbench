@@ -27,6 +27,7 @@ import {
   ENVIRONMENT_REPOSITORIES_ROW_ID,
 } from './environment-rows.js'
 import { createRunActivityRegistration } from './run-activity.js'
+import { registerInternalSessionComposerBlocks } from './composer-blocks.js'
 import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER, RUN_WAIT_DOCK_ID, RUN_WAIT_DOCK_ORDER } from '../run-activity-contract.js'
 import { createBrowserWorkspaceReadTransport, readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
@@ -38,7 +39,7 @@ export { LOCALE_NAMESPACE, messages } from './messages.js'
 export const name = 'dsh-superagent-workbench'
 
 /** Client services the tab needs; the Host drops the tab when they are absent. */
-export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
+export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands', 'sessions', 'conversation'] as const
 
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'
@@ -415,7 +416,9 @@ export function apply(ctx: ClientContext): void {
     const disposeCommandView = registerCommandView(ctx)
     const disposeEnvironmentRows = registerEnvironmentRows(ctx, readTransport)
     const disposeRunActivity = registerRunActivitySection(ctx, readTransport, stopRun, t)
+    const disposeComposerBlocks = registerInternalSessionComposerBlocks(ctx, t)
     return () => {
+      disposeComposerBlocks()
       disposeRunActivity()
       disposeEnvironmentRows()
       disposeCommandView()

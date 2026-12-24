@@ -110,6 +110,12 @@ function iso(at: number): string {
   return new Date(at).toISOString()
 }
 
+function clockOf(clock: Clock): string {
+  const date = new clock.Date(clock.now())
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
 function jsonResponse(value: unknown, status = 200): FakeResponse {
   return {
     ok: status >= 200 && status < 300,
@@ -1572,7 +1578,7 @@ test('the conversation dock is one localized line that expands in place to the f
   for (const [language, headlineCopy, phrases] of [
     [
       'zh',
-      '等待集成 · demo · 12 秒 — 正在验证 pnpm check',
+      `等待集成 · demo · 12 秒 — 正在验证 pnpm check · 现在 ${clockOf(clock)}`,
       [
         '正在验证 pnpm check',
         '验证输出：✓ 512 tests passed',
@@ -1582,7 +1588,7 @@ test('the conversation dock is one localized line that expands in place to the f
     ],
     [
       'en',
-      'Waiting for integration · demo · 12s — Verifying pnpm check',
+      `Waiting for integration · demo · 12s — Verifying pnpm check · now ${clockOf(clock)}`,
       [
         'Verifying pnpm check',
         'Verification output: ✓ 512 tests passed',
@@ -1716,8 +1722,8 @@ test('the conversation dock shows a waiting-review run and anchors elapsed at ru
   const harness = createClientContext(mod, 'en')
 
   for (const [language, copy] of [
-    ['zh', '等待验收 · demo · 1 分 5 秒 — 正在等待整体验收'],
-    ['en', 'Waiting for review · demo · 1m 5s — Waiting for the overall review'],
+    ['zh', `等待验收 · demo · 1 分 5 秒 — 正在等待整体验收 · 现在 ${clockOf(clock)}`],
+    ['en', `Waiting for review · demo · 1m 5s — Waiting for the overall review · now ${clockOf(clock)}`],
   ] as const) {
     await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, (container) => {
       const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
@@ -1741,8 +1747,8 @@ test('the conversation dock shows a running owned run as one line with its local
   const harness = createClientContext(mod, 'zh')
 
   for (const [language, copy, emptyCopy] of [
-    ['zh', '运行中 · demo · 12 秒 — 等 Worker · 1 个在跑', '暂无等待进度'],
-    ['en', 'Running · demo · 12s — Waiting for Workers · 1 running', 'No waiting progress yet'],
+    ['zh', `运行中 · demo · 12 秒 — 等 Worker · 1 个在跑 · 现在 ${clockOf(clock)}`, '暂无等待进度'],
+    ['en', `Running · demo · 12s — Waiting for Workers · 1 running · now ${clockOf(clock)}`, 'No waiting progress yet'],
   ] as const) {
     await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, async (container) => {
       const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')

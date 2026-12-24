@@ -183,7 +183,7 @@ test('registers only the keyed superagent-workspace command view and disposes it
   )
   assert.deepEqual(
     [...mod.inject],
-    ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'],
+    ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands', 'sessions', 'conversation'],
   )
   assert.equal(code.includes('@deepseek-ai/'), false, 'the Client bundle imports no DSH Client runtime package')
 

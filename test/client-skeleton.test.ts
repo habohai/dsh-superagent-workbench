@@ -42,7 +42,7 @@ function loadClient(): ClientModule {
 test('client registers an independent tab type and its body/title slots', () => {
   const mod = loadClient()
   assert.equal(mod.name, 'dsh-superagent-workbench')
-  assert.deepEqual([...mod.inject], ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'])
+  assert.deepEqual([...mod.inject], ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands', 'sessions', 'conversation'])
 
   const tabs: Array<{ id: string; kind: string; guide?: Array<{ icon?: unknown }> }> = []
   const registrations: Registration[] = []

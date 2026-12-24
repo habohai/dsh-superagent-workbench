@@ -485,7 +485,7 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
   const mod = loadClient()
   assert.deepEqual(
     [...mod.inject],
-    ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'],
+    ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands', 'sessions', 'conversation'],
     'the Client declares only the services it uses',
   )
 
