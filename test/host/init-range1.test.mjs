@@ -1226,3 +1226,73 @@ test('range 1 skips verification cards covered by the profile and a setup-only w
   assert.equal(visibleWithoutProfile.status, 'unconfigured',
     'with no profile commands the setup-only file is unconfigured, not configured-but-not-configured')
 })
+
+
+test('range 1 materializes a partially covering profile when the remaining slot is confirmed', async () => {
+  const title = 'Partial Profile Verify'
+  const { workspace, agent } = await createWorkspace('range1-partial-profile-verify', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'vite build && node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 1)
+  const verifyQuestions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    verifyQuestions.push(...request.questions.filter(question => question.id.startsWith('workspace-init-verify:')))
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  assert.deepEqual(
+    verifyQuestions.map(question => question.id),
+    ['workspace-init-verify:web'],
+    'the profile-covered slot is not asked; only the remaining slot gets a verification card',
+  )
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['web'])
+  assert.equal(discovery.slots.find(report => report.slot === 'profiled').status, 'existing')
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.timing, 'closeout', 'the profile timing is materialized with the confirmation')
+  assert.deepEqual(config.repos.profiled, PROFILE_VERIFY.repos.profiled,
+    'the profile-covered command and timeoutMs are materialized into the Workspace file')
+  assert.equal(config.repos.web.command, 'pnpm run check')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace, profile: PROFILE_VERIFY })
+  assert.equal(resolved.source, 'workspace')
+  if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+  assert.equal(resolved.config.timing, 'closeout')
+  assert.deepEqual(resolved.config.repos.profiled, PROFILE_VERIFY.repos.profiled)
+  assert.equal(resolved.config.repos.web.command, 'pnpm run check')
+
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 1)
+  assert.equal(audit[0].before, null)
+  assert.deepEqual(audit[0].after, config)
+})
