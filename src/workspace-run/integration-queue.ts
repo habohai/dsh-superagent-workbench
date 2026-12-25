@@ -16,7 +16,7 @@ import {
   createSchedulingWakeTicker,
 } from '../scheduling-wake.js'
 import type { SchedulingWakeClock } from '../scheduling-wake.js'
-import { integrationQueueFailure, isVerificationBlockedTask } from '../task-integration-operations.js'
+import { integratedTaskRepos, integrationQueueFailure, isVerificationBlockedTask } from '../task-integration-operations.js'
 import type { TaskIntegrationResult, TaskVerificationResult } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
@@ -485,12 +485,17 @@ export function createIntegrationQueue(
       && !pendingOps.some(op => op.purpose === 'verify' && op.taskId === task.id))
     if (blocked === undefined) return false
     verificationTaskIds.push(blocked.id)
+    // Retry verification only for the repositories this Task actually
+    // integrated: a 0-commit no-op repository that was never merged is not
+    // verified and cannot block or dirty the retry.
+    const retryRepos = integratedTaskRepos(blocked)
     let request: IntegrationQueueRequest
     try {
       request = await integration.enqueueVerify({
         agent,
         feature,
         task: blocked.id,
+        ...(retryRepos === undefined ? {} : { repos: retryRepos }),
         ...signalOption(input.signal),
       })
     } catch (error) {
