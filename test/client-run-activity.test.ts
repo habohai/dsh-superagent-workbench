@@ -1220,6 +1220,7 @@ test('the expanded Runs body renders every localized progress.activity entry and
       text: '[queue] worktree 03 → preparing (create task worktree) · 0s elapsed',
     },
   ]
+  const newestFirst = [...activity].reverse()
   const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
   const harness = createClientContext(mod, 'en')
   const snapshot = harness.activity.observe('session-1')
@@ -1232,12 +1233,12 @@ test('the expanded Runs body renders every localized progress.activity entry and
     [
       'en',
       'Waiting progress',
-      ['Verifying pnpm check', 'Verification output: ✓ 512 tests passed', 'Preparing the worktree for 03'],
+      ['Preparing the worktree for 03', 'Verification output: ✓ 512 tests passed', 'Verifying pnpm check'],
     ],
     [
       'zh',
       '等待进度',
-      ['正在验证 pnpm check', '验证输出：✓ 512 tests passed', '正在准备 03 的 worktree'],
+      ['正在准备 03 的 worktree', '验证输出：✓ 512 tests passed', '正在验证 pnpm check'],
     ],
   ] as const) {
     await renderContent(
@@ -1257,11 +1258,15 @@ test('the expanded Runs body renders every localized progress.activity entry and
         )
         const entries = Array.from(container.querySelectorAll('[data-run-activity-progress-entry]'))
         assert.equal(entries.length, 3, 'every recorded progress.activity entry is rendered')
-        assert.deepEqual(entries.map(entry => entry.getAttribute('data-progress-phase')), ['verifying', 'verifying', 'preparing'])
+        assert.deepEqual(
+          entries.map(entry => entry.getAttribute('data-progress-phase')),
+          ['preparing', 'verifying', 'verifying'],
+          'the newest recorded entry is listed first',
+        )
         for (const [index, entry] of entries.entries()) {
           const time = entry.querySelector('time')
           assert.ok(time, 'every progress line has its recorded time')
-          assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+          assert.equal(time.getAttribute('dateTime'), newestFirst[index]!.at)
           assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
           assert.equal(entry.querySelector('[data-run-activity-progress-text]')?.textContent, phrases[index])
         }
@@ -1290,6 +1295,7 @@ test('the Runs progress block keeps the full list and localizes every queue phas
     { at: at(2), requestId: 'queue-1', phase: 'verifying', output: '✓ 10 passed', text: '[queue] 04 output: ✓ 10 passed · 0s elapsed' },
     { at: at(1), requestId: 'queue-2', phase: 'unrecognized', text: 'unrecognized diagnostic line' },
   ]
+  const newestFirst = [...activity].reverse()
   const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
   const harness = createClientContext(mod, 'en')
   const snapshot = harness.activity.observe('session-1')
@@ -1302,30 +1308,30 @@ test('the Runs progress block keeps the full list and localizes every queue phas
       'en',
       'Waiting progress',
       [
-        'Preparing the worktree for 04',
-        'Merging 04',
-        'Verifying pnpm check',
-        'Cleaning up 04',
-        'Waiting for waiting: verify-in-progress',
-        'Finished 04',
-        'Queued at position 2 · 1 ahead',
-        'Verification output: ✓ 10 passed',
         'Waiting for progress',
+        'Verification output: ✓ 10 passed',
+        'Queued at position 2 · integrate 05 · 1 ahead',
+        'Finished 04',
+        'Waiting for waiting: verify-in-progress',
+        'Cleaning up 04',
+        'Verifying pnpm check',
+        'Merging 04',
+        'Preparing the worktree for 04',
       ],
     ],
     [
       'zh',
       '等待进度',
       [
-        '正在准备 04 的 worktree',
-        '正在合并 04',
-        '正在验证 pnpm check',
-        '正在清理 04',
-        '正在等待 waiting: verify-in-progress',
-        '已完成 04',
-        '排队第 2 位 · 前面还有 1 个',
-        '验证输出：✓ 10 passed',
         '等待进度',
+        '验证输出：✓ 10 passed',
+        '排队第 2 位 · integrate 05 · 前面还有 1 个',
+        '已完成 04',
+        '正在等待 waiting: verify-in-progress',
+        '正在清理 04',
+        '正在验证 pnpm check',
+        '正在合并 04',
+        '正在准备 04 的 worktree',
       ],
     ],
   ] as const) {
@@ -1345,7 +1351,7 @@ test('the Runs progress block keeps the full list and localizes every queue phas
         for (const [index, entry] of entries.entries()) {
           const time = entry.querySelector('time')
           assert.ok(time, 'each entry keeps its recorded time')
-          assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+          assert.equal(time.getAttribute('dateTime'), newestFirst[index]!.at)
           assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
           assert.equal(entry.querySelector('[data-run-activity-progress-text]')?.textContent, phrases[index])
         }
@@ -1356,6 +1362,153 @@ test('the Runs progress block keeps the full list and localizes every queue phas
         )
       },
     )
+  }
+  unsubscribe()
+})
+
+test('both waiting-progress views dedupe by structured fields, keep newest first and parse legacy text-only records', async () => {
+  const clock = createClock()
+  const at = (secondsAgo: number): string => iso(clock.now() - secondsAgo * 1_000)
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    // The same structured cleanup record recorded twice with a different
+    // elapsed suffix in its text: only the newest `at` survives.
+    {
+      at: at(60),
+      requestId: 'request-15',
+      phase: 'cleanup',
+      task: '15',
+      kind: 'closeout',
+      text: '[queue] closeout 15 → cleanup · 0s elapsed',
+    },
+    {
+      at: at(50),
+      requestId: 'request-15',
+      phase: 'cleanup',
+      task: '15',
+      kind: 'closeout',
+      text: '[queue] closeout 15 → cleanup · 9s elapsed',
+    },
+    // Queue position 1 for two different tickets: the old phrase was
+    // identical ("排队第 1 位"); the task number now names the ticket and the
+    // request id keeps the rows apart.
+    {
+      at: at(49),
+      requestId: 'request-15',
+      phase: 'queued',
+      task: '15',
+      position: 1,
+      ahead: 1,
+      text: '[queue] 15 is at queue position 1 (1 ahead)',
+    },
+    {
+      at: at(40),
+      requestId: 'request-17',
+      phase: 'queued',
+      task: '17',
+      position: 1,
+      ahead: 1,
+      text: '[queue] 17 is at queue position 1 (1 ahead)',
+    },
+    // The same task / position / ahead under another request id is a
+    // different request and must not be folded into the row above.
+    {
+      at: at(30),
+      requestId: 'request-17-retry',
+      phase: 'queued',
+      task: '17',
+      position: 1,
+      ahead: 1,
+      text: '[queue] 17 is at queue position 1 (1 ahead)',
+    },
+    // A record written before structured fields existed: the known line shape
+    // still parses into the same localized phrase.
+    {
+      at: at(20),
+      requestId: 'request-legacy',
+      phase: 'preparing',
+      text: '[queue] worktree 16 → preparing (create task worktree) · 0s elapsed',
+    },
+  ]
+  const newestFirst = [activity[5]!, activity[4]!, activity[3]!, activity[2]!, activity[1]!]
+  const expectedTimes = newestFirst.map(entry => entry.at)
+  const run = waitingRun({ orchestrator: 'session-1', activity })
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'en')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  const cases = [
+    [
+      'en',
+      [
+        'Preparing the worktree for 16',
+        'Queued at position 1 · 17 · 1 ahead',
+        'Queued at position 1 · 17 · 1 ahead',
+        'Queued at position 1 · 15 · 1 ahead',
+        'Cleaning up 15',
+      ],
+    ],
+    [
+      'zh',
+      [
+        '正在准备 16 的 worktree',
+        '排队第 1 位 · 17 · 前面还有 1 个',
+        '排队第 1 位 · 17 · 前面还有 1 个',
+        '排队第 1 位 · 15 · 前面还有 1 个',
+        '正在清理 15',
+      ],
+    ],
+  ] as const
+
+  const checkEntries = (
+    container: HTMLElement,
+    entrySelector: string,
+    textSelector: string,
+    phrases: readonly string[],
+  ): void => {
+    const entries = Array.from(container.querySelectorAll(entrySelector))
+    assert.equal(entries.length, 5, 'the duplicate cleanup row is folded and every request stays separate')
+    assert.deepEqual(
+      entries.map(entry => entry.querySelector('time')?.getAttribute('dateTime')),
+      expectedTimes,
+      'both lists show the newest recorded entry first',
+    )
+    for (const [index, entry] of entries.entries()) {
+      assert.equal(entry.querySelector(textSelector)?.textContent, phrases[index])
+    }
+    assert.equal(
+      /\[queue\]|elapsed/.test(container.textContent ?? ''),
+      false,
+      'the raw diagnostic text (and its elapsed suffix) is never rendered',
+    )
+  }
+
+  for (const [language, phrases] of cases) {
+    await renderContent(
+      harness,
+      { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages[language]) },
+      (container) => {
+        checkEntries(
+          container,
+          '[data-run-activity-progress-entry]',
+          '[data-run-activity-progress-text]',
+          phrases,
+        )
+      },
+    )
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, async (container) => {
+      const button = container.querySelector('[data-run-wait-dock-toggle]') as HTMLButtonElement | null
+      assert.ok(button)
+      await click(button)
+      checkEntries(
+        container,
+        '[data-run-wait-dock-progress-entry]',
+        '[data-run-wait-dock-progress-text]',
+        phrases,
+      )
+    })
   }
   unsubscribe()
 })
@@ -1545,6 +1698,7 @@ test('the conversation dock is one localized line that expands in place to the f
       text: '[queue] worktree 04 → preparing (create task worktree) · 0s elapsed',
     },
   ]
+  const newestFirst = [...activity].reverse()
   const run = waitingRun({
     orchestrator: 'session-1',
     startedAt: iso(clock.now() - 12_000),
@@ -1580,20 +1734,20 @@ test('the conversation dock is one localized line that expands in place to the f
       'zh',
       `等待集成 · demo · 12 秒 — 正在验证 pnpm check · 现在 ${clockOf(clock)}`,
       [
-        '正在验证 pnpm check',
-        '验证输出：✓ 512 tests passed',
-        '正在准备 03 的 worktree',
         '正在准备 04 的 worktree',
+        '正在准备 03 的 worktree',
+        '验证输出：✓ 512 tests passed',
+        '正在验证 pnpm check',
       ],
     ],
     [
       'en',
       `Waiting for integration · demo · 12s — Verifying pnpm check · now ${clockOf(clock)}`,
       [
-        'Verifying pnpm check',
-        'Verification output: ✓ 512 tests passed',
-        'Preparing the worktree for 03',
         'Preparing the worktree for 04',
+        'Preparing the worktree for 03',
+        'Verification output: ✓ 512 tests passed',
+        'Verifying pnpm check',
       ],
     ],
   ] as const) {
@@ -1657,7 +1811,7 @@ test('the conversation dock is one localized line that expands in place to the f
       for (const [index, entry] of entries.entries()) {
         const time = entry.querySelector('time')
         assert.ok(time)
-        assert.equal(time.getAttribute('dateTime'), activity[index]!.at)
+        assert.equal(time.getAttribute('dateTime'), newestFirst[index]!.at)
         assert.match(time.textContent ?? '', /^\d{2}:\d{2}:\d{2}$/)
         assert.equal(entry.querySelector('[data-run-wait-dock-progress-text]')?.textContent, phrases[index])
       }
