@@ -17,13 +17,21 @@ const INIT_TOOL = 'superagent_init'
 
 let host
 let ctx
+let verifyConfigModule
 const handles = []
+const PROFILE_VERIFY = {
+  timing: 'closeout',
+  repos: { profiled: { command: 'pnpm run check', timeoutMs: 123_456 } },
+}
 
 before(async () => {
   host = await openRealHost()
   ctx = host.ctx
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
-  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  verifyConfigModule = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-verify-config.js')).href
+  )
+  await ctx.plugin(pluginModule, pluginModule.Config({ verify: PROFILE_VERIFY }))
   const { LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   )
@@ -616,4 +624,61 @@ test('range 2 also probes and confirms environment setup conventions after the v
   assert.match(executed.text, /Environment setup discovery/u)
   assert.equal(await pathExists(join(workspace, 'docs', 'prd.md')), true,
     'range 2 still drafts the missing PRD/design after the setup confirmation')
+})
+
+test('range 2 skips verification cards covered by the profile and a setup-only write keeps the profile commands and timing', async () => {
+  const title = 'Range Two Setup Profile Fallback'
+  const { workspace, agent } = await createWorkspace('range2-setup-profile-fallback', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\nnode = "24.15.0"\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 2, 'requirements/setup.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-setup:profiled': { selected: ['mise install'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-verify:')),
+    [],
+    'the profile verify command covers the slot, so range 2 asks no verification-command card',
+  )
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-setup:')),
+    ['workspace-init-setup:profiled'],
+    'range 2 still asks the setup card after the verification step is skipped',
+  )
+  assert.equal(executed.result.value.verifyDiscovery.status, 'existing')
+  assert.deepEqual(executed.result.value.verifyDiscovery.written, [])
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.repos.profiled.setup, 'mise install')
+  assert.equal(config.repos.profiled.command, undefined)
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({
+    workspace,
+    profile: PROFILE_VERIFY,
+  })
+  assert.equal(resolved.source, 'profile')
+  assert.deepEqual(resolved.config, PROFILE_VERIFY,
+    'the profile command and its closeout timing remain effective after the setup-only write')
+
+  const visibleWithoutProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace })
+  assert.equal(visibleWithoutProfile.status, 'unconfigured')
+  assert.equal(visibleWithoutProfile.unconfigured, true)
 })
