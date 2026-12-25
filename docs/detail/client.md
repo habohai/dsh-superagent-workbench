@@ -463,3 +463,12 @@ notify-ui/03 的 `QuietHoursSection` 已在发 `notify-quiet-hours` / `notify-qu
 #### 决策记录：编排者 / Worker 会话的 composer 置为 inert（2026-12-24）
 
 `src/client/composer-blocks.ts` 订阅 `ctx.sessions.list`：`origin === 'subagent'` 且 `projectionValues.subagent.label` 以 `编排者 · ` / `Orchestrator · ` / `Worker · ` 开头的 Session 是本插件的编排者 / Worker，用 DSH 官方 `ctx.conversation.blocks.set(sessionId, { reason })` 把 composer 置为 inert，并显示 `composer.block.reason`（zh：「这是 Superagent 工作台自动驱动的会话，不能在此手动输入。」/ en: "This Session is driven by Superagent Workbench; manual input is disabled here."）。不再匹配的 Session 与插件 dispose 时用 `set(id, undefined)` 清掉（只清自己设过的）。`inject` 因此增加 `sessions`、`conversation`。其它 subagent 与非 subagent 会话不封。测试：`test/client-composer-blocks.test.ts`。
+
+
+#### 决策记录：「总控 run 权限」的生效范围按 archived 投影过滤已归档 feature（portfolio-run-authority/05）
+
+2026-12-24 Client 的「总控 run 权限」状态区 `authorityScopeList` 会把 `authorityRecord.scope.items` 原样列成「生效 · 范围」；authority options 的 `features` 早已跳过归档 feature，但 old / 半途数据里 selected scope 的归档 pair 仍会出现在这里。Host 归档写路径现在会移除该 pair（见 `docs/detail/portfolio.md` 的同名记录）；Client 再用只读的 `authorityOptions.archived` 过滤兜底，旧数据 / 半途操作 / 未升级 Host 的记录也不会再显示。
+
+1. **过滤来源。** `authorityScopeList` 先遍历 `authorityOptions` 每个 Workspace option 的只读 `archived` 投影（每项的 `feature` 字段，配 `workspace.root`），得到已归档的 `(workspace root, feature)` 集合，再过滤 selected scope 的 items。不在任何 `archived` 列表里的 pair（含未知 Workspace 的 pair、旧 Host 没有 `archived` 字段时）照旧显示，不隐藏未知项。`all` scope 仍渲染原来的 `authority.scopeAll` fallback 行，不变。
+2. **兜底而非唯一防线。** 过滤后 selected scope 为空（例如旧记录里的 pair 全都归档了）时渲染原来的 `authority.scopeEmpty` fallback，而不是空的 `<ul>`；过滤只读已读回的数据，不写状态。Host 侧成功归档（含幂等重归档）已清过 selected pair，这一层只处理旧数据或尚未升级 Host 的残留。
+3. **测试。** `test/client-authority.test.ts` 覆盖：stale selected scope 里的已归档 pair 被隐藏而 active pair 保留（来源是 `archived` 投影而非 `features` 列表）、全部 pair 都归档时回到 empty fallback。Host 侧清除、`all` 不动与 unarchive 不恢复的测试见 `test/host/feature-archive.test.mjs`、`test/host/portfolio-run-authority.test.mjs` 和两个 authority 单元测试文件。

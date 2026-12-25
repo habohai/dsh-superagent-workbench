@@ -46,7 +46,6 @@ before(async () => {
     policy: await load('notification-policy.js'),
     render: await load('notification-render.js'),
     send: await load('notification-send.js'),
-    summary: await load('notification-summary.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
   }
@@ -80,7 +79,6 @@ async function createRuntime(workspace, options = {}) {
     operations,
     transport,
     language: 'en',
-    ...(options.summary === undefined ? {} : { summary: options.summary }),
     warn: message => warnings.push(message),
   })
   const policy = modules.policy.createNotificationPolicy({
@@ -304,33 +302,18 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
   }
 })
 
-test('a completed message splices one model sentence into the template and still sends', async () => {
+test('a completed message is delivered as the fixed template with no model step', async () => {
   const calls = []
   const dispose = await fakeGateway(calls)
-  const sentence = '这批票都做完了，评审通过，可以切到下一批'
-  const requests = []
-  const summary = modules.summary.createNotificationSummaryGenerator({
-    runner: {
-      async run(request) {
-        requests.push(request)
-        return sentence
-      },
-    },
-    warn: message => host.ctx.logger.warn(message),
-  })
-  const { workspace } = await createFeatureWorkspace('summary-splice')
-  const runtime = await createRuntime(workspace, { summary })
+  const { workspace } = await createFeatureWorkspace('completed-template')
+  const runtime = await createRuntime(workspace)
   try {
     await subscribe(runtime, workspace)
-    const result = await runtime.sender.publish(completedEvent(workspace, 'completed:review-1'))
+    const event = completedEvent(workspace, 'completed:review-1')
+    const result = await runtime.sender.publish(event)
     assert.equal(result.results[0].outcome, 'sent')
-    assert.equal(requests.length, 1, 'the cheap helper ran once')
     assert.equal(calls.length, 1)
-    assert.ok(calls[0].text.includes(sentence), 'the delivered message carries the model sentence')
-    assert.ok(
-      calls[0].text.indexOf(sentence) < calls[0].text.indexOf('feature: demo'),
-      'the sentence precedes the template facts',
-    )
+    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'), 'the message is exactly the fixed template')
     assert.match(calls[0].text, /all 1 tickets of this feature are done/u)
     assert.match(calls[0].text, /overall review cycle 1 passed/u)
   } finally {
@@ -445,34 +428,6 @@ test('the coalescing window sends one message containing every event of one feat
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
     assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
-  } finally {
-    dispose()
-    await rm(runtime.root, { recursive: true, force: true })
-  }
-})
-
-test('a failing summary degrades to the plain template and the message is still delivered', async () => {
-  const calls = []
-  const dispose = await fakeGateway(calls)
-  const summaryWarnings = []
-  const summary = modules.summary.createNotificationSummaryGenerator({
-    runner: {
-      async run() {
-        throw new Error('the cheap model is unavailable')
-      },
-    },
-    warn: message => summaryWarnings.push(message),
-  })
-  const { workspace } = await createFeatureWorkspace('summary-fallback')
-  const runtime = await createRuntime(workspace, { summary })
-  try {
-    await subscribe(runtime, workspace)
-    const event = completedEvent(workspace, 'completed:review-1')
-    const result = await runtime.sender.publish(event)
-    assert.equal(result.results[0].outcome, 'sent', 'a failed polish never suppresses the delivery')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'))
-    assert.ok(summaryWarnings.some(message => /cheap model is unavailable/u.test(message)))
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })
@@ -1099,5 +1054,195 @@ test('the first Host boot silently seeds the completed baseline; a restart stays
     assert.equal(changed.submitted, 1, 'the changed state version is submitted to the policy')
   } finally {
     await second.close()
+  }
+})
+
+async function findingsWorkspace(label) {
+  const { workspace } = await createFeatureWorkspace(label)
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '01-first.md'),
+    ticketBody('01', 'first ticket').replace('**Execution:** pending', '**Execution:** done'),
+    'utf8',
+  )
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'issues', '02-draft.md'),
+    ticketBody('02', 'draft follow-up').replace('**Execution:** pending', '**Execution:** draft'),
+    'utf8',
+  )
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const key = `${workspace}\u0000${FEATURE}`
+  await writeFile(join(dataDir, 'runs.json'), JSON.stringify({
+    version: 1,
+    sessions: {},
+    leases: {},
+    runs: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        planningSessionId: 'findings-main',
+        status: 'needs-decision',
+        stopReason: 'review-findings',
+        stopMessage: 'the overall review recorded findings; a human decision is needed',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:01:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+    version: 1,
+    reviews: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        reviewer: 'main-controller',
+        reviewerKind: 'main-controller',
+        verdict: 'findings',
+        summary: 'the feature still needs one follow-up ticket',
+        findings: ['the draft follow-up is not finalised'],
+        findingTaskIds: ['demo/02'],
+        reviewedTaskIds: ['demo/01'],
+        cycle: 3,
+        recordedAt: '2026-12-22T00:02:00.000Z',
+        file: `.scratch/${FEATURE}/reviews/main-controller.md`,
+        referenceTaskId: 'demo/01',
+        requestFingerprint: 'findings-fingerprint-3',
+      },
+    },
+  }), 'utf8')
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observation = await observer.buildObservation(workspace, FEATURE)
+  return { workspace, events: modules.events.detectNotificationEvents(observation) }
+}
+
+test('review findings and draft tickets are observed as one deferred needs-human event, windowed and deduped', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace, events } = await findingsWorkspace('findings-window')
+  const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
+  try {
+    assert.equal(events.length, 1)
+    assert.equal(events[0].kind, 'run.needs-human')
+    assert.equal(events[0].deferred, true)
+    assert.equal(events[0].review?.verdict, 'findings')
+    assert.equal(events[0].review?.cycle, 3)
+    assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/02'])
+    assert.deepEqual(events[0].tickets.map(ticket => ticket.execution), ['draft'])
+    assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
+    assert.match(events[0].stateVersion, /demo\/02@draft#0/u)
+
+    await subscribe(runtime, workspace)
+    const submitted = await runtime.policy.submit(events[0])
+    assert.equal(submitted.outcome, 'buffered')
+    assert.equal(calls.length, 0, 'the deferred needs-human state is not sent immediately by day')
+
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].eventKind, 'run.needs-human')
+    assert.equal(waiting.pending[0].stateVersion, events[0].stateVersion)
+    assert.equal(waiting.pending[0].dueAt, new Date(Date.parse(NOW) + 10 * 60_000).toISOString())
+
+    const repeated = await runtime.policy.submit(events[0])
+    assert.equal(repeated.buffered, 0, 'the same deferred needs-human state does not buffer twice')
+    assert.equal((await runtime.store.read()).pending.length, 1)
+
+    const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
+    assert.equal(due.sent.length, 1)
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /demo\/02/u)
+    assert.match(calls[0].text, /draft follow-up/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
+
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the sent state version is not re-sent')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('review findings and draft tickets wait for the morning digest in quiet hours on the Host', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace, events } = await findingsWorkspace('findings-quiet-hours')
+  const night = Date.parse('2026-12-22T23:30:00+08:00')
+  const morning = Date.parse('2026-12-23T08:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: night })
+  try {
+    assert.equal(events.length, 1)
+    assert.equal(events[0].kind, 'run.needs-human')
+    assert.equal(events[0].deferred, true)
+    await subscribe(runtime, workspace)
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'buffered')
+    assert.equal(calls.length, 0, 'nothing is sent immediately during quiet hours')
+
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'quiet-hours')
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+
+    const early = await runtime.policy.tick({ now: morning - 60_000 })
+    assert.equal(early.sent.length + early.digests.length, 0, 'nothing goes out before digestAt')
+    assert.equal(calls.length, 0)
+
+    const due = await runtime.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 1, 'exactly one morning digest covers the waiting state')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /folded into this single digest/u)
+    assert.match(calls[0].text, /demo\/02/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
+
+    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the morning digest state version is not re-sent')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('the controller whitelist lets the notification transport reach feishu_send_to_chat while other tools stay refused', async () => {
+  const calls = []
+  const disposeGateway = await registerFakeGateway(calls)
+  const controllerSessionId = 'notify-allowlist-controller'
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+  const controllerHandle = await host.ctx.agents.create({
+    sessionId: controllerSessionId,
+    meta: { cwd: host.home },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  try {
+    // The worker-policy agent/created listener loads the durable controller
+    // identity asynchronously. Probe a non-allowlisted tool until the exact
+    // Session is recognized as the controller role.
+    let refusal
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      refusal = await callTool(host.ctx, controllerHandle.agent, 'superagent_task', { action: 'list' })
+      if (refusal.result.error?.info?.code === 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED') break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(refusal.isError, true)
+    assert.equal(refusal.result.error?.info?.code, 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED',
+      'a tool outside the controller whitelist is still refused')
+
+    const transport = modules.transport.createToolNotifyTransport({
+      tools: host.ctx.tools,
+      agent: controllerHandle.agent,
+    })
+    const delivered = await transport.send({ chatId: CHAT, text: 'controller notification' })
+    assert.deepEqual(delivered, { delivered: true },
+      'the controller Session reaches the gateway instead of PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED')
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], { chat: CHAT, text: 'controller notification' })
+  } finally {
+    disposeGateway()
+    await controllerHandle.dispose()
   }
 })

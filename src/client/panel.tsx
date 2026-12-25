@@ -3154,7 +3154,20 @@ export function WorkspacePanel({
   // selected scope is a real list (never a ` · `-joined sentence); `all` and
   // an empty selection stay one short fallback line.
   const authorityScopeList = (scope: PortfolioAuthorityScope): ReactNode => {
-    if (scope.kind !== 'selected' || scope.items.length === 0) {
+    // The archived list is the Host's independent read-only projection, so a
+    // pair that is still named by an old record (or a half-done archive) is
+    // hidden here even when the archive write path did not remove it. Only
+    // archived features are filtered; an unknown pair stays visible.
+    const archivedPairs = new Set<string>()
+    for (const workspace of authorityOptions) {
+      for (const state of workspace.archived ?? []) {
+        archivedPairs.add(`${workspace.root}\u0000${state.feature}`)
+      }
+    }
+    const items = scope.kind === 'selected'
+      ? scope.items.filter(item => !archivedPairs.has(`${item.workspace}\u0000${item.feature}`))
+      : []
+    if (scope.kind !== 'selected' || items.length === 0) {
       return (
         <div data-authority-scope-fallback>
           {scope.kind === 'all' ? t('authority.scopeAll') : t('authority.scopeEmpty')}
@@ -3163,7 +3176,7 @@ export function WorkspacePanel({
     }
     return (
       <ul data-authority-scope-list style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-        {scope.items.map((item, index) => (
+        {items.map((item, index) => (
           <li
             key={`${item.workspace}\u0000${item.feature}\u0000${index}`}
             data-authority-scope-item

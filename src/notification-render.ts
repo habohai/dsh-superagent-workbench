@@ -201,7 +201,7 @@ function groupAction(events: readonly NotifyEvent[], language: HostLanguage): st
     || event.kind === 'run.orchestrator-failed')
   if (urgent) {
     return zh
-      ? '请按上面需要处理的事项在这个群里回复。'
+      ? '请按上面需要处理的事项在这个对话里回复。'
       : 'review the items above and reply in this chat.'
   }
   return zh ? '以上事件均无需处理。' : 'nothing to do for these events.'
@@ -281,11 +281,11 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
   if (event.kind === 'run.needs-human') {
     if (event.tickets.length === 0 && event.run?.stopReason === 'dispatch-failed') {
       return zh
-        ? '请按上面的失败原因处理后，在这个群里回一句继续；不需要改动任何票。'
+        ? '请按上面的失败原因处理后，在这个对话里回一句继续；不需要改动任何票。'
         : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.'
     }
     return zh
-      ? '请在这个群里回一句你的处置意见；问题解决后把票放回可调度状态（领域主责会把处置记录写进票里）。'
+      ? '请在这个对话里回一句你的处置意见；问题解决后把票放回可调度状态（领域主责会把处置记录写进票里）。'
       : 'reply in this chat with what you want done; once it is resolved the ticket can go back to a schedulable state (the Domain Lead records the resolution in the ticket).'
   }
   if (event.kind === 'run.completed') {
@@ -300,11 +300,11 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
   }
   if (event.kind === 'run.orchestrator-failed') {
     return zh
-      ? '请到「待你处理」查看这次失败，确认原因后重新授权或重试 run；也可以直接在这个群里回一句你的决定。'
+      ? '请到「待你处理」查看这次失败，确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。'
       : 'open "waiting for you" for this failure, then re-authorize or retry the run; you can also reply in this chat with your decision.'
   }
   return zh
-    ? '请查看失败证据，决定是修代码还是只重跑验证；在这个群里回一句你的决定即可。'
+    ? '请查看失败证据，决定是修代码还是只重跑验证；在这个对话里回一句你的决定即可。'
     : 'review the failure evidence and decide whether to fix the code or only re-run verification; reply in this chat with your decision.'
 }
 
@@ -330,6 +330,6 @@ function entryHint(event: NotifyEvent, language: HostLanguage): string {
     ? join(event.workspace, '.scratch', event.feature)
     : join(event.workspace, first.file)
   return language === 'zh'
-    ? `${path}（也可直接在这个群里回复）`
+    ? `${path}（也可直接回复这里）`
     : `${path} (or just reply in this chat)`
 }

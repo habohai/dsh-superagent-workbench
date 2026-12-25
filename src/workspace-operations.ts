@@ -42,6 +42,8 @@ import type { TaskOperations, TaskView } from './task-operations.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
+import type { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
+import { removeArchivedFeatureFromPortfolioRunAuthority } from './portfolio-run-authority-operations.js'
 import {
   ensureFixedOrchestratorSession,
   fixedOrchestratorKey,
@@ -673,9 +675,19 @@ function describeVerifyConfig(config: VerificationConfig): string {
  * Create the plugin's Workspace operation surface.
  * @param ctx - real DSH Host context.
  * @param store - plugin-owned binding store shared by all Workspace operations.
+ * @param git - git runner shared with the other domains.
+ * @param runAuthorityStore - the shared Portfolio Controller run authority
+ * store that grant / revoke also write through. `registerWorkspace` passes
+ * `shared.runAuthorityStore`; standalone callers that omit it get an isolated
+ * store for the archive cleanup.
  * @returns shared Workspace operations.
  */
-export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, git?: GitRunner): WorkspaceOperations {
+export function createWorkspaceOperations(
+  ctx: Context,
+  store: WorkspaceStore,
+  git?: GitRunner,
+  runAuthorityStore?: Pick<PortfolioRunAuthorityStore, 'run'>,
+): WorkspaceOperations {
   const boundListeners = new Set<(agent: Agent) => void | Promise<void>>()
 
   async function notifyBoundListeners(agent: Agent): Promise<void> {
@@ -1158,6 +1170,46 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         feature, error,
       )
       return { removedSubscriptions: 0, removedPending: 0, error: failureMessage(error) }
+    }
+  }
+
+  /**
+   * Drop one successfully archived feature from the selected Portfolio
+   * Controller run authority scope.
+   *
+   * The archive is the trigger, so no human command record is needed here.
+   * The mutation goes through `shared.runAuthorityStore`, the same serialized
+   * store instance grant / revoke use, and the existence check happens inside
+   * its `run` callback so a concurrent grant or revoke cannot be overwritten.
+   * An `all` scope, a missing record, or a record that does not name this pair
+   * is not rewritten. A revoked selected record that still names the pair
+   * loses the pair but keeps its revoked status and revocation fields. A
+   * failure is reported in the archive message instead of turning the already
+   * durable archive into a failure.
+   * @param root - canonical Workspace root.
+   * @param feature - feature directory name under `.scratch/`.
+   * @returns one readable note, or the empty string when nothing changed.
+   */
+  async function clearArchivedFeatureRunAuthority(
+    root: string,
+    feature: string,
+  ): Promise<string> {
+    try {
+      const removed = await removeArchivedFeatureFromPortfolioRunAuthority(
+        runAuthorityStore,
+        root,
+        feature,
+      )
+      return removed
+        ? 'Removed the archived feature from the Portfolio Controller run authority\'s selected scope; '
+          + 'unarchiving does not restore it.'
+        : ''
+    } catch (error) {
+      ctx.logger.warn(
+        'superagent: clearing the run authority scope for archived feature %s failed: %o',
+        feature, error,
+      )
+      return `The Portfolio Controller run authority scope could not be cleared: ${failureMessage(error)}.`
     }
   }
 
@@ -2104,6 +2156,9 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
         const notificationCleanup = await closeArchivedFeatureNotifications(root, feature)
         const notificationNote = featureNotificationCleanupNote(notificationCleanup)
+        // Re-archiving is also a write path for the authority consequence: old
+        // data or an interrupted earlier archive may still name this pair.
+        const authorityNote = await clearArchivedFeatureRunAuthority(root, feature)
         return {
           workspace: binding.workspace,
           feature,
@@ -2115,7 +2170,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker, `
             + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`
             + (sessionNote === '' ? '' : ` ${sessionNote}`)
-            + (notificationNote === '' ? '' : ` ${notificationNote}`),
+            + (notificationNote === '' ? '' : ` ${notificationNote}`)
+            + (authorityNote === '' ? '' : ` ${authorityNote}`),
         }
       }
 
@@ -2199,6 +2255,9 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       // subscriptions and pending entries so nothing still targets it.
       const notificationCleanup = await closeArchivedFeatureNotifications(root, feature)
       const notificationNote = featureNotificationCleanupNote(notificationCleanup)
+      // The feature is durably archived at this point; drop its selected
+      // run-authority pair so the effective scope no longer names it.
+      const authorityNote = await clearArchivedFeatureRunAuthority(root, feature)
       const movedParts = [
         ...(moved.spec ? ['spec.md'] : []),
         ...(moved.issues ? ['issues/'] : []),
@@ -2218,7 +2277,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
           + 'The archived content is cold storage: full reads skip it, search still finds it.'
           + (sessionNote === '' ? '' : ` ${sessionNote}`)
-          + (notificationNote === '' ? '' : ` ${notificationNote}`),
+          + (notificationNote === '' ? '' : ` ${notificationNote}`)
+          + (authorityNote === '' ? '' : ` ${authorityNote}`),
       }
     },
 

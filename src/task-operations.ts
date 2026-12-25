@@ -2607,6 +2607,14 @@ export function createTaskOperations(
               ? 'ticket-finalised'
               : 'ticket-state')
         }
+        // A draft is a human-waiting state (the deferred `run.needs-human`
+        // event): a ticket that was just created as draft, or one a person just
+        // finalised (`draft -> pending`), changes that state. Observe after the
+        // write so the notification event is detected and the old draft state
+        // stops; the transition never depends on the observer being installed.
+        if (changed && (current === 'draft' || nextExecution === 'draft')) {
+          notifyFeatureChanged(root, feature)
+        }
         return {
           workspace: root,
           feature,
@@ -3548,6 +3556,10 @@ export function createTaskOperations(
           )
         }
         signalSchedulingWake(root, feature, created.number, 'ticket-added')
+        // A reported bug is created as a draft ticket waiting for a human to
+        // finalise it: observe after the ticket exists so it can raise the
+        // draft-pending notification (when notifications are subscribed).
+        notifyFeatureChanged(root, feature)
         // Injection A runs strictly after the ticket exists. The ledger read is
         // bounded and its failure is a warning plus an empty hint, so a broken
         // or slow experience pool can never block or undo ticket creation.

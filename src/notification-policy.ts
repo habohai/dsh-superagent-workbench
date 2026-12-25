@@ -10,7 +10,11 @@
  *    default). When the window expires, or the buffer reaches its safety cap,
  *    the events are rendered as one message that still names every event.
  *    `run.needs-human`, `run.failed` and `run.orchestrator-failed` bypass the
- *    window and are sent immediately: a person is waiting on them.
+ *    window and are sent immediately: a person is waiting on them. A
+ *    `run.needs-human` event marked `deferred` is the exception: overall review
+ *    findings and draft tickets awaiting finalisation still need a person, but
+ *    they take the same coalescing window / quiet-hours pending path as the
+ *    other non-urgent kinds.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -71,6 +75,44 @@ import type {
 /** Host service name of the ticket-03 policy (`ctx.get('superagentNotifyPolicy')`). */
 export const NOTIFY_POLICY_SERVICE_NAME = 'superagentNotifyPolicy'
 
+/** Minimum spacing between notification policy ticks on the auto-scheduler's interval. */
+export const NOTIFICATION_POLICY_TICK_INTERVAL_MS = 60_000
+
+/** Injectable clock and interval for {@link createNotificationPolicyTickThrottle}. */
+export interface NotificationPolicyTickThrottleOptions {
+  /** Clock in epoch milliseconds; defaults to `Date.now`. */
+  now?: () => number
+  /** Minimum spacing between calls; defaults to {@link NOTIFICATION_POLICY_TICK_INTERVAL_MS}. */
+  intervalMs?: number
+}
+
+/**
+ * Throttle the notification policy tick handed to the auto-scheduler's
+ * one-second `onTick`: the first scheduler tick calls the policy immediately,
+ * while later scheduler ticks reach it at most once per minute. A skipped tick
+ * returns `undefined` without calling the policy. The auto-scheduler's own
+ * one-second cadence is untouched, and event detection / `submitAll` never go
+ * through this throttle. The clock is injectable so tests can prove the window
+ * without waiting.
+ * @param tick - the policy tick, called with the throttle's clock.
+ * @param options - injectable clock and interval overrides.
+ * @returns an `onTick` callback for `createPortfolioAutoScheduler`.
+ */
+export function createNotificationPolicyTickThrottle(
+  tick: NotificationPolicy['tick'],
+  options: NotificationPolicyTickThrottleOptions = {},
+): () => Promise<NotificationPolicyTickResult> | undefined {
+  const now = options.now ?? (() => Date.now())
+  const intervalMs = positiveInteger(options.intervalMs, NOTIFICATION_POLICY_TICK_INTERVAL_MS)
+  let lastTickAt: number | undefined
+  return () => {
+    const nowMs = now()
+    if (lastTickAt !== undefined && nowMs - lastTickAt < intervalMs) return undefined
+    lastTickAt = nowMs
+    return tick({ now: nowMs })
+  }
+}
+
 /** A partial `Config.notify` accepted by tests and hand-built callers. */
 export interface NotifyConfigInput {
   coalesce?: Partial<NotificationCoalesceConfig>
@@ -121,6 +163,19 @@ export interface NotificationPolicy {
   /** Submit several events in order; each gets the same window / bucket rules. */
   submitAll(events: readonly NotifyEvent[]): Promise<NotificationPolicySubmitResult[]>
   /**
+   * Drop buffered `deferred` needs-human snapshots of one feature whose state
+   * version is no longer current. Called by the observer after a fresh
+   * observation: finalising the last draft (or changing its state) must stop
+   * the waiting event from being sent from an already-buffered snapshot.
+   * @param input - the feature and the deferred needs-human versions still current.
+   * @returns how many pending entries were removed.
+   */
+  retractDeferred(input: {
+    workspace: string
+    feature: string
+    keep: readonly string[]
+  }): Promise<number>
+  /**
    * Evaluate due windows and refill buckets. It never starts a timer; the Host
    * calls this from its existing tick.
    * @param input - optional clock override for deterministic callers.
@@ -158,6 +213,27 @@ const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
 ]
 
 /**
+ * Whether an event kind is in the immediate set.
+ *
+ * A `run.needs-human` event marked `deferred` covers the human-waiting states
+ * that are not blockers (overall review findings, draft tickets awaiting
+ * finalisation): it stays on the coalescing-window / quiet-hours pending path
+ * instead of bypassing the window.
+ */
+function kindIsImmediate(kind: NotifyEventKind, deferred: boolean | undefined): boolean {
+  return deferred !== true && IMMEDIATE_KINDS.includes(kind)
+}
+
+/** Whether the chat's quiet-hours `allow` list lets this event through now. */
+function quietHoursLetsEventThrough(
+  allow: readonly string[],
+  kind: NotifyEventKind,
+  deferred: boolean | undefined,
+): boolean {
+  return deferred !== true && quietHoursAllowsKind(allow, kind)
+}
+
+/**
  * Fill every omitted policy value from the spec defaults.
  *
  * The plugin's Config schema already fills them; this keeps a hand-built
@@ -183,7 +259,7 @@ export function normalizeNotifyConfig(config?: NotifyConfigInput): NotifyConfig 
  * Refill one chat's token bucket from the elapsed time.
  *
  * Whole tokens only: a partial refill interval stays banked in `updatedAt`, so
- * ticking every second (the Host's cadence) does not lose progress and does not
+ * the Host's throttled once-a-minute tick does not lose progress and does not
  * change the file until a token actually appears. A full bucket keeps its
  * record untouched so an idle Host performs no writes. A missing record means
  * a fresh chat, which starts full.
@@ -285,7 +361,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
    * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
-   * window otherwise).
+   * window otherwise). A `deferred` `run.needs-human` event is windowed even
+   * though its kind is normally immediate.
    */
   async function submitOne(
     event: NotifyEvent,
@@ -307,10 +384,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     const windowTargets: NotificationDeliveryTarget[] = []
     for (const target of needed) {
       const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
-      if (assessment.quiet && !quietHoursAllowsKind(assessment.resolved.allow, event.kind)) {
+      if (assessment.quiet
+        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred)) {
         quietTargets.push(target)
         quietDueAt.set(target.chatId, assessment.digestAtMs)
-      } else if (IMMEDIATE_KINDS.includes(event.kind)) {
+      } else if (kindIsImmediate(event.kind, event.deferred)) {
         immediateTargets.push(target)
       } else {
         windowTargets.push(target)
@@ -539,10 +617,12 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       // next digest instead of leaking out at night.
       const rateLimitEntries = entries.filter(entry => entry.reason === 'rate-limit')
       const allowedRateLimit = quietNow
-        ? rateLimitEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? rateLimitEntries.filter(entry => quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : rateLimitEntries
       const deferredRateLimit = quietNow
-        ? rateLimitEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? rateLimitEntries.filter(entry => !quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : []
       const digestEntries = entries.filter(entry => allowedRateLimit.includes(entry)
         || (entry.reason === 'quiet-hours' && !quietNow))
@@ -550,10 +630,12 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit'
         && entry.reason !== 'quiet-hours')
       const quietWindows = quietNow
-        ? windowEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? windowEntries.filter(entry => !quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : []
       const sendableWindows = quietNow
-        ? windowEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        ? windowEntries.filter(entry => quietHoursLetsEventThrough(
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : windowEntries
       for (const entry of deferredQuiet) {
         reschedules.set(pendingKey(entry), {
@@ -676,6 +758,23 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     })
   }
 
+  const retractDeferred: NotificationPolicy['retractDeferred'] = async (input) => {
+    return await exclusive(async () => {
+      const keep = new Set(input.keep)
+      return await deps.store.run((state) => {
+        const before = state.pending.length
+        state.pending = state.pending.filter(entry => !(
+          entry.workspace === input.workspace
+          && entry.feature === input.feature
+          && entry.eventKind === 'run.needs-human'
+          && entry.event?.deferred === true
+          && !keep.has(entry.stateVersion)
+        ))
+        return before - state.pending.length
+      })
+    })
+  }
+
   const tick: NotificationPolicy['tick'] = async (input = {}) => {
     const nowMs = input.now ?? now()
     return exclusive(async () => {
@@ -725,6 +824,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       for (const event of events) results.push(await submit(event))
       return results
     },
+    retractDeferred,
     tick,
   }
 }

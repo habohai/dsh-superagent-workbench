@@ -95,7 +95,7 @@ export interface NotificationObserverDeps {
   /** Durable notification state; its `lastSent` is the dedupe memory. */
   notifications: NotificationStore
   /** The policy that owns coalescing / buckets / quiet hours / dedupe. */
-  policy: Pick<NotificationPolicy, 'submitAll'>
+  policy: Pick<NotificationPolicy, 'submitAll' | 'retractDeferred'>
   /** Open orchestrator-failure rows; defaults to there being none. */
   failures?: () => Promise<readonly NotificationOrchestratorFailureRow[]>
   /** Readable warning sink (the Host logger). */
@@ -236,6 +236,27 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     }
   }
 
+  /**
+   * Drop buffered deferred needs-human snapshots that a fresh observation no
+   * longer supports (a draft was finalised, or its state version changed).
+   * Only `run.needs-human` events marked `deferred` are retractable, so the
+   * existing event kinds keep their previous pending semantics.
+   */
+  async function retractStaleDeferred(
+    workspace: string,
+    feature: string,
+    events: readonly NotifyEvent[],
+  ): Promise<void> {
+    const keep = events
+      .filter(event => event.kind === 'run.needs-human' && event.deferred === true)
+      .map(event => event.stateVersion)
+    try {
+      await deps.policy.retractDeferred({ workspace, feature, keep })
+    } catch (error) {
+      warn(`superagent-workbench: retracting stale deferred notifications for feature ${feature} failed: ${errorText(error)}`)
+    }
+  }
+
   async function observe(
     workspace: string,
     feature: string,
@@ -262,6 +283,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       warn(`superagent-workbench: ${reason}.`)
       return { observation, events: [], results: [], error: reason }
     }
+    await retractStaleDeferred(workspace, feature, events)
     if (events.length === 0) return { observation, events, results: [] }
     try {
       const results = await deps.policy.submitAll(events)
@@ -323,6 +345,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
           try {
             const observation = await buildObservation(root, feature)
             const events = detectNotificationEvents(observation)
+            await retractStaleDeferred(root, feature, events)
             if (events.length === 0) continue
             if (seeded) {
               seededVersions += await seed(events)

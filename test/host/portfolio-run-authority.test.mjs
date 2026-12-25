@@ -110,6 +110,60 @@ async function seedReadyFeature(workspace, feature) {
   await writeFile(join(directory, 'issues', '01-build-widget.md'), ticketBody('01', 'Build widget'), 'utf8')
 }
 
+/** A ticket whose Execution is done, so its feature can reach stage `done`. */
+function doneTicket(number, title) {
+  return `# ${number}: ${title}
+
+**What to build:** ${title}.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** none
+`
+}
+
+/** Write the current passing overall review that lets a done feature be archived. */
+async function writeHostPassReview(workspace, feature, taskId) {
+  const statePath = join(host.home, 'data', STATE_DIR, 'reviews.json')
+  await mkdir(join(host.home, 'data', STATE_DIR), { recursive: true })
+  let state = { version: 1, reviews: {} }
+  try {
+    state = JSON.parse(await readFile(statePath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  state.reviews[`${workspace}\u0000${feature}`] = {
+    workspace,
+    feature,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: [taskId],
+    cycle: 1,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+    file: `.scratch/${feature}/reviews/main-controller.md`,
+    referenceTaskId: taskId,
+    requestFingerprint: 'fp',
+  }
+  await writeFile(statePath, `${JSON.stringify(state)}\n`, 'utf8')
+}
+
+/** Seed a done feature with a current pass review, ready for archive-feature. */
+async function seedDoneFeature(workspace, feature) {
+  const directory = join(workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
+  await writeFile(join(directory, 'issues', '01-build-widget.md'), doneTicket('01', 'Build widget'), 'utf8')
+  await writeHostPassReview(workspace, feature, `${feature}/01`)
+}
+
 async function ensureController() {
   if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
   const anchorBase = await freshDir('authority-anchor')
@@ -823,4 +877,215 @@ test('the human-only authority command grants and revokes, and a model grant is 
   assert.equal(errorCode(refused), 'batch-item-not-authorized')
   assert.match(refused.text, /revoked/u)
   assert.equal(await runRecord(target.workspace, 'entry-b'), undefined, 'the revoked pair never started a run')
+})
+
+
+test('archive-feature clears the selected run-authority pair and unarchive never restores it', async () => {
+  const target = await createBoundWorkspace('authority-archive-scope')
+  const feature = 'archivable'
+  const kept = 'kept-in-scope'
+  await seedDoneFeature(target.workspace, feature)
+  await seedDoneFeature(target.workspace, kept)
+
+  const granted = await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature },
+      { workspace: target.workspace, feature: kept },
+    ],
+  }, 'human:owner')
+
+  const archived = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature,
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.match(
+    archived.result.value.message,
+    /Removed the archived feature from the Portfolio Controller run authority's selected scope/u,
+  )
+
+  let authority = (await readAuthorityFile()).authority
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: kept }],
+  }, 'the archived pair leaves the selected scope; the other pair stays')
+  assert.equal(authority.id, granted.id, 'the grant id is untouched')
+  assert.equal(authority.grantedBy, 'human:owner', 'grantedBy is untouched')
+  assert.equal(authority.grantedAt, granted.grantedAt, 'grantedAt is untouched')
+  assert.equal(authority.status, 'active', 'status is untouched')
+
+  // Unarchive restores the files, never the authorization.
+  const restored = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature,
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  authority = (await readAuthorityFile()).authority
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: kept }],
+  }, 'unarchiving leaves the pair out of scope; it must be granted again')
+
+  // An all-features scope is never rewritten by the archive consequence.
+  await grantAuthority({ kind: 'all' }, 'human:owner')
+  const allBefore = (await readAuthorityFile()).authority
+  const archivedAgain = await callTool(ctx, target.agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature,
+  })
+  assert.equal(archivedAgain.isError, false, archivedAgain.text)
+  assert.equal(archivedAgain.result.value.archived, true)
+  assert.deepEqual(await readAuthorityFile().then(state => state.authority), allBefore,
+    'an all scope, its grant facts, updatedAt and status stay byte-for-byte the same')
+})
+
+
+/**
+ * Hold the first shared-store `run` mutation that reports a successful archive
+ * cleanup between its callback and its write. A concurrent grant / revoke then
+ * has to queue behind it on the same store; a second PortfolioRunAuthorityStore
+ * instance would read the pre-cleanup record and write a stale scope.
+ */
+async function holdArchiveCleanup(storeModule) {
+  const reached = deferred()
+  const release = deferred()
+  const originalRun = storeModule.PortfolioRunAuthorityStore.prototype.run
+  let held = false
+  storeModule.PortfolioRunAuthorityStore.prototype.run = function (mutate) {
+    return originalRun.call(this, async (state) => {
+      const result = await mutate(state)
+      if (!held && result === true) {
+        held = true
+        reached.resolve()
+        await release.promise
+      }
+      return result
+    })
+  }
+  return {
+    reached: reached.promise,
+    release: () => release.resolve(),
+    restore: () => {
+      storeModule.PortfolioRunAuthorityStore.prototype.run = originalRun
+    },
+  }
+}
+
+test('archive-feature cleanup shares the run-authority store with a concurrent union grant', async () => {
+  const target = await createBoundWorkspace('authority-archive-race-grant')
+  const feature = 'archivable'
+  await seedDoneFeature(target.workspace, feature)
+  await seedDoneFeature(target.workspace, 'kept-in-scope')
+  const granted = await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature },
+      { workspace: target.workspace, feature: 'kept-in-scope' },
+    ],
+  }, 'human:owner')
+
+  const storeModule = await importAuthority()
+  const gate = await holdArchiveCleanup(storeModule)
+  let archived
+  let grantedWhileArchiving
+  let grantSettled = false
+  try {
+    const archivePromise = callTool(ctx, target.agent, WORKSPACE_TOOL, {
+      action: 'archive-feature',
+      feature,
+    })
+    await gate.reached
+    const grantPromise = callAuthority(target.agent, {
+      action: 'grant',
+      mode: 'union',
+      scope: {
+        kind: 'selected',
+        items: [{ workspace: target.workspace, feature: 'granted-while-archiving' }],
+      },
+    })
+    void grantPromise.then(() => {
+      grantSettled = true
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(grantSettled, false,
+      'the union grant waits behind the archive cleanup on the one shared store')
+    gate.release()
+    archived = await archivePromise
+    grantedWhileArchiving = await grantPromise
+  } finally {
+    gate.release()
+    gate.restore()
+  }
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.equal(grantedWhileArchiving.ok, true, grantedWhileArchiving.text)
+  assert.equal(grantedWhileArchiving.value.status, 'granted')
+
+  const authority = (await readAuthorityFile()).authority
+  assert.equal(authority.status, 'active')
+  assert.equal(authority.id, granted.id, 'the union kept the active record and its grant facts')
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature: 'kept-in-scope' },
+      { workspace: target.workspace, feature: 'granted-while-archiving' },
+    ],
+  }, 'the new grant survives and the archived pair is not restored')
+})
+
+test('archive-feature cleanup interleaved with a command revoke keeps the record revoked', async () => {
+  const target = await createBoundWorkspace('authority-archive-race-revoke')
+  const feature = 'archivable'
+  await seedDoneFeature(target.workspace, feature)
+  await seedDoneFeature(target.workspace, 'kept-in-scope')
+  await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature },
+      { workspace: target.workspace, feature: 'kept-in-scope' },
+    ],
+  }, 'human:owner')
+
+  const storeModule = await importAuthority()
+  const gate = await holdArchiveCleanup(storeModule)
+  let archived
+  let revoked
+  let revokeSettled = false
+  try {
+    const archivePromise = callTool(ctx, target.agent, WORKSPACE_TOOL, {
+      action: 'archive-feature',
+      feature,
+    })
+    await gate.reached
+    const revokePromise = callAuthority(target.agent, { action: 'revoke' })
+    void revokePromise.then(() => {
+      revokeSettled = true
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(revokeSettled, false,
+      'the revoke waits behind the archive cleanup on the one shared store')
+    gate.release()
+    archived = await archivePromise
+    revoked = await revokePromise
+  } finally {
+    gate.release()
+    gate.restore()
+  }
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.equal(revoked.ok, true, revoked.text)
+  assert.equal(revoked.value.status, 'revoked')
+
+  const authority = (await readAuthorityFile()).authority
+  assert.equal(authority.status, 'revoked',
+    'the archive cleanup did not write back its pre-revoke active record')
+  assert.ok(authority.revokedAt)
+  assert.equal(authority.revokedBy, 'human')
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: 'kept-in-scope' }],
+  }, 'only the archived pair was removed before the revoke; the revoke was not lost')
 })
