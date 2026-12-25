@@ -392,6 +392,10 @@ export const TASK_PACKET_REPORT_RULES = [
     + 'write the actual commands you ran and their results under Report Verification. '
     + 'The Host does not parse or re-run your commands; after integration it runs the configured full verification itself.',
   TASK_PACKET_OLD_FULL_CHECK_RULE,
+  'Verification evidence must show actually executed pass/fail results. A run that reports 0 passed with every check skipped '
+    + '(for example Playwright "8 skipped / 0 passed") is not a verification pass, even when the command exited 0: '
+    + 'do not submit a done Report for it. Report blocked or needs-decision with the reason every skipped acceptance check '
+    + 'could not run and the missing environment or condition.',
   'A done Report must include non-empty verification evidence.',
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',

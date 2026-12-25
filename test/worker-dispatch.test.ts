@@ -5,6 +5,8 @@ import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
 import type { WorkspaceRunExecution, RunStateHelpers } from '../src/workspace-run/run-state.js'
 import { createWorkerDispatch } from '../src/workspace-run/worker-dispatch.js'
 import type { WorkerDispatchResult } from '../src/worker-operations.js'
+import { validateWorkerReport } from '../src/worker-report.js'
+import { TASK_PACKET_REPORT_RULES } from '../src/task-packet-operations.js'
 
 /** The settled Ticket as the Worker left it: blocked, needs-decision or failed. */
 function settledTicket(execution: string): TaskView {
@@ -255,4 +257,42 @@ test('a hard-stopped running dependent is not integrated or retried', async () =
   assert.equal(fixture.results[0]?.execution, 'blocked')
   assert.match(fixture.results[0]?.message ?? '', /prerequisite-dropped/u)
   assert.deepEqual(fixture.updated.at(-1)?.patch.lastOutcome, 'cancelled')
+})
+
+test('all-skipped verification is not a verification pass for a Worker Report', () => {
+  const base = {
+    status: 'done',
+    artifacts: [],
+    verification: ['Playwright: 8 skipped / 0 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const skipped = validateWorkerReport(base)
+  assert.equal(skipped.ok, false, 'a done Report may not claim a verification pass from all-skipped evidence')
+  if (!skipped.ok) {
+    assert.match(skipped.reason, /all-skipped/i)
+    assert.match(skipped.reason, /not a verification pass/i)
+  }
+
+  for (const verification of [
+    ['pnpm test: 12 passed, 0 failed'],
+    ['pnpm test: 2 failed, 0 passed'],
+    ['pnpm test: 12 passed, 0 skipped'],
+  ]) {
+    const valid = validateWorkerReport({ ...base, verification })
+    assert.equal(valid.ok, true, `real pass/fail evidence stays valid: ${verification.join(' ')}`)
+  }
+
+  const blocked = validateWorkerReport({
+    ...base,
+    status: 'blocked',
+    continuation: 'Blocked: Playwright 8 skipped / 0 passed because no browser is installed.',
+  })
+  assert.equal(blocked.ok, true, 'a non-done Report may carry all-skipped evidence with its reason')
+})
+
+test('the Task Packet Delivery contract carries the all-skipped rule', () => {
+  assert.ok(TASK_PACKET_REPORT_RULES.some(rule => (
+    /8 skipped \/ 0 passed/.test(rule) && /not a verification pass/i.test(rule)
+  )))
 })

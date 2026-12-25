@@ -7,6 +7,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   FinalReviewError,
+  auxiliaryReviewPrompt,
   createFinalReviewOperations,
 } from '../src/final-review-operations.js'
 import type { FinalReviewFindingTaskInput } from '../src/final-review-operations.js'
@@ -1277,4 +1278,13 @@ test('superagent_review status nextActions carries the shared retro hint only wh
   } finally {
     await rm(older.root, { recursive: true, force: true })
   }
+})
+
+test('the read-only auxiliary review prompt does not accept all-skipped verification as a pass', () => {
+  const prompt = auxiliaryReviewPrompt('/tmp/workspace', 'demo', [doneTask('01')], undefined)
+  assert.match(prompt, /8 skipped \/ 0 passed/)
+  assert.match(prompt, /not a verification pass/)
+  assert.match(prompt, /verdict "findings"/)
+  assert.match(prompt, /missing environment or condition/)
+  assert.match(prompt, /demo\/01/, 'the prompt still lists the Tasks under review')
 })

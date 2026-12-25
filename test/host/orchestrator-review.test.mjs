@@ -195,8 +195,14 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
     main: async function* () {
       yield* emitText('main acknowledged')
     },
-    reviewer: async function* () {
+    reviewer: async function* (options) {
       reviewerTurns += 1
+      assert.match(
+        messageText(options),
+        /8 skipped \/ 0 passed/,
+        'the auxiliary reviewer prompt rejects all-skipped verification evidence',
+      )
+      assert.match(messageText(options), /not a verification pass/)
       yield* emitStructured({
         verdict: 'pass',
         summary: 'The read-only auxiliary review found no issues.',
