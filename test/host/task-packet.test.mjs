@@ -398,6 +398,121 @@ test('a repo slot setup defaults testEnvironment and an explicit one wins', asyn
   )
 })
 
+test('a multi-line setup testEnvironment round-trips through the Task Packet markdown', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-setup-roundtrip')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n**Execution:** pending\n\n',
+  )
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  const configPath = join(workspace, '.scratch', 'verify-config.json')
+  const writeSetup = async (setup) => {
+    await writeFile(configPath, JSON.stringify({
+      timing: 'each',
+      repos: {
+        'repo-a': {
+          command: 'pnpm check',
+          timeoutMs: 600000,
+          setup,
+        },
+      },
+    }), 'utf8')
+  }
+
+  await writeSetup('mise install\npnpm install')
+  const validated = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(validated.isError, false, validated.text)
+  const value = validated.result.value
+  const validatedRepo = value.packet.resources.repos[0]
+  const testEnvironment = validatedRepo.testEnvironment
+  assert.equal(
+    testEnvironment,
+    'Environment setup convention (run it in this task worktree): mise install\n'
+      + 'pnpm install\n'
+      + 'You may deviate from this setup, but explain why in the Report. '
+      + 'Run the repository\'s configured verification command (for example the package test/build '
+      + 'scripts) and record the exact commands and results in the Report.',
+    'the validated default carries the multi-line setup and the full deviation hint',
+  )
+
+  const parsed = pluginModule.parseTaskPacketMarkdown(value.markdown)
+  assert.equal(parsed.taskId, 'demo/01')
+  const parsedRepo = parsed.resources.repos[0]
+  assert.ok(parsedRepo, 'the parsed markdown keeps the repository resource')
+  assert.equal(
+    parsedRepo.testEnvironment,
+    testEnvironment,
+    'validate → markdown → parseTaskPacketMarkdown keeps testEnvironment verbatim',
+  )
+  assert.equal(parsedRepo.testEvidence, 'pnpm test passes', 'the following Test evidence field is not lost')
+  assert.deepEqual(parsedRepo.writablePaths, ['src/widget.ts'])
+  assert.deepEqual(parsedRepo.writableModules, ['widget'])
+
+  const lines = value.markdown.split('\n')
+  const environmentIndex = lines.findIndex(line => line.startsWith('  - Test environment:'))
+  assert.notEqual(environmentIndex, -1, 'the markdown has a Test environment field')
+  const environmentLines = testEnvironment.split('\n')
+  assert.deepEqual(
+    lines.slice(environmentIndex, environmentIndex + environmentLines.length),
+    [
+      `  - Test environment: ${environmentLines[0]}`,
+      ...environmentLines.slice(1).map(line => `    ${line}`),
+    ],
+    'continuation lines are indented to the list item content column',
+  )
+  assert.match(
+    lines[environmentIndex + environmentLines.length] ?? '',
+    /^  - Test environment note: /,
+    'the note stays a separate field after the indented continuation lines',
+  )
+  assert.equal(
+    lines[environmentIndex + environmentLines.length + 1],
+    '  - Test evidence: pnpm test passes',
+  )
+
+  await writeSetup('mise install && pnpm install')
+  const singleLine = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(singleLine.isError, false, singleLine.text)
+  const singleValue = singleLine.result.value
+  const singleEnvironment = singleValue.packet.resources.repos[0].testEnvironment
+  assert.equal(
+    singleEnvironment,
+    'Environment setup convention (run it in this task worktree): mise install && pnpm install\n'
+      + 'You may deviate from this setup, but explain why in the Report. '
+      + 'Run the repository\'s configured verification command (for example the package test/build '
+      + 'scripts) and record the exact commands and results in the Report.',
+    'a single-line setup keeps the full hint',
+  )
+  const singleParsed = pluginModule.parseTaskPacketMarkdown(singleValue.markdown)
+  assert.equal(singleParsed.resources.repos[0]?.testEnvironment, singleEnvironment)
+  assert.equal(singleParsed.resources.repos[0]?.testEvidence, 'pnpm test passes')
+  const singleLines = singleEnvironment.split('\n')
+  assert.equal(singleLines.length, 2, 'a single-line setup still gets the one-line deviation hint')
+  assert.ok(
+    singleValue.markdown.includes(
+      `  - Test environment: ${singleLines[0]}\n    ${singleLines[1]}\n  - Test environment note: `,
+    ),
+    'the hint continuation line is indented and the note stays a separate field',
+  )
+})
+
 test('only confirmed human-origin context records can authorize Task Packet facts', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-facts')
   const ticketPath = await writeTicket(
