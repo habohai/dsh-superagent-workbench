@@ -669,6 +669,7 @@ test('range 1 probes every repository slot for verification candidates, confirms
       answers: request.questions.map(question => {
         if (question.id === 'workspace-init-verify:api') return { id: question.id, selected: ['pnpm run check'] }
         if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['make verify'] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
         if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
         return { id: question.id, selected: [], custom: `answer-${question.id}` }
       }),
@@ -740,6 +741,7 @@ test('range 1 verification discovery says when nothing was detected, writes noth
     return {
       answers: request.questions.map(question => {
         if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
         if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
         return { id: question.id, selected: [], custom: `answer-${question.id}` }
       }),
@@ -834,6 +836,7 @@ test('range 1 verification discovery asks only for missing slots and leaves an e
     return {
       answers: request.questions.map(question => {
         if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
         if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
         return { id: question.id, selected: [], custom: `answer-${question.id}` }
       }),
@@ -879,6 +882,7 @@ test('range 1 verification discovery refuses to overwrite an invalid existing ve
     questions.push(...request.questions)
     return {
       answers: request.questions.map(question => {
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
         if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
         return { id: question.id, selected: [], custom: `answer-${question.id}` }
       }),
@@ -897,6 +901,11 @@ test('range 1 verification discovery refuses to overwrite an invalid existing ve
     'no candidate is asked while the existing config is invalid',
   )
   assert.equal(
+    questions.some(question => question.id.startsWith('workspace-init-setup:')),
+    false,
+    'no setup candidate is asked while the existing config is invalid either',
+  )
+  assert.equal(
     await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'),
     invalidText,
     'the invalid existing file is byte-for-byte unchanged',
@@ -906,4 +915,229 @@ test('range 1 verification discovery refuses to overwrite an invalid existing ve
   const discovery = executed.result.value.verifyDiscovery
   assert.equal(discovery.status, 'invalid-config')
   assert.deepEqual(discovery.written, [])
+  assert.equal(executed.result.value.setupDiscovery.status, 'invalid-config')
+  assert.deepEqual(executed.result.value.setupDiscovery.written, [])
+})
+
+test('range 1 probes environment setup conventions after verification and writes the confirmed setup through the verify-config entry', async () => {
+  const title = 'Setup Discovery'
+  const { workspace, agent } = await createWorkspace('range1-setup-discovery', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\nnode = "24.15.0"\npnpm = "11.5.1"\n',
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'package.json': JSON.stringify({ scripts: { test: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:api') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['pnpm run test'] }
+        if (question.id === 'workspace-init-setup:api') return { id: question.id, selected: ['mise install'] }
+        if (question.id === 'workspace-init-setup:web') return { id: question.id, selected: ['pnpm install'] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.ok(ids.indexOf('workspace-init-setup:api') > ids.indexOf('workspace-init-verify:web'),
+    'setup questions come after the verification-command questions')
+  const setupQuestions = questions.filter(question => question.id.startsWith('workspace-init-setup:'))
+  assert.deepEqual(setupQuestions.map(question => question.id), [
+    'workspace-init-setup:api',
+    'workspace-init-setup:web',
+  ], 'every slot without a setup gets its own fixed setup question')
+  assert.deepEqual(setupQuestions[0].options.map(option => option.label), ['mise install', 'pnpm install'])
+  assert.match(setupQuestions[0].detail, /\.mise\.toml/u)
+  assert.match(setupQuestions[0].detail, /packageManager/u)
+  assert.match(setupQuestions[0].question, /task worktree/u)
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.repos.api.command, 'pnpm run check')
+  assert.equal(config.repos.api.setup, 'mise install')
+  assert.equal(config.repos.web.command, 'pnpm run test')
+  assert.equal(config.repos.web.setup, 'pnpm install')
+
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 2, 'the verification commands and the setup conventions each leave an audit record')
+  assert.equal(audit[0].after.repos.api.setup, undefined)
+  assert.equal(audit[1].after.repos.api.setup, 'mise install')
+  assert.equal(audit[1].before.repos.api.setup, undefined)
+  assert.match(audit[1].reason, /environment setup/u)
+  assert.equal(audit[1].by, String(agent.session.header.id))
+
+  const discovery = executed.result.value.setupDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['api', 'web'])
+  const apiReport = discovery.slots.find(slot => slot.slot === 'api')
+  assert.equal(apiReport.status, 'written')
+  assert.equal(apiReport.setup, 'mise install')
+  assert.equal(apiReport.candidates[0].source, '.mise.toml')
+  assert.equal(apiReport.candidates[1].origin, 'packageManager')
+  assert.match(executed.text, /Environment setup discovery/u)
+})
+
+test('range 1 setup discovery writes nothing on a skip and says when nothing was detected', async () => {
+  const title = 'Setup Skip'
+  const { workspace, agent } = await createWorkspace('range1-setup-skip', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'npm@10.0.0' }),
+      },
+    },
+    { slot: 'docs', files: { 'README.md': '# Docs\n\nOnly prose lives here.\n' } },
+  ])
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:api') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const setupQuestions = questions.filter(question => question.id.startsWith('workspace-init-setup:'))
+  assert.deepEqual(setupQuestions.map(question => question.id), [
+    'workspace-init-setup:api',
+    'workspace-init-setup:docs',
+  ])
+  assert.deepEqual(setupQuestions[0].options.map(option => option.label), ['npm install'])
+  assert.match(setupQuestions[1].question, /没有探测到/u)
+  assert.equal(setupQuestions[1].options, undefined, 'no setup command is invented')
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.repos.api.command, 'pnpm run check')
+  assert.equal('setup' in config.repos.api, false, 'a skipped setup writes no setup field')
+  assert.equal(config.repos.docs, undefined)
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 1, 'the skipped setup append no audit record')
+  assert.equal(audit[0].after.repos.api.setup, undefined)
+
+  const discovery = executed.result.value.setupDiscovery
+  assert.equal(discovery.status, 'skipped')
+  assert.deepEqual(discovery.written, [])
+  const apiReport = discovery.slots.find(slot => slot.slot === 'api')
+  assert.equal(apiReport.status, 'skipped')
+  assert.deepEqual(apiReport.candidates.map(candidate => candidate.command), ['npm install'])
+  const docsReport = discovery.slots.find(slot => slot.slot === 'docs')
+  assert.equal(docsReport.status, 'not-detected')
+  assert.deepEqual(docsReport.candidates, [])
+})
+
+test('range 1 setup discovery leaves existing setup untouched and a setup-only slot still gets its verification question', async () => {
+  const title = 'Setup Existing'
+  const { workspace, agent } = await createWorkspace('range1-setup-existing', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'vite build && node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+  ])
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  const existing = {
+    timing: 'closeout',
+    repos: {
+      api: { command: 'human-api-command', timeoutMs: 1234, setup: 'human setup command' },
+      web: { setup: 'uv sync' },
+    },
+  }
+  await writeFile(
+    join(workspace, '.scratch', 'verify-config.json'),
+    `${JSON.stringify(existing, null, 2)}\n`,
+    'utf8',
+  )
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  assert.deepEqual(
+    questions.filter(question => question.id.startsWith('workspace-init-verify:')).map(question => question.id),
+    ['workspace-init-verify:web'],
+    'an existing command is not asked again, while a setup-only slot still needs its verification command',
+  )
+  assert.equal(
+    questions.some(question => question.id.startsWith('workspace-init-setup:')),
+    false,
+    'a slot that already has a setup convention is not asked again',
+  )
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.timing, 'closeout', 'the existing timing is preserved')
+  assert.deepEqual(config.repos.api, existing.repos.api, 'the existing setup is never overwritten')
+  assert.equal(config.repos.web.command, 'pnpm run check')
+  assert.equal(config.repos.web.setup, 'uv sync', 'the setup confirmed earlier survives the verification write')
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 1)
+  assert.equal(audit[0].before.repos.web.setup, 'uv sync')
+  assert.equal(audit[0].after.repos.web.setup, 'uv sync')
+
+  const discovery = executed.result.value.setupDiscovery
+  assert.equal(discovery.status, 'existing')
+  assert.deepEqual(discovery.written, [])
+  assert.equal(discovery.slots.find(slot => slot.slot === 'api').status, 'existing')
+  assert.equal(discovery.slots.find(slot => slot.slot === 'web').status, 'existing')
 })

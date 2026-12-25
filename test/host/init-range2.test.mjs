@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -115,6 +115,9 @@ function answerInterview(request) {
       if (question.id.startsWith('workspace-init-verify:')) {
         return { id: question.id, selected: [] }
       }
+      if (question.id.startsWith('workspace-init-setup:')) {
+        return { id: question.id, selected: [] }
+      }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
     }),
   }
@@ -147,6 +150,9 @@ function defaultInterview(overrides = {}) {
         return { id: question.id, ...overrides[question.id] }
       }
       if (question.id.startsWith('workspace-init-verify:')) {
+        return { id: question.id, selected: [] }
+      }
+      if (question.id.startsWith('workspace-init-setup:')) {
         return { id: question.id, selected: [] }
       }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
@@ -188,7 +194,7 @@ test('range 2 runs the same fixed interview, drafts missing PRD/design with TBD 
   assert.match(executed.text, /range 2/i)
   assert.deepEqual(
     questions.map(question => question.id),
-    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions', 'workspace-init-verify:api'],
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions', 'workspace-init-verify:api', 'workspace-init-setup:api'],
     'range 2 reuses the fixed requirements interview, then asks the verification-config confirmation for the listed slot',
   )
   const verifyQuestion = questions.find(question => question.id === 'workspace-init-verify:api')
@@ -541,4 +547,73 @@ test('the user-invocable workspace-init skill reaches the same range-2 flow', as
   const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
   assert.equal(recordIds(ledger).length, 1)
   assert.match(ledger, /Workspace initialization \(range 2\)\./u)
+})
+
+async function installRepoSlots(workspace, title, slots) {
+  for (const { slot, files = {} } of slots) {
+    await mkdir(join(workspace, slot), { recursive: true })
+    for (const [relative, content] of Object.entries(files)) {
+      const path = join(workspace, slot, relative)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+  }
+  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndex(title, slots.map(({ slot }) => ({
+    slot,
+    repository: `${slot}-repo`,
+    branch: `feat-${slot}`,
+  }))), 'utf8')
+}
+
+test('range 2 also probes and confirms environment setup conventions after the verification commands', async () => {
+  const title = 'Range Two Setup'
+  const { workspace, agent } = await createWorkspace('range2-setup', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\npython = "3.12.0"\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 2, 'requirements/setup.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-verify:api': { selected: ['pnpm run check'] },
+    'workspace-init-setup:api': { selected: ['mise install'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.ok(ids.includes('workspace-init-setup:api'), 'range 2 probes the setup convention as well')
+  assert.ok(
+    ids.indexOf('workspace-init-setup:api') > ids.indexOf('workspace-init-verify:api'),
+    'the setup question comes after the verification-command question',
+  )
+  const setupQuestion = questions.find(question => question.id === 'workspace-init-setup:api')
+  assert.deepEqual(setupQuestion.options.map(option => option.label), ['mise install', 'pnpm install'])
+  assert.match(setupQuestion.detail, /\.mise\.toml/u)
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.repos.api.command, 'pnpm run check')
+  assert.equal(config.repos.api.setup, 'mise install')
+  const audit = (await readFile(join(workspace, '.scratch', 'verify-config-audit.jsonl'), 'utf8'))
+    .trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  assert.equal(audit.length, 2)
+  assert.equal(audit[1].after.repos.api.setup, 'mise install')
+  assert.match(audit[1].reason, /environment setup/u)
+
+  assert.equal(executed.result.value.setupDiscovery.status, 'written')
+  assert.deepEqual(executed.result.value.setupDiscovery.written, ['api'])
+  assert.match(executed.text, /Environment setup discovery/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'prd.md')), true,
+    'range 2 still drafts the missing PRD/design after the setup confirmation')
 })

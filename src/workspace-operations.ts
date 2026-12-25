@@ -84,10 +84,11 @@ import {
   workspaceVerifyConfigPath,
 } from './workspace-verify-config.js'
 import type {
+  WorkspaceVerificationConfig,
   WorkspaceVerifyConfigAuditEntry,
   WorkspaceVerifyConfigRepoUpdate,
 } from './workspace-verify-config.js'
-import type { VerificationConfig, VerificationTiming } from './config.js'
+import type { VerificationTiming } from './config.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -372,7 +373,7 @@ export interface WorkspaceVerifyConfigReadResult {
   workspace: WorkspaceSummary
   status: 'absent' | 'valid' | 'invalid'
   /** The normalized effective config; present only for a valid file. */
-  config?: VerificationConfig
+  config?: WorkspaceVerificationConfig
   /** The read-path validation problem; present only for an invalid file. */
   error?: string
   /** Human-readable summary plus the full audit trail. */
@@ -405,9 +406,9 @@ export interface SetWorkspaceVerifyConfigInput {
 export interface SetWorkspaceVerifyConfigResult {
   workspace: WorkspaceSummary
   /** The normalized config now on disk and immediately visible to the read path. */
-  config: VerificationConfig
+  config: WorkspaceVerificationConfig
   /** The normalized config before the write; `null` when no file existed yet. */
-  before: VerificationConfig | null
+  before: WorkspaceVerificationConfig | null
   /** The trimmed human-confirmed reason recorded in the audit trail. */
   reason: string
   /** Session id of the bound Domain Lead that wrote. */
@@ -664,10 +665,14 @@ function describeRestored(restored: { spec: boolean; issues: boolean }): string 
 }
 
 /** Render one verification config as a short readable summary. */
-function describeVerifyConfig(config: VerificationConfig): string {
+function describeVerifyConfig(config: WorkspaceVerificationConfig): string {
   const slots = Object.entries(config.repos)
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([slot, entry]) => `${slot} = ${JSON.stringify(entry.command)} (timeoutMs ${entry.timeoutMs})`)
+    .map(([slot, entry]) => {
+      const command = entry.command === undefined ? '(no verify command)' : JSON.stringify(entry.command)
+      const setup = entry.setup === undefined ? '' : `, setup ${JSON.stringify(entry.setup)}`
+      return `${slot} = ${command} (timeoutMs ${entry.timeoutMs}${setup})`
+    })
   return `timing ${config.timing}; ${slots.length === 0 ? 'no slot commands' : slots.join('; ')}`
 }
 

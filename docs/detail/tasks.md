@@ -24,6 +24,8 @@
 
 - 范围 1/2 的 `execute` 在固定访谈后自动探测验证候选：只读每个 `WORKSPACE.md` 仓库 slot 的 `package.json` scripts / `Makefile` / CI 配置 / README，给出全量验证命令候选与「相关测试」入口；用固定 `ask_user_question` 卡片让每个尚未配置的 slot 由人确认（可自填命令或跳过）。只有确认后才经 DL 验证配置写入口写进 `.scratch/verify-config.json`（同一校验与审计）；未确认 / 超时 / 空答案不写；探测不到时明说「没有探测到验证命令」、不猜；已配置的 slot 不问不覆盖（timing 保持），已有文件非法时不覆盖并报告。工具结果带 `verifyDiscovery`（每 slot 的候选、来源、状态与写入结果）。详见[验证与集成](verify.md)的初始发现段。
 
+- 环境搭建约定（env-setup-conventions/01）：范围 1/2 的 `superagent_init` `execute` 在 verify 命令探测之后，对每个尚未配置 `setup` 的 slot 只读探测环境搭建候选：`.mise.toml`（`mise install` 及 setup 类 task）、`uv.lock`（`uv sync`）、`pyproject.toml`（poetry / pdm / uv / `[project]`）、`package.json` 的 `packageManager`（对应管理器的 `install`）与仓库本地 dev 文档（如 `.agents/skills/local-dev-validation/SKILL.md`、README / AGENTS / CONTRIBUTING；只取文档里真实出现的 setup 命令）。用固定 `ask_user_question` 卡片（`workspace-init-setup:<slot>`）把人选的候选或自填命令经同一个 DL verify-config 写入口写进 `.scratch/verify-config.json` 的 `repos[slot].setup`（可选的环境搭建命令文本）并留审计；跳过 / 超时 / 空答案不写且不阻塞，探测不到时明说「没有探测到环境搭建约定」不编造，已有 `setup` 不问不覆盖，已有文件非法时整步跳过并报告。`get-verify-config` 读回 `setup`，`set-verify-config` 接受可选 `setup` 并对 slot 做字段级部分更新（省略的 command / timeoutMs / setup 保持该 slot 原值）。`setup` 是软约定：Host 不执行、不检查 `.venv` / `node_modules`；Worker 在本 task worktree 自己执行、可偏离但在 Report 说明（Task Packet `testEnvironment` 默认带出由后续票实现）。工具结果带 `setupDiscovery`（每 slot 的候选、来源、状态与写入结果）。详见[验证与集成](verify.md)的初始发现段。
+
 ### 需求 Grill（`workspace-grill-with-docs`）
 
 - 可选、仅人触发：spec 前由人显式 `/workspace-grill-with-docs` 启动；不做强制闸门，不拦 `/workspace-dispatch`，模型与 Worker 都不能调用。

@@ -14,6 +14,7 @@ const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
 const workspaceDispatch = readSkillBody('assets/skills/workspace-dispatch.md')
 const workspaceRetro = readSkillBody('assets/skills/workspace-retro.md')
+const workspaceInit = readSkillBody('assets/skills/workspace-init.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -425,4 +426,19 @@ test('workspace-retro is a human-only Workspace retrospective over existing reco
   assert.match(workspaceRetro, /Do not write a markdown retro report/i)
   assert.match(workspaceRetro, /draft Task ticket/i)
   assert.match(workspaceRetro, /"action": "finish"/)
+})
+
+test('workspace-init documents the environment setup convention probe and human confirmation', () => {
+  assert.match(workspaceInit, /Environment setup convention discovery/)
+  assert.match(workspaceInit, /after the verification-command probe/)
+  assert.match(workspaceInit, /\.mise\.toml/)
+  assert.match(workspaceInit, /uv\.lock/)
+  assert.match(workspaceInit, /pyproject\.toml/)
+  assert.match(workspaceInit, /packageManager/)
+  assert.match(workspaceInit, /local dev documentation/)
+  assert.match(workspaceInit, /ask_user_question/)
+  assert.match(workspaceInit, /repos\[slot\]\.setup/)
+  assert.match(workspaceInit, /skipped or unanswered card writes nothing/)
+  assert.match(workspaceInit, /never invents a setup command/)
+  assert.match(workspaceInit, /Existing setup conventions are not asked/)
 })
