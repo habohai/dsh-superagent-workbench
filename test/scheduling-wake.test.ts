@@ -354,6 +354,48 @@ test('a repo slot setup becomes the default testEnvironment with a task-worktree
   assert.ok(testEnvironment.includes(DEFAULT_TASK_TEST_ENVIRONMENT))
 })
 
+test('a multi-line setup default testEnvironment text is complete', () => {
+  const derived = deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/07',
+    title: 'fallback title',
+    content: CLEAN_TICKET,
+    repoSlots: ['dsh-superagent-workbench'],
+    setupByRepo: { 'dsh-superagent-workbench': 'mise install\npnpm install' },
+  })
+
+  assert.equal(derived.kind, 'plan')
+  if (derived.kind !== 'plan') return
+  assert.equal(
+    derived.plan.repos[0]?.testEnvironment,
+    'Environment setup convention (run it in this task worktree): mise install\n'
+      + 'pnpm install\n'
+      + 'You may deviate from this setup, but explain why in the Report. '
+      + DEFAULT_TASK_TEST_ENVIRONMENT,
+    'multi-line setup text stays verbatim and the full deviation hint is kept',
+  )
+})
+
+test('a single-line setup default testEnvironment keeps the full hint', () => {
+  const derived = deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/07',
+    title: 'fallback title',
+    content: CLEAN_TICKET,
+    repoSlots: ['dsh-superagent-workbench'],
+    setupByRepo: { 'dsh-superagent-workbench': 'mise install && pnpm install' },
+  })
+
+  assert.equal(derived.kind, 'plan')
+  if (derived.kind !== 'plan') return
+  assert.equal(
+    derived.plan.repos[0]?.testEnvironment,
+    'Environment setup convention (run it in this task worktree): mise install && pnpm install\n'
+      + 'You may deviate from this setup, but explain why in the Report. '
+      + DEFAULT_TASK_TEST_ENVIRONMENT,
+  )
+})
+
 test('a repo slot without setup keeps the old default even when another slot has one', () => {
   const derived = deriveTaskPlanFromTicket({
     feature: 'demo',

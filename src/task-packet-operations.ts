@@ -748,6 +748,17 @@ function requireTaskIdText(value: unknown): string {
   return value.trim()
 }
 
+/**
+ * Push one `- Name: value` list field. A value that spans several lines keeps
+ * every continuation line indented to the list item's content column so the
+ * markdown still reads as the same field instead of leaking bare lines.
+ */
+function pushTaskPacketTextField(lines: string[], name: string, value: string): void {
+  const [first = '', ...continuations] = value.split(/\r\n?|\n/u)
+  lines.push(`  - ${name}: ${first}`)
+  for (const continuation of continuations) lines.push(`    ${continuation}`)
+}
+
 function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
   const lines: string[] = [
     `# Task Packet ${packet.contract.id} — ${packet.contract.title}`,
@@ -793,10 +804,10 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
       for (const module of repo.writableModules) lines.push(`    - ${module}`)
     }
     if (repo.testEnvironment !== undefined) {
-      lines.push(`  - Test environment: ${repo.testEnvironment}`)
+      pushTaskPacketTextField(lines, 'Test environment', repo.testEnvironment)
       lines.push('  - Test environment note: context for the change-relevant tests you run; the Host runs the configured full verification after integration, so do not run a full-suite command such as `pnpm check` yourself.')
     }
-    if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
+    if (repo.testEvidence !== undefined) pushTaskPacketTextField(lines, 'Test evidence', repo.testEvidence)
   }
   lines.push('', '## Confirmed facts')
   lines.push(`- Facts file: ${packet.context.facts}`)
@@ -896,6 +907,9 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
   }
   let current: DraftRepo | undefined
   let listField: 'writablePaths' | 'writableModules' | undefined
+  // The free-text fields keep the lines indented to the list item's content
+  // column as continuation lines of the same field.
+  let textField: 'testEnvironment' | 'testEvidence' | undefined
   const finalize = (): void => {
     if (current === undefined) return
     if (current.requirementWorktree === undefined || current.requirementWorktree.trim() === '') {
@@ -925,6 +939,13 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
     current = undefined
   }
   for (const line of section) {
+    if (textField !== undefined) {
+      if (current !== undefined && line.startsWith('    ')) {
+        current[textField] = `${current[textField] ?? ''}\n${line.slice(4)}`
+        continue
+      }
+      textField = undefined
+    }
     if (line.startsWith('- ')) {
       listField = undefined
       const value = line.slice(2).trim()
@@ -988,8 +1009,13 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       else if (name === 'Branch') current.branch = rawValue
       else if (name === 'Baseline') current.baseline = rawValue
       else if (name === 'Contract tag') current.contractTag = rawValue
-      else if (name === 'Test environment') current.testEnvironment = rawValue
-      else if (name === 'Test evidence') current.testEvidence = rawValue
+      else if (name === 'Test environment') {
+        current.testEnvironment = rawValue
+        textField = 'testEnvironment'
+      } else if (name === 'Test evidence') {
+        current.testEvidence = rawValue
+        textField = 'testEvidence'
+      }
       else if (name === 'Writable paths') {
         if (rawValue === '') listField = 'writablePaths'
         else if (rawValue === '(none)') current.writablePaths = []
