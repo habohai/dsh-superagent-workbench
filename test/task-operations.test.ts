@@ -10,7 +10,7 @@ import {
   parseTicketWriteScope,
   writeScopeOverlapFile,
 } from '../src/task-tickets.js'
-import { TaskOperationError, createTaskOperations } from '../src/task-operations.js'
+import { TaskOperationError, createTaskOperations, isLateDependencyTitle } from '../src/task-operations.js'
 import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
 import { featureDependencyGraph } from '../src/feature-schedulability.js'
 import {
@@ -52,6 +52,8 @@ const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string) =
 
 interface TicketSpec {
   number: string
+  /** Custom ticket title; defaults to `Task <number>`. */
+  title?: string
   execution?: string
   blockedBy?: string
   /** The backticked contents of one `**写范围：**` line (absent = no field). */
@@ -88,6 +90,12 @@ async function writeFeature(
       ticket.execution ?? 'pending',
       ticket.blockedBy ?? 'None (can start immediately)',
     ).replace('**Worker:** none', `**Worker:** ${ticket.worker ?? 'none'}`)
+    if (ticket.title !== undefined) {
+      content = content.replace(
+        `# ${ticket.number}: Task ${ticket.number}`,
+        `# ${ticket.number}: ${ticket.title}`,
+      )
+    }
     if (ticket.writeScope !== undefined) {
       content = content.replace('\n## Executions', `\n**写范围：** ${ticket.writeScope}\n\n## Executions`)
     }
@@ -665,6 +673,139 @@ test('a failed or timed-out experience lookup only warns and still creates the t
     assert.equal(warned.length, 1, 'the timeout is logged exactly once')
     assert.match(warned[0] ?? '', /reading the experience pool failed/u)
   }, { experience: { repairs: hanging, timeoutMs: 5, warn: message => warned.push(message) } })
+})
+
+test('report_bug hints at an unfinished regression/acceptance ticket that does not depend on the new ticket yet', async () => {
+  await withHome('task-late-dependency-hint', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'done' },
+      { number: '11', title: 'Ordinary pending follow-up', execution: 'pending' },
+      { number: '12', title: '回归与验收', execution: 'pending', blockedBy: '01' },
+    ])
+    const candidatePath = join(root, '.scratch', 'demo', 'issues', '12-task.md')
+    const candidateBefore = await readFile(candidatePath, 'utf8')
+
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      regressionOf: 'demo/01',
+    })
+    assert.equal(created.changed, true, 'the bug ticket is still created')
+    assert.equal(created.task.id, 'demo/13')
+    assert.equal(created.task.execution, 'draft')
+    const hints = created.lateDependencyHints ?? []
+    assert.equal(hints.length, 1)
+    const hint = hints[0]!
+    assert.equal(hint.newTicket, 'demo/13')
+    assert.deepEqual(hint.candidates.map(candidate => candidate.id), ['demo/12'],
+      'only the regression/acceptance ticket is named, not the ordinary pending ticket')
+    assert.equal(hint.candidates[0]!.title, '回归与验收')
+    assert.equal(hint.candidates[0]!.execution, 'pending')
+    assert.equal(hint.candidates[0]!.file, '.scratch/demo/issues/12-task.md')
+    assert.match(hint.hint, /demo\/12/)
+    assert.match(hint.hint, /demo\/13/)
+    assert.match(hint.hint, /Blocked by/)
+    assert.equal(hint.hint.includes('demo/11'), false, 'an unrelated pending ticket is not noise')
+    assert.equal(
+      await readFile(candidatePath, 'utf8'),
+      candidateBefore,
+      'the hint is read-only: the candidate ticket is byte-identical (Blocked by is not rewritten)',
+    )
+  })
+})
+
+test('report_bug renders the late-dependency hint in Chinese when the Host prefers zh', async () => {
+  await withHome('task-late-dependency-hint-zh', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'done' },
+      { number: '12', title: '回归与验收', execution: 'pending', blockedBy: '01' },
+    ])
+    const created = await tasks.reportBug({ agent, ...BUG_BASE, regressionOf: 'demo/01' })
+    const hint = created.lateDependencyHints?.[0]
+    assert.ok(hint)
+    assert.match(hint.hint, /晚加票依赖提示（只读）/)
+    assert.match(hint.hint, /手动/)
+    assert.match(hint.hint, /demo\/13/)
+    assert.equal(hint.hint.includes('Late-dependency'), false)
+  }, { language: 'zh' })
+})
+
+test('report_bug does not hint when the candidate already depends on the new ticket, is done, or has an ordinary title', async () => {
+  const cases: Array<{ label: string; tickets: TicketSpec[] }> = [
+    {
+      label: 'already-dependent',
+      tickets: [
+        { number: '01', execution: 'done' },
+        { number: '12', title: '回归与验收', execution: 'pending', blockedBy: '13' },
+      ],
+    },
+    {
+      label: 'done',
+      tickets: [
+        { number: '01', execution: 'done' },
+        { number: '12', title: '回归与验收', execution: 'done', blockedBy: '01' },
+      ],
+    },
+    {
+      label: 'ordinary-title',
+      tickets: [
+        { number: '01', execution: 'done' },
+        { number: '12', title: 'Ordinary pending follow-up', execution: 'pending' },
+      ],
+    },
+    {
+      label: 'dropped',
+      tickets: [
+        { number: '01', execution: 'done' },
+        { number: '12', title: '回归与验收', execution: 'dropped', blockedBy: '01' },
+      ],
+    },
+  ]
+  for (const testCase of cases) {
+    await withHome(`task-late-dependency-${testCase.label}`, async (root, tasks, agent) => {
+      await writeFeature(root, 'demo', testCase.tickets)
+      const created = await tasks.reportBug({
+        agent,
+        ...BUG_BASE,
+        regressionOf: 'demo/01',
+      })
+      assert.equal(created.changed, true, `${testCase.label}: the bug ticket is still created`)
+      assert.equal(created.task.id, 'demo/13')
+      assert.deepEqual(created.lateDependencyHints, [], `${testCase.label}: no candidate, no hint`)
+    })
+  }
+
+  // With the blocker already naming the new ticket, the refreshed view really
+  // resolves that dependency: 12 is not reported because it is no longer a gap.
+  await withHome('task-late-dependency-resolved', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'done' },
+      { number: '12', title: '回归与验收', execution: 'pending', blockedBy: '13' },
+    ])
+    const created = await tasks.reportBug({ agent, ...BUG_BASE, regressionOf: 'demo/01' })
+    const listed = await tasks.list({ agent, feature: 'demo' })
+    const candidate = listed.tasks.find(task => task.id === 'demo/12')
+    assert.ok(candidate)
+    assert.ok(candidate.blockers.some(blocker => (
+      blocker.resolved && blocker.taskId === created.task.id
+    )), 'the candidate is blocked by the new ticket in the refreshed feature view')
+  })
+})
+
+test('late-dependency title matching covers the five keywords case-insensitively and ignores ordinary titles', () => {
+  for (const title of [
+    '回归检查',
+    '验收用例',
+    'E2E suite',
+    'e2e',
+    'Verification pass',
+    'acceptance criteria',
+  ]) {
+    assert.equal(isLateDependencyTitle(title), true, title)
+  }
+  for (const title of ['Fix the save button', 'Documentation update', '']) {
+    assert.equal(isLateDependencyTitle(title), false, title)
+  }
 })
 
 test('injection B appends the same-class summary to existing blocked copy and never adds a row', async () => {

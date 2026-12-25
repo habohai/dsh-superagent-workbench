@@ -991,6 +991,103 @@ test('a review-generated finding ticket carries Docs domain, write scope and acc
   }
 })
 
+test('a findings review hints at an unfinished regression/acceptance ticket that does not depend on the new finding Task yet', async () => {
+  const h = await harness({
+    tasks: [
+      doneTask('01'),
+      task({
+        number: '12',
+        title: '回归与验收',
+        execution: 'draft',
+        eligibility: 'not-pending',
+        ready: false,
+        reasons: ['execution is draft'],
+      }),
+    ],
+  })
+  try {
+    // Force the next finding ticket number to 02 so it does not collide with
+    // the seeded done Task 01 in the fake Task list.
+    await mkdir(join(h.root, '.scratch', 'demo', 'issues'), { recursive: true })
+    await writeFile(join(h.root, '.scratch', 'demo', 'issues', '01-done.md'), '# 01: done\n', 'utf8')
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'A finding needs a follow-up Task.',
+      findings: ['The header validation is missing.'],
+      findingTasks: [findingTask('Add the header test')],
+    })
+    assert.deepEqual(result.createdTaskIds, ['demo/02'])
+    assert.equal(result.lateDependencyHints?.length, 1,
+      'the new finding Task gets a late-dependency reminder')
+    const hint = result.lateDependencyHints![0]!
+    assert.equal(hint.newTicket, 'demo/02')
+    assert.deepEqual(hint.candidates.map(candidate => candidate.id), ['demo/12'])
+    assert.equal(hint.candidates[0]!.execution, 'draft')
+    assert.match(hint.hint, /demo\/12/)
+    assert.match(hint.hint, /demo\/02/)
+    assert.match(hint.hint, /Blocked by/)
+    assert.ok(result.message.includes(hint.hint), 'the reminder is part of the record message')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a findings review does not hint when the candidate already depends on the new finding Task, is done, or has an ordinary title', async () => {
+  const candidate = (overrides: Partial<TaskView>): TaskView => task({
+    number: '12',
+    title: '回归与验收',
+    execution: 'draft',
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: ['execution is draft'],
+    ...overrides,
+  })
+  const cases: Array<{ label: string; tasks: TaskView[] }> = [
+    {
+      label: 'already-dependent',
+      tasks: [
+        doneTask('01'),
+        candidate({
+          blockedBy: '02',
+          blockers: [{ raw: '02', resolved: true, taskId: 'demo/02' }],
+        }),
+      ],
+    },
+    {
+      label: 'done',
+      tasks: [doneTask('01'), { ...doneTask('12'), title: '回归与验收' }],
+    },
+    {
+      label: 'ordinary-title',
+      tasks: [doneTask('01'), candidate({ title: 'Ordinary follow-up' })],
+    },
+  ]
+  for (const testCase of cases) {
+    const h = await harness({ tasks: testCase.tasks })
+    try {
+      await mkdir(join(h.root, '.scratch', 'demo', 'issues'), { recursive: true })
+      await writeFile(join(h.root, '.scratch', 'demo', 'issues', '01-done.md'), '# 01: done\n', 'utf8')
+      const result = await h.operations.record({
+        agent: agent(),
+        feature: 'demo',
+        reviewer: 'code-review',
+        verdict: 'findings',
+        summary: 'A finding needs a follow-up Task.',
+        findings: ['The header validation is missing.'],
+        findingTasks: [findingTask('Add the header test')],
+      })
+      assert.deepEqual(result.createdTaskIds, ['demo/02'], testCase.label)
+      assert.deepEqual(result.lateDependencyHints, [], `${testCase.label}: no candidate, no hint`)
+      assert.equal(result.message.includes('Late-dependency'), false, testCase.label)
+    } finally {
+      await rm(h.root, { recursive: true, force: true })
+    }
+  }
+})
+
 test('a findingTask missing Docs domain, write scope or acceptance is refused before any ticket is written', async () => {
   const complete = {
     title: 'Complete the finding',
