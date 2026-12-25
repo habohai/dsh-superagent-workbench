@@ -1094,3 +1094,78 @@ test('the waiting-integration tick self-heals a queued integrate request whose p
   assert.equal(settled.attempts, 1, 'the self-healed request was claimed exactly once')
   realQueue.stop()
 })
+
+test('a failed integrate stops the run after one request and does not requeue the review ticket', async () => {
+  const state = { handledWakes: 0, starts: [], acks: 0, reviewAcks: 0, reviewRecorded: false, stoppedResult: '' }
+  const worker = scriptedWorker({
+    'demo/01': {
+      async commit(info) {
+        for (const worktree of info.worktrees) {
+          await mkdir(join(worktree, 'src'), { recursive: true })
+          await writeFile(join(worktree, 'src', 'task-01.ts'), 'task demo/01\n', 'utf8')
+          runGit(['add', 'src/task-01.ts'], worktree)
+          runGit(['commit', '-q', '-m', 'task demo/01'], worktree)
+          // Commit the Worker's work but leave an uncommitted leftover, so the
+          // integration preflight refuses with a terminal dirty-task-worktree
+          // failure (the request, not the verification, fails).
+          await writeFile(join(worktree, 'leftover.txt'), 'uncommitted worker work\n', 'utf8')
+        }
+      },
+    },
+  })
+  const provider = nextProvider('integrate-failed')
+  registerAdapter(provider, resumableDirector(state, worker))
+  const { workspace } = await createBoundWorkspaceWithRepos('integrate-failed', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-first.md', ticketBody('01', 'First widget'))
+  await writeTestSpec(workspace, 'demo')
+  const controller = await ensureTestController(ctx, host, provider)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.equal(value.status, 'delegated')
+  assert.ok(value.grantId)
+
+  await waitUntil(
+    async () => (await readRunStore().read()).runs[runKey]?.status === 'stopped',
+    'the run to stop after the failed integration',
+  )
+
+  const record = (await readRunStore().read()).runs[runKey]
+  assert.equal(record.stopReason, 'integration-failed')
+  assert.equal(record.stopTaskId, 'demo/01')
+  assert.match(record.stopMessage, /Task demo\/01 integration could not run: dirty-task-worktree/u)
+  assert.match(record.stopMessage, /leftover\.txt/u)
+  assert.ok(record.stoppedAt, 'the failed integration is a terminal stopped run')
+
+  const requests = (await readQueueStore().read()).workspaces[workspace]?.requests ?? []
+  const integrates = requests.filter(request => request.kind === 'integrate' && request.task === 'demo/01')
+  assert.equal(integrates.length, 1, 'exactly one integrate request is submitted for the review ticket')
+  assert.equal(integrates[0].status, 'failed')
+
+  // Give a buggy loop time to submit the same review ticket again; the single
+  // terminal request must be the only one for this run.
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const later = (await readQueueStore().read()).workspaces[workspace]?.requests ?? []
+  assert.equal(
+    later.filter(request => request.kind === 'integrate' && request.task === 'demo/01').length,
+    1,
+    'the failed run does not requeue the same review ticket in a tight loop',
+  )
+  assert.equal((await readRunStore().read()).runs[runKey]?.status, 'stopped')
+
+  const ticket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-first.md'), 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m,
+    'finalize moves the still-review ticket to blocked for need_you')
+  assert.equal((await readGrantStore().read()).grants[value.grantId]?.status, 'revoked')
+
+  await waitUntil(() => state.stoppedResult !== '', 'the orchestrator to receive the stopped start result')
+  assert.match(state.stoppedResult, /finished: stopped \(integration-failed\)/u)
+  assert.match(state.stoppedResult, /could not run: dirty-task-worktree/u)
+})
