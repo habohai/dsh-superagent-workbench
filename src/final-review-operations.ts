@@ -44,8 +44,9 @@ import type { TrackerPlatform } from './issue-tracker.js'
 import { TICKET_DOCS_DOMAINS, isBugKind } from './task-tickets.js'
 import { clearOrchestratorFailures } from './orchestrator.js'
 import { notifyFeatureChanged } from './notification-observer.js'
-import { partitionFinalisedTasks } from './task-operations.js'
-import type { TaskOperations, TaskView } from './task-operations.js'
+import { hostLanguage } from './host-language.js'
+import { findLateDependencyHints, partitionFinalisedTasks } from './task-operations.js'
+import type { LateDependencyHint, TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
@@ -239,6 +240,13 @@ export interface FinalReviewRecordResult extends FinalReviewStatusResult {
   alreadyRecorded: boolean
   changed: boolean
   createdTaskIds: string[]
+  /**
+   * Read-only late-dependency reminders for the finding Tasks this record
+   * created: one per new ticket that still has unfinished regression/acceptance
+   * candidates whose Blocked by does not name it yet. Empty when none; absent
+   * from idempotent / failed auxiliary results, which created no ticket.
+   */
+  lateDependencyHints?: LateDependencyHint[]
 }
 
 /** Outcome of an auxiliary-reviewer dispatch. */
@@ -1600,15 +1608,29 @@ export function createFinalReviewOperations(
       feature,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
+    // Same read-only late-dependency check as report_bug: after the finding
+    // Task drafts exist and the feature was re-read, name any unfinished
+    // regression/acceptance ticket whose Blocked by does not include a new
+    // finding Task yet. The helper is pure: it never edits a ticket and adds
+    // nothing (empty list, no message text) when there is no candidate.
+    const lateDependencyHints = findLateDependencyHints(
+      refreshed.tasks,
+      findingTaskIds,
+      hostLanguage(ctx),
+    )
     const status = await statusFor(root, feature, agent, refreshed.tasks, record, options.signal)
     const prefix = `Recorded overall review cycle ${cycle} for feature ${feature} (${record.verdict}, reviewer ${record.reviewer}) in ${relativePath}. `
       + `Referenced from Task ${lastTask.id}.`
+    const hintBlock = lateDependencyHints.map(hint => hint.hint).join('\n')
     return {
       ...status,
       alreadyRecorded: false,
       changed: true,
       createdTaskIds: findingTaskIds,
-      message: `${prefix}\n\n${status.closeout.message}`,
+      lateDependencyHints,
+      message: hintBlock === ''
+        ? `${prefix}\n\n${status.closeout.message}`
+        : `${prefix}\n\n${status.closeout.message}\n${hintBlock}`,
     }
   }
 

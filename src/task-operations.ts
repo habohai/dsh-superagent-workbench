@@ -869,6 +869,130 @@ export interface TaskBugMatchResult extends TaskExperienceFields {
 export interface TaskBugReportResult extends TaskMutationResult, TaskExperienceFields {
   file: string
   matches: TaskBugMatch[]
+  /**
+   * Read-only late-dependency reminders for the new ticket, one per new ticket
+   * that has candidates. Empty when no candidate exists (no noise). The real
+   * operation always supplies it; it is optional only for older callers/mocks.
+   */
+  lateDependencyHints?: LateDependencyHint[]
+}
+
+/**
+ * One existing ticket whose title looks like a regression/acceptance ticket
+ * and whose `Blocked by` does not name a newly created ticket yet.
+ */
+export interface LateDependencyCandidate {
+  id: string
+  title: string
+  execution: string
+  file: string
+}
+
+/**
+ * One read-only reminder for a newly created ticket: the existing unfinished
+ * regression/acceptance tickets of the feature that should depend on it but
+ * do not yet. `hint` is the rendered block; it is never empty here.
+ */
+export interface LateDependencyHint {
+  /** The newly created ticket id this reminder is about, e.g. `demo/13`. */
+  newTicket: string
+  /** Existing unfinished tickets that do not list `newTicket` in Blocked by. */
+  candidates: LateDependencyCandidate[]
+  /** Rendered read-only reminder naming every candidate and the manual fix. */
+  hint: string
+}
+
+/** Title keywords that make a ticket look like a regression/acceptance ticket. */
+export const LATE_DEPENDENCY_TITLE_PATTERN = /回归|验收|E2E|verification|acceptance/iu
+
+/**
+ * Whether a ticket title looks like a regression or acceptance ticket.
+ * Matching is a case-insensitive substring test over the five keywords named
+ * by the late-ticket-dependencies spec.
+ * @param title - ticket title.
+ * @returns true when the title names one of the keywords.
+ */
+export function isLateDependencyTitle(title: string): boolean {
+  return LATE_DEPENDENCY_TITLE_PATTERN.test(title)
+}
+
+/**
+ * Existing unfinished regression/acceptance tickets that do not depend on a
+ * newly created ticket yet.
+ *
+ * A candidate is in the same feature (the caller passes that feature's task
+ * views), is not terminal (`done` / `dropped`), has a regression/acceptance
+ * title, and its resolved `Blocked by` does not name `newTicketId`. The newly
+ * created ticket(s) are never candidates themselves. This is a pure read: it
+ * never edits a ticket.
+ * @param tasks - all Task views of the feature after the new ticket exists.
+ * @param newTicketId - the newly created ticket the candidates should depend on.
+ * @param excludedTicketIds - all new ticket ids of this write, so a sibling new
+ *   ticket is not reported as an existing candidate.
+ * @returns candidates in the order of `tasks` (usually ticket-number order).
+ */
+export function findLateDependencyCandidates(
+  tasks: readonly TaskView[],
+  newTicketId: string,
+  excludedTicketIds: readonly string[] = [],
+): LateDependencyCandidate[] {
+  const excluded = new Set<string>([newTicketId, ...excludedTicketIds])
+  return tasks
+    .filter(task => (
+      !excluded.has(task.id)
+      && task.execution !== 'done'
+      && task.execution !== 'dropped'
+      && isLateDependencyTitle(task.title)
+      && !task.blockers.some(blocker => blocker.resolved && blocker.taskId === newTicketId)
+    ))
+    .map(task => ({ id: task.id, title: task.title, execution: task.execution, file: task.file }))
+}
+
+function renderLateDependencyHint(
+  newTicket: string,
+  candidates: readonly LateDependencyCandidate[],
+  language: HostLanguage,
+): string {
+  const count = candidates.length
+  const heading = language === 'zh'
+    ? `晚加票依赖提示（只读）：本 feature 还有 ${count} 张未终态的回归/验收票没有把新票 ${newTicket} 写进 Blocked by。请手动把 ${newTicket} 加进对应票的 Blocked by（不会自动改票）：`
+    : `Late-dependency check (read-only): ${count} unfinished regression/acceptance `
+      + `${count === 1 ? 'ticket does' : 'tickets do'} not list the new ticket ${newTicket} in Blocked by yet. `
+      + `Add ${newTicket} to ${count === 1 ? 'its' : 'their'} Blocked by by hand; nothing was changed automatically:`
+  const lines = candidates.map(candidate => (
+    language === 'zh'
+      ? `- ${candidate.id}「${candidate.title}」（execution=${candidate.execution}）— Blocked by 补上 ${newTicket}`
+      : `- ${candidate.id} ${JSON.stringify(candidate.title)} (execution=${candidate.execution}) — `
+        + `add ${newTicket} to its Blocked by`
+  ))
+  return [heading, ...lines].join('\n')
+}
+
+/**
+ * Render the read-only late-dependency reminders for all tickets created by
+ * one write. A new ticket with no candidate produces no entry, so an empty
+ * return value adds absolutely nothing to the tool message.
+ * @param tasks - all Task views of the feature after the tickets exist.
+ * @param newTicketIds - the newly created ticket ids, in creation order.
+ * @param language - Host language.
+ * @returns one reminder per new ticket that has candidates.
+ */
+export function findLateDependencyHints(
+  tasks: readonly TaskView[],
+  newTicketIds: readonly string[],
+  language: HostLanguage,
+): LateDependencyHint[] {
+  const hints: LateDependencyHint[] = []
+  for (const newTicket of newTicketIds) {
+    const candidates = findLateDependencyCandidates(tasks, newTicket, newTicketIds)
+    if (candidates.length === 0) continue
+    hints.push({
+      newTicket,
+      candidates,
+      hint: renderLateDependencyHint(newTicket, candidates, language),
+    })
+  }
+  return hints
 }
 
 /**
@@ -3565,15 +3689,28 @@ export function createTaskOperations(
         // or slow experience pool can never block or undo ticket creation.
         const records = await experienceLoader(root)()
         const experience = rankExperienceRecords(records, { files, title })
+        const createdView = buildTaskView(created, refreshed, feature)
+        // Read-only late-dependency check: after the ticket exists and the
+        // feature was re-read, name any unfinished regression/acceptance
+        // ticket whose Blocked by does not include the new ticket yet. The
+        // helper is pure, so this never edits a ticket and never affects the
+        // creation result; no candidate yields an empty list and no message
+        // line. Building views only reuses the parser/blocker resolution.
+        const lateDependencyHints = findLateDependencyHints(
+          refreshed.map(ticket => buildTaskView(ticket, refreshed, feature)),
+          [createdView.id],
+          language,
+        )
         return {
           workspace: root,
           feature,
-          task: buildTaskView(created, refreshed, feature),
+          task: createdView,
           changed: true,
           file: `.scratch/${feature}/issues/${fileName}`,
           matches,
           experience,
           experienceHint: renderExperienceHint(experience, language),
+          lateDependencyHints,
         }
       })
     },

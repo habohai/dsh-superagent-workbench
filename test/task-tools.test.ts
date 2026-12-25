@@ -5,7 +5,7 @@ import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { TASK_TOOL_DESCRIPTION_ZH, TASK_TOOL_NAME, registerTaskTools } from '../src/task-tools.js'
 import { EXECUTION_STATES } from '../src/task-tickets.js'
-import type { TaskMutationResult, TaskOperations, TaskView } from '../src/task-operations.js'
+import type { LateDependencyHint, TaskBugReportResult, TaskMutationResult, TaskOperations, TaskView } from '../src/task-operations.js'
 import type { TaskWorktreeOperations, TaskWorktreeResult } from '../src/task-worktree-operations.js'
 import type { TaskIntegrationOperations } from '../src/task-integration-operations.js'
 import type { ExternalIssueOperations } from '../src/external-issue-operations.js'
@@ -282,4 +282,71 @@ test('set_execution to a non-done state never attempts a cleanup', async () => {
 
   assert.equal(cleanupCalls, 0, 'no cleanup is attempted unless the ticket is done')
   assert.equal(value.cleanup, undefined)
+})
+
+function bugReportResult(lateDependencyHints: LateDependencyHint[]): TaskBugReportResult {
+  return {
+    workspace: '/workspace',
+    feature: 'demo',
+    task: { ...taskView('draft'), id: 'demo/13', number: '13', title: 'Host fixture fails' },
+    changed: true,
+    file: '.scratch/demo/issues/13-host-fixture-fails.md',
+    matches: [],
+    experience: [],
+    experienceHint: '',
+    lateDependencyHints,
+  }
+}
+
+test('report_bug carries the read-only late-dependency hint in its result and message only when candidates exist', async () => {
+  const hint: LateDependencyHint = {
+    newTicket: 'demo/13',
+    candidates: [{
+      id: 'demo/12',
+      title: '回归与验收',
+      execution: 'pending',
+      file: '.scratch/demo/issues/12-task.md',
+    }],
+    hint: 'Late-dependency check (read-only): 1 unfinished regression/acceptance ticket does not list '
+      + 'the new ticket demo/13 in Blocked by yet. Add demo/13 to its Blocked by by hand; nothing was '
+      + 'changed automatically:\n- demo/12 "回归与验收" (execution=pending) — add demo/13 to its Blocked by',
+  }
+  const args = {
+    action: 'report_bug',
+    feature: 'demo',
+    title: 'Host fixture fails',
+    phenomenon: 'The existing host fixture stops matching.',
+    reproduction: '1) run the host test 2) observe the mismatch',
+    expected: 'The fixture keeps matching.',
+    actual: 'The fixture fails.',
+    regressionOf: '无',
+    discoverySource: 'a user report on 2026-12-22',
+  }
+
+  const withHintDefinition = registeredTaskDefinition(
+    { reportBug: async () => bugReportResult([hint]) } as unknown as TaskOperations,
+    {} as TaskWorktreeOperations,
+  )
+  const withHint = await withHintDefinition.execute(args, toolExec()) as {
+    message: string
+    lateDependencyHints: LateDependencyHint[]
+  }
+  assert.ok(withHint.message.includes(hint.hint), 'the read-only reminder is appended to the tool message')
+  assert.match(withHint.message, /Created bug ticket demo\/13/)
+  assert.deepEqual(withHint.lateDependencyHints, [hint])
+  assert.deepEqual(validateJsonSchemaValue(withHintDefinition.output.schema, withHint), [])
+
+  const withoutHintDefinition = registeredTaskDefinition(
+    { reportBug: async () => bugReportResult([]) } as unknown as TaskOperations,
+    {} as TaskWorktreeOperations,
+  )
+  const silent = await withoutHintDefinition.execute(args, toolExec()) as {
+    message: string
+    lateDependencyHints: LateDependencyHint[]
+  }
+  assert.deepEqual(silent.lateDependencyHints, [], 'no candidate is an empty list')
+  assert.equal(silent.message.includes('Late-dependency'), false, 'no candidate adds no message text')
+  assert.equal(silent.message.includes(hint.hint), false)
+  assert.ok(silent.message.endsWith('No near-duplicate tickets were found.'))
+  assert.deepEqual(validateJsonSchemaValue(withoutHintDefinition.output.schema, silent), [])
 })
