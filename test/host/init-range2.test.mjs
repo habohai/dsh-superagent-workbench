@@ -682,3 +682,84 @@ test('range 2 skips verification cards covered by the profile and a setup-only w
   assert.equal(visibleWithoutProfile.status, 'unconfigured')
   assert.equal(visibleWithoutProfile.unconfigured, true)
 })
+
+
+test('range 2 materializes a partially covering profile over a setup-only file without losing its setup entries', async () => {
+  const title = 'Range Two Partial Profile Setup Only'
+  const { workspace, agent } = await createWorkspace('range2-partial-profile-setup-only', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'vite build && node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+  ])
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  const existing = {
+    timing: 'each',
+    repos: {
+      profiled: { setup: 'mise install' },
+      web: { setup: 'pnpm install' },
+    },
+  }
+  await writeFile(
+    join(workspace, '.scratch', 'verify-config.json'),
+    `${JSON.stringify(existing, null, 2)}\n`,
+    'utf8',
+  )
+
+  await selectRange(agent, workspace, 2, 'requirements/partial-profile.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-verify:web': { selected: ['pnpm run check'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-verify:')),
+    ['workspace-init-verify:web'],
+    'only the slot not covered by the profile gets a verification card',
+  )
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-setup:')),
+    [],
+    'both setup conventions were already recorded in the setup-only file',
+  )
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['web'])
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.timing, 'closeout', 'the profile timing replaces the ineffective setup-only timing')
+  assert.deepEqual(config.repos.profiled, {
+    command: PROFILE_VERIFY.repos.profiled.command,
+    timeoutMs: PROFILE_VERIFY.repos.profiled.timeoutMs,
+    setup: 'mise install',
+  }, 'the profile command and timeoutMs are materialized and the setup convention survives')
+  assert.equal(config.repos.web.command, 'pnpm run check')
+  assert.equal(config.repos.web.setup, 'pnpm install')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace, profile: PROFILE_VERIFY })
+  assert.equal(resolved.source, 'workspace')
+  if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+  assert.equal(resolved.config.timing, 'closeout')
+  assert.equal(resolved.config.repos.profiled.command, PROFILE_VERIFY.repos.profiled.command)
+  assert.equal(resolved.config.repos.profiled.timeoutMs, PROFILE_VERIFY.repos.profiled.timeoutMs)
+  assert.equal(resolved.config.repos.profiled.setup, 'mise install')
+  assert.equal(resolved.config.repos.web.command, 'pnpm run check')
+  assert.equal(resolved.config.repos.web.setup, 'pnpm install')
+})

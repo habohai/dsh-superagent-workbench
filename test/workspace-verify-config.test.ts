@@ -10,6 +10,8 @@ import {
   MAX_VERIFY_CANDIDATES,
   WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH,
   WORKSPACE_VERIFY_CONFIG_RELATIVE_PATH,
+  applyWorkspaceVerifyConfigUpdate,
+  materializeProfileVerifyConfigUpdate,
   parseWorkspaceVerifyConfig,
   probeWorkspaceSetupCandidates,
   probeWorkspaceVerifyCandidates,
@@ -784,6 +786,78 @@ describe('Workspace verification config writer and audit trail', () => {
       )
       const allowed = await operations.readVerifyConfig({ agent: main })
       assert.equal(allowed.status, 'absent')
+    })
+  })
+
+  test('the profile materialization only carries profile commands for Workspace slots', () => {
+    const profile: VerificationConfig = {
+      timing: 'closeout',
+      repos: {
+        'repo-a': { command: 'profile-a', timeoutMs: 1111 },
+        ghost: { command: 'ghost-command', timeoutMs: 2222 },
+      },
+    }
+    assert.deepEqual(materializeProfileVerifyConfigUpdate({ profile, slots: ['repo-a', 'repo-b'] }), {
+      timing: 'closeout',
+      repos: [{ slot: 'repo-a', command: 'profile-a', timeoutMs: 1111 }],
+    }, 'only profile slots listed by this Workspace are materialized')
+    assert.equal(materializeProfileVerifyConfigUpdate({ profile: undefined, slots: ['repo-a'] }), undefined)
+    assert.equal(materializeProfileVerifyConfigUpdate({
+      profile: { timing: 'closeout', repos: { ghost: { command: 'ghost-command', timeoutMs: 1 } } },
+      slots: ['repo-a'],
+    }), undefined, 'a profile that covers no Workspace slot leaves the init write unchanged')
+    assert.equal(materializeProfileVerifyConfigUpdate({
+      profile: { timing: 'closeout', repos: { 'repo-a': { command: '   ', timeoutMs: 1 } } },
+      slots: ['repo-a'],
+    }), undefined, 'a profile entry without an executable command is not materialized')
+  })
+
+  test('an init confirmation over a partially covering profile materializes its command and timing', async () => {
+    await withVerifyHome('verify-config-partial-profile-init', async (home) => {
+      const { root } = await verifyFixture(home)
+      const partialProfile: VerificationConfig = {
+        timing: 'closeout',
+        repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } },
+      }
+      const slots = ['repo-a', 'repo-b']
+      // Init asks only repo-b (repo-a is covered by the profile) and writes
+      // the human-confirmed command together with the profile materialization.
+      const materialized = materializeProfileVerifyConfigUpdate({ profile: partialProfile, slots })
+      assert.deepEqual(materialized, {
+        timing: 'closeout',
+        repos: [{ slot: 'repo-a', command: 'profile-a', timeoutMs: 1111 }],
+      })
+
+      const updated = await applyWorkspaceVerifyConfigUpdate({
+        workspace: root,
+        allowedSlots: slots,
+        ...(materialized?.timing === undefined ? {} : { timing: materialized.timing }),
+        repos: [
+          ...(materialized?.repos ?? []),
+          { slot: 'repo-b', command: 'human-b' },
+        ],
+        reason: 'workspace-init: the human confirmed verification command',
+        by: 'main-session',
+      })
+      if (!updated.ok) throw new Error(updated.error)
+      assert.equal(updated.ok, true)
+      assert.equal(updated.after.timing, 'closeout')
+      assert.deepEqual(updated.after.repos['repo-a'], { command: 'profile-a', timeoutMs: 1111 })
+      assert.equal(updated.after.repos['repo-b']?.command, 'human-b')
+
+      const onDisk = await readWorkspaceVerifyConfig(root)
+      assert.equal(onDisk.status, 'valid')
+      if (onDisk.status !== 'valid') throw new Error('expected a written config')
+      assert.deepEqual(onDisk.config, updated.after)
+
+      const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: partialProfile })
+      assert.equal(resolved.source, 'workspace',
+        'the command-bearing Workspace file is authoritative after the init write')
+      if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+      assert.equal(resolved.config.timing, 'closeout')
+      assert.deepEqual(resolved.config.repos['repo-a'], { command: 'profile-a', timeoutMs: 1111 },
+        'the previously effective profile command and timeoutMs stay effective')
+      assert.equal(resolved.config.repos['repo-b']?.command, 'human-b')
     })
   })
 })

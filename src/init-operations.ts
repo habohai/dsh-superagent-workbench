@@ -58,6 +58,7 @@ import {
   applyWorkspaceVerifyConfigUpdate,
   gateVerificationConfigOf,
   isSetupOnlyWorkspaceVerifyConfig,
+  materializeProfileVerifyConfigUpdate,
   probeWorkspaceSetupCandidates,
   probeWorkspaceVerifyCandidates,
   profileVerifyConfigOf,
@@ -735,7 +736,8 @@ export function createInitOperations(
     // the effective commands come from the profile in that case (and when
     // there is no file at all). A command-bearing Workspace file stays
     // authoritative with no per-slot merge, exactly like the gate resolver.
-    const profileRepos = profileVerifyConfigOf(ctx)?.repos ?? {}
+    const profileVerify = profileVerifyConfigOf(ctx)
+    const profileRepos = profileVerify?.repos ?? {}
     const effectiveRepos = current.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(current.config)
       ? gateVerificationConfigOf(current.config).repos
       : profileRepos
@@ -836,9 +838,10 @@ export function createInitOperations(
           })
         }
       } else {
-        const latestRepos = latest.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(latest.config)
-          ? gateVerificationConfigOf(latest.config).repos
-          : profileRepos
+        const latestUsesProfile = latest.status !== 'valid' || isSetupOnlyWorkspaceVerifyConfig(latest.config)
+        const latestRepos = latestUsesProfile
+          ? profileRepos
+          : gateVerificationConfigOf(latest.config).repos
         const writes: Array<{ probe: WorkspaceVerifySlotProbe; command: string }> = []
         for (const confirmedSlot of confirmed) {
           const currentCommand = verifyCommandOf(latestRepos[confirmedSlot.probe.slot])
@@ -863,10 +866,21 @@ export function createInitOperations(
               return `${probe.slot}: ${JSON.stringify(command)} `
                 + `(${source === undefined ? 'human-entered command' : `${source.source} · ${source.origin}`})`
             }).join('; ')
+          // Writing a command into a Workspace that fell back to the profile
+          // makes the file command-bearing (authoritative as a whole). Carry
+          // the profile-covered slots and timing in the same write so none of
+          // the previously effective profile config is silently lost.
+          const materialized = latestUsesProfile
+            ? materializeProfileVerifyConfigUpdate({ profile: profileVerify, slots })
+            : undefined
           const updated = await applyWorkspaceVerifyConfigUpdate({
             workspace: root,
             allowedSlots: slots,
-            repos: writes.map(({ probe, command }) => ({ slot: probe.slot, command })),
+            ...(materialized?.timing === undefined ? {} : { timing: materialized.timing }),
+            repos: [
+              ...(materialized?.repos ?? []),
+              ...writes.map(({ probe, command }) => ({ slot: probe.slot, command })),
+            ],
             reason,
             by: String(agent.session.header.id),
           })

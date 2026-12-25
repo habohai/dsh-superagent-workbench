@@ -11,6 +11,12 @@ import {
 } from './helpers/workspace-fixture.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
+const INIT_TOOL = 'superagent_init'
+// A profile that covers only one of the two repository slots (repo-a).
+const PARTIAL_PROFILE = {
+  timing: 'closeout',
+  repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 123_456 } },
+}
 
 let host
 let ctx
@@ -26,7 +32,7 @@ before(async () => {
   verifyConfigModule = await import(
     pathToFileURL(join(host.workspace, 'lib', 'workspace-verify-config.js')).href
   )
-  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  await ctx.plugin(pluginModule, pluginModule.Config({ verify: PARTIAL_PROFILE }))
   // Import resolves and binds a Domain Lead whose queued handover prompt runs
   // the profile's fake model, so the fake adapter must answer instead of
   // leaving a failing turn behind.
@@ -406,4 +412,64 @@ test('a setup-only Host write leaves the profile verify config effective and vis
   assert.deepEqual(afterCommand.config.repos['repo-b'], { command: 'pnpm test', timeoutMs: 4321 })
   assert.equal(afterCommand.config.repos['repo-a'], undefined,
     'the command-bearing file is not merged with the profile slots')
+})
+
+
+test('init confirmation over a partially covering profile materializes the profile command and timing', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-init-partial-profile')
+  const { root, lead, configPath } = fixture
+
+  const selected = await callPanel(ctx, lead, { action: 'init-select', path: root, range: 1 })
+  assert.equal(selected.ok, true, selected.text)
+  assert.equal(selected.value.range, 1)
+  await waitIdle(lead)
+
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:repo-b') {
+          return { id: question.id, selected: [], custom: 'pnpm --filter repo-b check' }
+        }
+        if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, lead, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  assert.deepEqual(
+    questions.filter(question => question.id.startsWith('workspace-init-verify:'))
+      .map(question => question.id),
+    ['workspace-init-verify:repo-b'],
+    'the profile-covered repo-a is not asked; only the remaining slot gets a verification card',
+  )
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['repo-b'])
+
+  const config = JSON.parse(await readFile(configPath, 'utf8'))
+  assert.equal(config.timing, 'closeout', 'the profile timing is materialized with the confirmation')
+  assert.deepEqual(config.repos['repo-a'], PARTIAL_PROFILE.repos['repo-a'],
+    'the profile-covered command and timeoutMs are materialized into the Workspace file')
+  assert.equal(config.repos['repo-b'].command, 'pnpm --filter repo-b check')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({
+    workspace: root,
+    profile: PARTIAL_PROFILE,
+  })
+  assert.equal(resolved.source, 'workspace')
+  if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+  assert.equal(resolved.config.timing, 'closeout')
+  assert.deepEqual(resolved.config.repos['repo-a'], PARTIAL_PROFILE.repos['repo-a'])
+  assert.equal(resolved.config.repos['repo-b'].command, 'pnpm --filter repo-b check')
 })

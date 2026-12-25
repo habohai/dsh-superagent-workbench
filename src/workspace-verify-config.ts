@@ -525,6 +525,40 @@ export interface WorkspaceVerifyConfigUpdate {
   repos?: readonly WorkspaceVerifyConfigRepoUpdate[]
 }
 
+/**
+ * Build the update that materializes a partially covering profile config
+ * alongside an initialization write.
+ *
+ * Initialization asks only the Workspace slots the effective profile fallback
+ * does not cover. When the human confirms a command for one of them while the
+ * Workspace file is absent or setup-only, that write turns the file into a
+ * command-bearing file, and a command-bearing Workspace file is authoritative
+ * as a whole (its `timing` and `repos` are not per-slot merged with the
+ * profile). To keep the previously effective profile config, the same write
+ * must carry every profile-covered Workspace slot (`command` / `timeoutMs`)
+ * and the profile `timing`. Profile entries outside this Workspace's slot list
+ * and entries without an executable command are not materialized. Returns
+ * undefined when the profile covers no Workspace slot with a command, so an
+ * init write without profile coverage is unchanged.
+ * @param input - The plugin profile verify config and the Workspace slot list.
+ * @returns the profile-derived part of the update, or undefined.
+ */
+export function materializeProfileVerifyConfigUpdate(input: {
+  profile: VerificationConfig | undefined
+  slots: readonly string[]
+}): WorkspaceVerifyConfigUpdate | undefined {
+  const profile = input.profile
+  if (profile === undefined) return undefined
+  const allowed = new Set(input.slots)
+  const repos: WorkspaceVerifyConfigRepoUpdate[] = []
+  for (const [slot, entry] of Object.entries(profile.repos)) {
+    if (!allowed.has(slot) || !hasVerificationCommandText(entry.command)) continue
+    repos.push({ slot, command: entry.command, timeoutMs: entry.timeoutMs })
+  }
+  if (repos.length === 0) return undefined
+  return { timing: profile.timing, repos }
+}
+
 /** One append-only record of a verification-config write. */
 export interface WorkspaceVerifyConfigAuditEntry {
   /** ISO 8601 time the write completed. */
