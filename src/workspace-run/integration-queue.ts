@@ -21,13 +21,49 @@ import type { TaskIntegrationResult, TaskVerificationResult } from '../task-inte
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
 import { resolveWorkspaceVerifyConfig } from '../workspace-verify-config.js'
-import type { WorkspaceRunResult } from './contracts.js'
+import type { StopState, WorkspaceRunResult } from './contracts.js'
 import { appendRunProgressActivity, errorText, recordContext, signalOption } from './plan.js'
 import type { RunStateHelpers, WorkspaceRunExecution } from './run-state.js'
 import type { createWorkerDispatch } from './worker-dispatch.js'
 
 /** Worker-dispatch helpers used by the queue consumer (worktree completion). */
 type WorkerDispatch = ReturnType<typeof createWorkerDispatch>
+
+/**
+ * The reviewed Task the run loop may integrate in this round.
+ *
+ * After a `run.stop` no NEW integration starts, but the reviewed result of a
+ * Worker that was allowed to finish is still integrated once (a soft stop lets
+ * its running Worker finish, as the synchronous loop did). That
+ * `integrationDue` entitlement is ONE-SHOT: it is consumed by the submission
+ * it authorises. A request that ends `failed` sets `run.stop`; the consumed
+ * entitlement then cannot bypass that stop and requeue the same review ticket
+ * in a tight loop. If the ticket goes back to `pending` (for example a
+ * superseded integration) and is dispatched again, the next Worker finish adds
+ * a fresh entitlement.
+ *
+ * @param tasks - the readiness view of the feature's Tasks.
+ * @param state - the run loop's stop, entitlement and in-flight bookkeeping.
+ * @returns the Task to submit to `enqueueIntegration`, or undefined.
+ */
+export function takeReviewedIntegration(
+  tasks: readonly TaskView[],
+  state: {
+    stop: StopState | undefined
+    integrationDue: Set<string>
+    inFlight: { has(taskId: string): boolean }
+    pendingOps: readonly Pick<WorkspaceRunPendingRequest, 'purpose' | 'taskId'>[]
+  },
+): TaskView | undefined {
+  const reviewed = tasks.find(task => task.execution === 'review'
+    && !state.inFlight.has(task.id)
+    && !state.pendingOps.some(op => op.purpose === 'integrate' && op.taskId === task.id)
+    && (state.stop === undefined || state.integrationDue.has(task.id)))
+  if (reviewed === undefined) return undefined
+  // The submission this call authorises spends the entitlement.
+  state.integrationDue.delete(reviewed.id)
+  return reviewed
+}
 
 /**
  * Optional scheduling-wake seams of the blocked wait.
@@ -264,13 +300,12 @@ export function createIntegrationQueue(
 
   const integrateReviewed = async (): Promise<boolean> => {
     const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
-    const reviewed = readiness.tasks.find(task => task.execution === 'review'
-      && !inFlight.has(task.id)
-      && !pendingOps.some(op => op.purpose === 'integrate' && op.taskId === task.id)
-      // After a run.stop no NEW integration starts, but the reviewed result
-      // of a Worker that was allowed to finish is still integrated, as
-      // the synchronous loop did before a soft run.stop.
-      && (run.stop === undefined || integrationDue.has(task.id)))
+    const reviewed = takeReviewedIntegration(readiness.tasks, {
+      stop: run.stop,
+      integrationDue,
+      inFlight,
+      pendingOps,
+    })
     if (reviewed === undefined) return false
     await enqueueIntegration(reviewed)
     return true

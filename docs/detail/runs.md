@@ -197,6 +197,12 @@
 - 权限：只有 run 的拥有者（发起 `start` 的会话或编排者）或其创建祖先链上的 live Agent 可以 stop（总控是编排者的父，经祖先链授权；面板以命令接收 Session 为 actor）。越权调用抛 `stop-not-authorized`，不取消任何 Worker；Worker 仍不能调用 `superagent_run`。
 - stop 不自动续跑：run 终态后其 grant 照旧作废；下一次 run 需要总控按 run 权限 / 批次重新签发 grant。硬停留下的 `blocked` 票与任务分支提交保留，供后续 run 续跑。
 
+### 集成失败即停（zero-commit-repo-integration/02）
+
+- 一个 `integrate` 请求以 `failed` 终态（例如 `dirty-task-worktree` 预检拒绝）时，`applyIntegrationResult` 记 `run.stop = { reason: 'integration-failed', taskId, message }`（`message` 是 `Task <id> integration could not run: <原因>` 的可读失败说明），run 随即 finalize 为 `status: "stopped"` / `stopReason: "integration-failed"`；仍在 `review` 的票按停止语义转 `blocked` 进入 `need_you`，等 DL / 新 grant 处理。
+- `run.stop` 之后不新开集成。唯一的例外是「被允许跑完的 Worker 刚落到 `review`」的那一张票：`integrationDue` 的这份资格是**一次性**的，在提交它所授权的 integrate 请求时就消费掉（`integrateReviewed` 经 `takeReviewedIntegration` 选择并消费）。因此失败请求设置 `run.stop` 后，同一张 `review` 票不能再用这份资格绕过 `run.stop` 过滤、在同一个 `superagent_run start` 里重新入队（修掉 15:19:52–15:31:11 的 980 个失败请求紧循环）。柔和停后 Worker 跑完的那一次集成不受影响；票被 `superseded` 回到 `pending` 后再次派发时，下一次 Worker 落 `review` 会给出新的资格。
+- 测试：`test/integration-queue.test.ts` 用假队列断言 integrate 失败后 `run.stop.reason = 'integration-failed'`、只发出 1 个 integrate 请求且不再重入；`test/workspace-run-lifecycle.test.ts` 覆盖 `takeReviewedIntegration` 的一次性资格与 `run.stop` 过滤；`test/host/waiting-integration-blocking.test.mjs` 在真实 Host 用脏的 task worktree 让 integrate 失败，断言 run 停、恰好一个失败请求，票转 `blocked`。
+
 ### 单票取消与级联失效（agent-robustness/35）
 
 - **入口与终态**：`superagent_task` 的 `cancel` action（人 / 领域主责用）要求非空 `reason`。它先把理由作为一条 `Status: dropped` / `Worker: none` / `Reference: cancel:<task>` 的执行记录追加到 `## Executions`，再把票头写成 `Execution: dropped`。`dropped` 是新终态：`set_execution` 既不能创建它，也不能把它改到任何其它状态；重复 `cancel` 是幂等的，不会重复追加记录。
