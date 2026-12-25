@@ -78,6 +78,20 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    write `docs/bugs/`: the Task ticket is the single source of truth for this
    bug.
 
+   **Bug tickets are often late adds.** When a bug ticket joins a feature that
+   already has tickets, apply the same late-add rescan as
+   `/workspace-to-tickets`: re-scan every existing ticket's `Blocked by` and
+   acceptance scope; if an existing regression, acceptance, or integration
+   ticket should wait for this bug's fix, add the new bug ticket to that
+   ticket's `Blocked by` and extend its acceptance to cover the bug fix's
+   acceptance. Show those edits to the existing tickets to the human and make
+   them only after the human confirms. If you leave them unchanged, the DAG
+   makes that existing ticket ready too early: it becomes ready as soon as its
+   old blockers are done, before the bug fix. This never reopens or edits the
+   original done Task. Only the affected `Blocked by` line and acceptance
+   scope change; parser, `Blocked by` semantics and scheduling do not change,
+   and no ticket is rewritten automatically.
+
    The returned ticket has no `**Execution:**` field, so it reads as `draft`:
    it is not ready and is not dispatchable, and it stays `draft` until the
    human explicitly says it is OK to run it. After adding the
