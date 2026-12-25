@@ -1266,7 +1266,9 @@ export function createTaskIntegrationOperations(
         outcome: 'integrated',
         execution: recorded.task.execution as ExecutionState,
         integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
-        notIntegratedRepos: [],
+        notIntegratedRepos: repoResults
+          .filter(repo => repo.status === 'not-integrated')
+          .map(repo => repo.repo),
         repos: repoResults,
         cleanup,
         ...(gate === undefined ? {} : { verification: gate }),
@@ -1523,29 +1525,10 @@ export function createTaskIntegrationOperations(
       return await blocked(joined, problems)
     }
 
-    const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
-    if (emptyMerges.length > 0) {
-      const facts = emptyMerges.map(check => (
-        `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
-          + `0 commits after baseline ${check.baseline}`
-          + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
-      ))
-      throw new TaskIntegrationError(
-        'no-new-commits',
-        `no-new-commits: ${facts.join('; ')}. Refusing to integrate an empty merge; `
-          + 'the task worktree, task branch, and ticket stay in review.',
-        {
-          task: task.id,
-          repos: emptyMerges.map(check => ({
-            repo: check.repo,
-            branch: check.taskBranch,
-            baseline: check.baseline,
-            newCommits: check.newCommits,
-          })),
-        },
-      )
-    }
-
+    // A dirty task worktree is the reliable sign of a forgotten commit: the
+    // Worker changed files but never committed them. Check it before the
+    // all-zero refusal so that case is still refused naming the dirty paths,
+    // and never merge a partially committed Task. This gate is unchanged.
     const dirtyWorktrees = gateChecks.filter(check => check.dirtyPaths.length > 0)
     if (dirtyWorktrees.length > 0) {
       const facts = dirtyWorktrees.map((check) => {
@@ -1570,6 +1553,45 @@ export function createTaskIntegrationOperations(
           })),
         },
       )
+    }
+
+    // A write scope is permission to change, not an obligation to change.
+    // A repository with 0 commits after its baseline is a no-op: merge nothing
+    // for it, record not-integrated + reason in its result, and integrate the
+    // remaining repositories that carry real commits. Only a Task whose every
+    // repository has 0 commits is still refused.
+    const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
+    if (gateChecks.length > 0 && emptyMerges.length === gateChecks.length) {
+      const facts = emptyMerges.map(check => (
+        `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
+          + `0 commits after baseline ${check.baseline}`
+          + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
+      ))
+      throw new TaskIntegrationError(
+        'no-new-commits',
+        `no-new-commits: ${facts.join('; ')}. Refusing to integrate a Task with 0 commits in every repository: `
+          + 'at least one repository must carry a real commit after its baseline. '
+          + 'The task worktree, task branch, and ticket stay in review.',
+        {
+          task: task.id,
+          repos: emptyMerges.map(check => ({
+            repo: check.repo,
+            branch: check.taskBranch,
+            baseline: check.baseline,
+            newCommits: check.newCommits,
+          })),
+        },
+      )
+    }
+    const emptyMergeRepos = new Set(emptyMerges.map(check => check.repo))
+    for (const check of emptyMerges) {
+      const result = repoResults.find(candidate => candidate.repo === check.repo)
+      if (result === undefined) continue
+      result.status = 'not-integrated'
+      result.reason = `no-op: repository ${JSON.stringify(check.repo)} task branch `
+        + `${JSON.stringify(check.taskBranch)} has 0 commits after baseline ${check.baseline}; `
+        + 'a write scope permits changes but does not require them, so there is nothing to merge '
+        + 'and the repository was not integrated'
     }
 
     // A done Report for a write Task must name at least one commit that is
@@ -1658,6 +1680,11 @@ export function createTaskIntegrationOperations(
           stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
           if (result !== undefined) result.reason = stopReason
           break
+        }
+        if (emptyMergeRepos.has(resource.repo)) {
+          // 0 commits after baseline is a no-op (recorded before this merge
+          // loop): do not merge anything for this repository.
+          continue
         }
         let merged
         try {
@@ -1775,6 +1802,11 @@ export function createTaskIntegrationOperations(
             const outputs = new Map<string, VerificationOutput>()
             const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
             for (const resource of packet.resources.repos) {
+              // A 0-commit write-scope repository is a no-op and was not
+              // merged; post-integration verification only covers the
+              // repositories this Task actually integrated.
+              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
+              if (repoResult?.status !== 'integrated') continue
               const repoConfig = resolved.config.repos[resource.repo]
               await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
               const result = await verifyRequirementWorktree({
@@ -1794,7 +1826,6 @@ export function createTaskIntegrationOperations(
                   .join('\n'),
               })
               results.push(result)
-              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
               if (repoResult !== undefined) repoResult.verification = result
             }
             // Persist the full failed output and name its path on the failed repos.
@@ -1870,13 +1901,17 @@ export function createTaskIntegrationOperations(
       })
     }
 
+    const integratedRepoResults = repoResults.filter(result => result.status === 'integrated')
     const verification = [
-      ...repoResults.map(result => (
+      ...integratedRepoResults.map(result => (
         `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
           + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
       )),
-      ...repoResults.map(result => (
+      ...integratedRepoResults.map(result => (
         `repository ${result.repo}: requirement HEAD ${result.mergeCommit} differs from baseline ${result.baseline}`
+      )),
+      ...repoResults.filter(result => result.status === 'not-integrated').map(result => (
+        `repository ${result.repo}: no-op, 0 commits after baseline ${result.baseline}; not merged: ${result.reason}`
       )),
       `Worker Report commits verified inside baseline..taskBranch: ${commitCheck.verified.join(', ')}`,
       ...(gate === undefined ? [] : gate.verification),
