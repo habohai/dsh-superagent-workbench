@@ -25,7 +25,8 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
 3. Read the spec first. Read `.scratch/<feature>/spec.md` and the existing
    tickets under `.scratch/<feature>/issues/`. If the spec is missing, stop and
    tell the human to run `/workspace-to-spec` first; do not split tickets from
-   nothing. Do not rewrite the spec or existing tickets.
+   nothing. Do not rewrite the spec or existing tickets, except for the
+   late-add `Blocked by` and acceptance backfill described in step 5.
 4. Check `## 未决问题` before proposing a breakdown. If the section has items,
    list every item and the scope it affects (the spec sections, tickets,
    repositories, or modules it touches). Tell the human they can stop, go back
@@ -41,9 +42,29 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    create layer-only horizontal tickets. Number tickets from the dependency
    upstream (blockers first) and keep the `Blocked by` relations between
    slices. Show the intended local file names.
+
+   **Late-add rescan.** When the feature already has tickets and you are adding
+   another one (a late add), re-scan every existing ticket's `Blocked by` and
+   acceptance scope before proposing the new ticket. If an existing regression,
+   acceptance, or integration ticket should wait for the new ticket, add the
+   new ticket to that ticket's `Blocked by` and extend its acceptance to cover
+   the new ticket's acceptance. Show those edits to the existing tickets in the
+   proposal and make them only after the human confirms. If you skip this
+   rescan, the DAG will make that existing ticket ready too early: it becomes
+   ready as soon as its old blockers are done, before the new ticket finishes.
+   For example, on 2026-12-25 in model-distillation-v2 ticket 13 was added
+   after ticket 12 but 12's `Blocked by` did not include 13, so 12 would have
+   become ready without 13. This late-add backfill is the one exception to the
+   "do not rewrite existing tickets" rule above: change only the affected
+   `Blocked by` line and acceptance scope, and leave the rest untouched. This
+   is a ticket-text rule only: no ticket is rewritten automatically, and the
+   parser, `Blocked by` semantics and scheduling do not change.
+
    Do not write anything until the human explicitly confirms the proposal or
    asks for changes; revise and show it again until confirmed.
-6. Write the confirmed tickets locally. Create one file per ticket at
+6. Write the confirmed tickets locally. For a confirmed late add, also apply
+   the existing tickets' `Blocked by` and acceptance-scope backfill from the
+   confirmed proposal. Create one file per ticket at
    `.scratch/<feature>/issues/NN-<slug>.md` using the plugin Task ticket
    format: a `# NN: <title>` heading, `**What to build:**`, the mandatory
    `**Docs domain:** <domain>[, <domain>...]` line, `**Blocked by:**`,
