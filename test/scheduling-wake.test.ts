@@ -7,7 +7,9 @@ import {
   SchedulingWakeStore,
   absorbTicketFrontier,
   createSchedulingWakeTicker,
+  DEFAULT_TASK_TEST_ENVIRONMENT,
   deriveTaskPlanFromTicket,
+  deriveTaskPlanFromTicketFile,
   diffSchedulingSnapshots,
   notifySchedulingWake,
   readSchedulingGraphSnapshot,
@@ -319,10 +321,108 @@ test('deriveTaskPlanFromTicket builds goal, acceptance and per-repository writes
     'src/widget.ts',
     'test/widget.test.ts',
   ])
-  assert.ok((derived.plan.repos[0]?.testEnvironment ?? '') !== '')
+  assert.equal(
+    derived.plan.repos[0]?.testEnvironment,
+    'Run the repository\'s configured verification command (for example the package test/build '
+      + 'scripts) and record the exact commands and results in the Report.',
+    'without a setup the derived testEnvironment is byte-for-byte the old default',
+  )
   assert.ok(derived.plan.permissions.tools.includes('write'))
   assert.ok(derived.plan.permissions.writeBoundary.length > 0)
   assert.ok(derived.plan.nonGoals.length > 0)
+})
+
+test('a repo slot setup becomes the default testEnvironment with a task-worktree hint', () => {
+  const setup = 'mise install\nuv venv .venv --python 3.9.25 && uv pip install -r requirements.txt'
+  const derived = deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/07',
+    title: 'fallback title',
+    content: CLEAN_TICKET,
+    repoSlots: ['dsh-superagent-workbench'],
+    setupByRepo: { 'dsh-superagent-workbench': setup },
+  })
+
+  assert.equal(derived.kind, 'plan')
+  if (derived.kind !== 'plan') return
+  const testEnvironment = derived.plan.repos[0]?.testEnvironment ?? ''
+  assert.ok(testEnvironment.includes(setup), 'the confirmed setup text is carried verbatim')
+  assert.match(testEnvironment, /this task worktree/i)
+  assert.match(testEnvironment, /may deviate/i)
+  assert.match(testEnvironment, /Report/u)
+  assert.notEqual(testEnvironment, DEFAULT_TASK_TEST_ENVIRONMENT)
+  assert.ok(testEnvironment.includes(DEFAULT_TASK_TEST_ENVIRONMENT))
+})
+
+test('a repo slot without setup keeps the old default even when another slot has one', () => {
+  const derived = deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/07',
+    title: 't',
+    content: CLEAN_TICKET
+      .replace('`src/widget.ts`', '`repo-a/src/widget.ts`')
+      .replace('`test/widget.test.ts`', '`repo-a/test/widget.test.ts`')
+      .replace('`docs/detail/runs.md`', '`repo-b/docs/detail/runs.md`'),
+    repoSlots: ['repo-a', 'repo-b'],
+    setupByRepo: { 'repo-a': 'mise install' },
+  })
+
+  assert.equal(derived.kind, 'plan')
+  if (derived.kind !== 'plan') return
+  assert.match(derived.plan.repos.find(repo => repo.repo === 'repo-a')?.testEnvironment ?? '', /mise install/u)
+  assert.equal(
+    derived.plan.repos.find(repo => repo.repo === 'repo-b')?.testEnvironment,
+    DEFAULT_TASK_TEST_ENVIRONMENT,
+  )
+})
+
+test('deriveTaskPlanFromTicketFile reads the repo slot setup from the Workspace verify-config', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'scheduling-wake-setup-'))
+  try {
+    await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
+    await writeFile(join(root, '.scratch', 'demo', 'issues', '07-task.md'), CLEAN_TICKET, 'utf8')
+    await writeFile(join(root, '.scratch', 'verify-config.json'), JSON.stringify({
+      timing: 'each',
+      repos: { 'dsh-superagent-workbench': { setup: 'mise install && pnpm install' } },
+    }), 'utf8')
+
+    const derived = await deriveTaskPlanFromTicketFile({
+      root,
+      feature: 'demo',
+      task: { id: 'demo/07', title: '07', file: '.scratch/demo/issues/07-task.md' },
+      repoSlots: ['dsh-superagent-workbench'],
+    })
+    assert.equal(derived.kind, 'plan')
+    if (derived.kind !== 'plan') return
+    assert.match(derived.plan.repos[0]?.testEnvironment ?? '', /mise install && pnpm install/u)
+
+    await writeFile(join(root, '.scratch', 'verify-config.json'), '{ not valid JSON', 'utf8')
+    const degraded = await deriveTaskPlanFromTicketFile({
+      root,
+      feature: 'demo',
+      task: { id: 'demo/07', title: '07', file: '.scratch/demo/issues/07-task.md' },
+      repoSlots: ['dsh-superagent-workbench'],
+    })
+    assert.equal(degraded.kind, 'plan')
+    if (degraded.kind === 'plan') {
+      assert.equal(degraded.plan.repos[0]?.testEnvironment, DEFAULT_TASK_TEST_ENVIRONMENT,
+        'an invalid verify-config is a soft miss for the setup default')
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('absorbTicketFrontier carries setup into plans when given the slot setup defaults', () => {
+  const absorbed = absorbTicketFrontier({
+    feature: 'demo',
+    repoSlots: ['dsh-superagent-workbench'],
+    setupByRepo: { 'dsh-superagent-workbench': 'pnpm install' },
+    tickets: [{ id: 'demo/07', title: '07', execution: 'pending', content: CLEAN_TICKET, planned: false }],
+  })
+  assert.deepEqual(absorbed.waiting, [])
+  assert.match(absorbed.planned[0]?.plan.repos[0]?.testEnvironment ?? '', /pnpm install/u)
+  assert.match(absorbed.planned[0]?.plan.repos[0]?.testEnvironment ?? '', /this task worktree/i)
 })
 
 test('the write-scope parser ignores prose backticks that are not repository-relative paths', () => {

@@ -326,6 +326,78 @@ test('old-template full pnpm check wording is resolved to the Host gate for the 
   assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
 })
 
+test('a repo slot setup defaults testEnvironment and an explicit one wins', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-setup-default')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n**Execution:** pending\n\n',
+  )
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  const configPath = join(workspace, '.scratch', 'verify-config.json')
+  await writeFile(configPath, JSON.stringify({
+    timing: 'each',
+    repos: {
+      'repo-a': {
+        command: 'pnpm check',
+        timeoutMs: 600000,
+        setup: 'mise install\npnpm install',
+      },
+    },
+  }), 'utf8')
+
+  const defaulted = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(defaulted.isError, false, defaulted.text)
+  const defaultEnv = defaulted.result.value.packet.resources.repos[0].testEnvironment
+  assert.ok(defaultEnv.includes('mise install\npnpm install'), 'the confirmed setup text is carried verbatim')
+  assert.match(defaultEnv, /this task worktree/i)
+  assert.match(defaultEnv, /may deviate/i)
+  assert.match(defaultEnv, /Report/u)
+  assert.match(defaulted.result.value.markdown, /mise install/)
+  assert.equal(defaulted.result.value.packet.resources.repos[0].testEvidence, 'pnpm test passes')
+
+  const explicit = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEnvironment: 'node --test test/widget.test.mjs',
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(explicit.isError, false, explicit.text)
+  assert.equal(
+    explicit.result.value.packet.resources.repos[0].testEnvironment,
+    'node --test test/widget.test.mjs',
+    'an explicit testEnvironment keeps priority over the setup default',
+  )
+
+  await rm(configPath)
+  const noSetup = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(noSetup.isError, false, noSetup.text)
+  assert.equal(
+    noSetup.result.value.packet.resources.repos[0].testEnvironment,
+    undefined,
+    'without setup an omitted testEnvironment stays omitted',
+  )
+})
+
 test('only confirmed human-origin context records can authorize Task Packet facts', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-facts')
   const ticketPath = await writeTicket(

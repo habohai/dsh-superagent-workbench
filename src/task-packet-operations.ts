@@ -41,6 +41,11 @@ import {
 } from './task-context.js'
 import { checkContractTags } from './contract-tags.js'
 import type { RepositoryContractRow, TaskContextFiles } from './task-context.js'
+import {
+  DEFAULT_TASK_TEST_ENVIRONMENT,
+  readTaskPacketSetupDefaults,
+  taskTestEnvironmentForSetup,
+} from './scheduling-wake.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -1146,6 +1151,19 @@ export function createTaskPacketOperations(deps: {
           )
         }
         seenRepos.add(resource.repo)
+      }
+
+      // An explicit testEnvironment wins. Only an omitted one or the derived
+      // plan's default guidance text gives way to the repo slot's confirmed
+      // environment setup convention. Without a setup the packet stays exactly
+      // as before. This is a hint, never a gate: the Host does not run setup or
+      // check for `.venv` / `node_modules`.
+      const setupByRepo = await readTaskPacketSetupDefaults(root)
+      for (const resource of resources) {
+        const setup = Object.hasOwn(setupByRepo, resource.repo) ? setupByRepo[resource.repo] : undefined
+        if (setup === undefined) continue
+        if (resource.testEnvironment !== undefined && resource.testEnvironment !== DEFAULT_TASK_TEST_ENVIRONMENT) continue
+        resource.testEnvironment = taskTestEnvironmentForSetup(setup)
       }
       if (!readOnly && resources.length === 0) {
         fail(

@@ -29,6 +29,7 @@ import { dirname, join } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { parseFeatureDependsOn } from './feature-schedulability.js'
 import { parseTicketContent } from './task-tickets.js'
+import { readWorkspaceVerifyConfig } from './workspace-verify-config.js'
 import type { TaskView } from './task-operations.js'
 import type { StopState, WorkspaceRunTaskPlan } from './workspace-run/contracts.js'
 
@@ -704,6 +705,49 @@ function mapWriteScope(
 }
 
 /**
+ * Default `testEnvironment` text for one derived repository resource.
+ *
+ * Without a confirmed environment setup convention this exact string is what
+ * the ticket-text derivation has always produced; deriving without setup must
+ * stay byte-for-byte identical to that old value.
+ */
+export const DEFAULT_TASK_TEST_ENVIRONMENT = 'Run the repository\'s configured verification command (for example the package test/build '
+  + 'scripts) and record the exact commands and results in the Report.'
+
+/**
+ * Build the default `testEnvironment` for one repository whose slot has a
+ * confirmed environment setup convention. The convention is only a hint: it
+ * says to run it in this task worktree and that a Worker may deviate when the
+ * Report explains why.
+ * @param setup - the confirmed `repos[slot].setup` text.
+ * @returns the setup-aware default text.
+ */
+export function taskTestEnvironmentForSetup(setup: string): string {
+  return `Environment setup convention (run it in this task worktree): ${setup}\n`
+    + 'You may deviate from this setup, but explain why in the Report. '
+    + DEFAULT_TASK_TEST_ENVIRONMENT
+}
+
+/**
+ * Read the confirmed per-slot environment setup conventions from a Workspace's
+ * `.scratch/verify-config.json`.
+ *
+ * This is a soft default for Task Packets only: an absent or invalid file
+ * yields no conventions and never fails plan derivation or packet validation.
+ * @param root - absolute Workspace root.
+ * @returns repository slot -> setup text for the slots that record one.
+ */
+export async function readTaskPacketSetupDefaults(root: string): Promise<Record<string, string>> {
+  const read = await readWorkspaceVerifyConfig(root)
+  if (read.status !== 'valid') return {}
+  const setups: Record<string, string> = {}
+  for (const [slot, entry] of Object.entries(read.config.repos)) {
+    if (entry.setup !== undefined) setups[slot] = entry.setup
+  }
+  return setups
+}
+
+/**
  * Derive one Task Packet plan from the ticket itself.
  *
  * Goal = title + `What to build`; acceptance = the `## 验收` / `## Acceptance`
@@ -721,6 +765,8 @@ export function deriveTaskPlanFromTicket(input: {
   title: string
   content: string
   repoSlots: readonly string[]
+  /** Optional confirmed environment setup text per repository slot (a soft default). */
+  setupByRepo?: Readonly<Record<string, string>>
 }): SchedulingPlanDerivation {
   const parsed = parseTicketContent(input.content)
   const title = (parsed.title ?? input.title).trim()
@@ -737,12 +783,18 @@ export function deriveTaskPlanFromTicket(input: {
   if ('reason' in scope) return { kind: 'waiting', reason: scope.reason, message: scope.message }
   const nonGoals = ticketSectionItems(input.content, ['非目标', 'Non-goals', 'Non-goals:'])
   const goal = whatToBuild === '' ? title : `${title}\n\n${whatToBuild}`
-  const repos = scope.mapped.map(resource => ({
-    repo: resource.repo,
-    writablePaths: resource.paths,
-    testEnvironment: 'Run the repository\'s configured verification command (for example the package test/build '
-      + 'scripts) and record the exact commands and results in the Report.',
-  }))
+  const repos = scope.mapped.map(resource => {
+    const setup = input.setupByRepo !== undefined && Object.hasOwn(input.setupByRepo, resource.repo)
+      ? input.setupByRepo[resource.repo]
+      : undefined
+    return {
+      repo: resource.repo,
+      writablePaths: resource.paths,
+      testEnvironment: setup === undefined
+        ? DEFAULT_TASK_TEST_ENVIRONMENT
+        : taskTestEnvironmentForSetup(setup),
+    }
+  })
   const writeBoundary = repos.map(resource => `${resource.repo}: ${resource.writablePaths.join(', ')}`)
   const plan: WorkspaceRunTaskPlan = {
     task: input.taskId,
@@ -798,6 +850,7 @@ export async function deriveTaskPlanFromTicketFile(input: {
     title: input.task.title,
     content,
     repoSlots: input.repoSlots,
+    setupByRepo: await readTaskPacketSetupDefaults(input.root),
   })
 }
 
@@ -814,6 +867,8 @@ export function absorbTicketFrontier(input: {
   feature: string
   tickets: readonly AbsorbableTicket[]
   repoSlots: readonly string[]
+  /** Optional confirmed environment setup text per repository slot (a soft default). */
+  setupByRepo?: Readonly<Record<string, string>>
 }): { planned: AbsorbedPlan[]; waiting: AbsorbedWait[] } {
   const planned: AbsorbedPlan[] = []
   const waiting: AbsorbedWait[] = []
@@ -825,6 +880,7 @@ export function absorbTicketFrontier(input: {
       title: ticket.title,
       content: ticket.content,
       repoSlots: input.repoSlots,
+      ...(input.setupByRepo === undefined ? {} : { setupByRepo: input.setupByRepo }),
     })
     if (derived.kind === 'plan') {
       planned.push({ taskId: ticket.id, plan: derived.plan })
