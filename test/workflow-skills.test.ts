@@ -65,6 +65,44 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /workspace-dispatch/)
 })
 
+test('the Docs domain is a semantic label and docs follow the Workspace convention', () => {
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-dispatch', workspaceDispatch],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    assert.match(body, /six\s+(?:domains\s+)?are\s+semantic\s+labels/i,
+      `${name} treats the six domains as semantic labels`)
+    assert.match(body, /`runs`,\s*`tasks`,\s*`portfolio`,\s*`verify`,\s*`repos`,\s*`client`/,
+      `${name} keeps the six domain values`)
+    assert.match(body, /\*\*Docs domain:\*\*/, `${name} keeps the Docs domain line`)
+    assert.match(body, /mandatory/i, `${name} says Docs domain is mandatory`)
+    assert.match(body, /Workspace\s+has\s+`docs\/detail\/<domain>\.md`/,
+      `${name} updates an existing docs/detail/<domain>.md`)
+    assert.match(body, /docs\/detail\/<domain>\.md 与其 \.en\.md/,
+      `${name} names the .en.md sibling`)
+    assert.match(body, /Workspace's\s+(?:own\s+)?docs convention/i,
+      `${name} falls back to the Workspace's own docs convention`)
+    assert.match(body, /无文档改动/, `${name} writes 无文档改动 when no document applies`)
+    assert.match(body, /Never create `docs\/detail\/`/, `${name} never creates docs/detail`)
+    assert.match(body, /README\s*\/\s*DETAIL sweep/, `${name} keeps the no per-ticket README/DETAIL sweep rule`)
+    assert.match(body, /invent\w*\s+(?:a\s+)?(?:seventh\s+)?domain/i,
+      `${name} does not invent a domain`)
+  }
+  assert.equal(toTickets.includes('Each listed domain is a promise that the ticket updates'), false,
+    'workspace-to-tickets no longer promises a fixed docs/detail path per domain')
+  assert.equal(
+    workspaceDispatch.includes('documentation acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」 for'),
+    false,
+    'workspace-dispatch no longer states the fixed docs/detail path unconditionally',
+  )
+  assert.equal(
+    reportBug.includes('Its documentation acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」'),
+    false,
+    'workspace-report-bug no longer states the fixed docs/detail path unconditionally',
+  )
+})
+
 test('ticket-creation skills keep a new draft and ask the human before any set_execution pending', () => {
   for (const [name, body] of [
     ['workspace-to-tickets', toTickets],
