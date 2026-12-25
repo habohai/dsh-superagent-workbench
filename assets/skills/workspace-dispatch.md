@@ -220,12 +220,17 @@ same loop for every dispatched item; a batch never crosses features.
    `facts`, and `permissions`. A read-only Task lists no writable paths and no
    writable modules. Missing resources or facts stay missing; do not invent
    them. Every ticket carries a mandatory `**Docs domain:** <domain>[, ...]`
-   line over `runs`, `tasks`, `portfolio`, `verify`, `repos`, `client`; its
-   documentation acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」 for
-   every listed domain, never a per-ticket README / DETAIL sweep. Do not widen a
-   ticket to add a README update; report an unsuitable ticket instead of
-   dispatching it. When a ticket's acceptance requires tests to pass, its
-   writable paths must name the affected test files or the ticket must say
+   line over `runs`, `tasks`, `portfolio`, `verify`, `repos`, `client`; these
+   six are semantic labels, not a promise of a fixed documentation path. No
+   other value is valid — do not invent a seventh domain. When the Workspace
+   has `docs/detail/<domain>.md` for a listed domain, its documentation
+   acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」; otherwise follow
+   the Workspace's own docs convention, and write 「无文档改动」 when there is no
+   document to update. Never create `docs/detail/`. Never a per-ticket README /
+   DETAIL sweep. Do not widen a ticket to add a README update; report an
+   unsuitable ticket instead of dispatching it. When a ticket's acceptance
+   requires tests to pass, its writable paths must name the affected test files
+   or the ticket must say
    「本票不要求改测试，测试改动由 <票号> 负责」; if it does neither, stop and
    report that ticket instead of dispatching a Task that cannot pass.
 4. Verification has two layers. A Worker runs only the tests relevant to its

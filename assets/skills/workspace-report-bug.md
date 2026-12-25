@@ -64,10 +64,15 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `**Docs domain:** <domain>[, <domain>...]` from the same six documentation
    domains as `/workspace-to-tickets` (`runs`, `tasks`, `portfolio`, `verify`,
    `repos`, `client`), listing every domain the fix will touch comma-separated
-   (for example `verify, tasks`). The Host-written head does not carry that
-   field, so add the one header line to the returned ticket and change nothing
-   else in it. Its documentation acceptance is
-   「只更新 docs/detail/<domain>.md 与其 .en.md」, never a README / DETAIL sweep:
+   (for example `verify, tasks`). These six are semantic labels, not a promise
+   of a fixed documentation path; no other value is valid, so do not invent a
+   seventh domain. The Host-written head does not carry that field, so add the
+   one header line to the returned ticket and change nothing else in it. Its
+   documentation acceptance follows the Workspace's own docs convention: when
+   the Workspace has `docs/detail/<domain>.md` for a listed domain, it is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」; otherwise follow that
+   Workspace's own docs convention, or write 「无文档改动」 when there is no
+   document to update. Never create `docs/detail/`. Never a README / DETAIL sweep:
    `README.md` / `README.en.md` are updated once by the Domain Lead at
    feature closeout. Do not write the ticket body by hand and do not
    write `docs/bugs/`: the Task ticket is the single source of truth for this
