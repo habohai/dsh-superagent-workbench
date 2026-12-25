@@ -1216,6 +1216,56 @@ function validateAuxiliaryOutput(value: unknown, defaultReviewer: string): {
 }
 
 /**
+ * Overall-review criterion: evidence from a command that exited 0 while
+ * skipping every check is not a verification pass. It is shared by the
+ * read-only auxiliary reviewer prompt and exported so a test can pin it.
+ */
+export const FINAL_REVIEW_ALL_SKIPPED_VERIFICATION_RULE =
+  'Verification evidence must come from checks that actually executed. '
+  + 'An exit code of 0 whose output reports every check skipped (for example Playwright "8 skipped / 0 passed") '
+  + 'is not a verification pass: report verdict "findings" naming the skipped acceptance checks and the missing '
+  + 'evidence instead of a pass. When acceptance-critical checks were skipped, require the missing environment or '
+  + 'condition to be named; with real pass/fail evidence the normal review applies.'
+
+/**
+ * Render the initial prompt of the read-only auxiliary reviewer.
+ * @param root - Workspace root.
+ * @param feature - feature name.
+ * @param tasksNow - all done and integrated Tasks the review covers.
+ * @param focus - optional extra focus for the reviewer.
+ * @returns the reviewer prompt.
+ */
+export function auxiliaryReviewPrompt(
+  root: string,
+  feature: string,
+  tasksNow: readonly TaskView[],
+  focus: string | undefined,
+): string {
+  const lines = [
+    '# Read-only auxiliary review',
+    '',
+    `You are the read-only auxiliary reviewer for feature "${feature}" of Superagent Workbench Workspace "${root}".`,
+    'You have no Task ticket and you are not a formal Worker. You must not modify any file, Task ticket, Context record, or implementation.',
+    'Only read-only tools are available. Do not request, create, push, or merge a PR, and never merge a trunk branch.',
+    'Perform the single overall code review on both axes:',
+    '- Standards: the repository coding standards and the Workspace documentation conventions.',
+    '- Spec: read the feature spec as the contract and check every completed Task against it.',
+    FINAL_REVIEW_ALL_SKIPPED_VERIFICATION_RULE,
+    '',
+    `Spec contract: .scratch/${feature}/spec.md`,
+    'Workspace review convention: docs/agents/review.md',
+    `Feature Task list (all done and integrated):`,
+    ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
+    '',
+    focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
+    'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
+    'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
+    'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
+  ]
+  return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
+}
+
+/**
  * Create the overall-review operations bound to the real Host.
  * @param ctx - real Host context providing the official subagent runtime.
  * @param deps - shared Workspace/Task operations, Git runner, Worker policy registry.
@@ -1634,35 +1684,6 @@ export function createFinalReviewOperations(
     }
   }
 
-  function auxiliaryPrompt(
-    root: string,
-    feature: string,
-    tasksNow: readonly TaskView[],
-    focus: string | undefined,
-  ): string {
-    const lines = [
-      '# Read-only auxiliary review',
-      '',
-      `You are the read-only auxiliary reviewer for feature "${feature}" of Superagent Workbench Workspace "${root}".`,
-      'You have no Task ticket and you are not a formal Worker. You must not modify any file, Task ticket, Context record, or implementation.',
-      'Only read-only tools are available. Do not request, create, push, or merge a PR, and never merge a trunk branch.',
-      'Perform the single overall code review on both axes:',
-      '- Standards: the repository coding standards and the Workspace documentation conventions.',
-      '- Spec: read the feature spec as the contract and check every completed Task against it.',
-      '',
-      `Spec contract: .scratch/${feature}/spec.md`,
-      'Workspace review convention: docs/agents/review.md',
-      `Feature Task list (all done and integrated):`,
-      ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
-      '',
-      focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
-      'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
-      'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
-      'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
-    ]
-    return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
-  }
-
   return {
     async status(input) {
       const feature = normalizeFeature(input.feature)
@@ -1751,7 +1772,7 @@ export function createFinalReviewOperations(
         requireReviewReady(tasksNow, feature, readiness)
 
         const reviewerSessionId = String(SessionId(randomUUID()))
-        const prompt = auxiliaryPrompt(root, feature, readiness.finalised, focus)
+        const prompt = auxiliaryReviewPrompt(root, feature, readiness.finalised, focus)
         policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
         const signal = input.signal ?? new AbortController().signal
         const reviewerModel = agentModelOptions(input.agent)

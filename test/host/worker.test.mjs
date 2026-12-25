@@ -394,6 +394,7 @@ Existing comment stays.
   const childLogText = JSON.stringify(childLog.events)
   assert.match(childLogText, /## Task contract/)
   assert.match(childLogText, /## Delivery contract/)
+  assert.match(childLogText, /8 skipped \/ 0 passed/, 'the Delivery contract teaches that all-skipped is not a verification pass')
   assert.match(childLogText, /Build the header widget\./)
   assert.equal(childLogText.includes(parentOnly), false, 'the Worker does not inherit parent conversation')
   assert.equal(childLogText.includes('UNRELATED-CONTEXT-STATEMENT-DO-NOT-INCLUDE'), false,
@@ -650,6 +651,61 @@ test('invalid business Reports do not fake success and preserve the task worktre
     assert.equal(task.execution, 'failed')
     assert.equal(task.worker, 'none')
   }
+})
+
+test('all-skipped verification is not a verification pass for a done Report', async () => {
+  const skippedTask = await prepareTask(
+    'worker-all-skipped',
+    'harness-all-skipped',
+    await reportOnce(report({ verification: ['Playwright: 8 skipped / 0 passed'] })),
+  )
+  const skippedResult = await callTool(ctx, skippedTask.agent, WORKER_TOOL, packetArgs())
+  assert.equal(skippedResult.isError, false, skippedResult.text)
+  const skippedOutcome = skippedResult.result.value
+  assert.equal(skippedOutcome.outcome, 'invalid-report')
+  assert.equal(skippedOutcome.report, undefined)
+  assert.equal(skippedOutcome.execution, 'failed', 'an all-skipped done Report never reaches review')
+  assert.match(skippedOutcome.message, /all-skipped/i)
+  assert.match(skippedOutcome.message, /not a verification pass/i)
+  const skippedTicket = await readFile(skippedTask.ticketPath, 'utf8')
+  assert.match(skippedTicket, /^\*\*Execution:\*\* failed$/m)
+  assert.match(skippedTicket, /^\*\*Reports:\*\* 1:failed$/m)
+  assert.equal(skippedOutcome.reportStatus, 'failed')
+
+  // Real pass and fail evidence keeps the pre-existing behavior.
+  for (const [label, verification] of [
+    ['pass', ['pnpm test: 12 passed, 0 failed']],
+    ['fail', ['pnpm test: 2 failed, 0 passed']],
+  ]) {
+    const provider = `harness-verification-${label}`
+    const prepared = await prepareTask(
+      `worker-verification-${label}`,
+      provider,
+      await reportOnce(report({ verification })),
+    )
+    const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+    assert.equal(result.isError, false, result.text)
+    assert.equal(result.result.value.outcome, 'done', `${label} evidence is not rejected by the all-skipped rule`)
+    assert.equal(result.result.value.execution, 'review')
+  }
+
+  // A non-done Report may carry all-skipped evidence when it names the skip
+  // reason and what is missing for the acceptance checks to run.
+  const blockedTask = await prepareTask(
+    'worker-all-skipped-blocked',
+    'harness-all-skipped-blocked',
+    await reportOnce(report({
+      status: 'blocked',
+      verification: ['Playwright: 8 skipped / 0 passed'],
+      unresolved: ['The task worktree has no browser binaries for Playwright.'],
+      continuation: 'Blocked: all 8 Playwright acceptance checks were skipped because the browser binaries are missing.',
+    })),
+  )
+  const blockedResult = await callTool(ctx, blockedTask.agent, WORKER_TOOL, packetArgs())
+  assert.equal(blockedResult.isError, false, blockedResult.text)
+  assert.equal(blockedResult.result.value.outcome, 'blocked')
+  assert.equal(blockedResult.result.value.execution, 'blocked')
+  assert.equal(blockedResult.result.value.report.status, 'blocked')
 })
 
 test('a Worker that finishes without a structured Report is recorded as failed, never as success', async () => {

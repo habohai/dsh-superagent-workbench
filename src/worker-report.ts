@@ -4,8 +4,10 @@
  * A Worker submits its Report through the official reserved
  * `structured_output` tool. The JSON schema constrains the transport shape;
  * this module adds the business rules the schema cannot express: `done`
- * requires non-empty verification evidence and every non-`done` status must
- * explain the reason and completed portion in `continuation`.
+ * requires non-empty verification evidence from checks that actually ran,
+ * all-skipped evidence (for example Playwright `8 skipped / 0 passed`) is not
+ * a verification pass, and every non-`done` status must explain the reason
+ * and completed portion in `continuation`.
  */
 
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
@@ -64,7 +66,7 @@ export const WORKER_REPORT_JSON_SCHEMA: ObjectJsonSchema = {
     verification: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Verification evidence; required and non-empty for a done Report.',
+      description: 'Verification evidence: the actual commands run and their executed pass/fail results. Required and non-empty for a done Report. A run that reports 0 passed with every check skipped (for example Playwright 8 skipped / 0 passed) is not a verification pass: report blocked or needs-decision with the reason each skipped acceptance check could not run and the missing environment or condition.',
     },
     unresolved: {
       type: 'array',
@@ -97,6 +99,74 @@ export type WorkerReportValidation =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Verification cues that show a run executed no checks: a positive skip count
+ * ("8 skipped", "skipped: 8", "8 tests skipped") or an explicit "all ...
+ * skipped". The cues are matched after zero counts are stripped so that
+ * "0 passed" is never mistaken for a pass.
+ */
+const SKIPPED_EVIDENCE_PATTERNS = [
+  /(?:^|[^0-9])([1-9]\d*)\s+(?:tests?\s+|cases?\s+|checks?\s+|specs?\s+)?(?:skipped|pending)\b/iu,
+  /\b(?:skipped|pending)["']?\s*[:=]\s*["']?([1-9]\d*)\b/iu,
+  /\b(?:skipped|pending)\s+([1-9]\d*)\b/iu,
+  /\b(?:all|everything)\b[^\n]{0,80}\b(?:skipped|pending)\b/iu,
+  /(?:^|[^0-9])([1-9]\d*)\s*(?:个)?\s*(?:测试|用例|检查)?\s*(?:被)?(?:跳过|略过)/u,
+  /(?:跳过|略过)\s*[:：]?\s*([1-9]\d*)(?!\d)/u,
+  /(?:全部|所有|都)(?:被)?(?:跳过|略过)/u,
+]
+
+/**
+ * Verification cues that show at least one check actually passed or failed.
+ * Plain word forms cover "typecheck passed" / "build succeeded" without a
+ * numeric count.
+ */
+const RESULT_EVIDENCE_PATTERNS = [
+  /(?:^|[^0-9])([1-9]\d*)\s+(?:tests?\s+|cases?\s+|checks?\s+|specs?\s+)?(?:passed|passing|passes|failed|failing|failures?)\b/iu,
+  /\b(?:passed|passing|passes|failed|failing|failures?)["']?\s*[:=]\s*["']?([1-9]\d*)\b/iu,
+  /\b(?:all\s+(?:the\s+)?)?(?:tests?|checks?|specs?|suites?|build|typecheck|type-check|lint)\s+(?:have\s+|has\s+)?(?:passed|succeeded|failed|green)\b/iu,
+  /\b(?:build|typecheck|type-check|lint)\s+(?:is\s+)?(?:green|passing|successful)\b/iu,
+  /\bno\s+(?:test\s+)?(?:failures?|failing\s+tests?)\b/iu,
+  /(?:^|[^0-9])([1-9]\d*)\s*(?:个)?\s*(?:测试|用例|检查)?\s*(?:通过|成功|失败)/u,
+  /(?:通过|成功|失败)\s*[:：]?\s*([1-9]\d*)/u,
+  /(?:测试|检查|构建|类型检查)(?:全部|都)?(?:通过|成功|失败)/u,
+]
+
+/**
+ * Remove zero-count result phrases so "0 passed" / "0 failed" is never
+ * mistaken for a pass or a failure. Common reporter shapes are covered
+ * ("0 passed", "passed: 0", "0 个通过", "通过: 0").
+ */
+function stripZeroCounts(text: string): string {
+  return text
+    .replace(/\b0\s+(?:tests?\s+|cases?\s+|checks?\s+|specs?\s+)?(?:passed|passing|passes|failed|failing|failures?|skipped|pending)\b/giu, '0')
+    .replace(/\b(?:passed|passing|passes|failed|failing|failures?|skipped|pending)["']?\s*[:=]\s*["']?0\b/giu, '0')
+    .replace(/\b(?:skipped|pending)\s+0\b/giu, '0')
+    .replace(/(?<!\d)0\s*(?:个)?\s*(?:测试|用例|检查)?\s*(?:通过|成功|失败|跳过|略过)/gu, '0')
+    .replace(/(?:通过|成功|失败|跳过|略过)\s*[:：]?\s*0(?!\d)/gu, '0')
+}
+
+/**
+ * Return the verification text when the evidence only reports skipped checks
+ * (zero passed and no actual pass or fail result). A command that exits 0
+ * with every check skipped is not a verification pass.
+ * @param verification - Report verification entries.
+ * @returns the joined evidence when the reported results are all skips, or
+ *   `undefined` when there is no skip evidence or at least one real pass/fail
+ *   result.
+ */
+export function allSkippedVerificationEvidence(verification: readonly string[]): string | undefined {
+  const text = verification
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => entry.trim())
+    .filter(entry => entry !== '')
+    .join('\n')
+  if (text === '') return undefined
+  const cleaned = stripZeroCounts(text)
+  if (!SKIPPED_EVIDENCE_PATTERNS.some(pattern => pattern.test(cleaned))) return undefined
+  if (RESULT_EVIDENCE_PATTERNS.some(pattern => pattern.test(cleaned))) return undefined
+  return text
 }
 
 function normalizeList(field: string, value: unknown): { ok: true; items: string[] } | { ok: false; reason: string } {
@@ -171,6 +241,18 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
     return {
       ok: false,
       reason: 'A done Report requires non-empty verification evidence.',
+    }
+  }
+  if (status === 'done') {
+    const allSkipped = allSkippedVerificationEvidence(verification.items)
+    if (allSkipped !== undefined) {
+      const sample = allSkipped.replace(/\s+/gu, ' ').trim().slice(0, 160)
+      return {
+        ok: false,
+        reason: 'A done Report requires verification evidence from checks that actually executed; '
+          + `all-skipped verification is not a verification pass (${JSON.stringify(sample)}). `
+          + 'Report blocked or needs-decision with the reason every skipped acceptance check could not run and the missing environment or condition.',
+      }
     }
   }
   if (status !== 'done' && continuation === '') {
