@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
+import type { WorkerDispatchResult } from '../src/worker-operations.js'
+import { workerTimeoutStop } from '../src/workspace-run/worker-dispatch.js'
 import {
   noProgressableWorkStop,
   personStageStopReason,
@@ -384,4 +386,39 @@ test('a reviewed Task with a pending integrate request or an in-flight dispatch 
     inFlight: new Set(['demo/01']),
     pendingOps: [],
   }), undefined, 'the in-flight dispatch already owns the ticket')
+})
+
+
+test('a worker-timeout result is a run-wide stop with a readable reason, not a person-stage Task reason', () => {
+  const message = 'Worker worker-1 timed out after 35ms without a Report (worker.timeoutMs=30); '
+    + 'reason: worker-timeout; last progress: tool call bash (turn 1, step 2) at 2026-12-25T00:00:00.000Z.'
+  const result = {
+    taskId: 'demo/01',
+    worker: 'worker-1',
+    execution: 'blocked',
+    outcome: 'blocked',
+    reportStatus: 'blocked',
+    message,
+    watchdog: {
+      reason: 'worker-timeout',
+      timeoutMs: 30,
+      elapsedMs: 35,
+      lastProgress: 'tool call bash (turn 1, step 2)',
+      lastProgressAt: '2026-12-25T00:00:00.000Z',
+    },
+  } as unknown as WorkerDispatchResult
+
+  const stop = workerTimeoutStop('demo/01', result)
+  assert.deepEqual(stop, { reason: 'worker-timeout', taskId: 'demo/01', message })
+  assert.match(stop?.message ?? '', /timed out after 35ms/u)
+  assert.match(stop?.message ?? '', /last progress: tool call bash/u)
+  assert.equal(
+    personStageStopReason('blocked'),
+    'task-blocked',
+    'the ordinary blocked-Ticket path still keeps its legacy reason',
+  )
+  assert.equal(workerTimeoutStop('demo/01', { ...result, watchdog: undefined }), undefined,
+    'a plain blocked result is not promoted to a worker-timeout run stop')
+  assert.deepEqual(workerTimeoutStop('demo/01', { ...result, execution: 'review' }), stop,
+    'the watchdog reason comes from the watchdog record, never from the execution alone')
 })

@@ -25,6 +25,17 @@ export interface VerificationConfig {
 /** Default per-command verification timeout in milliseconds. */
 export const DEFAULT_VERIFY_TIMEOUT_MS = 600_000
 
+/**
+ * Default wall-clock limit for one Worker dispatch, in milliseconds.
+ *
+ * A Worker that has not produced its final Report within this limit is
+ * cancelled by the Host watchdog; its Task becomes `blocked` with a
+ * `worker-timeout` reason and its run stops without re-dispatch. `0` in
+ * `worker.timeoutMs` disables the watchdog and keeps the pre-watchdog
+ * behaviour (wait for the Worker indefinitely).
+ */
+export const DEFAULT_WORKER_TIMEOUT_MS = 1_800_000
+
 /** Default number of trailing verification-output lines kept on a queue request. */
 export const DEFAULT_OUTPUT_TAIL_LINES = 20
 
@@ -195,6 +206,17 @@ export interface Config {
      * wait reason instead of failing.
      */
     globalMaxConcurrent: number
+    /**
+     * Wall-clock limit for one Worker dispatch, in milliseconds.
+     *
+     * Counting starts when the Worker activation is published: a Worker that
+     * has not produced its final Report by then is interrupted by the Host
+     * watchdog, its Task is recorded `blocked` (summary names the elapsed
+     * time, the last observed progress and `worker-timeout`) and its run
+     * stops without automatically re-dispatching it. `0` disables the
+     * watchdog and restores the previous wait-until-settled behaviour.
+     */
+    timeoutMs: number
   }
   /** Git process limits shared by the plugin's local Git operations. */
   git: {
@@ -271,7 +293,12 @@ export const Config: z<Config> = z.object({
   worker: z.object({
     maxConcurrent: z.natural().min(1).default(3),
     globalMaxConcurrent: z.natural().min(1).default(6),
-  }).default({ maxConcurrent: 3, globalMaxConcurrent: 6 }),
+    timeoutMs: z.natural().default(DEFAULT_WORKER_TIMEOUT_MS),
+  }).default({
+    maxConcurrent: 3,
+    globalMaxConcurrent: 6,
+    timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
+  }),
   git: z.object({
     timeoutMs: z.natural().min(5_000).default(120_000),
     concurrency: z.natural().min(1).max(32).default(4),

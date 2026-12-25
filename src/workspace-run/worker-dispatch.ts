@@ -16,7 +16,7 @@ import { integrationQueueFailure } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkerDispatchResult } from '../worker-operations.js'
 import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
-import type { SettledDispatch, WorkspaceRunTaskPlan } from './contracts.js'
+import type { SettledDispatch, StopState, WorkspaceRunTaskPlan } from './contracts.js'
 import {
   applyRepair,
   errorText,
@@ -27,6 +27,20 @@ import {
   workerReportCount,
 } from './plan.js'
 import type { RunStateHelpers, WorkspaceRunExecution } from './run-state.js'
+
+/**
+ * The run stop state for a Worker cancelled by the wall-clock watchdog, or
+ * undefined for every other dispatch result. The Ticket is already `blocked`
+ * (with the elapsed time, last progress and `worker-timeout` summary); the run
+ * stops with the same readable reason and never retries the same Worker.
+ * @param taskId - the Task whose Worker timed out.
+ * @param result - the settled dispatch result.
+ * @returns the `worker-timeout` stop state, or undefined.
+ */
+export function workerTimeoutStop(taskId: string, result: WorkerDispatchResult): StopState | undefined {
+  if (result.watchdog?.reason !== 'worker-timeout') return undefined
+  return { reason: 'worker-timeout', taskId, message: result.message }
+}
 
 /**
  * Build the Worker-dispatch helpers for one run execution.
@@ -179,10 +193,11 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     plan: WorkspaceRunTaskPlan,
   ): Promise<void> => {
     const attempt = attempts.get(taskId) ?? 1
+    const timedOut = result.watchdog?.reason === 'worker-timeout'
     await updateRunTask(taskId, {
       attempts: attempt,
       lastWorker: result.worker,
-      lastOutcome: result.outcome,
+      lastOutcome: timedOut ? 'worker-timeout' : result.outcome,
       execution: result.execution,
     })
     const read = await tasks.read({
@@ -219,6 +234,41 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       // enqueues the request on the Workspace serial queue without
       // blocking this loop, and may keep dispatching other ready work.
       integrationDue.add(taskId)
+      return
+    }
+
+    const timeoutStop = workerTimeoutStop(taskId, result)
+    if (timeoutStop !== undefined) {
+      // The watchdog already cancelled the Worker and recorded the Ticket
+      // `blocked` (elapsed time, last progress, `worker-timeout`). The run stops
+      // with the same readable reason and never re-dispatches this Worker: this
+      // branch returns before the one pre-authorized repair retry below.
+      const message = result.message
+      run.stop = run.stop ?? timeoutStop
+      if (!warnings.includes(message)) warnings.push(message)
+      const contextRecordId = await recordContext(context,
+        agent,
+        feature,
+        taskId,
+        read.task.file,
+        plan.repos.map(resource => resource.repo),
+        `Automatic run record for Task ${taskId}: Worker ${result.worker} was cancelled by the worker.timeoutMs watchdog; the Task is blocked and the run stops. ${message}`,
+        result.report?.unresolved ?? [],
+        [read.task.file, `worker-session:${result.worker}`],
+        warnings,
+      )
+      recordTaskResult({
+        taskId,
+        execution: result.execution,
+        outcome: 'worker-timeout',
+        attempts: attempt,
+        retried: attempt > 1,
+        worker: result.worker,
+        workerReportStatus: result.reportStatus,
+        ...(contextRecordId === undefined ? {} : { contextRecordId }),
+        message,
+      })
+      await updateRunTask(taskId, { execution: result.execution, lastOutcome: 'worker-timeout' })
       return
     }
 

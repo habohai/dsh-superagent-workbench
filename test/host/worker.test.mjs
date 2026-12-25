@@ -1062,3 +1062,124 @@ test('a Worker Report whose needs conflict with its status is an invalid Report,
   assert.match(ticket, /^- \*\*Summary:\*\* Invalid structured Report:/m)
   assert.equal(ticket.includes('**Needs:**'), false)
 })
+
+test('worker.timeoutMs cancels a stalled Worker, blocks the Ticket with worker-timeout and never re-dispatches', async () => {
+  const otherHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  let handle
+  const otherDisposers = []
+  try {
+    const otherCtx = otherHost.ctx
+    const otherPlugin = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'index.js')).href)
+    await otherCtx.plugin(otherPlugin, otherPlugin.Config({ worker: { timeoutMs: 300 } }))
+
+    const provider = 'worker-timeout-adapter'
+    let modelCalls = 0
+    class StalledAdapter extends LlmAdapter {
+      async *stream(options) {
+        modelCalls += 1
+        await new Promise(resolve => {
+          if (options.signal?.aborted) {
+            resolve()
+            return
+          }
+          options.signal?.addEventListener('abort', resolve, { once: true })
+        })
+      }
+    }
+    otherDisposers.push(otherCtx.llm.registerAdapter([provider], new StalledAdapter()))
+
+    const base = await mkdtemp(join(otherHost.home, 'worker-timeout-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'worker timeout workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/worker-timeout-0' }],
+    })
+    handle = await otherCtx.agents.create({
+      sessionId: 'worker-timeout-main',
+      meta: { cwd: base },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    const agent = handle.agent
+    const entered = await callTool(otherCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+    const root = await realpath(workspace)
+    const ticketPath = await writeTicket(
+      root,
+      'demo',
+      '01-build-widget.md',
+      '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None (can start immediately)\n\n'
+        + '**Status:** ready-for-agent\n**Execution:** pending\n\n- [ ] Preserve this checklist item\n',
+    )
+    const worktree = await callTool(otherCtx, agent, TASK_TOOL, {
+      action: 'create_worktree',
+      feature: 'demo',
+      task: 'demo/01',
+      repos: ['repo-a'],
+    })
+    assert.equal(worktree.isError, false, worktree.text)
+
+    const started = []
+    const release = otherCtx.on('subagent/start', info => { started.push(info) }, { global: true })
+    let dispatched
+    try {
+      dispatched = await callTool(otherCtx, agent, WORKER_TOOL, packetArgs())
+    } finally {
+      release()
+    }
+
+    assert.equal(dispatched.isError, false, dispatched.text)
+    const value = dispatched.result.value
+    assert.equal(value.outcome, 'blocked', 'the public outcome stays inside the Worker tool schema enum')
+    assert.equal(value.execution, 'blocked')
+    assert.equal(value.reportStatus, 'blocked')
+    assert.match(value.message, /worker-timeout/u)
+    assert.match(value.message, /worker\.timeoutMs=300/u)
+    assert.match(value.message, /timed out after \d+ms/u)
+    assert.match(value.message, /last progress:/u)
+    assert.equal(started.length, 1, 'exactly one Worker was ever published for the stalled dispatch')
+    assert.equal(modelCalls, 1, 'the stalled Worker made its model call once and was then cancelled')
+
+    const ticket = await readFile(ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+    assert.match(ticket, /^\*\*Worker:\*\* none$/m)
+    assert.match(ticket, /^\*\*Reports:\*\* 1:blocked$/m)
+    assert.match(ticket, /^### Execution 1$/m)
+    assert.match(ticket, /^- \*\*Status:\*\* blocked$/m)
+    assert.match(ticket, new RegExp(`^- \\*\\*Worker:\\*\\* ${value.worker}$`, 'm'))
+    assert.match(ticket, /^- \*\*Summary:\*\* .*worker-timeout/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*timed out after \d+ms/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*last progress:/mu)
+    assert.match(ticket, /^- \*\*Needs:\*\* blocked$/m)
+    assert.equal(ticket.includes('**Status:** failed'), false, 'a watchdog cancel never records failed')
+
+    const listed = await callTool(otherCtx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
+    assert.equal(listed.isError, false, listed.text)
+    const task = listed.result.value.tasks.find(candidate => candidate.id === 'demo/01')
+    assert.equal(task.execution, 'blocked')
+    assert.equal(task.worker, 'none')
+    assert.equal(task.reportsSummary, '1:blocked')
+
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(started.length, 1, 'the Host does not automatically re-dispatch the timed-out Worker')
+    assert.equal(modelCalls, 1, 'no second Worker model call was made')
+  } finally {
+    for (const dispose of otherDisposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the registration.
+      }
+    }
+    try {
+      await handle?.dispose()
+    } catch {
+      // The Host may already have disposed the handle.
+    }
+    await otherHost.close()
+  }
+})
