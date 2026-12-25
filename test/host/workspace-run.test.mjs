@@ -1754,3 +1754,135 @@ test('dispatch no longer holds an overlapping ready ticket: overlapping and disj
     assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} completed`)
   }
 })
+
+test('worker.timeoutMs stops the run with worker-timeout, blocks the Ticket and never re-dispatches the Worker', async () => {
+  const otherHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  const ownHandles = []
+  const ownDisposers = []
+  try {
+    const otherCtx = otherHost.ctx
+    const otherPlugin = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'index.js')).href)
+    await otherCtx.plugin(otherPlugin, otherPlugin.Config({ worker: { timeoutMs: 300 } }))
+
+    const provider = 'run-worker-timeout'
+    let modelCalls = 0
+    class StalledWorkerAdapter extends LlmAdapter {
+      async *stream(options) {
+        assert.ok(options.tools?.some(tool => tool.name === 'structured_output'),
+          'only the Worker is expected to call the model in this test')
+        modelCalls += 1
+        await new Promise(resolve => {
+          if (options.signal?.aborted) {
+            resolve()
+            return
+          }
+          options.signal?.addEventListener('abort', resolve, { once: true })
+        })
+      }
+    }
+    ownDisposers.push(otherCtx.llm.registerAdapter([provider], new StalledWorkerAdapter()))
+
+    const base = await mkdtemp(join(otherHost.home, 'run-worker-timeout-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'run worker timeout workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/run-worker-timeout-0' }],
+    })
+    const handle = await otherCtx.agents.create({
+      sessionId: 'run-worker-timeout-main',
+      meta: { cwd: base },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    ownHandles.push(handle)
+    const agent = handle.agent
+    const entered = await callTool(otherCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+    const root = await realpath(workspace)
+    const ticketPath = await writeTicket(root, 'demo', '01-build-widget.md', defaultTicket)
+    const plan = runPlan('demo', '01')
+
+    const started = []
+    const releaseStarted = otherCtx.on('subagent/start', info => { started.push(info) }, { global: true })
+    let result
+    try {
+      await enableTestOrchestratorRole(agent)
+      const provisioned = await provisionTestOrchestrator(agent, 'demo', [plan])
+      result = await callTool(otherCtx, agent, RUN_TOOL, {
+        action: 'start',
+        feature: 'demo',
+        grantId: provisioned.grantId,
+        plan: [plan],
+      })
+    } finally {
+      releaseStarted()
+    }
+
+    assert.equal(result.isError, false, result.text)
+    const value = result.result.value
+    assert.equal(value.status, 'stopped')
+    assert.equal(value.stopReason, 'worker-timeout')
+    assert.equal(value.stopTaskId, 'demo/01')
+    assert.match(value.stopMessage, /worker-timeout/u)
+    assert.match(value.stopMessage, /timed out after \d+ms/u)
+    assert.match(value.stopMessage, /last progress:/u)
+    assert.deepEqual(value.dispatchedTaskIds, ['demo/01'])
+    assert.deepEqual(value.completedTaskIds, [], 'a timed-out Task is never reported as integrated')
+    assert.deepEqual(value.stoppedTaskIds, ['demo/01'])
+    assert.equal(value.warnings.some(warning => /worker-timeout/u.test(warning)), true)
+
+    const taskResult = value.tasks.find(candidate => candidate.taskId === 'demo/01')
+    assert.equal(taskResult?.outcome, 'worker-timeout')
+    assert.equal(taskResult?.execution, 'blocked')
+    assert.equal(taskResult?.attempts, 1, 'the timed-out Worker is never retried')
+    assert.match(taskResult?.message ?? '', /timed out after \d+ms/u)
+    assert.match(taskResult?.message ?? '', /last progress:/u)
+
+    const ticket = await readFile(ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+    assert.match(ticket, /^\*\*Worker:\*\* none$/m)
+    assert.match(ticket, /^\*\*Reports:\*\* 1:blocked$/m)
+    assert.equal((ticket.match(/^### Execution \d+$/gmu) ?? []).length, 1,
+      'exactly one blocked execution entry was recorded')
+    assert.match(ticket, /^- \*\*Summary:\*\* .*worker-timeout/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*timed out after \d+ms/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*last progress:/mu)
+    assert.match(ticket, /^- \*\*Needs:\*\* blocked$/m)
+    assert.equal(/^\*\*Execution:\*\* (?:review|done|failed)$/mu.test(ticket), false)
+    assert.equal(/^- \*\*Status:\*\* (?:done|failed)$/mu.test(ticket), false)
+
+    const status = await callTool(otherCtx, agent, RUN_TOOL, { action: 'status', feature: 'demo' })
+    assert.equal(status.isError, false, status.text)
+    assert.equal(status.result.value.run?.status, 'stopped')
+    assert.equal(status.result.value.run?.stopReason, 'worker-timeout')
+    assert.match(status.result.value.run?.stopMessage ?? '', /worker-timeout/u)
+    assert.deepEqual(status.result.value.running, [])
+    assert.deepEqual(status.result.value.unfinished, ['demo/01'])
+
+    assert.equal(started.length, 1, 'the Host published exactly one Worker for the timed-out Task')
+    assert.equal(modelCalls, 1, 'the stalled Worker made one model call and was cancelled by the watchdog')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(started.length, 1, 'the Host never automatically re-dispatches the timed-out Worker')
+    assert.equal(modelCalls, 1, 'no second Worker model call was made')
+  } finally {
+    for (const dispose of ownDisposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the registration.
+      }
+    }
+    for (const ownHandle of ownHandles.reverse()) {
+      try {
+        await ownHandle.dispose()
+      } catch {
+        // The Host may already have disposed the handle.
+      }
+    }
+    await otherHost.close()
+  }
+})
