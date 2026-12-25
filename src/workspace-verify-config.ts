@@ -11,17 +11,22 @@
  *     }
  *   }
  *
- * The file describes the whole verification config for that Workspace: when
- * present, its `timing` and its per-slot `command` / `timeoutMs` are
- * authoritative and the plugin profile's `verify.repos` / `verify.timing` is
- * not merged into it. When the file is absent the profile table stays the
- * fallback (backwards compatible).
+ * The file describes the whole verification config for that Workspace when at
+ * least one repo entry carries a verification `command`: its `timing` and its
+ * per-slot `command` / `timeoutMs` are authoritative and the plugin profile's
+ * `verify.repos` / `verify.timing` is not merged into it. When the file is
+ * absent, or setup-only (see below), the profile table stays the fallback
+ * (backwards compatible).
  *
  * `setup` is an optional environment setup convention (command text) per slot,
  * confirmed by a human at workspace initialization. It is never run by the
- * Host; the verification gate ignores it. An entry may record only `setup`
- * and no command — the gate then has no command to run for that slot and
- * treats it as not configured.
+ * Host; the verification gate ignores it. A file whose entries record only
+ * `setup` and no command (a setup-only file) has no verification command of
+ * its own: it does NOT suppress the profile `verify.repos` / `verify.timing`
+ * fallback. Such a file therefore changes neither the profile's commands nor
+ * its timing. A setup-only entry inside a command-bearing Workspace file is
+ * still omitted from the gate view for that slot, while command entries keep
+ * their optional `setup` text.
  *
  * A present-but-invalid file is never treated as absent: the read returns a
  * readable problem (`status: 'invalid'`) so the verification gate fails with
@@ -257,7 +262,7 @@ export type WorkspaceVerifyConfigResolution =
 export function gateVerificationConfigOf(config: WorkspaceVerificationConfig): WorkspaceVerificationGateConfig {
   const repos: Record<string, WorkspaceVerificationGateRepoConfig> = {}
   for (const [slot, entry] of Object.entries(config.repos)) {
-    if (typeof entry.command !== 'string' || entry.command.trim() === '') continue
+    if (!hasVerificationCommandText(entry.command)) continue
     repos[slot] = {
       command: entry.command,
       timeoutMs: entry.timeoutMs,
@@ -267,16 +272,54 @@ export function gateVerificationConfigOf(config: WorkspaceVerificationConfig): W
   return { timing: config.timing, repos }
 }
 
+function hasVerificationCommandText(command: unknown): command is string {
+  return typeof command === 'string' && command.trim() !== ''
+}
+
+/**
+ * Whether a parsed Workspace verification config carries at least one
+ * executable verification command. A config with only `setup` entries (or
+ * only `timing`) has none.
+ * @param config - Parsed Workspace verification config.
+ * @returns true when at least one repo entry has a non-empty `command`.
+ */
+export function workspaceVerifyConfigHasVerificationCommand(config: WorkspaceVerificationConfig): boolean {
+  return Object.values(config.repos).some(entry => hasVerificationCommandText(entry.command))
+}
+
+/**
+ * Whether a parsed Workspace verification config records only environment
+ * setup conventions: no repo entry has a command, and at least one has a
+ * non-empty `setup`. Such a file must not suppress the profile's verification
+ * commands or timing.
+ * @param config - Parsed Workspace verification config.
+ * @returns true for a setup-only Workspace file.
+ */
+export function isSetupOnlyWorkspaceVerifyConfig(config: WorkspaceVerificationConfig): boolean {
+  if (workspaceVerifyConfigHasVerificationCommand(config)) return false
+  return Object.values(config.repos).some(entry => typeof entry.setup === 'string' && entry.setup.trim() !== '')
+}
+
+function profileHasVerificationCommands(profile: VerificationConfig | undefined): boolean {
+  return Object.values(profile?.repos ?? {}).some(entry => hasVerificationCommandText(entry.command))
+}
+
 /**
  * Resolve which verification config one Workspace uses.
  *
- * The Workspace file wins whenever it exists and is valid, even when it only
- * covers some slots: there is no per-slot merge with the profile. Only an
- * absent file falls back to the profile config. An invalid file resolves to
- * `invalid` (with the readable message) so the caller fails the gate instead
- * of falling back or skipping. A repo entry that carries only an optional
- * `setup` and no command is omitted from the resolved `repos` (verification
- * has no command for that slot), while command-bearing entries keep `setup`.
+ * A command-bearing Workspace file wins whenever it exists and is valid, even
+ * when it only covers some slots: there is no per-slot merge with the profile
+ * (its `timing` also wins). A setup-only Workspace file (at least one `setup`
+ * entry and no command anywhere) does NOT suppress the profile: resolution
+ * falls back to the profile `verify.repos` and `verify.timing` exactly as if
+ * the file were absent, so merely recording an environment setup convention
+ * cannot change the effective verification. Only an absent file, or a
+ * setup-only file, falls back to the profile config. An invalid file resolves
+ * to `invalid` (with the readable message) so the caller fails the gate
+ * instead of falling back or skipping. Inside a command-bearing Workspace
+ * file, a repo entry that carries only `setup` and no command is omitted from
+ * the resolved `repos` (verification has no command for that slot), while
+ * command-bearing entries keep `setup`.
  * @param input - Workspace root and the plugin profile verification config.
  * @returns the effective config or the invalid-file problem.
  */
@@ -288,6 +331,9 @@ export async function resolveWorkspaceVerifyConfig(input: {
   if (read.status === 'absent') return { source: 'profile', config: input.profile }
   if (read.status === 'invalid') {
     return { source: 'invalid', path: read.path, error: read.error, message: read.message }
+  }
+  if (isSetupOnlyWorkspaceVerifyConfig(read.config)) {
+    return { source: 'profile', config: input.profile }
   }
   return { source: 'workspace', path: read.path, config: gateVerificationConfigOf(read.config) }
 }
@@ -337,13 +383,17 @@ export const WORKSPACE_VERIFY_UNCONFIGURED_REMINDER =
 /**
  * Classify one Workspace's verification configuration for the state / panel read.
  *
- * - a valid `.scratch/verify-config.json` -> configured (source: workspace),
- *   even when it only sets `timing`;
- * - an absent file with a non-empty profile `verify.repos` -> configured
- *   (source: profile);
+ * - a valid `.scratch/verify-config.json` with at least one command, or an
+ *   old timing-only file -> configured (source: workspace) — the old
+ *   timing-only behavior is unchanged;
+ * - a setup-only file (setup entries, no command anywhere) -> the file does
+ *   not suppress the profile: configured (source: profile) when the profile
+ *   has an executable command, otherwise unconfigured;
+ * - an absent file with an executable profile `verify.repos` command ->
+ *   configured (source: profile);
  * - an invalid file -> invalid with the same readable problem the gate uses;
- * - no file and an empty (or absent) profile table -> unconfigured, with the
- *   Domain Lead reminder and the probe-and-confirm next step.
+ * - no usable workspace command and no usable profile command -> unconfigured,
+ *   with the Domain Lead reminder and the probe-and-confirm next step.
  *
  * Read-only and never throws for a missing file; it never changes any config
  * semantics and never blocks a run.
@@ -356,9 +406,6 @@ export async function readWorkspaceVerifyVisibility(input: {
   profile?: VerificationConfig
 }): Promise<WorkspaceVerifyVisibility> {
   const read = await readWorkspaceVerifyConfig(input.workspace)
-  if (read.status === 'valid') {
-    return { status: 'configured', source: 'workspace', path: read.path, unconfigured: false }
-  }
   if (read.status === 'invalid') {
     return {
       status: 'invalid',
@@ -368,7 +415,10 @@ export async function readWorkspaceVerifyVisibility(input: {
       message: read.message,
     }
   }
-  if (Object.keys(input.profile?.repos ?? {}).length > 0) {
+  if (read.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(read.config)) {
+    return { status: 'configured', source: 'workspace', path: read.path, unconfigured: false }
+  }
+  if (profileHasVerificationCommands(input.profile)) {
     return { status: 'configured', source: 'profile', path: read.path, unconfigured: false }
   }
   return {

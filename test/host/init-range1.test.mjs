@@ -18,13 +18,21 @@ const INIT_TOOL = 'superagent_init'
 let host
 let ctx
 let pluginModule
+let verifyConfigModule
 const handles = []
+const PROFILE_VERIFY = {
+  timing: 'closeout',
+  repos: { profiled: { command: 'pnpm run check', timeoutMs: 123_456 } },
+}
 
 before(async () => {
   host = await openRealHost()
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
-  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  verifyConfigModule = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-verify-config.js')).href
+  )
+  await ctx.plugin(pluginModule, pluginModule.Config({ verify: PROFILE_VERIFY }))
   const { LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   )
@@ -1140,4 +1148,81 @@ test('range 1 setup discovery leaves existing setup untouched and a setup-only s
   assert.deepEqual(discovery.written, [])
   assert.equal(discovery.slots.find(slot => slot.slot === 'api').status, 'existing')
   assert.equal(discovery.slots.find(slot => slot.slot === 'web').status, 'existing')
+})
+
+test('range 1 skips verification cards covered by the profile and a setup-only write keeps the profile commands and timing', async () => {
+  const title = 'Setup Profile Fallback'
+  const { workspace, agent } = await createWorkspace('range1-setup-profile-fallback', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\nnode = "24.15.0"\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-setup:profiled') {
+          return { id: question.id, selected: ['mise install'] }
+        }
+        if (question.id.startsWith('workspace-init-verify:')) {
+          return { id: question.id, selected: [] }
+        }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-verify:')),
+    [],
+    'the profile verify command covers the slot, so no verification-command card is asked',
+  )
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-setup:')),
+    ['workspace-init-setup:profiled'],
+    'the setup card is still asked after the verification step is skipped',
+  )
+  assert.equal(executed.result.value.verifyDiscovery.status, 'existing')
+  assert.deepEqual(executed.result.value.verifyDiscovery.written, [])
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.repos.profiled.setup, 'mise install')
+  assert.equal(config.repos.profiled.command, undefined,
+    'the confirmed setup is written without inventing or copying a verification command')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({
+    workspace,
+    profile: PROFILE_VERIFY,
+  })
+  assert.equal(resolved.source, 'profile',
+    'the setup-only Workspace file does not suppress the profile verify config')
+  assert.deepEqual(resolved.config, PROFILE_VERIFY,
+    'the profile command and its closeout timing remain effective')
+
+  const visibleWithProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({
+    workspace,
+    profile: PROFILE_VERIFY,
+  })
+  assert.equal(visibleWithProfile.status, 'configured')
+  assert.equal(visibleWithProfile.source, 'profile')
+  const visibleWithoutProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace })
+  assert.equal(visibleWithoutProfile.status, 'unconfigured',
+    'with no profile commands the setup-only file is unconfigured, not configured-but-not-configured')
 })

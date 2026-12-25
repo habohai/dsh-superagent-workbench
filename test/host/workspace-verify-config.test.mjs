@@ -358,3 +358,52 @@ test('set-verify-config writes the optional setup convention, get-verify-config 
   assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].setup, 'uv sync')
   assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].command, 'mvn verify')
 })
+
+test('a setup-only Host write leaves the profile verify config effective and visibility reports the profile or unconfigured', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-setup-only-profile')
+  const { lead, root } = fixture
+
+  const written = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', setup: 'mise install' }],
+    reason: '用户确认：先只记下 repo-a 的 setup',
+  })
+  assert.equal(written.isError, false, written.text)
+  assert.equal(written.result.value.verifyConfig.repos['repo-a'].setup, 'mise install')
+  assert.equal(written.result.value.verifyConfig.repos['repo-a'].command, undefined)
+
+  const profile = {
+    timing: 'closeout',
+    repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 1234 } },
+  }
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace: root, profile })
+  assert.equal(resolved.source, 'profile', 'the setup-only write does not suppress the profile fallback')
+  assert.deepEqual(resolved.config, profile,
+    'both the profile command and its closeout timing stay effective')
+
+  const visibility = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace: root, profile })
+  assert.deepEqual(visibility, {
+    status: 'configured',
+    source: 'profile',
+    path: join(root, '.scratch', 'verify-config.json'),
+    unconfigured: false,
+  })
+  const withoutProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace: root })
+  assert.equal(withoutProfile.status, 'unconfigured',
+    'with no executable command anywhere, a setup-only file is unconfigured, not configured')
+  assert.equal(withoutProfile.unconfigured, true)
+
+  const withCommand = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-b', command: 'pnpm test', timeoutMs: 4321 }],
+    reason: '用户确认：给 repo-b 写验证命令',
+  })
+  assert.equal(withCommand.isError, false, withCommand.text)
+  const afterCommand = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace: root, profile })
+  assert.equal(afterCommand.source, 'workspace', 'a command-bearing Workspace file is authoritative')
+  if (afterCommand.source !== 'workspace') throw new Error('expected the Workspace file to win')
+  assert.equal(afterCommand.config.timing, 'each')
+  assert.deepEqual(afterCommand.config.repos['repo-b'], { command: 'pnpm test', timeoutMs: 4321 })
+  assert.equal(afterCommand.config.repos['repo-a'], undefined,
+    'the command-bearing file is not merged with the profile slots')
+})

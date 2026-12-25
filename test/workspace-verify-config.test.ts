@@ -15,6 +15,7 @@ import {
   probeWorkspaceVerifyCandidates,
   readWorkspaceVerifyConfig,
   readWorkspaceVerifyConfigAudit,
+  readWorkspaceVerifyVisibility,
   resolveWorkspaceVerifyConfig,
   workspaceVerifyConfigAuditPath,
   workspaceVerifyConfigPath,
@@ -279,6 +280,82 @@ describe('Workspace verification config read path', () => {
     })
     assert.equal(resolved.config.repos.docs, undefined,
       'a slot that records only a setup convention has no verification command to run')
+  })
+
+  test('a setup-only Workspace file does not suppress profile commands or timing', async () => {
+    const root = await makeWorkspace(JSON.stringify({
+      timing: 'each',
+      repos: { docs: { setup: 'uv sync' } },
+    }))
+    const closeoutProfile: VerificationConfig = {
+      timing: 'closeout',
+      repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } },
+    }
+    const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: closeoutProfile })
+    assert.deepEqual(resolved, { source: 'profile', config: closeoutProfile },
+      'the setup-only file neither hides the profile command nor replaces its closeout timing')
+    const visibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: closeoutProfile })
+    assert.deepEqual(visibility, {
+      status: 'configured',
+      source: 'profile',
+      path: workspaceVerifyConfigPath(root),
+      unconfigured: false,
+    }, 'visibility reports the profile that actually supplies the command, not the setup-only file')
+
+    const emptyProfile: VerificationConfig = { timing: 'closeout', repos: {} }
+    const emptyResolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: emptyProfile })
+    assert.deepEqual(emptyResolved, { source: 'profile', config: emptyProfile })
+    const emptyVisibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: emptyProfile })
+    assert.equal(emptyVisibility.status, 'unconfigured',
+      'with no executable command anywhere a setup-only file must not count as configured')
+    assert.equal(emptyVisibility.unconfigured, true)
+    assert.equal(emptyVisibility.source, undefined)
+    assert.equal(emptyVisibility.nextStep, 'probe-and-confirm')
+    assert.match(emptyVisibility.reminder ?? '', /no verification configured/i)
+
+    const blankProfile: VerificationConfig = {
+      timing: 'each',
+      repos: { 'repo-a': { command: '   ', timeoutMs: 1111 } },
+    }
+    assert.equal((await readWorkspaceVerifyVisibility({ workspace: root, profile: blankProfile })).status,
+      'unconfigured', 'a profile entry without an executable command is not a verification command')
+  })
+
+  test('command-bearing Workspace files stay authoritative and old timing-only files keep their behavior', async () => {
+    const withCommand = await makeWorkspace(JSON.stringify({
+      timing: 'each',
+      repos: {
+        'repo-a': { command: 'workspace-a', timeoutMs: 31_000, setup: 'pnpm install' },
+      },
+    }))
+    const resolved = await resolveWorkspaceVerifyConfig({
+      workspace: withCommand,
+      profile: {
+        timing: 'closeout',
+        repos: { 'repo-b': { command: 'profile-b', timeoutMs: 2222 } },
+      },
+    })
+    assert.equal(resolved.source, 'workspace')
+    if (resolved.source !== 'workspace') throw new Error('expected the command-bearing Workspace file to win')
+    assert.equal(resolved.config.timing, 'each')
+    assert.deepEqual(resolved.config.repos['repo-a'], {
+      command: 'workspace-a',
+      timeoutMs: 31_000,
+      setup: 'pnpm install',
+    })
+    assert.equal(resolved.config.repos['repo-b'], undefined,
+      'a command-bearing Workspace file is not merged with profile slots')
+
+    const timingOnly = await makeWorkspace(JSON.stringify({ timing: 'closeout' }))
+    const legacyResolution = await resolveWorkspaceVerifyConfig({
+      workspace: timingOnly,
+      profile: { timing: 'each', repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } } },
+    })
+    assert.equal(legacyResolution.source, 'workspace')
+    assert.equal(legacyResolution.source === 'workspace' ? legacyResolution.config.timing : undefined, 'closeout')
+    const legacyVisibility = await readWorkspaceVerifyVisibility({ workspace: timingOnly })
+    assert.equal(legacyVisibility.status, 'configured')
+    assert.equal(legacyVisibility.source, 'workspace')
   })
 
   test('an unreadable path is invalid, not absent', async () => {
@@ -551,7 +628,7 @@ describe('Workspace verification config writer and audit trail', () => {
     })
   })
 
-  test('setup can be written for a slot without a verification command; the gate view omits that slot', async () => {
+  test('setup can be written for a slot without a verification command; with no profile command it resolves as unconfigured', async () => {
     await withVerifyHome('verify-config-setup-only', async (home) => {
       const { root, operations, main } = await verifyFixture(home)
       const written = await operations.setVerifyConfig({
@@ -565,13 +642,20 @@ describe('Workspace verification config writer and audit trail', () => {
       assert.equal(read.status, 'valid')
       assert.equal(read.status === 'valid' ? read.config.repos['repo-b']?.setup : undefined, 'uv sync')
 
+      const emptyProfile: VerificationConfig = { timing: 'each', repos: {} }
       const resolved = await resolveWorkspaceVerifyConfig({
         workspace: root,
-        profile: { timing: 'each', repos: {} },
+        profile: emptyProfile,
       })
-      assert.equal(resolved.source, 'workspace')
-      if (resolved.source !== 'workspace') throw new Error('expected the Workspace file to win')
+      assert.equal(resolved.source, 'profile',
+        'a setup-only file does not suppress the profile fallback when there is no Workspace command')
+      if (resolved.source !== 'profile') throw new Error('expected the profile fallback')
+      assert.deepEqual(resolved.config, emptyProfile)
       assert.equal(resolved.config.repos['repo-b'], undefined)
+
+      const visibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: emptyProfile })
+      assert.equal(visibility.status, 'unconfigured')
+      assert.equal(visibility.unconfigured, true)
     })
   })
 

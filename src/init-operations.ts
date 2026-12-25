@@ -56,8 +56,11 @@ import { singleLine } from './agents-md.js'
 import { parseWorkspaceIndex } from './workspace-layout.js'
 import {
   applyWorkspaceVerifyConfigUpdate,
+  gateVerificationConfigOf,
+  isSetupOnlyWorkspaceVerifyConfig,
   probeWorkspaceSetupCandidates,
   probeWorkspaceVerifyCandidates,
+  profileVerifyConfigOf,
   readWorkspaceVerifyConfig,
   workspaceVerifyConfigAuditPath,
   workspaceVerifyConfigPath,
@@ -728,10 +731,17 @@ export function createInitOperations(
           + 'invalid file first.',
       }
     }
-    const existing = current.status === 'valid' ? current.config.repos : {}
+    // A setup-only Workspace file does not suppress the profile fallback, so
+    // the effective commands come from the profile in that case (and when
+    // there is no file at all). A command-bearing Workspace file stays
+    // authoritative with no per-slot merge, exactly like the gate resolver.
+    const profileRepos = profileVerifyConfigOf(ctx)?.repos ?? {}
+    const effectiveRepos = current.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(current.config)
+      ? gateVerificationConfigOf(current.config).repos
+      : profileRepos
     const reports = new Map<string, InitVerifySlotReport>()
     for (const slot of slots) {
-      const configured = verifyCommandOf(existing[slot])
+      const configured = verifyCommandOf(effectiveRepos[slot])
       if (configured === undefined) continue
       reports.set(slot, {
         slot,
@@ -745,7 +755,7 @@ export function createInitOperations(
     const reportList = (): InitVerifySlotReport[] => slots
       .map(slot => reports.get(slot))
       .filter((report): report is InitVerifySlotReport => report !== undefined)
-    const missing = slots.filter(slot => verifyCommandOf(existing[slot]) === undefined)
+    const missing = slots.filter(slot => verifyCommandOf(effectiveRepos[slot]) === undefined)
     if (missing.length === 0) {
       return {
         status: 'existing',
@@ -826,7 +836,9 @@ export function createInitOperations(
           })
         }
       } else {
-        const latestRepos = latest.status === 'valid' ? latest.config.repos : {}
+        const latestRepos = latest.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(latest.config)
+          ? gateVerificationConfigOf(latest.config).repos
+          : profileRepos
         const writes: Array<{ probe: WorkspaceVerifySlotProbe; command: string }> = []
         for (const confirmedSlot of confirmed) {
           const currentCommand = verifyCommandOf(latestRepos[confirmedSlot.probe.slot])
