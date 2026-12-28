@@ -634,6 +634,38 @@ test('worker-session recovery reads the Report from the final assistant message,
   assert.deepEqual(evidence.report, report)
 })
 
+test('worker-session recovery falls back to a legacy accepted structured_output Report', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/widget.ts'],
+    verification: ['pnpm test: 12 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const snapshot = {
+    session: { origin: 'subagent' },
+    inheritedEventCount: 0,
+    events: [
+      { type: 'user/message', data: { content: [{ type: 'text', text: RECOVERY_PACKET }] } },
+      {
+        type: 'tool/call',
+        data: { name: 'structured_output', callId: 'legacy-call', arguments: JSON.stringify(report) },
+      },
+      { type: 'tool/result', data: { message: { toolCallId: 'legacy-call', isError: false } } },
+      {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'Report submitted.' }] }, stream: [] },
+      },
+    ],
+  }
+  const evidence = await readWorkerSessionEvidence(
+    { readSession: async () => snapshot } as never,
+    'worker-1',
+    'demo/01',
+  )
+  assert.deepEqual(evidence.report, report)
+})
+
 test('worker-session recovery reports invalid and missing final assistant Reports with the existing codes', async () => {
   const invalid = recoverySnapshot('The work is finished, but this is not JSON.')
   await assert.rejects(

@@ -9,13 +9,14 @@
  * layout. T11 owns the packet markdown format; T12 owns the Report rules.
  */
 
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot } from '@deepseek-ai/dsh-session-query'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent'
 import { finalAssistantOutput } from '@deepseek-ai/dsh-subagent'
 import { parseTaskPacketMarkdown } from './task-packet-operations.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
-import { parseWorkerReportOutput } from './worker-report.js'
+import { parseWorkerReportOutput, validateWorkerReport } from './worker-report.js'
 import type { WorkerReport } from './worker-report.js'
 
 /** Stable failure codes for Worker Session log recovery. */
@@ -82,6 +83,46 @@ function collectPacketTexts(snapshot: SessionLogSnapshot): string[] {
 }
 
 /**
+ * Read a Report from the pre-0.4 `structured_output` tool protocol.
+ *
+ * DSH 0.4 removed that protocol and Workers now put the Report JSON in their
+ * final assistant message. A Worker dispatched before the upgrade can still
+ * be referenced by a Ticket (the integration/verification retry path recovers
+ * its Report from the Session log), so keep a read-only fallback for those
+ * legacy logs. New Workers never have an accepted `structured_output` call.
+ * @param events - the Worker-owned events (without inherited parent events).
+ * @returns the validated legacy Report, or undefined when no accepted call exists.
+ */
+function legacyWorkerReport(events: readonly SessionEvent[]): ReturnType<typeof validateWorkerReport> | undefined {
+  const calls: Array<{ callId: string; arguments: string }> = []
+  const results = new Map<string, boolean>()
+  for (const event of events) {
+    if (event.type === 'tool/call' && event.data.name === 'structured_output') {
+      calls.push({ callId: String(event.data.callId), arguments: event.data.arguments })
+      continue
+    }
+    if (event.type === 'tool/result') {
+      results.set(String(event.data.message.toolCallId), event.data.message.isError !== true)
+    }
+  }
+  for (let index = calls.length - 1; index >= 0; index -= 1) {
+    const call = calls[index]
+    if (call === undefined || results.get(call.callId) !== true) continue
+    let structured: unknown
+    try {
+      structured = JSON.parse(call.arguments)
+    } catch {
+      return {
+        ok: false,
+        reason: 'the legacy structured_output Report arguments are not valid JSON.',
+      }
+    }
+    return validateWorkerReport(structured)
+  }
+  return undefined
+}
+
+/**
  * Recover the Task Packet and structured Report from one Worker Session log.
  * @param query - official Host session-query service.
  * @param workerId - Worker Session id recorded by the Task ticket.
@@ -138,7 +179,8 @@ export async function readWorkerSessionEvidence(
   // Select the same final assistant output the subagent runtime returned to
   // the dispatcher, over this child's own events (a fork log starts with
   // inherited parent events that are not the Worker's answer).
-  const output = finalAssistantOutput(snapshot.events.slice(snapshot.inheritedEventCount))
+  const ownEvents = snapshot.events.slice(snapshot.inheritedEventCount)
+  const output = finalAssistantOutput(ownEvents)
   if (output === undefined) {
     throw new WorkerSessionRecordError(
       'worker-report-missing',
@@ -146,7 +188,12 @@ export async function readWorkerSessionEvidence(
       { workerId },
     )
   }
-  const validation = parseWorkerReportOutput(output)
+  let validation = parseWorkerReportOutput(output)
+  if (!validation.ok) {
+    // Only a Worker dispatched before the DSH 0.4 migration can carry this
+    // tool call; the read keeps verification retries for those Tickets usable.
+    validation = legacyWorkerReport(ownEvents) ?? validation
+  }
   if (!validation.ok) {
     throw new WorkerSessionRecordError(
       'worker-report-invalid',
