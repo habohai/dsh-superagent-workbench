@@ -23,8 +23,11 @@
  * sends whatever the policy asks for.
  *
  * Every message is a fixed template from `notification-render.ts`: the send
- * path never calls a model. `progress-notify/11` removed the ticket-04 model
- * summary after confirming that the production send path never invoked it.
+ * path never calls a model. A `run.needs-human` template is Feishu Markdown
+ * (heading / bold / list / inline code), so the gateway's `decideReply` sends
+ * it as a `post` rich-text message; the send path passes the text unchanged
+ * and never calls `lark-cli` itself. `progress-notify/11` removed the ticket-04
+ * model summary after confirming that the production send path never invoked it.
  */
 
 import type { HostLanguage } from './host-language.js'

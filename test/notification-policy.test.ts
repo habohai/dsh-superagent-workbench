@@ -274,6 +274,10 @@ test('run.needs-human and run.failed bypass the coalescing window and send immed
     const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
     assert.equal(human.outcome, 'sent')
     assert.equal(h.sent.length, 1, 'needs-human does not wait for the window')
+    assert.match(h.sent[0].text, /^## \[Superagent needs a human\]/mu, 'the immediate message is Feishu Markdown')
+    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(h.sent[0].text, /^3\. \*\*Hold\*\*/mu)
 
     const failed = await h.policy.submit(failedEvent(h.workspace, '01-first'))
     assert.equal(failed.outcome, 'sent')
@@ -531,6 +535,8 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0].text, /02-draft/u)
+    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(h.sent[0].text, /The overall review findings \(cycle 3\)/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
     assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
@@ -579,6 +585,8 @@ test('changing the draft set does not re-send a blocked reminder; a new blocked 
     assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
     assert.match(h.sent[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
     assert.match(h.sent[0].text, /requeue_integration/u)
+    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
 
     const finalised = detectNotificationEvents({
       workspace: h.workspace,

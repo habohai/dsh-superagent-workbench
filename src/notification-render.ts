@@ -11,12 +11,20 @@
  *   lines and the rest is summarized as "另有 N 条事件被折叠" (ticket 05's quiet
  *   hours reuse the same shape).
  *
- * {@link renderNotification} is the unchanged ticket-02 single-event template;
- * `notification-send.ts` re-exports it so existing imports keep working.
+ * {@link renderNotification} renders one event; a `run.needs-human` event is
+ * Feishu Markdown with closing reply options. `notification-send.ts`
+ * re-exports it so existing imports keep working.
  *
- * All templates are plain text in the Host language (`zh` or `en`) and never
- * depend on a model. Facts (ticket titles, feature names, paths) are rendered
- * verbatim; nothing here decides whether a message should be sent.
+ * `run.needs-human` messages are Feishu Markdown: a heading, bold labels,
+ * bullet lists and inline code, which the gateway's `decideReply` routes to a
+ * `post` rich-text message. They end with numbered reply options (act on the
+ * suggestion / decline / hold) derived from this event's tickets, review
+ * findings or failed dispatch. Other kinds keep their plain template. No
+ * template emits a Markdown table, which Feishu `post` does not render.
+ *
+ * All templates are deterministic in the Host language (`zh` or `en`) and
+ * never depend on a model. Facts (ticket titles, feature names, paths) are
+ * rendered verbatim; nothing here decides whether a message should be sent.
  */
 
 import { join } from 'node:path'
@@ -38,6 +46,7 @@ export function renderNotification(
   language: HostLanguage,
   summary?: string,
 ): string {
+  if (event.kind === 'run.needs-human') return renderNeedsHumanNotification(event, language, summary)
   const zh = language === 'zh'
   const title = zh ? zhTitle(event) : enTitle(event)
   const lines: string[] = [title, '']
@@ -50,6 +59,230 @@ export function renderNotification(
   lines.push(zh ? `需要你做什么：${whatToDo(event, language)}` : `What you need to do: ${whatToDo(event, language)}`)
   lines.push(zh ? `入口：${entryHint(event, language)}` : `Entry: ${entryHint(event, language)}`)
   return `${lines.join('\n')}\n`
+}
+
+/**
+ * Render one `run.needs-human` event as Feishu Markdown.
+ *
+ * The heading, bold labels, bullet lists and inline code make the gateway's
+ * `decideReply` route the text to a Feishu `post` message. The closing reply
+ * options are specific to this event: a blocked ticket's next step, review
+ * findings or a dispatch failure (including re-authorising the run).
+ */
+function renderNeedsHumanNotification(
+  event: NotifyEvent,
+  language: HostLanguage,
+  summary?: string,
+): string {
+  const zh = language === 'zh'
+  const lines: string[] = [`## ${zh ? zhTitle(event) : enTitle(event)}`, '']
+  const sentence = summary === undefined ? '' : summary.trim()
+  if (sentence !== '') lines.push(sentence, '')
+  lines.push(zh ? `**feature：** \`${event.feature}\`` : `**feature:** \`${event.feature}\``)
+  lines.push('')
+  lines.push(zh ? '**发生了什么：**' : '**What happened:**')
+  for (const part of needsHumanHappenedParts(event, language)) {
+    lines.push(`- ${sentenceEnd(part, language)}`)
+  }
+  lines.push('')
+  lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
+  const steps = needsHumanTodoSteps(event, language)
+  if (steps.length === 0) {
+    lines.push(`- ${zh ? '请查看上面的详情并在对话里回复。' : 'review the detail above and reply in this chat.'}`)
+  } else {
+    for (const step of steps) lines.push(`- ${sentenceEnd(step, language)}`)
+  }
+  lines.push(...markdownReplyOptions([event], language))
+  lines.push('')
+  lines.push(zh
+    ? `入口：${entryHint(event, language, true)}`
+    : `Entry: ${entryHint(event, language, true)}`)
+  return `${lines.join('\n')}\n`
+}
+
+/** Whether the event kind is the one rendered as Feishu Markdown. */
+function isNeedsHuman(event: NotifyEvent): boolean {
+  return event.kind === 'run.needs-human'
+}
+
+/**
+ * The closing "reply with 1 / 2 / 3" block of a needs-human message.
+ *
+ * Every option says what happens if the person picks it and how to reply. The
+ * details come from the events of this message (ticket cause / review cycle /
+ * failed dispatch), so the block is never a generic sentence.
+ * @returns lines to append (starting with a blank separator), or an empty
+ * array when the message has no needs-human event.
+ */
+function markdownReplyOptions(events: readonly NotifyEvent[], language: HostLanguage): string[] {
+  const zh = language === 'zh'
+  const human = events.filter(isNeedsHuman)
+  if (human.length === 0) return []
+  const acts: string[] = []
+  const declines: string[] = []
+  for (const event of human) {
+    const details = needsHumanReplyDetails(event, language)
+    for (const detail of details.act) {
+      const sentence = sentenceEnd(detail, language)
+      pushUnique(acts, zh ? sentence : capitalizeFirst(sentence))
+    }
+    for (const detail of details.decline) {
+      const sentence = sentenceEnd(detail, language)
+      pushUnique(declines, zh ? sentence : capitalizeFirst(sentence))
+    }
+  }
+  if (acts.length === 0) {
+    acts.push(zh ? '按上面的「需要你做什么」逐项执行。' : 'act on the steps under "What you need to do" above.')
+  }
+  if (declines.length === 0) {
+    declines.push(zh ? '不按建议处理，由领域主责按你的说明处置。' : 'decline the suggestion; the Domain Lead handles it as you describe.')
+  }
+  const lines: string[] = ['', zh
+    ? '**回复选项**（直接回复 `1` / `2` / `3`，可在数字后附一句说明）：'
+    : '**Reply options** (reply `1`, `2` or `3`; you may add a sentence after the number):']
+  lines.push(`1. **${zh ? '按建议处理' : 'Act on the suggestion'}**${zh ? '：' : ': '}${acts.join(zh ? '' : ' ')}${zh ? '回复 `1`。' : ' Reply `1`.'}`)
+  lines.push(`2. **${zh ? '拒绝' : 'Decline'}**${zh ? '：' : ': '}${declines.join(zh ? '' : ' ')}${zh ? '回复 `2`。' : ' Reply `2`.'}`)
+  lines.push(zh
+    ? '3. **挂起**：保持现状，不改票、不重跑、不重新评审；同一状态不会重复提醒，稍后可直接回复 `1` 或 `2`。回复 `3`。'
+    : '3. **Hold**: keep the current state — no ticket change, no rerun, no new review; the same state will not remind again, and you can reply `1` or `2` later. Reply `3`.')
+  return lines
+}
+
+/**
+ * What option 1 (act on the suggestion) and option 2 (decline) mean for one
+ * needs-human event. Shapes: blocked / needs-decision / draft tickets, overall
+ * review findings, and a dispatch-failed run (whose option 1 includes
+ * re-authorising or retrying the run).
+ */
+function needsHumanReplyDetails(
+  event: NotifyEvent,
+  language: HostLanguage,
+): { act: string[]; decline: string[] } {
+  const zh = language === 'zh'
+  const act: string[] = []
+  const decline: string[] = []
+  for (const ticket of event.tickets) {
+    const ref = optionTicketRef(ticket, language)
+    if (ticket.execution === 'draft') {
+      act.push(zh
+        ? `${ref}：审阅后由领域主责用 \`superagent_task\` 的 \`set_execution\` 把它定稿为 \`pending\`，随后会进入可调度队列`
+        : `${ref}: after review, have the Domain Lead finalise it to \`pending\` with \`superagent_task\` \`set_execution\`; it then becomes schedulable`)
+      decline.push(zh
+        ? `${ref}：不定稿，由领域主责用 \`superagent_task\` 的 \`cancel\` 取消它（进入 \`dropped\`，不再派发）`
+        : `${ref}: do not finalise it; have the Domain Lead cancel it with \`superagent_task\` \`cancel\` (it becomes \`dropped\` and is not dispatched)`)
+      continue
+    }
+    if (ticket.execution === 'needs-decision') {
+      act.push(zh
+        ? `${ref}：在对话里回答最新执行摘要里的待决问题，领域主责用 \`superagent_task\` 的 \`answer\` 把答复写进票；票回到 \`pending\` 并重跑`
+        : `${ref}: answer the open question from the latest execution summary in this chat; the Domain Lead records it with \`superagent_task\` \`answer\`, and the ticket returns to \`pending\` and runs again`)
+      decline.push(zh
+        ? `${ref}：不回答待决问题，由领域主责用 \`superagent_task\` 的 \`cancel\` 取消它（进入 \`dropped\`，不再派发）`
+        : `${ref}: do not answer; have the Domain Lead cancel it with \`superagent_task\` \`cancel\` (it becomes \`dropped\` and is not dispatched)`)
+      continue
+    }
+    if (ticket.execution === 'blocked') {
+      act.push(zh
+        ? `${ref}：${ticketNextStep(ticket, language)}；${blockedOptionConsequence(ticket, language)}`
+        : `${ref}: ${ticketNextStep(ticket, language)}; ${blockedOptionConsequence(ticket, language)}`)
+      decline.push(zh
+        ? `${ref}：不按建议处理，由领域主责用 \`superagent_task\` 的 \`cancel\` 取消它（进入 \`dropped\`，不再派发）`
+        : `${ref}: do not act on the suggestion; have the Domain Lead cancel it with \`superagent_task\` \`cancel\` (it becomes \`dropped\` and is not dispatched)`)
+    }
+  }
+  if (event.review?.verdict === 'findings') {
+    const cycle = event.review.cycle
+    const scope = zh
+      ? (cycle === undefined ? '整体评审 findings' : `整体评审 findings（第 ${cycle} 轮）`)
+      : (cycle === undefined ? 'the overall review findings' : `the overall review findings (cycle ${cycle})`)
+    act.push(zh
+      ? `${scope}：按 findings 改票或补票（新 draft 定稿后才算数），再由领域主责用 \`superagent_review\` 重新记录评审；通过后交付才能继续`
+      : `${scope}: edit or add tickets for the findings (finalise new drafts first), then have the Domain Lead record the review again with \`superagent_review\`; the delivery continues only after it passes`)
+    decline.push(zh
+      ? `${scope}：不采纳 findings，不改票、不补票；整体评审保持 findings，run 停在 \`needs-decision\`，由领域主责记录你的拒绝理由`
+      : `${scope}: do not adopt them; no ticket is edited or added, the overall review stays findings and the run stays \`needs-decision\`; the Domain Lead records your reason for declining`)
+  }
+  if (event.run?.stopReason === 'dispatch-failed') {
+    act.push(zh
+      ? '按上面的失败原因修好后，在这个对话里回复继续；领域主责重新授权或重试这次 run（不需要改票）'
+      : 'fix the failure above, then reply in this chat to continue; the Domain Lead re-authorizes or retries this run (no ticket needs to change)')
+    decline.push(zh
+      ? '不重试这次 run：保持停止，不派发 Worker，也不改票'
+      : 'do not retry this run: it stays stopped, no Worker is dispatched and no ticket changes')
+  }
+  return { act, decline }
+}
+
+/** A ticket reference used inside a reply option, with the id in inline code. */
+function optionTicketRef(ticket: NotifyEvent['tickets'][number], language: HostLanguage): string {
+  const title = ticket.title?.trim() ?? ''
+  const zh = language === 'zh'
+  const id = `\`${ticket.id}\``
+  const name = title === '' ? id : (zh ? `${id}（${title}）` : `${id} (${title})`)
+  return zh ? `票 ${name}` : `ticket ${name}`
+}
+
+/** What picking option 1 means for a blocked ticket of one cause. */
+function blockedOptionConsequence(
+  ticket: NotifyEvent['tickets'][number],
+  language: HostLanguage,
+): string {
+  const zh = language === 'zh'
+  if (ticket.blockedCause === 'integration-conflict') {
+    return zh
+      ? '冲突解决后票回到 `review` 继续集成与验证'
+      : 'once resolved the ticket returns to `review` for integration and verification'
+  }
+  if (ticket.blockedCause === 'verification-failed') {
+    return zh
+      ? '验证通过后票进入 `done`'
+      : 'a passing verification moves the ticket to `done`'
+  }
+  if (ticket.blockedCause === 'prerequisite-dropped') {
+    return zh
+      ? '重新定义会让票重新可调度，或取消它让它进入 `dropped`'
+      : 'redefining the ticket makes it schedulable again; cancelling it moves it to `dropped`'
+  }
+  return zh
+    ? '处置记录后票离开 `blocked` 并继续后续流程'
+    : 'after the disposition is recorded the ticket leaves `blocked` and continues down the pipeline'
+}
+
+/** A bullet list of what a grouped Markdown message asks a human / Domain Lead to do. */
+function markdownActionBullets(events: readonly NotifyEvent[], language: HostLanguage): string[] {
+  const zh = language === 'zh'
+  const bullets: string[] = []
+  for (const event of events) {
+    if (event.kind === 'run.completed' || event.kind === 'batch.advanced') continue
+    if (event.kind === 'run.needs-human') {
+      const steps = needsHumanTodoSteps(event, language)
+      if (steps.length === 0) {
+        pushUnique(bullets, zh ? '请查看上面的详情并在对话里回复。' : 'review the detail above and reply in this chat.')
+      }
+      for (const step of steps) pushUnique(bullets, sentenceEnd(step, language))
+      continue
+    }
+    pushUnique(bullets, sentenceEnd(whatToDo(event, language), language))
+  }
+  if (bullets.length === 0) bullets.push(zh ? '以上事件均无需处理。' : 'nothing to do for these events.')
+  return bullets
+}
+
+/** Append a value once, keeping first-seen order. */
+function pushUnique(target: string[], value: string): void {
+  if (!target.includes(value)) target.push(value)
+}
+
+/** End one sentence with the language's full stop unless it already has one. */
+function sentenceEnd(text: string, language: HostLanguage): string {
+  const trimmed = text.trim()
+  if (/[。.!?！？]$/u.test(trimmed)) return trimmed
+  return `${trimmed}${language === 'zh' ? '。' : '.'}`
+}
+
+/** Uppercase the first character of an English sentence start. */
+function capitalizeFirst(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 /**
@@ -69,23 +302,37 @@ export function renderCoalescedNotification(
 ): string {
   const list = requireEvents(events)
   const zh = language === 'zh'
+  const markdown = list.some(isNeedsHuman)
   const features = featureNames(list)
   const scope = features.join(zh ? '、' : ', ')
+  const title = zh
+    ? `[Superagent 进度汇总] ${scope} 有 ${list.length} 件事`
+    : `[Superagent progress summary] ${scope} has ${list.length} event(s)`
+  const intro = zh
+    ? `这个 feature 在合并窗口内发生了 ${list.length} 件事：`
+    : `This feature produced ${list.length} event(s) inside the coalescing window:`
   const lines: string[] = [
-    zh ? `[Superagent 进度汇总] ${scope} 有 ${list.length} 件事` : `[Superagent progress summary] ${scope} has ${list.length} event(s)`,
+    markdown ? `## ${title}` : title,
     '',
-    zh
-      ? `这个 feature 在合并窗口内发生了 ${list.length} 件事：`
-      : `This feature produced ${list.length} event(s) inside the coalescing window:`,
+    markdown ? `**${intro}**` : intro,
   ]
   for (const event of list) lines.push(`- ${eventSummary(event, language)}`)
   lines.push('')
-  lines.push(zh
-    ? `需要你做什么：${groupAction(list, language)}`
-    : `What you need to do: ${groupAction(list, language)}`)
-  lines.push(zh
-    ? `入口：${entryHint(list[0], language)}`
-    : `Entry: ${entryHint(list[0], language)}`)
+  if (markdown) {
+    lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
+    for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
+    lines.push(...markdownReplyOptions(list, language))
+    lines.push(zh
+      ? `入口：${entryHint(list[0], language, true)}`
+      : `Entry: ${entryHint(list[0], language, true)}`)
+  } else {
+    lines.push(zh
+      ? `需要你做什么：${groupAction(list, language)}`
+      : `What you need to do: ${groupAction(list, language)}`)
+    lines.push(zh
+      ? `入口：${entryHint(list[0], language)}`
+      : `Entry: ${entryHint(list[0], language)}`)
+  }
   return `${lines.join('\n')}\n`
 }
 
@@ -103,10 +350,14 @@ export function renderDigestNotification(
 ): string {
   const list = requireEvents(events)
   const zh = language === 'zh'
+  const markdown = list.some(isNeedsHuman)
   const groups = groupByFeature(list)
   const scope = [...groups.values()].map(group => group[0].feature).join(zh ? '、' : ', ')
+  const title = zh
+    ? `[Superagent 事件摘要] ${scope} · ${list.length} 条事件`
+    : `[Superagent event digest] ${scope} · ${list.length} event(s)`
   const lines: string[] = [
-    zh ? `[Superagent 事件摘要] ${scope} · ${list.length} 条事件` : `[Superagent event digest] ${scope} · ${list.length} event(s)`,
+    markdown ? `## ${title}` : title,
     '',
     zh
       ? `另有 ${list.length} 条事件被折叠为这一条摘要，没有逐条发送。`
@@ -115,7 +366,8 @@ export function renderDigestNotification(
   ]
   for (const group of groups.values()) {
     const feature = group[0].feature
-    lines.push(zh ? `feature ${feature}（${group.length} 条）：` : `feature ${feature} (${group.length}):`)
+    const heading = zh ? `feature ${feature}（${group.length} 条）：` : `feature ${feature} (${group.length}):`
+    lines.push(markdown ? `**${heading}**` : heading)
     const shown = group.slice(0, 2)
     for (const event of shown) lines.push(`- ${eventSummary(event, language)}`)
     const hidden = group.length - shown.length
@@ -128,13 +380,19 @@ export function renderDigestNotification(
   }
   const actionable = list.filter(event => event.kind !== 'run.completed' && event.kind !== 'batch.advanced')
   if (actionable.length > 0) {
-    lines.push(zh
-      ? `需要你做什么：${groupAction(actionable, language)}`
-      : `What you need to do: ${groupAction(actionable, language)}`)
+    if (markdown) {
+      lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
+      for (const bullet of markdownActionBullets(actionable, language)) lines.push(`- ${bullet}`)
+    } else {
+      lines.push(zh
+        ? `需要你做什么：${groupAction(actionable, language)}`
+        : `What you need to do: ${groupAction(actionable, language)}`)
+    }
   }
-  lines.push(zh
-    ? `入口：${entryHint(list[0], language)}`
-    : `Entry: ${entryHint(list[0], language)}`)
+  if (markdown) lines.push(...markdownReplyOptions(list, language))
+  lines.push(markdown
+    ? (zh ? `入口：${entryHint(list[0], language, true)}` : `Entry: ${entryHint(list[0], language, true)}`)
+    : (zh ? `入口：${entryHint(list[0], language)}` : `Entry: ${entryHint(list[0], language)}`))
   return `${lines.join('\n')}\n`
 }
 
@@ -232,23 +490,35 @@ function enTitle(event: NotifyEvent): string {
   }
 }
 
+/**
+ * The "what happened" facts of one needs-human event, one item per fact.
+ *
+ * Shared by the Markdown bullet list and the plain summary in grouped
+ * messages, so the two shapes never drift apart.
+ */
+function needsHumanHappenedParts(event: NotifyEvent, language: HostLanguage): string[] {
+  const zh = language === 'zh'
+  const parts: string[] = []
+  for (const ticket of event.tickets) parts.push(ticketWhatHappened(ticket, language))
+  if (event.review?.verdict === 'findings') {
+    const cycle = event.review.cycle
+    parts.push(zh
+      ? `整体评审记录了 findings${cycle === undefined ? '' : `（第 ${cycle} 轮）`}`
+      : `the overall review recorded findings${cycle === undefined ? '' : ` (cycle ${cycle})`}`)
+  }
+  if (event.run?.stopReason === 'dispatch-failed') {
+    const detail = event.run.detail === undefined ? '' : `：${event.run.detail}`
+    parts.push(zh
+      ? `run 在派发 Worker 之前失败并停下（dispatch-failed）${detail}`
+      : `the run stopped before dispatching a Worker (dispatch-failed)${detail === '' ? '' : `: ${event.run.detail}`}`)
+  }
+  return parts
+}
+
 function whatHappened(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
   if (event.kind === 'run.needs-human') {
-    const parts: string[] = []
-    for (const ticket of event.tickets) parts.push(ticketWhatHappened(ticket, language))
-    if (event.review?.verdict === 'findings') {
-      const cycle = event.review.cycle
-      parts.push(zh
-        ? `整体评审记录了 findings${cycle === undefined ? '' : `（第 ${cycle} 轮）`}`
-        : `the overall review recorded findings${cycle === undefined ? '' : ` (cycle ${cycle})`}`)
-    }
-    if (event.run?.stopReason === 'dispatch-failed') {
-      const detail = event.run.detail === undefined ? '' : `：${event.run.detail}`
-      parts.push(zh
-        ? `run 在派发 Worker 之前失败并停下（dispatch-failed）${detail}`
-        : `the run stopped before dispatching a Worker (dispatch-failed)${detail === '' ? '' : `: ${event.run.detail}`}`)
-    }
+    const parts = needsHumanHappenedParts(event, language)
     return `${parts.join(zh ? '；' : '; ')}${zh ? '。' : '.'}`
   }
   if (event.kind === 'run.completed') {
@@ -284,25 +554,36 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
     : `ticket ${ticket === undefined ? '(unknown)' : ticketLabel(ticket)} failed post-integration verification ${failures} times in a row.`
 }
 
+/**
+ * The concrete next steps of one needs-human event, one item per ticket or
+ * event-level fact. The Markdown bullet list and the plain group summary both
+ * use this list.
+ */
+function needsHumanTodoSteps(event: NotifyEvent, language: HostLanguage): string[] {
+  const zh = language === 'zh'
+  const steps: string[] = []
+  for (const ticket of event.tickets) {
+    steps.push(zh
+      ? `票 ${ticketLabel(ticket)}：${ticketNextStep(ticket, language)}`
+      : `ticket ${ticketLabel(ticket)}: ${ticketNextStep(ticket, language)}`)
+  }
+  if (event.run?.stopReason === 'dispatch-failed') {
+    steps.push(zh
+      ? '请按上面的失败原因处理后，在这个对话里回一句继续；不需要改动任何票。'
+      : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.')
+  }
+  if (event.review?.verdict === 'findings') {
+    steps.push(zh
+      ? '按整体评审的 findings 改票或补票（新 draft 定稿才算数），然后由领域主责用 superagent_review 重新记录评审'
+      : 'act on the overall review findings: edit or add tickets (finalise new drafts first), then have the Domain Lead record the review again with superagent_review')
+  }
+  return steps
+}
+
 function whatToDo(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
   if (event.kind === 'run.needs-human') {
-    const steps: string[] = []
-    for (const ticket of event.tickets) {
-      steps.push(zh
-        ? `票 ${ticketLabel(ticket)}：${ticketNextStep(ticket, language)}`
-        : `ticket ${ticketLabel(ticket)}: ${ticketNextStep(ticket, language)}`)
-    }
-    if (event.run?.stopReason === 'dispatch-failed') {
-      steps.push(zh
-        ? '请按上面的失败原因处理后，在这个对话里回一句继续；不需要改动任何票。'
-        : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.')
-    }
-    if (event.review?.verdict === 'findings') {
-      steps.push(zh
-        ? '按整体评审的 findings 改票或补票（新 draft 定稿才算数），然后由领域主责用 superagent_review 重新记录评审'
-        : 'act on the overall review findings: edit or add tickets (finalise new drafts first), then have the Domain Lead record the review again with superagent_review')
-    }
+    const steps = needsHumanTodoSteps(event, language)
     if (steps.length > 0) return steps.join(zh ? '；' : '; ')
     return zh ? '请查看上面的详情并在对话里回复。' : 'review the detail above and reply in this chat.'
   }
@@ -454,12 +735,13 @@ function ticketLabel(ticket: NotifyEvent['tickets'][number]): string {
     : `${ticket.id}（${ticket.title}）`
 }
 
-function entryHint(event: NotifyEvent, language: HostLanguage): string {
+function entryHint(event: NotifyEvent, language: HostLanguage, code = false): string {
   const first = event.tickets[0]
   const path = first?.file === undefined || first.file.trim() === ''
     ? join(event.workspace, '.scratch', event.feature)
     : join(event.workspace, first.file)
+  const shown = code ? `\`${path}\`` : path
   return language === 'zh'
-    ? `${path}（也可直接回复这里）`
-    : `${path} (or just reply in this chat)`
+    ? `${shown}（也可直接回复这里）`
+    : `${shown} (or just reply in this chat)`
 }

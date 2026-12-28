@@ -268,9 +268,14 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
     )
     assert.equal(calls.length, 1, 'the gateway tool ran exactly once')
     assert.equal(calls[0].chat, THREAD, 'a thread-targeted send names the topic id, as the gateway contract documents')
-    assert.match(calls[0].text, /\[Superagent needs a human\] demo/u)
-    assert.match(calls[0].text, /What happened:/u)
-    assert.match(calls[0].text, /What you need to do:/u)
+    assert.match(calls[0].text, /^## \[Superagent needs a human\] demo$/mu, 'the needs-human message is Feishu Markdown')
+    assert.match(calls[0].text, /^\*\*What happened:\*\*$/mu)
+    assert.match(calls[0].text, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(calls[0].text, /^2\. \*\*Decline\*\*/mu)
+    assert.match(calls[0].text, /^3\. \*\*Hold\*\*/mu)
+    assert.match(calls[0].text, /`superagent_task`/u, 'the options use inline code and a concrete tool name')
     assert.match(calls[0].text, /01-first/u)
     assert.match(calls[0].text, /\.scratch\/demo\/issues\/01-first\.md/u)
 
@@ -1154,6 +1159,9 @@ test('review findings and draft tickets are observed as one deferred needs-human
     assert.equal(calls.length, 1)
     assert.match(calls[0].text, /demo\/02/u)
     assert.match(calls[0].text, /draft follow-up/u)
+    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(calls[0].text, /The overall review findings \(cycle 3\)/u, 'the options name this review cycle')
+    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.equal((await runtime.store.read()).pending.length, 0)
 
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
@@ -1207,6 +1215,9 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
     assert.match(calls[0].text, /merge conflict \(integration-conflict\)/u)
     assert.match(calls[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
     assert.match(calls[0].text, /requeue_integration/u)
+    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*: Ticket `demo\/01`.*requeue_integration.*returns to `review`/mu)
+    assert.match(calls[0].text, /^2\. \*\*Decline\*\*: Ticket `demo\/01`.*`cancel`/mu)
 
     // Finalising the draft keeps the same blocked state version: no second send.
     await writeFile(
@@ -1289,6 +1300,8 @@ test('review findings and draft tickets wait for the morning digest in quiet hou
     assert.equal(calls.length, 1)
     assert.match(calls[0].text, /folded into this single digest/u)
     assert.match(calls[0].text, /demo\/02/u)
+    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu, 'the quiet-hours digest still ends with reply options')
+    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.equal((await runtime.store.read()).pending.length, 0)
 
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')

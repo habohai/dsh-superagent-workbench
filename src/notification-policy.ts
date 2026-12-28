@@ -30,6 +30,9 @@
  * Delivery still goes through the ticket-02 sender. `sendMany` checks every
  * contained state version and records every version after one successful
  * transport call, so coalescing never weakens "same state is not re-sent".
+ * Rendering is unchanged here: when a grouped message contains a
+ * `run.needs-human` event its template is Feishu Markdown with event-specific
+ * reply options (see `notification-render.ts`); the policy only owns timing.
  */
 
 import {
