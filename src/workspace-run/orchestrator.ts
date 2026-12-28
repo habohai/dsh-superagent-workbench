@@ -9,7 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import { isIntegrationQueueTerminal } from '../integration-queue.js'
@@ -893,6 +893,55 @@ export function createOrchestratorOperations(
     void handleOrchestratorEnd(info).catch((error: unknown) => {
       ctx.logger.warn('superagent: handling the orchestrator terminal report failed: %o', error)
     })
+  }, { global: true })
+
+  // DSH cold-resumes a continuable child with `delivery: 'parent'`: after the
+  // first finalisation spawned the fixed orchestrator with `delivery: 'caller'`,
+  // every later `sendMessage` restoration makes the subagent runtime queue its
+  // own `subagent-settled` notice (summary + the whole closing text) to the
+  // Portfolio Controller just before it emits `subagent/end`. The Host then
+  // follows up with the same answer as `superagent-orchestrator-report`, so
+  // the controller would see the report twice. Mark such a notice when it is
+  // inserted (the orchestrator scope still proves the sender and the closing
+  // text parses as a report, so the Host will deliver that report), then drop
+  // only the marked notice at the step boundary before it becomes a
+  // `user/message`. A report-less closing answer keeps its DSH notice.
+  const duplicatedOrchestratorNotices = new WeakSet<UserMessage>()
+  ctx.on('agent/inbox/inserted', ({ message }) => {
+    if (message.source.kind !== 'subagent-settled') return
+    const scope = orchestratorScopes.get(String(message.source.senderSessionId))
+    if (scope === undefined || scope.grantId === '') return
+    // The notice is a list of text blocks: the summary, the closing-message
+    // heading, then the closing text. A newline join restores the line the
+    // report parser looks for (assistantOutputText joins blocks without one).
+    const closingText = message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+      .join('\n')
+    if (parseOrchestratorReport(closingText) === undefined) return
+    duplicatedOrchestratorNotices.add(message)
+  }, { global: true })
+
+  ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const kept = decision.messages.filter(message => !duplicatedOrchestratorNotices.has(message as UserMessage))
+    if (kept.length === decision.messages.length) return decision
+    // Only when the settlement notice was the whole claimed batch is there no
+    // real input to feed a step. Injected context that `next()` added to the
+    // same decision (runtime-context, skill catalog, …) is not a user message,
+    // so the empty decision closes the turn without a model call.
+    const noticeOnly = messages.every(message => duplicatedOrchestratorNotices.has(message as UserMessage))
+    for (const message of messages) duplicatedOrchestratorNotices.delete(message as UserMessage)
+    if (noticeOnly) {
+      // An empty decision returns before the driver's own pending-inbox check,
+      // so a Host report that arrives while this step is being assembled would
+      // stay parked. Wake again once this turn has reached idle.
+      void agent.whenIdle().then(() => {
+        if (agent.status === 'idle' && (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)) agent.wake()
+      })
+      return { ...decision, messages: [] }
+    }
+    return { ...decision, messages: kept }
   }, { global: true })
 
   /**
