@@ -12,6 +12,7 @@ import type {
   NotificationTicketState,
   NotificationTicketViewLike,
 } from '../src/notification-events.js'
+import { renderNotification } from '../src/notification-render.js'
 
 const WORKSPACE = '/workspace/progress-notify'
 const FEATURE = 'demo'
@@ -913,4 +914,34 @@ test('detection rejects a malformed orchestrator-failure record', () => {
     })),
     /non-empty orchestrator failure time/u,
   )
+})
+
+test('the detected needs-human facts drive the per-event reply options', () => {
+  const blocked = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '02-event',
+      title: 'Detect events',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      lastExecution: 4,
+    })],
+  }))[0]
+  assert.equal(blocked.kind, 'run.needs-human')
+  const blockedText = renderNotification(blocked, 'en')
+  assert.match(blockedText, /^1\. \*\*Act on the suggestion\*\*: Ticket `02-event`.*requeue_integration/mu)
+  assert.match(blockedText, /integration-conflict/u)
+  assert.match(blockedText, /^2\. \*\*Decline\*\*: Ticket `02-event`.*`cancel`/mu)
+
+  const findings = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })],
+    review: { verdict: 'findings', cycle: 5 },
+    run: { status: 'needs-decision' },
+  }))[0]
+  assert.equal(findings.kind, 'run.needs-human')
+  assert.equal(findings.deferred, true)
+  const findingsText = renderNotification(findings, 'zh')
+  assert.match(findingsText, /整体评审 findings（第 5 轮）：按 findings 改票或补票/u)
+  assert.match(findingsText, /draft 定稿后才算数/u)
+  assert.notEqual(findingsText, blockedText, 'a different event gets different options')
+  assert.notEqual(findings.stateVersion, blocked.stateVersion, 'the options change without touching the state version')
 })

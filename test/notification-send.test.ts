@@ -144,6 +144,51 @@ function orchestratorFailedEvent(workspace: string, overrides: Partial<NotifyEve
   }
 }
 
+/**
+ * Mirror of habo-assistant's `decideReply` markers (`src/format/decide.ts`).
+ *
+ * The gateway repository is outside this workspace, so the test copies only the
+ * pure decision table: supported Markdown markers turn a reply into a Feishu
+ * `post`; a header + delimiter table would be a table, which Feishu `post`
+ * cannot render and this ticket forbids.
+ */
+const GATEWAY_MARKERS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['bold', /\*\*[^*\n]+\*\*/],
+  ['italic', /(?:^|[^*\w])\*[^*\n]+\*(?!\*)/],
+  ['strike', /~~[^~\n]+~~/],
+  ['inline-code', /`[^`\n]+`/],
+  ['code-block', /```/],
+  ['heading', /^#{1,6}\s+\S/m],
+  ['list', /^\s*(?:[-*+]|\d+\.)\s+\S/m],
+  ['quote', /^\s*>\s+\S/m],
+  ['link', /\[[^\]\n]+\]\([^)\n]+\)/],
+]
+
+function gatewayMarkdownMarkers(text: string): string[] {
+  return GATEWAY_MARKERS.filter(([, pattern]) => pattern.test(text)).map(([name]) => name)
+}
+
+function gatewayHasMarkdownTable(text: string): boolean {
+  const lines = text.split('\n')
+  for (let index = 1; index < lines.length; index += 1) {
+    const header = lines[index - 1] ?? ''
+    const delimiter = lines[index] ?? ''
+    if ((header.match(/\|/g) ?? []).length < 2) continue
+    if (!/^\s*\|?[\s:-]*-[\s|:-]*\|?\s*$/.test(delimiter)) continue
+    if (!/[-]{2,}/.test(delimiter)) continue
+    return true
+  }
+  return false
+}
+
+/** Same post/text decision as the gateway's `decideReply`. */
+function gatewayReplyKind(text: string): 'text' | 'post' {
+  if (text.trim() === '') return 'text'
+  const hasMarker = gatewayMarkdownMarkers(text).length > 0
+  if (!hasMarker && !gatewayHasMarkdownTable(text)) return 'text'
+  return 'post'
+}
+
 interface RecordingTransport {
   transport: NotifyTransport
   sent: NotifyTransportMessage[]
@@ -201,15 +246,19 @@ test('the sender is provided under a stable Host service name', () => {
 test('the Chinese template states the feature, what happened, the human action and an entry', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'zh')
-  assert.match(text, /\[Superagent 需要人处理\] demo/u)
-  assert.match(text, /feature：demo/u)
-  assert.match(text, /发生了什么：/u)
-  assert.match(text, /需要你做什么：/u)
+  assert.match(text, /^## \[Superagent 需要人处理\] demo$/mu)
+  assert.match(text, /^\*\*feature：\*\* `demo`$/mu)
+  assert.match(text, /^\*\*发生了什么：\*\*$/mu)
+  assert.match(text, /^\*\*需要你做什么：\*\*$/mu)
   assert.match(text, /01-first/u)
   assert.match(text, /被阻塞（blocked）/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
   assert.match(text, /按最新执行摘要里的阻塞原因处置/u)
   assert.match(text, /superagent_task/u)
+  assert.match(text, /^\*\*回复选项\*\*/mu)
+  assert.match(text, /^1\. \*\*按建议处理\*\*/mu)
+  assert.match(text, /^2\. \*\*拒绝\*\*/mu)
+  assert.match(text, /^3\. \*\*挂起\*\*/mu)
   assert.doesNotMatch(text, /在这个对话里回一句你的处置意见/u)
   assert.doesNotMatch(text, /What happened/u)
 })
@@ -217,16 +266,109 @@ test('the Chinese template states the feature, what happened, the human action a
 test('the English template states the feature, what happened, the human action and an entry', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'en')
-  assert.match(text, /\[Superagent needs a human\] demo/u)
-  assert.match(text, /feature: demo/u)
-  assert.match(text, /What happened:/u)
-  assert.match(text, /What you need to do:/u)
+  assert.match(text, /^## \[Superagent needs a human\] demo$/mu)
+  assert.match(text, /^\*\*feature:\*\* `demo`$/mu)
+  assert.match(text, /^\*\*What happened:\*\*$/mu)
+  assert.match(text, /^\*\*What you need to do:\*\*$/mu)
   assert.match(text, /01-first/u)
   assert.match(text, /blocked/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
   assert.match(text, /act on the blocking cause in the latest execution summary/u)
   assert.match(text, /in this chat/u)
+  assert.match(text, /^\*\*Reply options\*\*/mu)
+  assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
+  assert.match(text, /^2\. \*\*Decline\*\*/mu)
+  assert.match(text, /^3\. \*\*Hold\*\*/mu)
   assert.doesNotMatch(text, /需要你做什么/u)
+})
+
+test('needs-human notifications are Feishu post Markdown: heading, bold, list and inline code, with no table', () => {
+  const blocked = needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+  })
+  const review = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:review@findings@cycle-3',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision' },
+  })
+  const dispatch = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
+  })
+  const draftOnly = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+  })
+  for (const [name, event] of [
+    ['blocked', blocked],
+    ['review findings', review],
+    ['dispatch failed', dispatch],
+    ['draft', draftOnly],
+  ] as const) {
+    for (const language of ['zh', 'en'] as const) {
+      const text = renderNotification(event, language)
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${name}/${language}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${name}/${language}: a bold marker is present`)
+      assert.ok(markers.includes('list'), `${name}/${language}: a list marker is present`)
+      assert.ok(markers.includes('inline-code'), `${name}/${language}: an inline-code marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${name}/${language}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${name}/${language}: the gateway routes this to a post`)
+    }
+  }
+})
+
+test('the reply options are specific to this event and explain consequences in zh and en', () => {
+  const blocked = renderNotification(needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+  }), 'zh')
+  assert.match(blocked, /^1\. \*\*按建议处理\*\*：票 `01-first`（First ticket）：先解决合并冲突.*requeue_integration.*票回到 `review`.*回复 `1`。/mu)
+  assert.match(blocked, /^2\. \*\*拒绝\*\*：票 `01-first`.*`cancel` 取消它（进入 `dropped`.*回复 `2`。/mu)
+  assert.match(blocked, /^3\. \*\*挂起\*\*：.*不会重复提醒.*回复 `3`。/mu)
+  assert.doesNotMatch(blocked, /回一句处置意见/u)
+
+  const review = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:review@findings@cycle-3',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision' },
+  }), 'en')
+  assert.match(review, /^1\. \*\*Act on the suggestion\*\*: .*The overall review findings \(cycle 3\): edit or add tickets/mu)
+  assert.match(review, /^2\. \*\*Decline\*\*: .*The overall review findings \(cycle 3\): do not adopt them/mu)
+  assert.match(review, /`superagent_review`/u)
+
+  const dispatch = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
+  }), 'en')
+  assert.match(dispatch, /^1\. \*\*Act on the suggestion\*\*: Fix the failure above.*re-authorizes or retries this run/mu)
+  assert.match(dispatch, /^2\. \*\*Decline\*\*: Do not retry this run/mu)
+
+  const draft = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+  }), 'zh')
+  assert.match(draft, /^1\. \*\*按建议处理\*\*：票 `02-draft`.*`set_execution` 把它定稿为 `pending`.*可调度/mu)
+  assert.match(draft, /^2\. \*\*拒绝\*\*：票 `02-draft`.*`cancel`/mu)
 })
 
 test('the needs-human template names each ticket’s blocked cause, latest execution summary and next step', () => {
@@ -262,7 +404,8 @@ test('the needs-human template names each ticket’s blocked cause, latest execu
   assert.match(zh, /未决：resolve the conflict in src\/a\.ts/u)
   assert.match(zh, /后续建议：resolve the conflict, then requeue the integration/u)
   assert.match(zh, /最新执行摘要 #3（needs-decision）：needs a wider write scope: src\/outside\.ts/u)
-  assert.match(zh, /需要你做什么：票 01-first（First ticket）：先解决合并冲突/u)
+  assert.match(zh, /^\*\*需要你做什么：\*\*$/mu)
+  assert.match(zh, /^- 票 01-first（First ticket）：先解决合并冲突/mu)
   assert.match(zh, /requeue_integration/u)
   assert.match(zh, /扩大写范围并 requeue/u)
   assert.equal((zh.match(/^入口：/gmu) ?? []).length, 1, 'exactly one entry link is kept')
@@ -301,7 +444,10 @@ test('coalesced and digest templates carry the per-ticket cause, summary and nex
     assert.match(text, /the merge of task\/01 conflicted in src\/a\.ts/u)
     assert.match(text, /resolve the merge conflict first/u)
     assert.match(text, /requeue_integration/u)
-    assert.match(text, /What you need to do:/u)
+    assert.match(text, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(text, /^\*\*Reply options\*\*/mu)
+    assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(text, /^3\. \*\*Hold\*\*/mu)
     assert.equal((text.match(/^Entry: /gmu) ?? []).length, 1, 'one entry link only')
   }
 })
@@ -312,6 +458,7 @@ test('the completed template says nothing is required', () => {
   assert.match(zh, /1 张票全部为 done/u)
   assert.match(zh, /第 2 轮整体评审为 pass/u)
   assert.match(zh, /无需处理/u)
+  assert.doesNotMatch(zh, /回复选项|Reply options/u, 'only needs-human messages carry reply options')
 
   const en = renderNotification(completedEvent('/workspace/demo'), 'en')
   assert.match(en, /delivery complete/u)
@@ -392,7 +539,8 @@ test('the dispatch-failed template renders the stop reason and the feature entry
   const text = renderNotification(event, 'en')
   assert.match(text, /dispatch-failed/u)
   assert.match(text, /src\/a\.ts/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo \(or just reply/u)
+  assert.match(text, /Entry: `/u)
+  assert.match(text, /\/workspace\/demo\/\.scratch\/demo` \(or just reply/u)
   assert.match(text, /no ticket needs to change/u)
 })
 
