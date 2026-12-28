@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
@@ -10,6 +13,12 @@ import {
 } from '../src/workspace-run/plan.js'
 import { absorbTicketFrontier, planWaitingStop } from '../src/scheduling-wake.js'
 import { takeReviewedIntegration } from '../src/workspace-run/integration-queue.js'
+import {
+  recordVerificationLog,
+  runVerificationCommand,
+  verificationGateResult,
+} from '../src/task-verification.js'
+import type { VerificationRepoResult } from '../src/task-verification.js'
 
 /** One TaskView with the fields the stop decision reads; everything else is inert. */
 function taskView(id: string, overrides: Partial<TaskView> = {}): TaskView {
@@ -421,4 +430,75 @@ test('a worker-timeout result is a run-wide stop with a readable reason, not a p
     'a plain blocked result is not promoted to a worker-timeout run stop')
   assert.deepEqual(workerTimeoutStop('demo/01', { ...result, execution: 'review' }), stop,
     'the watchdog reason comes from the watchdog record, never from the execution alone')
+})
+
+
+test('a verification command streams output before it exits, not only once after exit', async () => {
+  const script = "process.stdout.write('early line\\n'); setTimeout(() => { process.stdout.write('late line\\n') }, 600)"
+  const snapshots: string[] = []
+  let settled = false
+  let resolveEarly: (() => void) | undefined
+  const earlySeen = new Promise<void>((resolve) => { resolveEarly = resolve })
+  const pending = runVerificationCommand({
+    command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`,
+    cwd: process.cwd(),
+    timeoutMs: 20_000,
+    onOutput: (output) => {
+      snapshots.push(output.stdout)
+      if (output.stdout.includes('early line') && !output.stdout.includes('late line')) resolveEarly?.()
+    },
+  })
+  void pending.then(() => { settled = true })
+
+  // The first snapshot must arrive while the command is still running: the
+  // late line is written 600ms after the early one.
+  await Promise.race([
+    earlySeen,
+    pending.then(() => { throw new Error('the verification output was only reported after exit') }),
+  ])
+  assert.equal(settled, false, 'the live snapshot arrived before the command settled')
+  assert.equal(snapshots[0]?.includes('early line'), true)
+  assert.equal(snapshots[0]?.includes('late line'), false, 'the tail is the output captured so far')
+
+  const result = await pending
+  assert.equal(result.status, 'passed')
+  assert.match(result.stdout, /early line/)
+  assert.match(result.stdout, /late line/)
+  assert.equal(snapshots.at(-1)?.includes('late line'), true, 'the final snapshot carries the last output')
+  assert.equal(snapshots.length >= 2, true, 'output arrived in more than one snapshot')
+})
+
+test('recordVerificationLog persists and names the log of a passing verification', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'verification-log-pass-'))
+  try {
+    const results: VerificationRepoResult[] = [{
+      repo: 'repo-a',
+      requirementPath: workspace,
+      status: 'passed',
+      command: 'pnpm check',
+      durationMs: 1_234,
+      exitCode: 0,
+      summary: 'all checks passed',
+    }]
+    const path = await recordVerificationLog({
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      results,
+      outputs: new Map([['repo-a', { stdout: 'all green\n', stderr: '' }]]),
+      now: new Date('2026-12-28T09:00:00.000Z'),
+    })
+    assert.equal(path, '.scratch/demo/verifications/01-2026-12-28T09-00-00-000Z.log')
+    assert.equal(results[0]?.logPath, path, 'the passing repository result carries its log path')
+    const text = await readFile(join(workspace, path ?? ''), 'utf8')
+    assert.match(text, /outcome: passed/)
+    assert.match(text, /all green/)
+    const gate = verificationGateResult(results)
+    assert.match(gate.verification.join('\n'), /Post-integration verification passed/)
+    assert.match(gate.verification.join('\n'), /full output: \.scratch\/demo\/verifications\//,
+      'the success evidence also names the complete log path')
+    assert.match(gate.verification.join('\n'), /duration 1234ms/)
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
+  }
 })

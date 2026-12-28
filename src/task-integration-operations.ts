@@ -76,6 +76,7 @@ import {
   isVerificationReference,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
+  recordVerificationLog,
   verificationGateResult,
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
@@ -444,6 +445,12 @@ function workerSessionId(entry: ExecutionEntry): { id?: string; problem?: string
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Combine one captured command output the way the queue's output tail expects it. */
+function verificationOutputText(output: VerificationOutput | undefined): string {
+  if (output === undefined) return ''
+  return [output.stdout, output.stderr].filter(part => part !== '').join('\n')
 }
 
 /** Resolve after `ms`, or reject with the abort reason when the signal fires. */
@@ -815,20 +822,26 @@ export function createTaskIntegrationOperations(
               ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
               onOutput: output => {
                 outputs.set(resource.repo, output)
+                // Stream the bounded tail while the command is still running:
+                // the queue keeps only the trailing lines and the wait dock
+                // reads them from the request. A progress failure never
+                // interrupts the verification.
+                if (input.onProgress !== undefined) {
+                  void input.onProgress({ output: verificationOutputText(output) }).catch(() => undefined)
+                }
               },
             }))
             // The command's captured output is the only live progress a
             // verification produces; recording it here refreshes the heartbeat and
             // the bounded output tail for the panel and the run record.
             await input.onProgress?.({
-              output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-                .filter(part => part !== '')
-                .join('\n'),
+              output: verificationOutputText(outputs.get(resource.repo)),
             })
           }
-          // A failed run keeps its full output under .scratch/<feature>/verifications;
-          // each failed repository result then carries that path into the record.
-          await recordVerificationFailureLog({
+          // A verify request (closeout / verification retry) also writes its
+          // complete output when it passed, so the success stays locatable
+          // under .scratch/<feature>/verifications just like a failure.
+          await recordVerificationLog({
             workspace: root,
             feature,
             task: task.id,
@@ -1867,12 +1880,13 @@ export function createTaskIntegrationOperations(
                 ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
                 onOutput: output => {
                   outputs.set(resource.repo, output)
+                  if (input.progress !== undefined) {
+                    void input.progress({ output: verificationOutputText(output) }).catch(() => undefined)
+                  }
                 },
               })
               await input.progress?.({
-                output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-                  .filter(part => part !== '')
-                  .join('\n'),
+                output: verificationOutputText(outputs.get(resource.repo)),
               })
               results.push(result)
               if (repoResult !== undefined) repoResult.verification = result
