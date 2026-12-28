@@ -4,6 +4,8 @@
 
 返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「Workspace 入口与面板」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
+- DSH 0.4.0-rc.1 迁移（dsh-0.4-compat/01）：Client 的 Cordis `inject` 改用关联服务键的冒号写法 `remote:commands`（`ctx` 属性访问保持点号）；LLM 类型表的 module augmentation 改到 `@deepseek-ai/dsh-llm/types`。
+
 ### Workspace 入口与面板
 
 - 识别并校验现有 Workbench 布局；显式导入是只读检查，不修改现有仓库或文档。

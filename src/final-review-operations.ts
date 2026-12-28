@@ -50,6 +50,7 @@ import type { LateDependencyHint, TaskOperations, TaskView } from './task-operat
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
+import { parseFinalAssistantJsonOutput } from './worker-report.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
@@ -1258,7 +1259,7 @@ export function auxiliaryReviewPrompt(
     ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
     '',
     focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
-    'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
+    'Finish with the read-only review as your final assistant message: the entire message must be one JSON object with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts; no surrounding prose or code fence. Do not call a tool to submit the review: the JSON is your final assistant text.',
     'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
     'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
   ]
@@ -1786,7 +1787,6 @@ export function createFinalReviewOperations(
             signal,
             cwd: root,
             prompt: [{ type: 'text', text: prompt }] as ContentBlock[],
-            outputSchema: AUXILIARY_REVIEW_JSON_SCHEMA,
             delivery: 'caller',
             ...(reviewerModel === undefined ? {} : { agentOptions: reviewerModel }),
           })
@@ -1836,7 +1836,10 @@ export function createFinalReviewOperations(
             message: `The read-only auxiliary reviewer stopped with reason ${String(result.stopReason)}${diagnostic}. No overall review was recorded.\n\n${status.closeout.message}`,
           }
         }
-        const validated = validateAuxiliaryOutput(result.structured, reviewer)
+        const parsed = parseFinalAssistantJsonOutput(result.output)
+        const validated = parsed.ok
+          ? validateAuxiliaryOutput(parsed.value, reviewer)
+          : { ok: false as const, reason: parsed.reason }
         if (!validated.ok) {
           const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {

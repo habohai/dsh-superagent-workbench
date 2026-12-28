@@ -25,6 +25,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-llm/types'
 import { parseContextLedger } from './context-ledger-format.js'
 import { CONTEXT_LEDGER_RELATIVE_PATH } from './context-record.js'
 import type { ContextOrigin, StoredContextRecord } from './context-record.js'
@@ -58,7 +59,7 @@ export interface ContextBriefSource {
   readonly workspaceRoot: string
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'superagent-context-brief': ContextBriefSource
   }

@@ -58,8 +58,14 @@ export const TASK_PACKET_REPORT_FIELDS = [
   'needs',
 ] as const
 
-/** Reserved model-facing tool through which the Worker submits its Report. */
-export const TASK_PACKET_REPORT_TOOL = 'structured_output'
+/** Delivery channel of the Worker Report: one JSON object in the final assistant message. */
+export const TASK_PACKET_REPORT_CHANNEL = 'final-assistant-message'
+
+/**
+ * @deprecated Kept as an alias of the delivery channel; the Report is no
+ * longer submitted through a tool. Use {@link TASK_PACKET_REPORT_CHANNEL}.
+ */
+export const TASK_PACKET_REPORT_TOOL = TASK_PACKET_REPORT_CHANNEL
 
 /**
  * Prefixes a bug fix Task must use in its done Report verification so the
@@ -318,7 +324,8 @@ export interface TaskPacketRegressionPlan {
 /** Delivery contract block of a validated Task Packet. */
 export interface TaskPacketDelivery {
   report: {
-    tool: typeof TASK_PACKET_REPORT_TOOL
+    channel: typeof TASK_PACKET_REPORT_CHANNEL
+    format: 'json'
     fields: string[]
     statuses: string[]
     rules: string[]
@@ -386,7 +393,8 @@ export const TASK_PACKET_OLD_FULL_CHECK_RULE =
 
 /** Delivery rules shared by every Task Packet; bug-only rules are appended. */
 export const TASK_PACKET_REPORT_RULES = [
-  'Submit exactly one Report through structured_output before finishing.',
+  'Submit exactly one Report as the final assistant message: the entire final message must be one JSON object with the fields below and no surrounding prose or code fence.',
+  'Report JSON field types: status is a string, artifacts/verification/unresolved/commits are arrays of non-empty strings, continuation is a string, and needs is an optional array of the needs values described below.',
   'status must be one of done, blocked, needs-decision, failed.',
   'Run the tests relevant to this change plus build/typecheck, not the full suite unless it is relevant; '
     + 'write the actual commands you ran and their results under Report Verification. '
@@ -704,13 +712,6 @@ function normalizePermissions(raw: unknown): TaskPacketPermissions {
         { tool },
       )
     }
-    if (tool === TASK_PACKET_REPORT_TOOL) {
-      fail(
-        'invalid-tools',
-        `${TASK_PACKET_REPORT_TOOL} is provided automatically by the Worker runtime and must not be listed in permissions.tools.`,
-        { tool },
-      )
-    }
   }
   const skills = candidate.skills === undefined
     ? fail('invalid-permissions', 'Task Packet permissions.skills must be an explicit array of skill ids (it may be empty).')
@@ -853,7 +854,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
         + (effort === undefined ? '' : ` (reasoning effort ${effort})`),
     )
   }
-  lines.push('', '## Delivery contract', `- Submit the Report through ${packet.delivery.report.tool}.`)
+  lines.push('', '## Delivery contract', '- Deliver the Report as the final assistant message: one JSON object with the fields below and nothing else.')
   lines.push(`- Fields: ${packet.delivery.report.fields.join(', ')}`)
   lines.push(`- Statuses: ${packet.delivery.report.statuses.join(', ')}`)
   lines.push('- Rules:')
@@ -1104,7 +1105,8 @@ function buildRegressionPlan(task: TaskView): TaskPacketRegressionPlan {
 function deliveryContract(bug: boolean): TaskPacketDelivery {
   return {
     report: {
-      tool: TASK_PACKET_REPORT_TOOL,
+      channel: TASK_PACKET_REPORT_CHANNEL,
+      format: 'json',
       fields: [...TASK_PACKET_REPORT_FIELDS],
       statuses: [...REPORT_STATUSES],
       rules: [...TASK_PACKET_REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],

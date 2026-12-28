@@ -23,7 +23,6 @@ import {
   WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
 import { WORKSPACE_REPAIR_SKILL_NAME } from './repair-command.js'
-import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 import {
   ORCHESTRATOR_TOOL_ALLOWLIST,
   orchestratorScopes,
@@ -82,7 +81,7 @@ export interface WorkerPolicyRegistry {
   /**
    * Reserve a read-only auxiliary reviewer policy for the pre-minted Session
    * id. The reviewer is not a Worker and gets no Task ticket; it is limited to
-   * the read-only tool allowlist plus `structured_output`.
+   * the read-only tool allowlist.
    */
   registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]): void
   /** Drop a reserved reviewer policy when launch fails before publication. */
@@ -214,7 +213,6 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     }
     const deny = [...names].filter(name => (
       name !== 'run_code'
-      && name !== TASK_PACKET_REPORT_TOOL
       && !policy.allowedTools.has(name)
     ))
     if (deny.length === 0) return
@@ -312,7 +310,6 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       return portfolioControllerToolDenial(String(agent.id), exec.name, exec.arguments)
     }
     if (agent.session.header.origin !== 'subagent') return undefined
-    if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
     if (orchestratorScopes.has(String(agent.id))) {
       // Role-aware whitelist: the orchestrator may use the dispatch, integration and
       // review tool families and read-only tools, but every definition-

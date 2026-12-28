@@ -4,6 +4,8 @@
 
 返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「集成与清理（含集成后验证）」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
+- DSH 0.4.0-rc.1 迁移（dsh-0.4-compat/01）：Host 契约测试在 0.4.0-rc.1 依赖与运行时下运行；Worker 与只读辅助评审的 Report 从最终 assistant 消息的 JSON 校验（无效 JSON 走原 invalid-report 路径），`validateWorkerReport` 与验证闸门规则不变。
+
 ### 集成与清理
 
 - **Workspace 集成队列按资源分两条串行 lane**（`src/integration-queue.ts`）：每个 Workspace 根路径仍是一条持久队列，状态在 `$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`（`{ version: 1, workspaces: { <workspace root>: { requests: [...] } } }`，每个 Workspace 的 `requests` 按提交顺序 FIFO）。消费端按请求 `kind` 分两条 lane：`worktree` / `integrate` 走 `integration` lane，`verify` 走 `verify` lane（`integrationQueueLane(kind)`）；每条 lane 各自一次只消费一个请求，两条 lane 之间并行。每个请求记录 `id`、`kind`（`worktree` | `integrate` | `verify`）、`workspace`、`feature`、`task`、`submitter`（提交它的 Session id）、`status`（`queued` | `running` | `done` | `blocked` | `failed`）、`attempts`、`result`、适用时的 `repos` / `closeout`，以及 `createdAt` / `updatedAt` / `startedAt` / `finishedAt`。lane 由 `kind` 推导，不新增持久化字段，`version: 1` 的状态文件与重启语义不变。写入沿用串行读改写 + 临时文件 + rename（与 run/grant store 相同），并发提交不丢更新。

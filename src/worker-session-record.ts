@@ -3,19 +3,19 @@
  * Worker Session log.
  *
  * The Task Packet is not persisted as a file: the Worker Session log holds the
- * actual packet markdown T12 dispatched, and the Worker submits its structured
- * Report through `structured_output`. Integration reads both from this log
+ * actual packet markdown T12 dispatched, and the Worker's final assistant
+ * message carries its Report JSON. Integration reads both from this log
  * instead of inventing resources from the ticket or the current worktree
  * layout. T11 owns the packet markdown format; T12 owns the Report rules.
  */
 
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionLogSnapshot } from '@deepseek-ai/dsh-session-query'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent'
+import { finalAssistantOutput } from '@deepseek-ai/dsh-subagent'
 import { parseTaskPacketMarkdown } from './task-packet-operations.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
-import { validateWorkerReport } from './worker-report.js'
+import { parseWorkerReportOutput } from './worker-report.js'
 import type { WorkerReport } from './worker-report.js'
 
 /** Stable failure codes for Worker Session log recovery. */
@@ -81,32 +81,6 @@ function collectPacketTexts(snapshot: SessionLogSnapshot): string[] {
   return [...found]
 }
 
-interface StructuredCall {
-  callId: string
-  arguments: string
-}
-
-function collectStructuredCalls(events: readonly SessionEvent[]): {
-  calls: StructuredCall[]
-  results: Map<string, boolean>
-} {
-  const calls: StructuredCall[] = []
-  const results = new Map<string, boolean>()
-  for (const event of events) {
-    if (event.type === 'tool/call' && event.data.name === 'structured_output') {
-      calls.push({
-        callId: String(event.data.callId),
-        arguments: event.data.arguments,
-      })
-      continue
-    }
-    if (event.type === 'tool/result') {
-      results.set(String(event.data.message.toolCallId), event.data.message.isError !== true)
-    }
-  }
-  return { calls, results }
-}
-
 /**
  * Recover the Task Packet and structured Report from one Worker Session log.
  * @param query - official Host session-query service.
@@ -161,37 +135,22 @@ export async function readWorkerSessionEvidence(
       { workerId, packetTaskId: packet.taskId, expectedTaskId },
     )
   }
-  const { calls, results } = collectStructuredCalls(snapshot.events)
-  let lastSuccessful: StructuredCall | undefined
-  for (let index = calls.length - 1; index >= 0; index -= 1) {
-    const call = calls[index]
-    if (call === undefined) continue
-    if (results.get(call.callId) !== true) continue
-    lastSuccessful = call
-    break
-  }
-  if (lastSuccessful === undefined) {
+  // Select the same final assistant output the subagent runtime returned to
+  // the dispatcher, over this child's own events (a fork log starts with
+  // inherited parent events that are not the Worker's answer).
+  const output = finalAssistantOutput(snapshot.events.slice(snapshot.inheritedEventCount))
+  if (output === undefined) {
     throw new WorkerSessionRecordError(
       'worker-report-missing',
-      `Worker Session ${JSON.stringify(workerId)} has no accepted structured_output Report.`,
+      `Worker Session ${JSON.stringify(workerId)} has no final assistant Report message.`,
       { workerId },
     )
   }
-  let structured: unknown
-  try {
-    structured = JSON.parse(lastSuccessful.arguments)
-  } catch {
-    throw new WorkerSessionRecordError(
-      'worker-report-invalid',
-      `Worker Session ${JSON.stringify(workerId)} structured_output arguments are not valid JSON.`,
-      { workerId },
-    )
-  }
-  const validation = validateWorkerReport(structured)
+  const validation = parseWorkerReportOutput(output)
   if (!validation.ok) {
     throw new WorkerSessionRecordError(
       'worker-report-invalid',
-      `Worker Session ${JSON.stringify(workerId)} structured Report is invalid: ${validation.reason}`,
+      `Worker Session ${JSON.stringify(workerId)} final assistant Report is invalid: ${validation.reason}`,
       { workerId },
     )
   }

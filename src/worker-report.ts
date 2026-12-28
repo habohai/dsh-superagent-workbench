@@ -1,15 +1,17 @@
 /**
  * Structured Worker Report contract.
  *
- * A Worker submits its Report through the official reserved
- * `structured_output` tool. The JSON schema constrains the transport shape;
- * this module adds the business rules the schema cannot express: `done`
- * requires non-empty verification evidence from checks that actually ran,
- * all-skipped evidence (for example Playwright `8 skipped / 0 passed`) is not
- * a verification pass, and every non-`done` status must explain the reason
- * and completed portion in `continuation`.
+ * A Worker submits its Report as one JSON object in the final assistant
+ * message. The JSON schema describes the Report shape; this module adds the
+ * business rules the schema cannot express: `done` requires non-empty
+ * verification evidence from checks that actually ran, all-skipped evidence
+ * (for example Playwright `8 skipped / 0 passed`) is not a verification pass,
+ * and every non-`done` status must explain the reason and completed portion
+ * in `continuation`.
  */
 
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { REPORT_NEEDS, REPORT_STATUSES, normalizeReportNeeds } from './task-tickets.js'
 import type { ReportNeed, ReportStatus } from './task-tickets.js'
@@ -49,7 +51,7 @@ export interface WorkerReport {
   needs?: ReportNeed[]
 }
 
-/** Raw object-rooted JSON Schema requested from the official subagent runtime. */
+/** Object-rooted JSON Schema of the Worker Report, exported for prompt guidance. */
 export const WORKER_REPORT_JSON_SCHEMA: ObjectJsonSchema = {
   type: 'object',
   properties: {
@@ -187,9 +189,48 @@ function normalizeList(field: string, value: unknown): { ok: true; items: string
   return { ok: true, items }
 }
 
+/** Result of reading one JSON value from the final assistant output. */
+export type FinalAssistantJson =
+  | { ok: true; value: unknown }
+  | { ok: false; reason: string }
+
+/**
+ * Read the single JSON object the Worker or reviewer must put in its final
+ * assistant message. Text blocks are joined in order; optional surrounding
+ * markdown code fences are removed, but prose around the JSON is not accepted.
+ * @param output - the child's final assistant output blocks.
+ * @returns the parsed JSON value or a human-readable invalidity reason.
+ */
+export function parseFinalAssistantJsonOutput(output: readonly ContentBlock[]): FinalAssistantJson {
+  const text = extractTextContent(output, { trim: true }).trim()
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(text)
+  const json = (fenced === null ? text : (fenced[1] ?? '')).trim()
+  if (json === '') {
+    return { ok: false, reason: 'the final assistant message contains no Report JSON.' }
+  }
+  try {
+    return { ok: true, value: JSON.parse(json) as unknown }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return { ok: false, reason: `the final assistant message is not valid JSON: ${detail}` }
+  }
+}
+
+/**
+ * Parse the Worker Report JSON from the final assistant output and apply the
+ * Task Packet Report rules. An empty, non-JSON, or invalid Report is rejected.
+ * @param output - the Worker's final assistant output blocks.
+ * @returns the normalized Report or a human-readable invalidity reason.
+ */
+export function parseWorkerReportOutput(output: readonly ContentBlock[]): WorkerReportValidation {
+  const parsed = parseFinalAssistantJsonOutput(output)
+  if (!parsed.ok) return parsed
+  return validateWorkerReport(parsed.value)
+}
+
 /**
  * Validate a captured structured Report and apply the Task Packet Report rules.
- * @param value - the provider-validated `structured` value.
+ * @param value - the parsed Report JSON value.
  * @returns the normalized Report or a human-readable invalidity reason.
  */
 export function validateWorkerReport(value: unknown): WorkerReportValidation {
