@@ -112,7 +112,7 @@
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge，见「主干边界」）。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
-- Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
+- Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用；Worker 的 Report 是最终 assistant 消息中的一个 JSON 对象。
 - Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
 - 验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck（不跑无关的全量套件），并在 Report 的 `verification` 写明实际执行的命令与结果；Host 不解析、也不重跑 Worker 的命令。集成成功后由 Host 在需求 worktree 上跑插件 Config 配置的全量验证（见「集成与清理」）。票面或 plan 里旧模板的「pnpm check 通过」属于 Host 闸门的要求，不是 Worker 要执行的全量命令；`testEnvironment` 只描述相关测试的环境/命令。
 - Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（历史取值，保留兼容）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；`needs: review` 与 `done` Report 都不再让票进入 `need_you`；老票没有 `needs` 时按执行状态推导，不回填。

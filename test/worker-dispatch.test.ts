@@ -10,6 +10,7 @@ import { createWorkerDispatch } from '../src/workspace-run/worker-dispatch.js'
 import { createWorkerOperations } from '../src/worker-operations.js'
 import type { WorkerDispatchResult } from '../src/worker-operations.js'
 import { validateWorkerReport } from '../src/worker-report.js'
+import { readWorkerSessionEvidence } from '../src/worker-session-record.js'
 import { TASK_PACKET_REPORT_RULES } from '../src/task-packet-operations.js'
 
 /** The settled Ticket as the Worker left it: blocked, needs-decision or failed. */
@@ -199,7 +200,10 @@ test('a worker-timeout result never overrides an explicit soft stop reason', asy
 /** Minimal real Worker-operations harness for the wall-clock watchdog. */
 function createWatchdogHarness(options: {
   timeoutMs?: number
-  result: (signal: AbortSignal) => Promise<{ stopReason: string; structured?: unknown }>
+  result: (signal: AbortSignal) => Promise<{
+    stopReason: string
+    output?: readonly { type: 'text'; text: string }[]
+  }>
   events?: Array<{ type: string; time: number; data?: unknown }>
 }) {
   const reports: Array<Record<string, unknown>> = []
@@ -309,13 +313,16 @@ test('worker.timeoutMs=0 disables the watchdog and a normal Worker result is unc
       await new Promise(resolve => setTimeout(resolve, 30))
       return {
         stopReason: 'completed',
-        structured: {
-          status: 'done',
-          artifacts: ['repo-a: src/task-01.ts'],
-          verification: ['pnpm test passes'],
-          unresolved: [],
-          continuation: 'Ready for integration.',
-        },
+        output: [{
+          type: 'text',
+          text: JSON.stringify({
+            status: 'done',
+            artifacts: ['repo-a: src/task-01.ts'],
+            verification: ['pnpm test passes'],
+            unresolved: [],
+            continuation: 'Ready for integration.',
+          }),
+        }],
       }
     },
   })
@@ -328,6 +335,63 @@ test('worker.timeoutMs=0 disables the watchdog and a normal Worker result is unc
   assert.deepEqual(harness.interrupts, [])
   assert.equal(harness.reports[0]?.status, 'done')
   assert.deepEqual(harness.executions, ['running', 'review'])
+})
+
+test('a fenced JSON object in the final assistant message is accepted as the Report', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/task-01.ts'],
+    verification: ['pnpm test passes'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: '```json\n' + JSON.stringify(report) + '\n```' }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'done')
+  assert.equal(result.report?.status, 'done')
+  assert.equal(result.execution, 'review')
+})
+
+test('a final assistant message that is not valid JSON is the existing invalid-report failure', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'The work is finished; no JSON was returned.' }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'invalid-report')
+  assert.equal(result.reportStatus, 'failed')
+  assert.equal(result.execution, 'failed')
+  assert.equal(result.report, undefined)
+  assert.match(result.message, /not valid JSON/u)
+  assert.equal(harness.reports.length, 1)
+  assert.equal(harness.reports[0]?.status, 'failed')
+  assert.match(String(harness.reports[0]?.summary), /Invalid structured Report: .*not valid JSON/u)
+})
+
+test('a completed Worker with no final assistant output is the invalid-report failure', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({ stopReason: 'completed', output: [] }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'invalid-report')
+  assert.equal(result.reportStatus, 'failed')
+  assert.match(result.message, /contains no Report JSON/u)
 })
 
 test('an existing hard stop still records its blocked hard-stop outcome with the watchdog enabled', async () => {
@@ -509,4 +573,89 @@ test('the Task Packet Delivery contract carries the all-skipped rule', () => {
   assert.ok(TASK_PACKET_REPORT_RULES.some(rule => (
     /8 skipped \/ 0 passed/.test(rule) && /not a verification pass/i.test(rule)
   )))
+})
+
+
+const RECOVERY_PACKET = [
+  '# Task Packet demo/01 — Build widget',
+  '',
+  '## Assigned resources',
+  '- Mode: read-only Task',
+  '- Working directory: /ws',
+  '- Repositories: (none assigned)',
+  '',
+  '## Confirmed facts',
+  '- Facts file: /ctx/01/facts.md',
+  '- Cited records: (none cited)',
+  '',
+].join('\n')
+
+function recoverySnapshot(finalText: string | undefined, inherited: unknown[] = []) {
+  const events: unknown[] = [
+    ...inherited,
+    { type: 'user/message', data: { content: [{ type: 'text', text: RECOVERY_PACKET }] } },
+  ]
+  if (finalText !== undefined) {
+    events.push({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: finalText }] }, stream: [] },
+    })
+  }
+  return {
+    session: { origin: 'subagent' },
+    inheritedEventCount: inherited.length,
+    events,
+  }
+}
+
+test('worker-session recovery reads the Report from the final assistant message, not a tool call', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/widget.ts'],
+    verification: ['pnpm test: 12 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const inherited = [{
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: JSON.stringify({ ...report, artifacts: ['inherited'] }) }] }, stream: [] },
+  }]
+  const snapshot = recoverySnapshot(
+    `${JSON.stringify(report)}\n`,
+    inherited,
+  )
+  const evidence = await readWorkerSessionEvidence(
+    { readSession: async () => snapshot } as never,
+    'worker-1',
+    'demo/01',
+  )
+  assert.equal(evidence.workerId, 'worker-1')
+  assert.equal(evidence.packet.taskId, 'demo/01')
+  assert.deepEqual(evidence.report, report)
+})
+
+test('worker-session recovery reports invalid and missing final assistant Reports with the existing codes', async () => {
+  const invalid = recoverySnapshot('The work is finished, but this is not JSON.')
+  await assert.rejects(
+    readWorkerSessionEvidence(
+      { readSession: async () => invalid } as never,
+      'worker-1',
+      'demo/01',
+    ),
+    (error: unknown) => error instanceof Error
+      && 'code' in error
+      && (error as { code: string }).code === 'worker-report-invalid',
+  )
+
+  const missing = recoverySnapshot(undefined)
+  await assert.rejects(
+    readWorkerSessionEvidence(
+      { readSession: async () => missing } as never,
+      'worker-1',
+      'demo/01',
+    ),
+    (error: unknown) => error instanceof Error
+      && 'code' in error
+      && (error as { code: string }).code === 'worker-report-missing',
+  )
 })

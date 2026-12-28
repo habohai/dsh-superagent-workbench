@@ -182,17 +182,21 @@ async function* emitText(text, id = 'text-1') {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
+}
+
+/** Whether this model request carries a Worker Task Packet prompt. */
+function isWorkerRequest(options) {
+  const text = (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+  return /# Task Packet \S+ — /u.test(text)
 }
 
 async function* emitToolCall(name, value, id = 'tool-call') {
@@ -250,9 +254,8 @@ function watchAllSubagents() {
 
 async function reportOnce(value) {
   return async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
-      yield* emitStructured(value)
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+      yield* emitReport(value)
       return
     }
     yield* emitText('final answer')
@@ -450,10 +453,9 @@ Existing comment stays.
 test('the Worker scope allows only Task Packet tools and skills; plugin tools and skills are denied and it cannot write tickets or Context', async () => {
   const gate = deferred()
   const calls = registerAdapter('harness-restrict', async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
       await gate.promise
-      yield* emitStructured(report())
+      yield* emitReport(report())
       return
     }
     yield* emitText('final answer')
@@ -499,7 +501,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(runningTask.worker, child.id, 'the ticket points at the active Worker while running')
 
     const visible = ctx.tools.getAll(childAgent).map(entry => entry.name)
-    for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
+    for (const allowed of ['read', 'write', 'bash', 'skill']) {
       assert.ok(visible.includes(allowed), `Worker tool list includes ${allowed}: ${visible.join(', ')}`)
     }
     for (const denied of [
@@ -581,7 +583,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   const workerCall = calls.find(call => String(call.sessionId) === child.id)
   assert.ok(workerCall, 'the Worker made a model request')
   const requestTools = workerCall.tools.map(tool => tool.name)
-  for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
+  for (const allowed of ['read', 'write', 'bash', 'skill']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
   for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
@@ -722,7 +724,7 @@ test('a Worker that finishes without a structured Report is recorded as failed, 
   assert.equal(outcome.outcome, 'invalid-report')
   assert.equal(outcome.report, undefined)
   assert.equal(outcome.execution, 'failed')
-  assert.match(outcome.message, /without submitting a structured Report|stopped with reason|Invalid structured Report/i)
+  assert.match(outcome.message, /not valid JSON|Invalid structured Report/i)
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* failed$/m)
   assert.match(ticket, /^\*\*Reports:\*\* 1:failed$/m)
@@ -824,7 +826,6 @@ test('a read-only Task runs at the Workspace root with a read-only tool scope an
   assert.ok(workerCall, 'the read-only Worker made a model request')
   const tools = workerCall.tools.map(tool => tool.name)
   assert.ok(tools.includes('read'))
-  assert.ok(tools.includes('structured_output'))
   for (const denied of ['write', 'edit', 'apply_patch', 'bash', 'subagent', 'superagent_task']) {
     assert.equal(tools.includes(denied), false, `read-only Worker excludes ${denied}`)
   }
@@ -965,8 +966,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
   const workerReady = deferred()
   const workerGate = deferred()
   registerAdapter('harness-aux', async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (!hasStructured) {
+    if (!isWorkerRequest(options)) {
       auxStarted.resolve()
       await auxGate.promise
       yield* emitText('auxiliary completed its read-only probe')
@@ -983,7 +983,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
     }
     workerReady.resolve()
     await workerGate.promise
-    yield* emitStructured(report())
+    yield* emitReport(report())
   })
   const { workspace, agent } = await createBoundWorkspaceWithRepos(
     'worker-aux',

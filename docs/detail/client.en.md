@@ -4,6 +4,8 @@
 
 Back to the [DETAIL index](../DETAIL.en.md). This file covers only Workspace entry and panel; cross-domain topics (Tools and skills, Data and state, Permissions and security boundaries, Host configuration requirements, Known limitations) stay on the index page.
 
+- DSH 0.4.0-rc.1 migration (dsh-0.4-compat/01): the Client Cordis `inject` uses the colon-form associated service key `remote:commands` (property access on `ctx` stays dotted); the LLM type-map module augmentation moves to `@deepseek-ai/dsh-llm/types`.
+
 ### Workspace entry and panel
 
 - Detects and validates an existing Workbench layout; explicit import is a read-only check and does not modify existing repositories or documents.

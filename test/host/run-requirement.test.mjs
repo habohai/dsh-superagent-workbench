@@ -89,7 +89,7 @@ function createRequirementAdapter() {
         return
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
-      if (toolNames.includes('structured_output')) {
+      if (/# Task Packet \S+ — /u.test(messageText(options))) {
         yield* emitText('worker acknowledgement')
         return
       }

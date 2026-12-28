@@ -85,7 +85,7 @@ function permissionsInputSchema(ctx: Context) {
       type: 'array',
       required: true,
       items: { type: 'string' },
-      description: localizeHostText(ctx, 'Inherited tools allowed for this Worker; structured_output is added by the runtime.', "允许该 Worker 使用的继承工具；structured_output 由运行时添加。"),
+      description: localizeHostText(ctx, 'Inherited tools allowed for this Worker.', "允许该 Worker 使用的继承工具。"),
     },
     skills: {
       type: 'array',
@@ -230,7 +230,8 @@ const DELIVERY_OUTPUT_SCHEMA = {
       required: true,
       additionalProperties: false,
       properties: {
-        tool: { type: 'string', required: true },
+        channel: { type: 'string', required: true },
+        format: { type: 'string', required: true },
         fields: { type: 'array', required: true, items: { type: 'string' } },
         statuses: { type: 'array', required: true, items: { type: 'string' } },
         rules: { type: 'array', required: true, items: { type: 'string' } },

@@ -1271,7 +1271,9 @@ export function createInitOperations(
         record.updatedAt = now
         let main = record.planningSessionId
         if (range !== 4 && main === undefined) {
-          const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === root)
+          const project = ctx.workspaceRegistry.list().find(candidate => (
+            ctx.workspaceRegistry.environments.mainDirectory(candidate.defaultEnvironmentId) === root
+          ))
           if (project === undefined) {
             throw new WorkspaceOperationError(
               'workspace-not-found',

@@ -27,10 +27,7 @@ import type {
 } from './task-packet-operations.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
 import type { GlobalWorkerCapacity, WorkerCapacityWait } from './worker-capacity.js'
-import {
-  WORKER_REPORT_JSON_SCHEMA,
-  validateWorkerReport,
-} from './worker-report.js'
+import { parseWorkerReportOutput } from './worker-report.js'
 import type { WorkerReport } from './worker-report.js'
 import { executionStateForReportStatus } from './task-stage.js'
 export { executionStateForReportStatus } from './task-stage.js'
@@ -221,7 +218,7 @@ function modelOptions(route: TaskPacketModelRoute | undefined): AgentOptions | u
 function failureReason(result: {
   stopReason?: string
   diagnostic?: string
-  structured?: unknown
+  output?: readonly ContentBlock[]
 }): { report?: WorkerReport; reason?: string } {
   if (result.stopReason !== 'completed') {
     const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
@@ -229,10 +226,7 @@ function failureReason(result: {
       : `: ${result.diagnostic}`
     return { reason: `Worker stopped with reason ${String(result.stopReason)}${diagnostic}.` }
   }
-  if (result.structured === undefined) {
-    return { reason: 'Worker completed without submitting a structured Report.' }
-  }
-  const validation = validateWorkerReport(result.structured)
+  const validation = parseWorkerReportOutput(result.output ?? [])
   if (!validation.ok) return { reason: validation.reason ?? 'the structured Report is invalid' }
   return { report: validation.report }
 }
@@ -478,7 +472,6 @@ export function createWorkerOperations(
             signal,
             cwd: packet.cwd,
             prompt: [{ type: 'text', text: packet.markdown }] as ContentBlock[],
-            outputSchema: WORKER_REPORT_JSON_SCHEMA,
             delivery: 'caller',
             ...(packet.packet.permissions.modelRoute === undefined
               ? {}

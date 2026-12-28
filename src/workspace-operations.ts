@@ -608,7 +608,9 @@ function migrationApplyMessage(
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
-  const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === record.root)
+  const project = ctx.workspaceRegistry.list().find(candidate => (
+    ctx.workspaceRegistry.environments.mainDirectory(candidate.defaultEnvironmentId) === record.root
+  ))
   return {
     root: record.root,
     title: record.title,
@@ -836,7 +838,9 @@ export function createWorkspaceOperations(
       }
     }
     input.signal?.throwIfAborted()
-    const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === input.root)
+    const project = ctx.workspaceRegistry.list().find(candidate => (
+      ctx.workspaceRegistry.environments.mainDirectory(candidate.defaultEnvironmentId) === input.root
+    ))
     if (project === undefined) {
       throw new WorkspaceOperationError(
         'workspace-not-found',

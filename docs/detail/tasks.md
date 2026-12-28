@@ -4,6 +4,8 @@
 
 返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「初始化、需求 Grill、本地工作流、Bug 反馈、上下文、Task 与 Worker」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
+- DSH 0.4.0-rc.1 迁移（dsh-0.4-compat/01）：devDependencies / peerDependencies 对齐 DSH 0.4.0-rc.1（cordis ~4.3.0、schemastery ~3.21.0），`engines.dsh` 为 `^0.4.0-rc.1`。subagent 结果只返回最终 assistant 文本；Worker Report 与只读辅助评审的 JSON 从 `SubagentResult.output` 解析并走现有 validator（无效 JSON 仍为 invalid-report），Session log 恢复读最终 assistant 消息。Workspace 目录查找用 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`，不再直接读 Workspace 记录的 path 字段。
+
 ### 初始化（`workspace-init`）
 
 四类范围固定、无默认值；面板固定表单、`superagent_init` 工具和 `/workspace-init` skill 共用同一 Host 操作。
@@ -101,7 +103,7 @@
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。Worker 的 cwd 不变：任务根目录位于 feature 目录之下，DSH 的 AGENTS.md 链（项目根到 cwd 之间）也会带上 `.scratch/<feature>/AGENTS.md`；编排者自己的 cwd 是 `.scratch/<feature>/`（见 runs 域文档）。
 - Worker 的 `startActivation` label 是 `Worker · <taskId>`，spawn `name` 是 `worker-<taskId 的 slug>-<workerId 前 8 位>`；与编排者的 `编排者 · <feature>` / `Orchestrator · <feature>` label 和 `orchestrator-` name 一起，让 DSH 自带「子智能体」分栏可区分角色、`path` 与悬停「来自：…」显示层级（DSH 的分栏本身不改）。
 - **Worker 超时止损**：每次 Worker dispatch 受 Config `worker.timeoutMs`（默认 `1_800_000` ms，`0` 关闭）的 wall-clock watchdog 约束（从 activation 发布计时，全局容量排队不计）。超时触发时 Host 用调用方 live Agent 的 ancestor 权限 `ctx.subagents.interrupt` 取消在飞 Worker，不用再 await 终态；票 `running -> blocked`，执行记录 Summary 写明 `worker-timeout`、耗时、`worker.timeoutMs` 与最后进度/阶段（截至 deadline 的 Worker Session 最后事件，时间可读），Needs blocked，现场保留、不写 failed。run 以 `stopReason: worker-timeout` 停下且不自动重派该 Worker（run 层详见 [runs](runs.md)）。正常阈值内完成与既有 soft / hard stop 语义不变。
-- Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。
+- Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用；Worker 不能写票或 Context。Worker 的 Report 是最终 assistant 消息中的一个 JSON 对象。
 - Report：`done` 必须有非空验证证据；非 `done` 必须说明原因与已完成部分；写 Task 的 `done` Report 还必须在 `commits` 中列出至少一个 commit SHA，供集成校验；无效或缺失 Report 记为 failed，不伪造成功。
 - Worker 指引写在每个 Task Packet 的 Delivery contract 规则（全局生效）：Worker 只跑与本次改动相关的测试加 build/typecheck，不再要求全量；Report 的 `verification` 必须写实际执行的命令与结果。Host 不解析、也不重跑 Worker 的命令。票面 acceptance、委派 plan 或仓库 `testEnvironment` 仍写 `pnpm check` 之类全量命令的旧模板措辞不改变这一点：Delivery contract 明确那属于集成后 Host 验证闸门的要求、不是 Worker 要跑的命令；`testEnvironment` 只描述相关测试的环境或命令。
 - **全部 skip 不算验证通过**：Worker 的 `verification` 必须写实际执行的 pass/fail 证据；`0 passed` + 全 skipped（例如 Playwright `8 skipped / 0 passed`）即使命令 exit 0 也不算验证通过。验收关键项全部被 skip 时 Worker 不得报 `done`，应报 `blocked` / `needs-decision`，并在 Report 中逐条写明 skip 原因与缺少的环境 / 条件。Task Packet 的 Delivery contract 写明该口径，`validateWorkerReport` 也拒绝这类 `done` Report（按 invalid-report 记 failed）；有真实 pass/fail 证据时行为不变。整体评审（只读辅助评审提示）同样不把 all-skip 证据当作验证通过，必须报 finding。

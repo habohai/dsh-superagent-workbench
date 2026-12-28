@@ -25,7 +25,7 @@ import { ensureTestController, writeTestSpec } from './helpers/test-controller.m
 import {
   RUN_TOOL,
   deferred,
-  emitStructured,
+  emitReport,
   emitText,
   emitToolCall,
   report,
@@ -137,7 +137,7 @@ function registerAdapter(provider, director) {
         return
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
-      if (toolNames.includes('structured_output')) {
+      if (/# Task Packet \S+ — /u.test(messageText(options))) {
         yield* director.worker(options)
         return
       }
@@ -274,7 +274,7 @@ function stopScriptedWorker(behaviors = {}) {
       }
     }
     behavior.onEnd?.({ ...info, attempt })
-    yield* emitStructured(value)
+    yield* emitReport(value)
   }
 }
 

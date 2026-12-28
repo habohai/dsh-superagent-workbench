@@ -232,7 +232,8 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   assert.deepEqual(permissions.writeBoundary, ['Write only the listed paths in the assigned task worktree.'])
   assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the Domain Lead before widening the scope.'])
   assert.deepEqual(permissions.modelRoute, { provider: 'deepseek-official', model: 'deepseek-flash' })
-  assert.equal(delivery.report.tool, 'structured_output')
+  assert.equal(delivery.report.channel, 'final-assistant-message')
+  assert.equal(delivery.report.format, 'json')
   assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
   assert.deepEqual(delivery.report.statuses, ['done', 'blocked', 'needs-decision', 'failed'])
   assert.ok(delivery.report.rules.some(rule => /verification/i.test(rule)))
@@ -878,13 +879,6 @@ test('rejects invalid contract, task id, permission, model route, and tool list 
   })
   assert.equal(pluginTool.isError, true)
   assert.match(pluginTool.text, /plugin tool "superagent_task"/i)
-
-  const structured = await callPacket(agent, {
-    ...base,
-    permissions: { ...base.permissions, tools: ['read', 'structured_output'] },
-  })
-  assert.equal(structured.isError, true)
-  assert.match(structured.text, /structured_output is provided automatically/i)
 
   const noSkills = await callPacket(agent, {
     ...base,

@@ -220,17 +220,8 @@ async function* emitText(text, id = 'text-1') {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
 }
 
 async function* emitToolCall(name, value, id = 'tool-call') {
@@ -357,7 +348,7 @@ function scriptedWorker(behaviors = {}) {
       }
     }
     behavior.onEnd?.({ ...info, attempt })
-    yield* emitStructured(value)
+    yield* emitReport(value)
   }
 }
 
@@ -378,7 +369,7 @@ function scriptedMain({ mainRunArgs, worker }) {
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (toolNames.includes('structured_output')) {
+    if (parseWorkerPrompt(options).taskId !== undefined) {
       yield* worker(options)
       return
     }
@@ -416,7 +407,7 @@ async function issueGrant(agent, feature) {
 test('the removed run commands are gone, workspace-dispatch is human-only, and a Domain Lead cannot authorize a run', async () => {
   const provider = nextProvider('gate')
   const calls = registerAdapter(provider, async function* (options) {
-    const isWorker = options.tools?.some(tool => tool.name === 'structured_output')
+    const isWorker = parseWorkerPrompt(options).taskId !== undefined
     assert.equal(isWorker, false, 'no Worker may start from activation or a denied invocation')
     yield* emitText('acknowledged')
   })
@@ -561,7 +552,7 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
     'the scripted orchestrator drives the Host loop through the helper; it writes no implementation')
   const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
   assert.equal(workerCalls.length, 1, 'the Worker receives exactly one Task Packet turn')
-  assert.ok(workerCalls[0].tools.some(tool => tool.name === 'structured_output'))
+  assert.ok(parseWorkerPrompt(workerCalls[0]).taskId, 'the Worker request carries a Task Packet')
 
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
@@ -1773,7 +1764,7 @@ test('worker.timeoutMs stops the run with worker-timeout, blocks the Ticket and 
     let modelCalls = 0
     class StalledWorkerAdapter extends LlmAdapter {
       async *stream(options) {
-        assert.ok(options.tools?.some(tool => tool.name === 'structured_output'),
+        assert.ok(parseWorkerPrompt(options).taskId,
           'only the Worker is expected to call the model in this test')
         modelCalls += 1
         await new Promise(resolve => {

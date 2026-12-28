@@ -96,7 +96,7 @@ function createDispatchAdapter() {
       return
     }
     const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (toolNames.includes('structured_output')) {
+    if (/# Task Packet \S+ — /u.test(messageText(options))) {
       yield* emitText('dispatch Worker acknowledgement')
       return
     }
