@@ -339,7 +339,62 @@ test('a blocked ticket and a draft share one urgent needs-human event and one de
   assert.equal(events[0].deferred, undefined, 'a blocked ticket keeps the immediate needs-human path')
   assert.deepEqual(events[0].tickets.map(candidate => candidate.id), ['01-first', 'demo/06-finding'])
   assert.match(events[0].stateVersion, /01-first@blocked#2/u)
-  assert.match(events[0].stateVersion, /demo\/06-finding@draft#0/u)
+  assert.doesNotMatch(events[0].stateVersion, /draft/u, 'draft facts do not version a blocked reminder')
+
+  const finalised = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+  }))
+  assert.equal(finalised[0].stateVersion, events[0].stateVersion,
+    'finalising the draft keeps the same blocked state version')
+
+  const changedDraftSet = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+      ticket({ id: 'demo/07-another', title: 'Another finding', execution: 'draft' }),
+    ],
+  }))
+  assert.equal(changedDraftSet[0].stateVersion, events[0].stateVersion,
+    'a changed draft set does not reopen the same blocked reminder')
+  assert.deepEqual(changedDraftSet[0].tickets.map(candidate => candidate.id), ['01-first', 'demo/07-another'])
+})
+
+test('a needs-decision reminder stays stable when the draft set changes', () => {
+  const withDraft = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 3 }),
+      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
+    ],
+  }))
+  const withoutDraft = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 3 })],
+  }))
+  assert.equal(withDraft[0].stateVersion, 'needs-human:01-first@needs-decision#3')
+  assert.equal(withoutDraft[0].stateVersion, withDraft[0].stateVersion)
+
+  const retitled = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 3 }),
+      ticket({ id: 'demo/06-finding', title: 'Fix the finding (revised)', execution: 'draft' }),
+    ],
+  }))
+  assert.equal(retitled[0].stateVersion, withDraft[0].stateVersion,
+    'a retitled draft does not change the needs-decision version')
+})
+
+test('a different person state still changes the needs-human version', () => {
+  const blockedAtTwo = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+  }))
+  const blockedAtThree = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 3 })],
+  }))
+  const needsDecision = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 })],
+  }))
+  assert.notEqual(blockedAtTwo[0].stateVersion, blockedAtThree[0].stateVersion,
+    'a new execution entry on the blocked ticket is a different state')
+  assert.notEqual(blockedAtTwo[0].stateVersion, needsDecision[0].stateVersion,
+    'blocked and needs-decision stay different states')
 })
 
 test('a findings review plus its generated draft is one deferred needs-human event carrying both facts', () => {
@@ -357,8 +412,48 @@ test('a findings review plus its generated draft is one deferred needs-human eve
   assert.equal(events[0].review?.verdict, 'findings')
   assert.equal(events[0].review?.cycle, 3)
   assert.deepEqual(events[0].tickets.map(candidate => candidate.id), ['demo/06-finding'])
-  assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
-  assert.match(events[0].stateVersion, /demo\/06-finding@draft#0/u)
+  assert.equal(events[0].stateVersion, 'needs-human:review@findings@cycle-3')
+  assert.doesNotMatch(events[0].stateVersion, /draft/u,
+    'draft facts do not version a review-findings reminder')
+
+  const newerDraft = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done', lastExecution: 4 }),
+      ticket({ id: 'demo/06-finding', title: 'Fix the finding (revised)', execution: 'draft' }),
+      ticket({ id: 'demo/07-second', title: 'Second finding', execution: 'draft' }),
+    ],
+    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
+    run: { status: 'needs-decision', stopReason: 'review-findings' },
+  }))
+  assert.equal(newerDraft[0].stateVersion, events[0].stateVersion,
+    'changing the draft set keeps the findings cycle version')
+})
+
+test('a needs-human event carries the blocked cause and the latest execution summary for its ticket', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      lastExecution: 4,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+      lastExecutionUnresolved: ['resolve the conflict in src/a.ts'],
+      lastExecutionContinuation: 'resolve the conflict and requeue the integration',
+      lastExecutionNeeds: ['blocked'],
+    })],
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+  const [eventTicket] = events[0].tickets
+  assert.equal(eventTicket.blockedCause, 'integration-conflict')
+  assert.equal(eventTicket.lastExecution, 4)
+  assert.equal(eventTicket.lastExecutionStatus, 'blocked')
+  assert.equal(eventTicket.lastExecutionSummary, 'the merge of task/01 conflicted in src/a.ts')
+  assert.deepEqual(eventTicket.lastExecutionUnresolved, ['resolve the conflict in src/a.ts'])
+  assert.equal(eventTicket.lastExecutionContinuation, 'resolve the conflict and requeue the integration')
+  assert.deepEqual(eventTicket.lastExecutionNeeds, ['blocked'])
 })
 
 test('a draft-only state has a stable needs-human version across repeated observations', () => {
@@ -621,6 +716,35 @@ test('notificationTicketState derives the streak, ticket facts and last executio
   assert.equal(state.verificationFailures, 2)
   assert.equal(state.verificationFailureSince, 2)
   assert.equal(state.lastExecution, 4)
+  assert.equal(state.lastExecutionStatus, 'blocked')
+  assert.equal(state.lastExecutionSummary, 'Post-integration verification failed again')
+  assert.equal(state.lastExecutionContinuation, undefined)
+})
+
+test('notificationTicketState carries the latest execution summary, unresolved items and continuation', () => {
+  const state = notificationTicketState(view({
+    execution: 'needs-decision',
+    blockedCause: undefined,
+    executionEntries: [
+      { execution: 1, status: 'done', summary: 'first attempt' },
+      {
+        execution: 2,
+        status: 'needs-decision',
+        summary: 'the change needs src/outside-scope.ts',
+        unresolved: ['src/outside-scope.ts is outside the write scope'],
+        continuation: 'widen the write scope and rerun',
+        needs: ['answer'],
+      },
+    ],
+  }))
+  assert.equal(state.execution, 'needs-decision')
+  assert.equal(state.blockedCause, undefined)
+  assert.equal(state.lastExecution, 2)
+  assert.equal(state.lastExecutionStatus, 'needs-decision')
+  assert.equal(state.lastExecutionSummary, 'the change needs src/outside-scope.ts')
+  assert.deepEqual(state.lastExecutionUnresolved, ['src/outside-scope.ts is outside the write scope'])
+  assert.equal(state.lastExecutionContinuation, 'widen the write scope and rerun')
+  assert.deepEqual(state.lastExecutionNeeds, ['answer'])
 })
 
 test('a passing verification resets the derived streak', () => {

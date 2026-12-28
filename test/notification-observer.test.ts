@@ -471,6 +471,57 @@ test('needs-human observation is submitted immediately, and the same state is su
   }
 })
 
+test('a blocked needs-human reminder is not re-sent when its draft set changes', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    const blocked = ticketView({
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      executionEntries: [{ execution: 4, status: 'blocked', summary: 'merge conflict in src/a.ts' }],
+    })
+    h.tickets = [blocked, ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
+    assert.match(h.sent[0].text, /merge conflict in src\/a\.ts/u)
+    assert.match(h.sent[0].text, /requeue_integration/u)
+
+    h.tickets = [blocked]
+    const finalised = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(finalised.events[0].stateVersion, first.events[0].stateVersion,
+      'finalising the draft replays the same blocked state version')
+    assert.deepEqual(finalised.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    h.tickets = [blocked, ticketView({ id: '03-draft', title: 'New draft', execution: 'draft' })]
+    const added = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(added.events[0].stateVersion, first.events[0].stateVersion)
+    assert.deepEqual(added.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    h.tickets = [{
+      ...blocked,
+      executionEntries: [
+        ...(blocked.executionEntries ?? []),
+        { execution: 5, status: 'blocked', summary: 'still in conflict' },
+      ],
+    }]
+    const changed = await h.observer.observe(h.workspace, FEATURE)
+    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion,
+      'a new execution entry is a different blocked state')
+    assert.deepEqual(changed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
 test('the installed observer is what the state-transition helpers call, and the disposer removes it', async () => {
   const calls: Array<{ workspace: string; feature: string }> = []
   const batchCalls: Array<{ batchId: string; newlyPassed: readonly unknown[] }> = []
@@ -543,7 +594,8 @@ test('observe detects review findings and draft tickets as one deferred needs-hu
     assert.equal(first.events[0].review?.cycle, 3)
     assert.deepEqual(first.events[0].tickets.map(candidate => candidate.id), ['02-draft'])
     assert.match(first.events[0].stateVersion, /review@findings@cycle-3/u)
-    assert.match(first.events[0].stateVersion, /02-draft@draft#0/u)
+    assert.doesNotMatch(first.events[0].stateVersion, /02-draft@draft#0/u,
+      'the draft set is context on the findings reminder, not its state version')
     assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
     assert.equal(h.sent.length, 0, 'the deferred needs-human state uses the coalescing window by day')
 

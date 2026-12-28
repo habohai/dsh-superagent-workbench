@@ -12,6 +12,7 @@ import {
   createNotificationSender,
   NOTIFY_SENDER_SERVICE_NAME,
   renderCoalescedNotification,
+  renderDigestNotification,
   renderNotification,
 } from '../src/notification-send.js'
 import type { NotificationSender } from '../src/notification-send.js'
@@ -207,7 +208,9 @@ test('the Chinese template states the feature, what happened, the human action a
   assert.match(text, /01-first/u)
   assert.match(text, /被阻塞（blocked）/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /在这个对话里回一句你的处置意见/u)
+  assert.match(text, /按最新执行摘要里的阻塞原因处置/u)
+  assert.match(text, /superagent_task/u)
+  assert.doesNotMatch(text, /在这个对话里回一句你的处置意见/u)
   assert.doesNotMatch(text, /What happened/u)
 })
 
@@ -221,8 +224,86 @@ test('the English template states the feature, what happened, the human action a
   assert.match(text, /01-first/u)
   assert.match(text, /blocked/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /reply in this chat/u)
+  assert.match(text, /act on the blocking cause in the latest execution summary/u)
+  assert.match(text, /in this chat/u)
   assert.doesNotMatch(text, /需要你做什么/u)
+})
+
+test('the needs-human template names each ticket’s blocked cause, latest execution summary and next step', () => {
+  const event = needsHumanEvent('/workspace/demo', {
+    tickets: [
+      {
+        id: '01-first',
+        title: 'First ticket',
+        execution: 'blocked',
+        blockedCause: 'integration-conflict',
+        file: `.scratch/${FEATURE}/issues/01-first.md`,
+        lastExecution: 4,
+        lastExecutionStatus: 'blocked',
+        lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+        lastExecutionUnresolved: ['resolve the conflict in src/a.ts'],
+        lastExecutionContinuation: 'resolve the conflict, then requeue the integration',
+      },
+      {
+        id: '02-second',
+        title: 'Second ticket',
+        execution: 'needs-decision',
+        file: `.scratch/${FEATURE}/issues/02-second.md`,
+        lastExecution: 3,
+        lastExecutionStatus: 'needs-decision',
+        lastExecutionSummary: 'needs a wider write scope: src/outside.ts',
+      },
+    ],
+  })
+
+  const zh = renderNotification(event, 'zh')
+  assert.match(zh, /blocked 原因：合并冲突（integration-conflict）/u)
+  assert.match(zh, /最新执行摘要 #4（blocked）：the merge of task\/01 conflicted in src\/a\.ts/u)
+  assert.match(zh, /未决：resolve the conflict in src\/a\.ts/u)
+  assert.match(zh, /后续建议：resolve the conflict, then requeue the integration/u)
+  assert.match(zh, /最新执行摘要 #3（needs-decision）：needs a wider write scope: src\/outside\.ts/u)
+  assert.match(zh, /需要你做什么：票 01-first（First ticket）：先解决合并冲突/u)
+  assert.match(zh, /requeue_integration/u)
+  assert.match(zh, /扩大写范围并 requeue/u)
+  assert.equal((zh.match(/^入口：/gmu) ?? []).length, 1, 'exactly one entry link is kept')
+  assert.doesNotMatch(zh, /回一句你的处置意见/u)
+
+  const en = renderNotification(event, 'en')
+  assert.match(en, /blocked cause: merge conflict \(integration-conflict\)/u)
+  assert.match(en, /latest execution summary #4 \(blocked\): the merge of task\/01 conflicted in src\/a\.ts/u)
+  assert.match(en, /unresolved: resolve the conflict in src\/a\.ts/u)
+  assert.match(en, /suggested continuation: resolve the conflict, then requeue the integration/u)
+  assert.match(en, /latest execution summary #3 \(needs-decision\): needs a wider write scope: src\/outside\.ts/u)
+  assert.match(en, /ticket 01-first（First ticket）: resolve the merge conflict first/u)
+  assert.match(en, /requeue_integration/u)
+  assert.match(en, /widening the write scope and requeueing/u)
+  assert.equal((en.match(/^Entry: /gmu) ?? []).length, 1, 'exactly one entry link is kept')
+})
+
+test('coalesced and digest templates carry the per-ticket cause, summary and next step', () => {
+  const event = needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+      lastExecution: 4,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+    }],
+  })
+  for (const text of [
+    renderCoalescedNotification([event], 'en'),
+    renderDigestNotification([event], 'en'),
+  ]) {
+    assert.match(text, /merge conflict \(integration-conflict\)/u)
+    assert.match(text, /the merge of task\/01 conflicted in src\/a\.ts/u)
+    assert.match(text, /resolve the merge conflict first/u)
+    assert.match(text, /requeue_integration/u)
+    assert.match(text, /What you need to do:/u)
+    assert.equal((text.match(/^Entry: /gmu) ?? []).length, 1, 'one entry link only')
+  }
 })
 
 test('the completed template says nothing is required', () => {

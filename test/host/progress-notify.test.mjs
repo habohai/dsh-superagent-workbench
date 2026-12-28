@@ -1131,7 +1131,8 @@ test('review findings and draft tickets are observed as one deferred needs-human
     assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/02'])
     assert.deepEqual(events[0].tickets.map(ticket => ticket.execution), ['draft'])
     assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
-    assert.match(events[0].stateVersion, /demo\/02@draft#0/u)
+    assert.doesNotMatch(events[0].stateVersion, /demo\/02@draft#0/u,
+      'the draft set is context on the findings reminder, not its state version')
 
     await subscribe(runtime, workspace)
     const submitted = await runtime.policy.submit(events[0])
@@ -1157,6 +1158,102 @@ test('review findings and draft tickets are observed as one deferred needs-human
 
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
     assert.equal(calls.length, 1, 'the sent state version is not re-sent')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a blocked reminder ignores draft churn and still notifies for a different blocked state on the Host', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace } = await createFeatureWorkspace('blocked-draft-dedupe')
+  const issues = join(workspace, '.scratch', FEATURE, 'issues')
+  const blockedBody = ticketBody('01', 'first ticket')
+    .replace('**Execution:** pending', '**Execution:** blocked')
+    + '\n## Executions\n\n<!-- Execution reports append below this line. -->\n\n'
+    + '### Execution 1\n\n'
+    + '- **Status:** blocked\n'
+    + '- **Worker:** worker-1\n'
+    + '- **Reference:** integration-conflict:demo/01\n'
+    + '- **Summary:** the merge of task/01 conflicted in src/a.ts\n'
+    + '- **Unresolved:** resolve the conflict in src/a.ts\n'
+    + '- **Continuation:** resolve the conflict, then requeue the integration\n'
+  await writeFile(join(issues, '01-first.md'), blockedBody, 'utf8')
+  await writeFile(
+    join(issues, '02-draft.md'),
+    ticketBody('02', 'draft follow-up').replace('**Execution:** pending', '**Execution:** draft'),
+    'utf8',
+  )
+
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observation = await observer.buildObservation(workspace, FEATURE)
+  const events = modules.events.detectNotificationEvents(observation)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+  assert.equal(events[0].deferred, undefined, 'a blocked ticket stays on the immediate needs-human path')
+  assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/01', 'demo/02'])
+  assert.equal(events[0].tickets[0].blockedCause, 'integration-conflict')
+  assert.equal(events[0].tickets[0].lastExecutionSummary, 'the merge of task/01 conflicted in src/a.ts')
+  assert.match(events[0].stateVersion, /demo\/01@blocked#1/u)
+  assert.doesNotMatch(events[0].stateVersion, /draft/u, 'the draft set does not version a blocked reminder')
+
+  const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
+  try {
+    await subscribe(runtime, workspace)
+    const first = await runtime.policy.submit(events[0])
+    assert.equal(first.outcome, 'sent')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /merge conflict \(integration-conflict\)/u)
+    assert.match(calls[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
+    assert.match(calls[0].text, /requeue_integration/u)
+
+    // Finalising the draft keeps the same blocked state version: no second send.
+    await writeFile(
+      join(issues, '02-draft.md'),
+      ticketBody('02', 'draft follow-up').replace('**Execution:** pending', '**Execution:** pending'),
+      'utf8',
+    )
+    const finalised = modules.events.detectNotificationEvents(
+      await observer.buildObservation(workspace, FEATURE),
+    )
+    assert.equal(finalised[0].stateVersion, events[0].stateVersion)
+    assert.equal((await runtime.policy.submit(finalised[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1)
+
+    // A different draft set is still context on the same blocked reminder.
+    await writeFile(
+      join(issues, '03-draft.md'),
+      ticketBody('03', 'another draft').replace('**Execution:** pending', '**Execution:** draft'),
+      'utf8',
+    )
+    const withAnother = modules.events.detectNotificationEvents(
+      await observer.buildObservation(workspace, FEATURE),
+    )
+    assert.equal(withAnother[0].stateVersion, events[0].stateVersion)
+    assert.equal((await runtime.policy.submit(withAnother[0])).outcome, 'suppressed')
+    assert.equal(calls.length, 1)
+
+    // A new execution entry is a different blocked state and notifies again.
+    await writeFile(
+      join(issues, '01-first.md'),
+      blockedBody
+        + '\n### Execution 2\n\n'
+        + '- **Status:** blocked\n'
+        + '- **Worker:** worker-1\n'
+        + '- **Reference:** integration-conflict:demo/01\n'
+        + '- **Summary:** the conflict is still unresolved in src/a.ts\n'
+        + '- **Unresolved:** resolve the conflict in src/a.ts\n'
+        + '- **Continuation:** resolve the conflict, then requeue the integration\n',
+      'utf8',
+    )
+    const changed = modules.events.detectNotificationEvents(
+      await observer.buildObservation(workspace, FEATURE),
+    )
+    assert.notEqual(changed[0].stateVersion, events[0].stateVersion)
+    assert.equal((await runtime.policy.submit(changed[0])).outcome, 'sent')
+    assert.equal(calls.length, 2)
+    assert.match(calls[1].text, /still unresolved/u)
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })

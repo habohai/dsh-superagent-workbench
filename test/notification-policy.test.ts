@@ -506,7 +506,8 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
     assert.equal(event.kind, 'run.needs-human')
     assert.equal(event.deferred, true)
     assert.match(event.stateVersion, /review@findings@cycle-3/u)
-    assert.match(event.stateVersion, /02-draft@draft#0/u)
+    assert.doesNotMatch(event.stateVersion, /02-draft@draft#0/u,
+      'a draft set is context, not part of a review-findings state version')
 
     const first = await h.policy.submit(event)
     assert.equal(first.outcome, 'buffered', 'a deferred needs-human state waits for the coalescing window')
@@ -540,6 +541,72 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
     assert.equal((await h.policy.submit(nextCycle)).outcome, 'buffered', 'a new review cycle notifies again')
     await h.policy.tick({ now: NOW + 20 * MINUTE })
     assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('changing the draft set does not re-send a blocked reminder; a new blocked state still sends', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const blocked = {
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      lastExecution: 4,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }
+    const withDrafts = detectNotificationEvents({
+      workspace: h.workspace,
+      feature: FEATURE,
+      tickets: [
+        blocked,
+        { id: '02-draft', title: 'Draft follow-up', execution: 'draft' },
+        { id: '03-draft', title: 'Second follow-up', execution: 'draft' },
+      ],
+    })
+    assert.equal(withDrafts.length, 1)
+    assert.match(withDrafts[0].stateVersion, /01-first@blocked#4/u)
+    assert.doesNotMatch(withDrafts[0].stateVersion, /draft/u)
+
+    const first = await h.policy.submit(withDrafts[0])
+    assert.equal(first.outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
+    assert.match(h.sent[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
+    assert.match(h.sent[0].text, /requeue_integration/u)
+
+    const finalised = detectNotificationEvents({
+      workspace: h.workspace,
+      feature: FEATURE,
+      tickets: [blocked],
+    })
+    assert.equal(finalised[0].stateVersion, withDrafts[0].stateVersion,
+      'finalising the drafts replays the same blocked state version')
+    assert.equal((await h.policy.submit(finalised[0])).outcome, 'suppressed')
+    assert.equal(h.sent.length, 1, 'the unchanged blocked reminder is not sent a second time')
+
+    const changedDraftSet = detectNotificationEvents({
+      workspace: h.workspace,
+      feature: FEATURE,
+      tickets: [blocked, { id: '04-draft', title: 'Another draft', execution: 'draft' }],
+    })
+    assert.equal(changedDraftSet[0].stateVersion, withDrafts[0].stateVersion)
+    assert.equal((await h.policy.submit(changedDraftSet[0])).outcome, 'suppressed')
+    assert.equal(h.sent.length, 1)
+
+    const newBlockedState = detectNotificationEvents({
+      workspace: h.workspace,
+      feature: FEATURE,
+      tickets: [{ ...blocked, lastExecution: 5, lastExecutionSummary: 'the conflict is still unresolved' }],
+    })
+    assert.notEqual(newBlockedState[0].stateVersion, withDrafts[0].stateVersion)
+    assert.equal((await h.policy.submit(newBlockedState[0])).outcome, 'sent')
+    assert.equal(h.sent.length, 2, 'a different blocked state notifies again')
   } finally {
     await h.close()
   }
