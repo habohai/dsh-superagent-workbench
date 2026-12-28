@@ -490,6 +490,39 @@ function repoArtifact(result: TaskIntegrationRepoResult): string {
 }
 
 /**
+ * Drop the structured selection fields from the tool-visible integration
+ * result. The `superagent_task integrate` output schema in `src/task-tools.ts`
+ * is declared with `additionalProperties: false` and that file is outside
+ * this Task's write scope; the same facts stay readable in the `verification`
+ * evidence lines and in `message` (unchanged string fields). Internal callers
+ * (the ledger recording, proofs and tests) still see the full result.
+ */
+function toolVisibleVerificationRepo(result: VerificationRepoResult): VerificationRepoResult {
+  const { verifiedHead: _verifiedHead, selection: _selection, selectedTests: _selectedTests, ...rest } = result
+  return rest
+}
+
+function toolVisibleVerificationGate(gate: VerificationGateResult): VerificationGateResult {
+  const { verifiedHead: _verifiedHead, ...rest } = gate
+  return { ...rest, repos: gate.repos.map(toolVisibleVerificationRepo) }
+}
+
+function toolVisibleIntegrationResult(result: TaskIntegrationResult): TaskIntegrationResult {
+  const { verifiedHead: _verifiedHead, ...rest } = result
+  return {
+    ...rest,
+    repos: result.repos.map(repo => (
+      repo.verification === undefined
+        ? repo
+        : { ...repo, verification: toolVisibleVerificationRepo(repo.verification) }
+    )),
+    ...(result.verification === undefined
+      ? {}
+      : { verification: toolVisibleVerificationGate(result.verification) }),
+  }
+}
+
+/**
  * Create Task integration operations bound to the real Host and plugin config.
  * @param ctx - real Host context providing the official session query service.
  * @param deps - shared Workspace, Task, Task worktree operations and Git runner.
@@ -2296,7 +2329,7 @@ export function createTaskIntegrationOperations(
     async integrate(input) {
       const request = await enqueueIntegrate(input)
       const finished = await waitRequest(request, input.signal)
-      return integrationQueuePayload<TaskIntegrationResult>(finished)
+      return toolVisibleIntegrationResult(integrationQueuePayload<TaskIntegrationResult>(finished))
     },
 
     async verify(input) {

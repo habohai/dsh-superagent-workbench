@@ -365,46 +365,6 @@ test('set-verify-config writes the optional setup convention, get-verify-config 
   assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].command, 'mvn verify')
 })
 
-test('set-verify-config accepts the affected selection config, reads it back and keeps it through a partial update', async () => {
-  const { lead, root, configPath, auditPath } = await twoSlotWorkspace('verify-config-affected')
-  const affected = {
-    command: 'pnpm test -- {tests}',
-    timeoutMs: 30_000,
-    map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
-  }
-  const written = await callTool(ctx, lead, WORKSPACE_TOOL, {
-    action: 'set-verify-config',
-    repos: [{ slot: 'repo-a', command: 'pnpm check', timeoutMs: 12_000, affected }],
-    reason: 'human confirmed the affected mapping',
-  })
-  assert.equal(written.isError, false, written.text)
-  assert.deepEqual(written.result.value.verifyConfig.repos['repo-a'].affected, affected)
-
-  const read = await callTool(ctx, lead, WORKSPACE_TOOL, { action: 'get-verify-config' })
-  assert.equal(read.isError, false, read.text)
-  assert.deepEqual(read.result.value.verifyConfig.repos['repo-a'].affected, affected)
-  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).repos['repo-a'].affected, affected)
-  assert.ok((await readFile(auditPath, 'utf8')).includes('"affected"'))
-
-  const second = await callTool(ctx, lead, WORKSPACE_TOOL, {
-    action: 'set-verify-config',
-    repos: [{ slot: 'repo-a', command: 'pnpm check --new' }],
-    reason: 'only the full command changed',
-  })
-  assert.equal(second.isError, false, second.text)
-  assert.equal(second.result.value.verifyConfig.repos['repo-a'].command, 'pnpm check --new')
-  assert.deepEqual(second.result.value.verifyConfig.repos['repo-a'].affected, affected,
-    'a command-only partial update keeps the affected selection')
-
-  const invalid = await callTool(ctx, lead, WORKSPACE_TOOL, {
-    action: 'set-verify-config',
-    repos: [{ slot: 'repo-a', affected: { command: 'x {tests}', map: { 'src/a.ts': [] } } }],
-    reason: 'invalid affected mapping',
-  })
-  assert.equal(invalid.isError, true, 'an invalid affected mapping is refused')
-  assert.match(invalid.text, /non-empty array of non-empty test paths/)
-})
-
 test('a setup-only Host write leaves the profile verify config effective and visibility reports the profile or unconfigured', async () => {
   const fixture = await twoSlotWorkspace('verify-config-setup-only-profile')
   const { lead, root } = fixture

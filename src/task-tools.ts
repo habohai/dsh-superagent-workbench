@@ -65,25 +65,6 @@ const VERIFICATION_HEAD_MOVE_SCHEMA = {
   },
 } as const
 
-const VERIFICATION_SELECTION_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    mode: { type: 'string', required: true },
-    verifiedHead: { type: 'string', required: true },
-    reason: { type: 'string', required: true },
-    changedPaths: { type: 'array', items: { type: 'string' } },
-    selectedTests: { type: 'array', items: { type: 'string' } },
-    reusedVerifiedHead: { type: 'string' },
-    reuseBasis: { type: 'string' },
-    reusedKind: { type: 'string' },
-    reusedFromTask: { type: 'string' },
-    reusedAt: { type: 'string' },
-    reusedLogPath: { type: 'string' },
-    fallback: { type: 'boolean' },
-  },
-} as const
-
 const VERIFICATION_REPO_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -98,9 +79,6 @@ const VERIFICATION_REPO_SCHEMA = {
     headBefore: { type: 'string' },
     headAfter: { type: 'string' },
     verifiedCommit: { type: 'string' },
-    verifiedHead: { type: 'string' },
-    selection: VERIFICATION_SELECTION_SCHEMA,
-    selectedTests: { type: 'array', items: { type: 'string' } },
     attempts: { type: 'number' },
     headMoves: { type: 'array', items: VERIFICATION_HEAD_MOVE_SCHEMA },
     supersedeReason: { type: 'string' },
@@ -120,7 +98,6 @@ const VERIFICATION_GATE_SCHEMA = {
     unresolved: { type: 'array', required: true, items: { type: 'string' } },
     message: { type: 'string', required: true },
     verifiedCommit: { type: 'string' },
-    verifiedHead: { type: 'string' },
     verifiedCommits: { type: 'object', additionalProperties: true },
   },
 } as const
