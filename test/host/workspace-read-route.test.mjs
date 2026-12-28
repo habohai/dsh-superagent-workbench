@@ -306,7 +306,7 @@ test('the read route validates requests and resolves only a live Agent without m
   assert.match(writeAction.value.error.message, /Unsupported Workspace read action/)
   assert.equal(await pathExists(writePath), false, 'the route cannot create a Workspace')
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path.endsWith('feat-never-created')),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId).endsWith('feat-never-created')),
     false,
   )
 
