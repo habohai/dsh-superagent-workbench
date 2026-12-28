@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { TaskView } from '../src/task-operations.js'
+import type { Context } from '@deepseek-ai/cordis'
+import type { TaskOperations, TaskView } from '../src/task-operations.js'
+import type { TaskPacketOperations } from '../src/task-packet-operations.js'
+import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
 import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
 import type { WorkspaceRunExecution, RunStateHelpers } from '../src/workspace-run/run-state.js'
 import { createWorkerDispatch } from '../src/workspace-run/worker-dispatch.js'
+import { createWorkerOperations } from '../src/worker-operations.js'
 import type { WorkerDispatchResult } from '../src/worker-operations.js'
+import { validateWorkerReport } from '../src/worker-report.js'
+import { readWorkerSessionEvidence } from '../src/worker-session-record.js'
+import { TASK_PACKET_REPORT_RULES } from '../src/task-packet-operations.js'
 
 /** The settled Ticket as the Worker left it: blocked, needs-decision or failed. */
 function settledTicket(execution: string): TaskView {
@@ -133,6 +140,279 @@ function createFixture(execution: string, options: DispatchFixtureOptions = {}):
   return { run, dispatch: createWorkerDispatch(run, helpers), results, appended, updated, workerCalls, worktreeCalls }
 }
 
+
+/** A blocked dispatch result whose watchdog cancelled the Worker. */
+function timedOutResult(): WorkerDispatchResult {
+  const result = dispatchResult('blocked')
+  return {
+    ...result,
+    outcome: 'blocked',
+    reportStatus: 'blocked',
+    execution: 'blocked',
+    message: 'Worker worker-1 timed out after 260ms without a Report (worker.timeoutMs=250); '
+      + 'reason: worker-timeout; last progress: tool call bash (turn 1, step 2) at 2026-12-25T00:00:00.000Z. '
+      + 'Task demo/01 is blocked; the run stops and no Worker is re-dispatched automatically.',
+    watchdog: {
+      reason: 'worker-timeout',
+      timeoutMs: 250,
+      elapsedMs: 260,
+      lastProgress: 'tool call bash (turn 1, step 2)',
+      lastProgressAt: '2026-12-25T00:00:00.000Z',
+    },
+  }
+}
+
+test('a worker-timeout result stops the run, names the reason and never retries the same Worker', async () => {
+  const fixture = createFixture('blocked')
+  const plan = { ...planFor(), repair: { reEnsureWorktrees: true } }
+
+  await fixture.dispatch.handleDispatchResult('demo/01', timedOutResult(), true, plan)
+
+  assert.equal(fixture.run.stop?.reason, 'worker-timeout')
+  assert.equal(fixture.run.stop?.taskId, 'demo/01')
+  assert.match(fixture.run.stop?.message ?? '', /timed out after 260ms/u)
+  assert.match(fixture.run.stop?.message ?? '', /worker-timeout/u)
+  assert.match(fixture.run.stop?.message ?? '', /last progress: tool call bash/u)
+  assert.equal(fixture.run.integrationDue.has('demo/01'), false, 'a blocked timeout is not integrated')
+  assert.equal(fixture.workerCalls.length, 0)
+  assert.equal(fixture.worktreeCalls.length, 0, 'the pre-authorized bounded repair is never enqueued')
+  assert.equal(fixture.run.plans.has('demo/01'), false)
+  assert.equal(fixture.results.length, 1)
+  assert.equal(fixture.results[0]?.outcome, 'worker-timeout')
+  assert.equal(fixture.results[0]?.execution, 'blocked')
+  assert.match(fixture.results[0]?.message ?? '', /timed out after 260ms/u)
+  assert.equal(fixture.run.warnings.some(warning => warning.includes('worker-timeout')), true)
+  assert.deepEqual(fixture.updated.at(-1)?.patch, { execution: 'blocked', lastOutcome: 'worker-timeout' })
+  assert.equal(fixture.appended.length, 1, 'the automatic Context record is still appended')
+})
+
+test('a worker-timeout result never overrides an explicit soft stop reason', async () => {
+  const fixture = createFixture('blocked')
+  fixture.run.stop = { reason: 'soft-stop', message: 'A human stopped dispatching new Tasks.' }
+
+  await fixture.dispatch.handleDispatchResult('demo/01', timedOutResult(), true, planFor())
+
+  assert.equal(fixture.run.stop.reason, 'soft-stop', 'the explicit stop reason keeps precedence')
+  assert.equal(fixture.results[0]?.outcome, 'worker-timeout', 'the timed-out Ticket is still recorded')
+  assert.deepEqual(fixture.updated.at(-1)?.patch.lastOutcome, 'worker-timeout')
+})
+
+/** Minimal real Worker-operations harness for the wall-clock watchdog. */
+function createWatchdogHarness(options: {
+  timeoutMs?: number
+  result: (signal: AbortSignal) => Promise<{
+    stopReason: string
+    output?: readonly { type: 'text'; text: string }[]
+  }>
+  events?: Array<{ type: string; time: number; data?: unknown }>
+}) {
+  const reports: Array<Record<string, unknown>> = []
+  const executions: string[] = []
+  const interrupts: string[] = []
+  const discarded: string[] = []
+  let activationSpec: { signal: AbortSignal } | undefined
+  const ctx = {
+    logger: { warn: () => {} },
+    agents: options.events === undefined
+      ? { get: () => undefined }
+      : { get: () => ({ session: { readEvents: async () => options.events } }) },
+    subagents: {
+      startActivation: async (spec: { signal: AbortSignal }) => {
+        activationSpec = spec
+        return { result: options.result(spec.signal), dispose: async () => {} }
+      },
+      interrupt: (workerId: unknown) => {
+        interrupts.push(String(workerId))
+      },
+    },
+  } as unknown as Context
+
+  const tasks = {
+    setExecution: async (input: { state: string }) => {
+      executions.push(input.state)
+      return { task: { execution: input.state } }
+    },
+    appendReport: async (input: Record<string, unknown>) => {
+      reports.push(input)
+      return { execution: reports.length, task: { executionEntries: [] } }
+    },
+  } as unknown as TaskOperations
+
+  const taskPackets = {
+    validate: async () => ({
+      workspace: '/tmp/workspace',
+      feature: 'demo',
+      taskId: 'demo/01',
+      readOnly: false,
+      cwd: '/tmp/workspace',
+      context: [],
+      packet: { permissions: { tools: [], skills: [] } },
+      markdown: '# Task Packet demo/01',
+    }),
+  } as unknown as TaskPacketOperations
+
+  const policies = {
+    registerRootWorker: () => {},
+    discardWorker: (workerId: string) => {
+      discarded.push(workerId)
+    },
+  } as unknown as WorkerPolicyRegistry
+
+  const operations = createWorkerOperations(ctx, {
+    tasks,
+    taskPackets,
+    policies,
+    ...(options.timeoutMs === undefined ? {} : { workerTimeoutMs: options.timeoutMs }),
+  })
+
+  const dispatch = (extra: Record<string, unknown> = {}) => operations.dispatch({
+    agent: { id: 'orchestrator' },
+    feature: 'demo',
+    task: 'demo/01',
+    ...extra,
+  } as never)
+
+  return { dispatch, reports, executions, interrupts, discarded, activationSpec: () => activationSpec }
+}
+
+test('worker.timeoutMs aborts the in-flight Worker, records blocked with elapsed time and last progress', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 20,
+    result: () => new Promise(() => {}),
+    events: [{ type: 'tool/call', time: Date.now() - 5, data: { name: 'bash', turn: 1, step: 2 } }],
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'blocked', 'the public outcome stays inside the existing schema enum')
+  assert.equal(result.execution, 'blocked')
+  assert.equal(result.reportStatus, 'blocked')
+  assert.equal(result.watchdog?.reason, 'worker-timeout')
+  assert.equal(result.watchdog?.timeoutMs, 20)
+  assert.equal(result.watchdog?.lastProgress, 'tool call bash (turn 1, step 2)')
+  assert.match(result.message, /timed out after \d+ms without a Report/u)
+  assert.match(result.message, /worker\.timeoutMs=20/u)
+  assert.match(result.message, /reason: worker-timeout/u)
+  assert.match(result.message, /last progress: tool call bash/u)
+  assert.deepEqual(harness.interrupts, [result.worker], 'the live Worker activation is interrupted once')
+  assert.equal(harness.activationSpec()?.signal.aborted, true, 'the activation start signal is aborted')
+  assert.deepEqual(harness.executions, ['running', 'blocked'])
+  assert.deepEqual(harness.discarded, [result.worker])
+  assert.equal(harness.reports.length, 1)
+  assert.equal(harness.reports[0]?.status, 'blocked')
+  assert.deepEqual(harness.reports[0]?.needs, ['blocked'])
+  assert.match(String(harness.reports[0]?.summary), /worker-timeout/u)
+  assert.match(String(harness.reports[0]?.summary), /last progress: tool call bash/u)
+  assert.match(String(harness.reports[0]?.summary), /timed out after \d+ms/u)
+})
+
+test('worker.timeoutMs=0 disables the watchdog and a normal Worker result is unchanged', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => {
+      await new Promise(resolve => setTimeout(resolve, 30))
+      return {
+        stopReason: 'completed',
+        output: [{
+          type: 'text',
+          text: JSON.stringify({
+            status: 'done',
+            artifacts: ['repo-a: src/task-01.ts'],
+            verification: ['pnpm test passes'],
+            unresolved: [],
+            continuation: 'Ready for integration.',
+          }),
+        }],
+      }
+    },
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'done')
+  assert.equal(result.execution, 'review')
+  assert.equal(result.watchdog, undefined)
+  assert.deepEqual(harness.interrupts, [])
+  assert.equal(harness.reports[0]?.status, 'done')
+  assert.deepEqual(harness.executions, ['running', 'review'])
+})
+
+test('a fenced JSON object in the final assistant message is accepted as the Report', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/task-01.ts'],
+    verification: ['pnpm test passes'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: '```json\n' + JSON.stringify(report) + '\n```' }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'done')
+  assert.equal(result.report?.status, 'done')
+  assert.equal(result.execution, 'review')
+})
+
+test('a final assistant message that is not valid JSON is the existing invalid-report failure', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'The work is finished; no JSON was returned.' }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'invalid-report')
+  assert.equal(result.reportStatus, 'failed')
+  assert.equal(result.execution, 'failed')
+  assert.equal(result.report, undefined)
+  assert.match(result.message, /not valid JSON/u)
+  assert.equal(harness.reports.length, 1)
+  assert.equal(harness.reports[0]?.status, 'failed')
+  assert.match(String(harness.reports[0]?.summary), /Invalid structured Report: .*not valid JSON/u)
+})
+
+test('a completed Worker with no final assistant output is the invalid-report failure', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({ stopReason: 'completed', output: [] }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(result.outcome, 'invalid-report')
+  assert.equal(result.reportStatus, 'failed')
+  assert.match(result.message, /contains no Report JSON/u)
+})
+
+test('an existing hard stop still records its blocked hard-stop outcome with the watchdog enabled', async () => {
+  const hardStop = new AbortController()
+  hardStop.abort()
+  const harness = createWatchdogHarness({
+    timeoutMs: 20,
+    result: () => new Promise(() => {}),
+  })
+
+  const result = await harness.dispatch({ hardStop: hardStop.signal })
+
+  assert.equal(result.outcome, 'blocked')
+  assert.equal(result.execution, 'blocked')
+  assert.equal(result.watchdog, undefined, 'a hard stop is not re-labeled as a watchdog timeout')
+  assert.match(result.message, /hard stop/u)
+  assert.deepEqual(harness.interrupts, [], 'the hard-stop path owns its own interrupt')
+  assert.match(String(harness.reports[0]?.summary), /Hard stop cancelled Worker/u)
+  assert.deepEqual(harness.executions, ['running', 'blocked'])
+})
+
 test('a non-done Worker execution never stops the whole run', async () => {
   for (const execution of ['blocked', 'needs-decision', 'failed']) {
     const fixture = createFixture(execution)
@@ -255,4 +535,159 @@ test('a hard-stopped running dependent is not integrated or retried', async () =
   assert.equal(fixture.results[0]?.execution, 'blocked')
   assert.match(fixture.results[0]?.message ?? '', /prerequisite-dropped/u)
   assert.deepEqual(fixture.updated.at(-1)?.patch.lastOutcome, 'cancelled')
+})
+
+test('all-skipped verification is not a verification pass for a Worker Report', () => {
+  const base = {
+    status: 'done',
+    artifacts: [],
+    verification: ['Playwright: 8 skipped / 0 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const skipped = validateWorkerReport(base)
+  assert.equal(skipped.ok, false, 'a done Report may not claim a verification pass from all-skipped evidence')
+  if (!skipped.ok) {
+    assert.match(skipped.reason, /all-skipped/i)
+    assert.match(skipped.reason, /not a verification pass/i)
+  }
+
+  for (const verification of [
+    ['pnpm test: 12 passed, 0 failed'],
+    ['pnpm test: 2 failed, 0 passed'],
+    ['pnpm test: 12 passed, 0 skipped'],
+  ]) {
+    const valid = validateWorkerReport({ ...base, verification })
+    assert.equal(valid.ok, true, `real pass/fail evidence stays valid: ${verification.join(' ')}`)
+  }
+
+  const blocked = validateWorkerReport({
+    ...base,
+    status: 'blocked',
+    continuation: 'Blocked: Playwright 8 skipped / 0 passed because no browser is installed.',
+  })
+  assert.equal(blocked.ok, true, 'a non-done Report may carry all-skipped evidence with its reason')
+})
+
+test('the Task Packet Delivery contract carries the all-skipped rule', () => {
+  assert.ok(TASK_PACKET_REPORT_RULES.some(rule => (
+    /8 skipped \/ 0 passed/.test(rule) && /not a verification pass/i.test(rule)
+  )))
+})
+
+
+const RECOVERY_PACKET = [
+  '# Task Packet demo/01 — Build widget',
+  '',
+  '## Assigned resources',
+  '- Mode: read-only Task',
+  '- Working directory: /ws',
+  '- Repositories: (none assigned)',
+  '',
+  '## Confirmed facts',
+  '- Facts file: /ctx/01/facts.md',
+  '- Cited records: (none cited)',
+  '',
+].join('\n')
+
+function recoverySnapshot(finalText: string | undefined, inherited: unknown[] = []) {
+  const events: unknown[] = [
+    ...inherited,
+    { type: 'user/message', data: { content: [{ type: 'text', text: RECOVERY_PACKET }] } },
+  ]
+  if (finalText !== undefined) {
+    events.push({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: finalText }] }, stream: [] },
+    })
+  }
+  return {
+    session: { origin: 'subagent' },
+    inheritedEventCount: inherited.length,
+    events,
+  }
+}
+
+test('worker-session recovery reads the Report from the final assistant message, not a tool call', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/widget.ts'],
+    verification: ['pnpm test: 12 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const inherited = [{
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: JSON.stringify({ ...report, artifacts: ['inherited'] }) }] }, stream: [] },
+  }]
+  const snapshot = recoverySnapshot(
+    `${JSON.stringify(report)}\n`,
+    inherited,
+  )
+  const evidence = await readWorkerSessionEvidence(
+    { readSession: async () => snapshot } as never,
+    'worker-1',
+    'demo/01',
+  )
+  assert.equal(evidence.workerId, 'worker-1')
+  assert.equal(evidence.packet.taskId, 'demo/01')
+  assert.deepEqual(evidence.report, report)
+})
+
+test('worker-session recovery falls back to a legacy accepted structured_output Report', async () => {
+  const report = {
+    status: 'done',
+    artifacts: ['repo-a: src/widget.ts'],
+    verification: ['pnpm test: 12 passed'],
+    unresolved: [],
+    continuation: 'Ready for integration.',
+  }
+  const snapshot = {
+    session: { origin: 'subagent' },
+    inheritedEventCount: 0,
+    events: [
+      { type: 'user/message', data: { content: [{ type: 'text', text: RECOVERY_PACKET }] } },
+      {
+        type: 'tool/call',
+        data: { name: 'structured_output', callId: 'legacy-call', arguments: JSON.stringify(report) },
+      },
+      { type: 'tool/result', data: { message: { toolCallId: 'legacy-call', isError: false } } },
+      {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'Report submitted.' }] }, stream: [] },
+      },
+    ],
+  }
+  const evidence = await readWorkerSessionEvidence(
+    { readSession: async () => snapshot } as never,
+    'worker-1',
+    'demo/01',
+  )
+  assert.deepEqual(evidence.report, report)
+})
+
+test('worker-session recovery reports invalid and missing final assistant Reports with the existing codes', async () => {
+  const invalid = recoverySnapshot('The work is finished, but this is not JSON.')
+  await assert.rejects(
+    readWorkerSessionEvidence(
+      { readSession: async () => invalid } as never,
+      'worker-1',
+      'demo/01',
+    ),
+    (error: unknown) => error instanceof Error
+      && 'code' in error
+      && (error as { code: string }).code === 'worker-report-invalid',
+  )
+
+  const missing = recoverySnapshot(undefined)
+  await assert.rejects(
+    readWorkerSessionEvidence(
+      { readSession: async () => missing } as never,
+      'worker-1',
+      'demo/01',
+    ),
+    (error: unknown) => error instanceof Error
+      && 'code' in error
+      && (error as { code: string }).code === 'worker-report-missing',
+  )
 })

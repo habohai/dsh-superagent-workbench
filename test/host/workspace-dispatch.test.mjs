@@ -96,7 +96,7 @@ function createDispatchAdapter() {
       return
     }
     const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (toolNames.includes('structured_output')) {
+    if (/# Task Packet \S+ — /u.test(messageText(options))) {
       yield* emitText('dispatch Worker acknowledgement')
       return
     }
@@ -394,7 +394,7 @@ test('the controller whitelist includes ask_user_question and the dispatch skill
   )
   assert.deepEqual(
     [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST],
-    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_TOOL],
+    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_TOOL, 'feishu_send_to_chat'],
   )
 
   for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {

@@ -891,3 +891,158 @@ test('archive-feature closes the archived feature\'s notification subscriptions 
     'a failed archive never clears subscriptions or pending entries')
 
 })
+
+
+/** Write the one durable portfolio run authority record the archive path reads. */
+async function writeArchiveRunAuthority(scope, overrides = {}) {
+  const path = join(host.home, 'data', STATE_DIR, 'portfolio-run-authority.json')
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, `${JSON.stringify({
+    version: 1,
+    authority: {
+      id: 'authority-archive-test',
+      scope,
+      grantedBy: 'human:test',
+      grantedAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      status: 'active',
+      ...overrides,
+    },
+  }, null, 2)}\n`, 'utf8')
+}
+
+async function readArchiveRunAuthority() {
+  const path = join(host.home, 'data', STATE_DIR, 'portfolio-run-authority.json')
+  return JSON.parse(await readFile(path, 'utf8')).authority
+}
+
+test('archive-feature drops its (workspace, feature) from a selected run-authority scope, idempotently', async () => {
+  const base = await freshDir('feature-archive-authority')
+  const root = join(base, 'archive-authority-ws')
+  const agent = await createBoundLead(
+    base,
+    'feature-archive-authority-agent',
+    root,
+    'Archive Authority Workspace',
+  )
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'authority-target', {
+    tickets: [{ number: '01', title: 'Done target', execution: 'done' }],
+  })
+  await writeFeature(root, 'authority-kept', {
+    tickets: [{ number: '01', title: 'Done kept', execution: 'done' }],
+  })
+  await writePassReview(canonical, 'authority-target', 'authority-target/01', 1)
+  await writePassReview(canonical, 'authority-kept', 'authority-kept/01', 1)
+
+  const selected = {
+    kind: 'selected',
+    items: [
+      { workspace: canonical, feature: 'authority-target' },
+      { workspace: canonical, feature: 'authority-kept' },
+    ],
+  }
+  await writeArchiveRunAuthority(selected)
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'authority-target',
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.match(
+    archived.result.value.message,
+    /Removed the archived feature from the Portfolio Controller run authority's selected scope/u,
+  )
+
+  let authority = await readArchiveRunAuthority()
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: canonical, feature: 'authority-kept' }],
+  }, 'only the archived (workspace, feature) pair is removed from the selected scope')
+  assert.equal(authority.id, 'authority-archive-test', 'the grant id is untouched')
+  assert.equal(authority.grantedBy, 'human:test', 'grantedBy is untouched')
+  assert.equal(authority.grantedAt, '2026-12-20T00:00:00.000Z', 'grantedAt is untouched')
+  assert.equal(authority.status, 'active', 'status is untouched')
+
+  // Old data / a half-done earlier operation can still name the archived pair.
+  // Re-archiving is an idempotent file no-op that clears that stale scope pair.
+  await writeArchiveRunAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: canonical, feature: 'authority-target' },
+      { workspace: canonical, feature: 'authority-kept' },
+    ],
+  })
+  const again = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'authority-target',
+  })
+  assert.equal(again.isError, false, again.text)
+  assert.match(again.result.value.message, /already archived/u)
+  authority = await readArchiveRunAuthority()
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: canonical, feature: 'authority-kept' }],
+  }, 're-archiving clears a stale selected pair as well')
+
+  // Unarchive restores the files but never restores the authorization.
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature: 'authority-target',
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  authority = await readArchiveRunAuthority()
+  assert.deepEqual(authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: canonical, feature: 'authority-kept' }],
+  }, 'unarchiving does not put the pair back; the human has to grant it again')
+
+  // Removing the last selected pair leaves an active record with an empty list.
+  const last = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'authority-kept',
+  })
+  assert.equal(last.isError, false, last.text)
+  authority = await readArchiveRunAuthority()
+  assert.deepEqual(authority.scope, { kind: 'selected', items: [] },
+    'the last selected pair may be removed, leaving an empty selected scope')
+  assert.equal(authority.status, 'active', 'emptying the selected scope does not revoke the record')
+  assert.equal(authority.grantedBy, 'human:test')
+  assert.equal(authority.grantedAt, '2026-12-20T00:00:00.000Z')
+})
+
+test('archive-feature leaves an all-features run-authority scope untouched', async () => {
+  const base = await freshDir('feature-archive-authority-all')
+  const root = join(base, 'archive-authority-all-ws')
+  const agent = await createBoundLead(
+    base,
+    'feature-archive-authority-all-agent',
+    root,
+    'Archive Authority All Workspace',
+  )
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'all-scope-target', {
+    tickets: [{ number: '01', title: 'Done all-scope target', execution: 'done' }],
+  })
+  await writePassReview(canonical, 'all-scope-target', 'all-scope-target/01', 1)
+  await writeArchiveRunAuthority({ kind: 'all' })
+  const before = await readArchiveRunAuthority()
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'all-scope-target',
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.equal(
+    archived.result.value.message.includes('Removed the archived feature from the Portfolio Controller run authority'),
+    false,
+    'an all scope has no selected pair to remove',
+  )
+  assert.deepEqual(await readArchiveRunAuthority(), before,
+    'an all scope, its grant facts, updatedAt and status are completely untouched')
+})

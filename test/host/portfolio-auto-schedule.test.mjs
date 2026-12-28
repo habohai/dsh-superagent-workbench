@@ -254,7 +254,7 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           return
         }
         const toolNames = (options.tools ?? []).map(tool => tool.name)
-        if (toolNames.includes('structured_output')) {
+        if (/# Task Packet \S+ — /u.test(messageText(options))) {
           yield* worker(options)
           return
         }

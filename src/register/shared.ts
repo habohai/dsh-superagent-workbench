@@ -52,7 +52,10 @@ export interface RegisterShared {
   readonly runActivity: WorkspaceRunActivity
   /** Final-review state shared by runs and the Portfolio Controller. */
   readonly finalReviewStore: FinalReviewStore
-  /** Portfolio run authority read/write handle (portfolio + scheduler). */
+  /**
+   * Portfolio run authority read/write handle shared by portfolio, the
+   * scheduler and the Workspace archive cleanup.
+   */
   readonly runAuthorityStore: PortfolioRunAuthorityStore
   /** The single Portfolio Controller record (portfolio + scheduler). */
   readonly portfolioControllerStore: PortfolioControllerStore

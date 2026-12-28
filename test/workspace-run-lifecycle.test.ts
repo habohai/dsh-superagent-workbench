@@ -2,11 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
+import type { WorkerDispatchResult } from '../src/worker-operations.js'
+import { workerTimeoutStop } from '../src/workspace-run/worker-dispatch.js'
 import {
   noProgressableWorkStop,
   personStageStopReason,
 } from '../src/workspace-run/plan.js'
 import { absorbTicketFrontier, planWaitingStop } from '../src/scheduling-wake.js'
+import { takeReviewedIntegration } from '../src/workspace-run/integration-queue.js'
 
 /** One TaskView with the fields the stop decision reads; everything else is inert. */
 function taskView(id: string, overrides: Partial<TaskView> = {}): TaskView {
@@ -322,4 +325,100 @@ test('a dropped Ticket is cancelled, not unfinished work: the run does not stop 
   })
   const stop = noProgressableWorkStop({ tasks: [dropped], results: new Map() })
   assert.equal(stop, undefined, 'a dropped ticket must not block the run from reaching the overall review')
+})
+
+test('an integrate failure consumes the reviewed Task entitlement so run.stop is not bypassed again', () => {
+  const reviewed = taskView('demo/01', { execution: 'review', eligibility: 'not-pending', ready: false, stage: 'ended' })
+  const integrationDue = new Set(['demo/01'])
+  const noWork = { inFlight: new Set<string>(), pendingOps: [] }
+
+  const first = takeReviewedIntegration([reviewed], { stop: undefined, integrationDue, ...noWork })
+  assert.equal(first?.id, 'demo/01', 'the freshly reviewed Task starts its integration')
+  assert.equal(integrationDue.has('demo/01'), false,
+    'the submission consumed the one-shot integrationDue entitlement')
+
+  // The request ended failed: applyIntegrationResult records integration-failed.
+  const stop = {
+    reason: 'integration-failed',
+    taskId: 'demo/01',
+    message: 'Task demo/01 integration could not run: dirty-task-worktree',
+  }
+  assert.equal(takeReviewedIntegration([reviewed], { stop, integrationDue, ...noWork }), undefined,
+    'the same review ticket is not requeued through integrationDue after run.stop')
+})
+
+test('a Worker that finished before a soft stop is still integrated once, and only once', () => {
+  const reviewed = taskView('demo/01', { execution: 'review', eligibility: 'not-pending', ready: false, stage: 'ended' })
+  const integrationDue = new Set(['demo/01'])
+  const stop = { reason: 'soft-stop', message: 'A human requested a soft stop.' }
+  const noWork = { inFlight: new Set<string>(), pendingOps: [] }
+
+  assert.equal(takeReviewedIntegration([reviewed], { stop, integrationDue, ...noWork })?.id, 'demo/01',
+    'the reviewed result of the allowed-to-finish Worker is integrated')
+  assert.equal(takeReviewedIntegration([reviewed], { stop, integrationDue, ...noWork }), undefined,
+    'after that submission the stop blocks any further new integration')
+})
+
+test('run.stop without an integrationDue entitlement never starts a new integration', () => {
+  const reviewed = taskView('demo/01', { execution: 'review', eligibility: 'not-pending', ready: false, stage: 'ended' })
+  const stop = { reason: 'soft-stop', message: 'A human requested a soft stop.' }
+
+  assert.equal(takeReviewedIntegration([reviewed], {
+    stop,
+    integrationDue: new Set<string>(),
+    inFlight: new Set<string>(),
+    pendingOps: [],
+  }), undefined)
+})
+
+test('a reviewed Task with a pending integrate request or an in-flight dispatch is not submitted twice', () => {
+  const reviewed = taskView('demo/01', { execution: 'review', eligibility: 'not-pending', ready: false, stage: 'ended' })
+
+  assert.equal(takeReviewedIntegration([reviewed], {
+    stop: undefined,
+    integrationDue: new Set(['demo/01']),
+    inFlight: new Set<string>(),
+    pendingOps: [{ purpose: 'integrate', taskId: 'demo/01' }],
+  }), undefined, 'the pending request already covers the ticket')
+  assert.equal(takeReviewedIntegration([reviewed], {
+    stop: undefined,
+    integrationDue: new Set(['demo/01']),
+    inFlight: new Set(['demo/01']),
+    pendingOps: [],
+  }), undefined, 'the in-flight dispatch already owns the ticket')
+})
+
+
+test('a worker-timeout result is a run-wide stop with a readable reason, not a person-stage Task reason', () => {
+  const message = 'Worker worker-1 timed out after 35ms without a Report (worker.timeoutMs=30); '
+    + 'reason: worker-timeout; last progress: tool call bash (turn 1, step 2) at 2026-12-25T00:00:00.000Z.'
+  const result = {
+    taskId: 'demo/01',
+    worker: 'worker-1',
+    execution: 'blocked',
+    outcome: 'blocked',
+    reportStatus: 'blocked',
+    message,
+    watchdog: {
+      reason: 'worker-timeout',
+      timeoutMs: 30,
+      elapsedMs: 35,
+      lastProgress: 'tool call bash (turn 1, step 2)',
+      lastProgressAt: '2026-12-25T00:00:00.000Z',
+    },
+  } as unknown as WorkerDispatchResult
+
+  const stop = workerTimeoutStop('demo/01', result)
+  assert.deepEqual(stop, { reason: 'worker-timeout', taskId: 'demo/01', message })
+  assert.match(stop?.message ?? '', /timed out after 35ms/u)
+  assert.match(stop?.message ?? '', /last progress: tool call bash/u)
+  assert.equal(
+    personStageStopReason('blocked'),
+    'task-blocked',
+    'the ordinary blocked-Ticket path still keeps its legacy reason',
+  )
+  assert.equal(workerTimeoutStop('demo/01', { ...result, watchdog: undefined }), undefined,
+    'a plain blocked result is not promoted to a worker-timeout run stop')
+  assert.deepEqual(workerTimeoutStop('demo/01', { ...result, execution: 'review' }), stop,
+    'the watchdog reason comes from the watchdog record, never from the execution alone')
 })

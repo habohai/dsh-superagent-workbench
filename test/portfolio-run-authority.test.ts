@@ -10,6 +10,7 @@ import {
   describePortfolioRunAuthorityScope,
   grantPortfolioRunAuthority,
   portfolioRunAuthorityStatePath,
+  removePortfolioRunAuthorityScopeItem,
   resolvePortfolioRunAuthorization,
   revokePortfolioRunAuthority,
   runAuthorityCovers,
@@ -404,4 +405,101 @@ test('a feature without any usable projection reads unknown rather than a guesse
   )
   assert.equal(degraded[0].reason, 'unknown')
   assert.equal(degraded[0].detail, 'tickets are unreadable')
+})
+
+
+test('archiving drops only the selected pair and keeps every grant fact', () => {
+  const record = createPortfolioRunAuthority({
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: '/ws/one', feature: 'alpha' },
+        { workspace: '/ws/one', feature: 'beta' },
+        { workspace: '/ws/two', feature: 'alpha' },
+      ],
+    },
+    grantedBy: 'human:owner',
+    now: NOW,
+  })
+  const state = stateWith(record)
+
+  const removed = removePortfolioRunAuthorityScopeItem(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    now: NOW + 5000,
+  })
+  assert.equal(removed, true)
+  assert.deepEqual(state.authority?.scope, {
+    kind: 'selected',
+    items: [
+      { workspace: '/ws/one', feature: 'beta' },
+      { workspace: '/ws/two', feature: 'alpha' },
+    ],
+  })
+  assert.equal(state.authority?.id, record.id, 'the grant id is kept')
+  assert.equal(state.authority?.grantedBy, record.grantedBy, 'grantedBy is untouched')
+  assert.equal(state.authority?.grantedAt, record.grantedAt, 'grantedAt is untouched')
+  assert.equal(state.authority?.status, 'active', 'status is untouched')
+  assert.equal(state.authority?.updatedAt, new Date(NOW + 5000).toISOString())
+  assert.equal(runAuthorityCovers(state.authority, '/ws/one', 'alpha'), false)
+  assert.equal(runAuthorityCovers(state.authority, '/ws/one', 'beta'), true)
+  assert.equal(
+    runAuthorityCovers(state.authority, '/ws/two', 'alpha'),
+    true,
+    'only the exact (workspace, feature) pair is dropped',
+  )
+})
+
+test('removing the last selected pair leaves an active empty selected scope that nothing restores', () => {
+  const state = stateWith(granted())
+  assert.equal(removePortfolioRunAuthorityScopeItem(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    now: NOW + 1,
+  }), true)
+  assert.deepEqual(state.authority?.scope, { kind: 'selected', items: [] },
+    'the selected scope is allowed to become empty')
+  assert.equal(state.authority?.status, 'active', 'the last pair does not revoke the record')
+  assert.equal(state.authority?.grantedAt, new Date(NOW).toISOString())
+  assert.equal(runAuthorityCovers(state.authority, '/ws/one', 'alpha'), false)
+
+  // An unarchive never writes the pair back: the record stays empty until a
+  // human grants the pair again. Re-removing it is a no-op that writes nothing.
+  const before = structuredClone(state)
+  assert.equal(removePortfolioRunAuthorityScopeItem(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    now: NOW + 2,
+  }), false)
+  assert.deepEqual(state, before, 'an already absent pair is not rewritten')
+})
+
+test('the archive consequence never rewrites an all scope or a record outside the pair', () => {
+  const allState = stateWith(granted({ kind: 'all' }))
+  const allBefore = structuredClone(allState)
+  assert.equal(removePortfolioRunAuthorityScopeItem(allState, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    now: NOW + 1000,
+  }), false)
+  assert.deepEqual(allState, allBefore,
+    'an all scope, grantedBy, grantedAt, updatedAt and status are completely untouched')
+  assert.equal(runAuthorityCovers(allState.authority, '/ws/one', 'alpha'), true)
+
+  const selectedState = stateWith(granted())
+  const selectedBefore = structuredClone(selectedState)
+  assert.equal(removePortfolioRunAuthorityScopeItem(selectedState, {
+    workspace: '/ws/one',
+    feature: 'gamma',
+    now: NOW + 1000,
+  }), false)
+  assert.deepEqual(selectedState, selectedBefore, 'a pair outside the selected scope changes nothing')
+
+  const missing: PortfolioRunAuthorityState = { version: 1 }
+  assert.equal(removePortfolioRunAuthorityScopeItem(missing, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    now: NOW + 1000,
+  }), false)
+  assert.deepEqual(missing, { version: 1 }, 'a missing record is not created by the archive consequence')
 })

@@ -56,16 +56,36 @@ import { singleLine } from './agents-md.js'
 import { parseWorkspaceIndex } from './workspace-layout.js'
 import {
   applyWorkspaceVerifyConfigUpdate,
+  gateVerificationConfigOf,
+  isSetupOnlyWorkspaceVerifyConfig,
+  materializeProfileVerifyConfigUpdate,
+  probeWorkspaceSetupCandidates,
   probeWorkspaceVerifyCandidates,
+  profileVerifyConfigOf,
   readWorkspaceVerifyConfig,
   workspaceVerifyConfigAuditPath,
   workspaceVerifyConfigPath,
+  type WorkspaceSetupCandidate,
+  type WorkspaceSetupSlotProbe,
+  type WorkspaceVerificationRepoConfig,
   type WorkspaceVerifyCandidate,
   type WorkspaceVerifySlotProbe,
 } from './workspace-verify-config.js'
 
 /** How long a fixed initialization question waits for a human answer. */
 export const INIT_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
+
+/** Prefix of the fixed user-question id for one repository slot's setup convention. */
+export const INIT_SETUP_QUESTION_PREFIX = 'workspace-init-setup:'
+
+/**
+ * Build the fixed environment setup-convention question id for one slot.
+ * @param slot - repository slot named by `WORKSPACE.md`.
+ * @returns the stable question id.
+ */
+export function initSetupQuestionId(slot: string): string {
+  return `${INIT_SETUP_QUESTION_PREFIX}${slot}`
+}
 
 /** Official user-questions rejection codes that mean no usable answer arrived. */
 const NORMAL_NO_ANSWER_CODES: ReadonlySet<string> = new Set([
@@ -146,6 +166,7 @@ export interface InitExecuteResult {
   skippedDocs?: string[]
   links?: string[]
   verifyDiscovery?: InitVerifyDiscovery
+  setupDiscovery?: InitSetupDiscovery
 }
 
 /** What workspace-init did for one repository slot's verification command. */
@@ -171,6 +192,36 @@ export interface InitVerifyDiscovery {
   /** One report per repository slot, in WORKSPACE.md table order. */
   slots: InitVerifySlotReport[]
   /** Slots whose verification command was written by this run. */
+  written: string[]
+  /** Path of `.scratch/verify-config.json`. */
+  configPath: string
+  /** Path of the audit trail, when this run wrote. */
+  auditPath?: string
+  /** Readable summary suitable for the tool message. */
+  message: string
+}
+
+/** What workspace-init did for one repository slot's environment setup convention. */
+export type InitSetupSlotStatus = 'written' | 'skipped' | 'not-detected' | 'existing' | 'failed'
+
+/** Result of the workspace-init environment setup-convention probe for one slot. */
+export interface InitSetupSlotReport {
+  slot: string
+  status: InitSetupSlotStatus
+  /** Setup command candidates read from the repository files for this slot. */
+  candidates: WorkspaceSetupCandidate[]
+  /** The human-confirmed setup text written by this run. */
+  setup?: string
+  /** Readable per-slot explanation of what happened. */
+  message: string
+}
+
+/** Summary of the workspace-init environment setup discovery and confirmation. */
+export interface InitSetupDiscovery {
+  status: 'written' | 'existing' | 'skipped' | 'not-detected' | 'invalid-config' | 'no-slots' | 'write-failed'
+  /** One report per repository slot, in WORKSPACE.md table order. */
+  slots: InitSetupSlotReport[]
+  /** Slots whose setup convention was written by this run. */
   written: string[]
   /** Path of `.scratch/verify-config.json`. */
   configPath: string
@@ -596,6 +647,15 @@ export function createInitOperations(
     return probe.candidates.filter(candidate => candidate.tests).map(candidate => candidate.command)
   }
 
+  /**
+   * A repo entry that only records a setup convention has no verification
+   * command yet, so it is treated exactly like a slot without an entry.
+   */
+  function verifyCommandOf(entry: WorkspaceVerificationRepoConfig | undefined): string | undefined {
+    const command = entry?.command
+    return typeof command === 'string' && command.trim() !== '' ? command : undefined
+  }
+
   function verifyCandidateSummary(probe: WorkspaceVerifySlotProbe): string {
     return probe.candidates
       .map(candidate => `${candidate.command} (${candidate.source} · ${candidate.origin})`)
@@ -672,24 +732,32 @@ export function createInitOperations(
           + 'invalid file first.',
       }
     }
-    const existing = current.status === 'valid' ? current.config.repos : {}
+    // A setup-only Workspace file does not suppress the profile fallback, so
+    // the effective commands come from the profile in that case (and when
+    // there is no file at all). A command-bearing Workspace file stays
+    // authoritative with no per-slot merge, exactly like the gate resolver.
+    const profileVerify = profileVerifyConfigOf(ctx)
+    const profileRepos = profileVerify?.repos ?? {}
+    const effectiveRepos = current.status === 'valid' && !isSetupOnlyWorkspaceVerifyConfig(current.config)
+      ? gateVerificationConfigOf(current.config).repos
+      : profileRepos
     const reports = new Map<string, InitVerifySlotReport>()
     for (const slot of slots) {
-      const configured = existing[slot]
+      const configured = verifyCommandOf(effectiveRepos[slot])
       if (configured === undefined) continue
       reports.set(slot, {
         slot,
         status: 'existing',
         candidates: [],
         relatedTests: [],
-        message: `Slot ${JSON.stringify(slot)} already has verification command ${JSON.stringify(configured.command)}; `
+        message: `Slot ${JSON.stringify(slot)} already has verification command ${JSON.stringify(configured)}; `
           + 'it was not asked and is left unchanged.',
       })
     }
     const reportList = (): InitVerifySlotReport[] => slots
       .map(slot => reports.get(slot))
       .filter((report): report is InitVerifySlotReport => report !== undefined)
-    const missing = slots.filter(slot => existing[slot] === undefined)
+    const missing = slots.filter(slot => verifyCommandOf(effectiveRepos[slot]) === undefined)
     if (missing.length === 0) {
       return {
         status: 'existing',
@@ -770,10 +838,13 @@ export function createInitOperations(
           })
         }
       } else {
-        const latestRepos = latest.status === 'valid' ? latest.config.repos : {}
+        const latestUsesProfile = latest.status !== 'valid' || isSetupOnlyWorkspaceVerifyConfig(latest.config)
+        const latestRepos = latestUsesProfile
+          ? profileRepos
+          : gateVerificationConfigOf(latest.config).repos
         const writes: Array<{ probe: WorkspaceVerifySlotProbe; command: string }> = []
         for (const confirmedSlot of confirmed) {
-          const currentCommand = latestRepos[confirmedSlot.probe.slot]
+          const currentCommand = verifyCommandOf(latestRepos[confirmedSlot.probe.slot])
           if (currentCommand !== undefined) {
             reports.set(confirmedSlot.probe.slot, {
               slot: confirmedSlot.probe.slot,
@@ -781,7 +852,7 @@ export function createInitOperations(
               candidates: confirmedSlot.probe.candidates,
               relatedTests: verifyRelatedTestsOf(confirmedSlot.probe),
               message: `Slot ${JSON.stringify(confirmedSlot.probe.slot)} was configured while the confirmation was open `
-                + `(${JSON.stringify(currentCommand.command)}); the existing config is left unchanged.`,
+                + `(${JSON.stringify(currentCommand)}); the existing config is left unchanged.`,
             })
             continue
           }
@@ -795,10 +866,21 @@ export function createInitOperations(
               return `${probe.slot}: ${JSON.stringify(command)} `
                 + `(${source === undefined ? 'human-entered command' : `${source.source} · ${source.origin}`})`
             }).join('; ')
+          // Writing a command into a Workspace that fell back to the profile
+          // makes the file command-bearing (authoritative as a whole). Carry
+          // the profile-covered slots and timing in the same write so none of
+          // the previously effective profile config is silently lost.
+          const materialized = latestUsesProfile
+            ? materializeProfileVerifyConfigUpdate({ profile: profileVerify, slots })
+            : undefined
           const updated = await applyWorkspaceVerifyConfigUpdate({
             workspace: root,
             allowedSlots: slots,
-            repos: writes.map(({ probe, command }) => ({ slot: probe.slot, command })),
+            ...(materialized?.timing === undefined ? {} : { timing: materialized.timing }),
+            repos: [
+              ...(materialized?.repos ?? []),
+              ...writes.map(({ probe, command }) => ({ slot: probe.slot, command })),
+            ],
             reason,
             by: String(agent.session.header.id),
           })
@@ -854,6 +936,260 @@ export function createInitOperations(
       configPath,
       ...(written.length > 0 ? { auditPath: workspaceVerifyConfigAuditPath(root) } : {}),
       message: `Verification config discovery: ${finalReports.map(report => report.message).join(' ')}`,
+    }
+  }
+
+  function setupCandidateSummary(probe: WorkspaceSetupSlotProbe): string {
+    return probe.candidates
+      .map(candidate => `${candidate.command} (${candidate.source} · ${candidate.origin})`)
+      .join('; ')
+  }
+
+  function setupQuestionFor(probe: WorkspaceSetupSlotProbe): AskUserQuestionItem {
+    const id = initSetupQuestionId(probe.slot)
+    const header = `环境搭建约定 · ${probe.slot}`
+    const notes = probe.notes.length === 0 ? '' : ` ${probe.notes.join('; ')}.`
+    if (probe.candidates.length === 0) {
+      const read = probe.readFiles.length === 0 ? '没有读到仓库文件' : `已读取 ${probe.readFiles.join(', ')}`
+      return {
+        id,
+        header,
+        question: `没有探测到仓库槽位 ${probe.slot} 的环境搭建约定。要给它写什么环境搭建命令？`,
+        detail: `${read}，没有从 .mise.toml、uv.lock、pyproject.toml、package.json 的 packageManager `
+          + `或仓库本地 dev 文档找到环境搭建命令候选。${notes}`
+          + '你可以自己填写命令，或跳过；跳过不会写这个 slot 的 setup。',
+      }
+    }
+    return {
+      id,
+      header,
+      question: `仓库槽位 ${probe.slot} 在本 task worktree 里用什么命令搭建环境？`,
+      detail: `从 ${probe.readFiles.join(', ')} 真实读到环境搭建约定候选：${setupCandidateSummary(probe)}。${notes}`
+        + '选一个候选、另填自己的环境搭建命令，或跳过；跳过不会写这个 slot 的 setup，也不会覆盖已有 setup。',
+      options: probe.candidates.map(candidate => ({
+        label: candidate.command,
+        description: `${candidate.source} · ${candidate.origin}`,
+      })),
+    }
+  }
+
+  async function discoverSetupConfig(
+    agent: Agent,
+    root: string,
+    signal: AbortSignal | undefined,
+  ): Promise<InitSetupDiscovery> {
+    const configPath = workspaceVerifyConfigPath(root)
+    const slots = await verifySlotsOf(root)
+    if (slots === undefined) {
+      return {
+        status: 'no-slots',
+        slots: [],
+        written: [],
+        configPath,
+        message: 'Environment setup discovery skipped: the repository slots could not be read from WORKSPACE.md; '
+          + 'no setup convention was probed or written.',
+      }
+    }
+    if (slots.length === 0) {
+      return {
+        status: 'no-slots',
+        slots: [],
+        written: [],
+        configPath,
+        message: 'Environment setup discovery skipped: WORKSPACE.md lists no repository slots, so no setup '
+          + 'convention was probed or written.',
+      }
+    }
+    const current = await readWorkspaceVerifyConfig(root)
+    if (current.status === 'invalid') {
+      return {
+        status: 'invalid-config',
+        slots: [],
+        written: [],
+        configPath,
+        message: `Environment setup discovery skipped: the existing verification config at ${current.path} is invalid `
+          + `(${current.error}); it was not overwritten and no setup candidate was asked or written. Fix or remove `
+          + 'the invalid file first.',
+      }
+    }
+    const existing = current.status === 'valid' ? current.config.repos : {}
+    const reports = new Map<string, InitSetupSlotReport>()
+    for (const slot of slots) {
+      const setup = existing[slot]?.setup
+      if (setup === undefined) continue
+      reports.set(slot, {
+        slot,
+        status: 'existing',
+        candidates: [],
+        message: `Slot ${JSON.stringify(slot)} already has an environment setup convention ${JSON.stringify(setup)}; `
+          + 'it was not asked and is left unchanged.',
+      })
+    }
+    const reportList = (): InitSetupSlotReport[] => slots
+      .map(slot => reports.get(slot))
+      .filter((report): report is InitSetupSlotReport => report !== undefined)
+    const missing = slots.filter(slot => existing[slot]?.setup === undefined)
+    if (missing.length === 0) {
+      return {
+        status: 'existing',
+        slots: reportList(),
+        written: [],
+        configPath,
+        message: `Environment setup conventions already cover every repository slot (${slots.join(', ')}); no `
+          + 'candidate was asked and nothing was overwritten.',
+      }
+    }
+
+    const probes = await probeWorkspaceSetupCandidates({ workspace: root, slots: missing })
+    const answer = await askFixed(agent, probes.map(setupQuestionFor), signal)
+
+    const skippedMessage = (probe: WorkspaceSetupSlotProbe): string => (
+      probe.candidates.length === 0
+        ? `No environment setup convention was detected for slot ${JSON.stringify(probe.slot)} in .mise.toml, `
+          + 'uv.lock, pyproject.toml, package.json packageManager, or repository local dev documentation'
+          + (probe.readFiles.length > 0
+            ? ` (read: ${probe.readFiles.join(', ')})`
+            : ' (no repository file could be read)')
+          + (probe.notes.length > 0 ? `; ${probe.notes.join('; ')}` : '')
+          + '; nothing was guessed or written.'
+        : `Slot ${JSON.stringify(probe.slot)}: the human did not confirm an environment setup command, so nothing `
+          + `was written. Read candidates: ${setupCandidateSummary(probe)}.`
+    )
+
+    if (answer === undefined) {
+      for (const probe of probes) {
+        reports.set(probe.slot, {
+          slot: probe.slot,
+          status: probe.candidates.length > 0 ? 'skipped' : 'not-detected',
+          candidates: probe.candidates,
+          message: skippedMessage(probe),
+        })
+      }
+      return {
+        status: probes.some(probe => probe.candidates.length > 0) ? 'skipped' : 'not-detected',
+        slots: reportList(),
+        written: [],
+        configPath,
+        message: 'Environment setup discovery got no confirmation (the question was skipped or timed out); '
+          + `no setup convention was written. ${probes.map(probe => skippedMessage(probe)).join(' ')}`,
+      }
+    }
+
+    const confirmed: Array<{ probe: WorkspaceSetupSlotProbe; setup: string }> = []
+    for (const probe of probes) {
+      const item = answer.answers.find(candidate => candidate.id === initSetupQuestionId(probe.slot))
+      const custom = item?.custom?.trim() ?? ''
+      const selected = item?.selected?.map(value => value.trim()).find(value => value !== '') ?? ''
+      const setup = (custom !== '' ? custom : selected).trim()
+      if (setup === '') {
+        reports.set(probe.slot, {
+          slot: probe.slot,
+          status: probe.candidates.length > 0 ? 'skipped' : 'not-detected',
+          candidates: probe.candidates,
+          message: skippedMessage(probe),
+        })
+        continue
+      }
+      confirmed.push({ probe, setup })
+    }
+
+    if (confirmed.length > 0) {
+      // The confirmation can stay open for a long time: re-read the config so
+      // a slot whose setup appeared meanwhile is never overwritten.
+      const latest = await readWorkspaceVerifyConfig(root)
+      if (latest.status === 'invalid') {
+        for (const { probe } of confirmed) {
+          reports.set(probe.slot, {
+            slot: probe.slot,
+            status: 'failed',
+            candidates: probe.candidates,
+            message: `Slot ${JSON.stringify(probe.slot)} was confirmed but the verification config became invalid `
+              + `while the question was open (${latest.error}); nothing was written.`,
+          })
+        }
+      } else {
+        const latestRepos = latest.status === 'valid' ? latest.config.repos : {}
+        const writes: Array<{ probe: WorkspaceSetupSlotProbe; setup: string }> = []
+        for (const confirmedSlot of confirmed) {
+          const currentSetup = latestRepos[confirmedSlot.probe.slot]?.setup
+          if (currentSetup !== undefined) {
+            reports.set(confirmedSlot.probe.slot, {
+              slot: confirmedSlot.probe.slot,
+              status: 'existing',
+              candidates: confirmedSlot.probe.candidates,
+              message: `Slot ${JSON.stringify(confirmedSlot.probe.slot)} was configured while the confirmation was open `
+                + `(${JSON.stringify(currentSetup)}); the existing environment setup convention is left unchanged.`,
+            })
+            continue
+          }
+          writes.push(confirmedSlot)
+        }
+        if (writes.length > 0) {
+          const reason = 'workspace-init: the human confirmed environment setup convention'
+            + (writes.length === 1 ? '' : 's') + ' from repository-file candidates — '
+            + writes.map(({ probe, setup }) => {
+              const source = probe.candidates.find(candidate => candidate.command === setup)
+              return `${probe.slot}: ${JSON.stringify(setup)} `
+                + `(${source === undefined ? 'human-entered command' : `${source.source} · ${source.origin}`})`
+            }).join('; ')
+          const updated = await applyWorkspaceVerifyConfigUpdate({
+            workspace: root,
+            allowedSlots: slots,
+            repos: writes.map(({ probe, setup }) => ({ slot: probe.slot, setup })),
+            reason,
+            by: String(agent.session.header.id),
+          })
+          if (updated.ok) {
+            for (const { probe, setup } of writes) {
+              const source = probe.candidates.find(candidate => candidate.command === setup)
+              reports.set(probe.slot, {
+                slot: probe.slot,
+                status: 'written',
+                candidates: probe.candidates,
+                setup,
+                message: `Slot ${JSON.stringify(probe.slot)}: the human confirmed environment setup `
+                  + `${JSON.stringify(setup)}`
+                  + (source === undefined
+                    ? probe.candidates.length === 0
+                      ? ` (no setup command was detected there; read: `
+                        + `${probe.readFiles.join(', ') || 'no repository file'}); the human entered this command themselves`
+                      : ' (human-entered command)'
+                    : ` (read from ${source.source} · ${source.origin})`)
+                  + `; wrote it to ${updated.configPath} via the Domain Lead verify-config entry `
+                  + `(audit: ${updated.auditPath}).`,
+              })
+            }
+          } else {
+            for (const { probe } of writes) {
+              reports.set(probe.slot, {
+                slot: probe.slot,
+                status: 'failed',
+                candidates: probe.candidates,
+                message: `Slot ${JSON.stringify(probe.slot)} was confirmed but writing the environment setup `
+                  + `convention failed: ${updated.error}. Nothing was written for it.`,
+              })
+            }
+          }
+        }
+      }
+    }
+
+    const finalReports = reportList()
+    const written = finalReports.filter(report => report.status === 'written').map(report => report.slot)
+    const status: InitSetupDiscovery['status'] = finalReports.some(report => report.status === 'failed')
+      ? 'write-failed'
+      : written.length > 0
+        ? 'written'
+        : probes.some(probe => probe.candidates.length > 0)
+          ? 'skipped'
+          : 'not-detected'
+    return {
+      status,
+      slots: finalReports,
+      written,
+      configPath,
+      ...(written.length > 0 ? { auditPath: workspaceVerifyConfigAuditPath(root) } : {}),
+      message: `Environment setup discovery: ${finalReports.map(report => report.message).join(' ')}`,
     }
   }
 
@@ -935,7 +1271,9 @@ export function createInitOperations(
         record.updatedAt = now
         let main = record.planningSessionId
         if (range !== 4 && main === undefined) {
-          const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === root)
+          const project = ctx.workspaceRegistry.list().find(candidate => (
+            ctx.workspaceRegistry.environments.mainDirectory(candidate.defaultEnvironmentId) === root
+          ))
           if (project === undefined) {
             throw new WorkspaceOperationError(
               'workspace-not-found',
@@ -1151,6 +1489,7 @@ export function createInitOperations(
           .map(doc => `${doc.status === 'generated' ? 'generated' : 'skipped existing'} ${doc.path}`)
           .join('; ')
         const verifyDiscovery = await discoverVerifyConfig(input.agent, root, input.signal)
+        const setupDiscovery = await discoverSetupConfig(input.agent, root, input.signal)
         return {
           action: 'execute',
           outcome: 'executed',
@@ -1162,7 +1501,8 @@ export function createInitOperations(
             + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
             + `PRD/design: ${docsMessage}. `
             + `Appended initialization context record ${result.recordId}. `
-            + verifyDiscovery.message,
+            + verifyDiscovery.message
+            + setupDiscovery.message,
           ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
           ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
           asked: result.asked,
@@ -1176,6 +1516,7 @@ export function createInitOperations(
           skippedDocs: result.skippedDocs,
           links: result.links,
           verifyDiscovery,
+          setupDiscovery,
         }
       }
       const result = await runRange1Interview({
@@ -1192,12 +1533,16 @@ export function createInitOperations(
       const verifyDiscovery = result.pending
         ? undefined
         : await discoverVerifyConfig(input.agent, root, input.signal)
+      const setupDiscovery = verifyDiscovery === undefined
+        ? undefined
+        : await discoverSetupConfig(input.agent, root, input.signal)
       const message = result.pending
         ? `The fixed range 1 requirements interview timed out or was skipped for ${prepared.workspace.title}; no answers were written to AGENTS.md and no initialization record was added.`
         : `Initialization range 1 completed for ${prepared.workspace.title}: asked ${result.asked.length} slot(s), `
           + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
           + `Appended initialization context record ${result.recordId}. `
           + (verifyDiscovery?.message ?? '')
+          + (setupDiscovery?.message ?? '')
       return {
         action: 'execute',
         outcome: result.pending ? 'pending' : 'executed',
@@ -1215,6 +1560,7 @@ export function createInitOperations(
         createdAgents: result.created,
         ...(result.pending ? { pending: true } : {}),
         ...(verifyDiscovery === undefined ? {} : { verifyDiscovery }),
+        ...(setupDiscovery === undefined ? {} : { setupDiscovery }),
       }
     },
 

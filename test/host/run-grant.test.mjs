@@ -9,6 +9,7 @@ import { enableTestOrchestratorRole, provisionTestOrchestrator } from './helpers
 import {
   deferred,
   emitText,
+  isWorkerRequest,
   runPlan,
   scriptedWorker,
   ticketBody,
@@ -365,7 +366,7 @@ test('a started run is unaffected when its grant expiry passes, and is revoked o
     },
   })
   registerAdapter(provider, async function* (options) {
-    if (options.tools?.some(tool => tool.name === 'structured_output')) {
+    if (isWorkerRequest(options)) {
       yield* worker(options)
       return
     }

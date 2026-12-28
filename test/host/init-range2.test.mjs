@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -17,13 +17,21 @@ const INIT_TOOL = 'superagent_init'
 
 let host
 let ctx
+let verifyConfigModule
 const handles = []
+const PROFILE_VERIFY = {
+  timing: 'closeout',
+  repos: { profiled: { command: 'pnpm run check', timeoutMs: 123_456 } },
+}
 
 before(async () => {
   host = await openRealHost()
   ctx = host.ctx
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
-  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  verifyConfigModule = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-verify-config.js')).href
+  )
+  await ctx.plugin(pluginModule, pluginModule.Config({ verify: PROFILE_VERIFY }))
   const { LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   )
@@ -115,6 +123,9 @@ function answerInterview(request) {
       if (question.id.startsWith('workspace-init-verify:')) {
         return { id: question.id, selected: [] }
       }
+      if (question.id.startsWith('workspace-init-setup:')) {
+        return { id: question.id, selected: [] }
+      }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
     }),
   }
@@ -147,6 +158,9 @@ function defaultInterview(overrides = {}) {
         return { id: question.id, ...overrides[question.id] }
       }
       if (question.id.startsWith('workspace-init-verify:')) {
+        return { id: question.id, selected: [] }
+      }
+      if (question.id.startsWith('workspace-init-setup:')) {
         return { id: question.id, selected: [] }
       }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
@@ -188,7 +202,7 @@ test('range 2 runs the same fixed interview, drafts missing PRD/design with TBD 
   assert.match(executed.text, /range 2/i)
   assert.deepEqual(
     questions.map(question => question.id),
-    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions', 'workspace-init-verify:api'],
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions', 'workspace-init-verify:api', 'workspace-init-setup:api'],
     'range 2 reuses the fixed requirements interview, then asks the verification-config confirmation for the listed slot',
   )
   const verifyQuestion = questions.find(question => question.id === 'workspace-init-verify:api')
@@ -541,4 +555,211 @@ test('the user-invocable workspace-init skill reaches the same range-2 flow', as
   const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
   assert.equal(recordIds(ledger).length, 1)
   assert.match(ledger, /Workspace initialization \(range 2\)\./u)
+})
+
+async function installRepoSlots(workspace, title, slots) {
+  for (const { slot, files = {} } of slots) {
+    await mkdir(join(workspace, slot), { recursive: true })
+    for (const [relative, content] of Object.entries(files)) {
+      const path = join(workspace, slot, relative)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+  }
+  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndex(title, slots.map(({ slot }) => ({
+    slot,
+    repository: `${slot}-repo`,
+    branch: `feat-${slot}`,
+  }))), 'utf8')
+}
+
+test('range 2 also probes and confirms environment setup conventions after the verification commands', async () => {
+  const title = 'Range Two Setup'
+  const { workspace, agent } = await createWorkspace('range2-setup', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\npython = "3.12.0"\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 2, 'requirements/setup.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-verify:api': { selected: ['pnpm run check'] },
+    'workspace-init-setup:api': { selected: ['mise install'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.ok(ids.includes('workspace-init-setup:api'), 'range 2 probes the setup convention as well')
+  assert.ok(
+    ids.indexOf('workspace-init-setup:api') > ids.indexOf('workspace-init-verify:api'),
+    'the setup question comes after the verification-command question',
+  )
+  const setupQuestion = questions.find(question => question.id === 'workspace-init-setup:api')
+  assert.deepEqual(setupQuestion.options.map(option => option.label), ['mise install', 'pnpm install'])
+  assert.match(setupQuestion.detail, /\.mise\.toml/u)
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.repos.api.command, 'pnpm run check')
+  assert.equal(config.repos.api.setup, 'mise install')
+  const audit = (await readFile(join(workspace, '.scratch', 'verify-config-audit.jsonl'), 'utf8'))
+    .trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  assert.equal(audit.length, 2)
+  assert.equal(audit[1].after.repos.api.setup, 'mise install')
+  assert.match(audit[1].reason, /environment setup/u)
+
+  assert.equal(executed.result.value.setupDiscovery.status, 'written')
+  assert.deepEqual(executed.result.value.setupDiscovery.written, ['api'])
+  assert.match(executed.text, /Environment setup discovery/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'prd.md')), true,
+    'range 2 still drafts the missing PRD/design after the setup confirmation')
+})
+
+test('range 2 skips verification cards covered by the profile and a setup-only write keeps the profile commands and timing', async () => {
+  const title = 'Range Two Setup Profile Fallback'
+  const { workspace, agent } = await createWorkspace('range2-setup-profile-fallback', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+        '.mise.toml': '[tools]\nnode = "24.15.0"\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 2, 'requirements/setup.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-setup:profiled': { selected: ['mise install'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-verify:')),
+    [],
+    'the profile verify command covers the slot, so range 2 asks no verification-command card',
+  )
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-setup:')),
+    ['workspace-init-setup:profiled'],
+    'range 2 still asks the setup card after the verification step is skipped',
+  )
+  assert.equal(executed.result.value.verifyDiscovery.status, 'existing')
+  assert.deepEqual(executed.result.value.verifyDiscovery.written, [])
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.repos.profiled.setup, 'mise install')
+  assert.equal(config.repos.profiled.command, undefined)
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({
+    workspace,
+    profile: PROFILE_VERIFY,
+  })
+  assert.equal(resolved.source, 'profile')
+  assert.deepEqual(resolved.config, PROFILE_VERIFY,
+    'the profile command and its closeout timing remain effective after the setup-only write')
+
+  const visibleWithoutProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace })
+  assert.equal(visibleWithoutProfile.status, 'unconfigured')
+  assert.equal(visibleWithoutProfile.unconfigured, true)
+})
+
+
+test('range 2 materializes a partially covering profile over a setup-only file without losing its setup entries', async () => {
+  const title = 'Range Two Partial Profile Setup Only'
+  const { workspace, agent } = await createWorkspace('range2-partial-profile-setup-only', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'profiled',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'vite build && node --test' }, packageManager: 'pnpm@11.5.1' }),
+      },
+    },
+  ])
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  const existing = {
+    timing: 'each',
+    repos: {
+      profiled: { setup: 'mise install' },
+      web: { setup: 'pnpm install' },
+    },
+  }
+  await writeFile(
+    join(workspace, '.scratch', 'verify-config.json'),
+    `${JSON.stringify(existing, null, 2)}\n`,
+    'utf8',
+  )
+
+  await selectRange(agent, workspace, 2, 'requirements/partial-profile.md')
+  const questions = []
+  const off = await withInterview(questions, defaultInterview({
+    'workspace-init-verify:web': { selected: ['pnpm run check'] },
+  }))
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const ids = questions.map(question => question.id)
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-verify:')),
+    ['workspace-init-verify:web'],
+    'only the slot not covered by the profile gets a verification card',
+  )
+  assert.deepEqual(
+    ids.filter(id => id.startsWith('workspace-init-setup:')),
+    [],
+    'both setup conventions were already recorded in the setup-only file',
+  )
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['web'])
+
+  const config = JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+  assert.equal(config.timing, 'closeout', 'the profile timing replaces the ineffective setup-only timing')
+  assert.deepEqual(config.repos.profiled, {
+    command: PROFILE_VERIFY.repos.profiled.command,
+    timeoutMs: PROFILE_VERIFY.repos.profiled.timeoutMs,
+    setup: 'mise install',
+  }, 'the profile command and timeoutMs are materialized and the setup convention survives')
+  assert.equal(config.repos.web.command, 'pnpm run check')
+  assert.equal(config.repos.web.setup, 'pnpm install')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace, profile: PROFILE_VERIFY })
+  assert.equal(resolved.source, 'workspace')
+  if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+  assert.equal(resolved.config.timing, 'closeout')
+  assert.equal(resolved.config.repos.profiled.command, PROFILE_VERIFY.repos.profiled.command)
+  assert.equal(resolved.config.repos.profiled.timeoutMs, PROFILE_VERIFY.repos.profiled.timeoutMs)
+  assert.equal(resolved.config.repos.profiled.setup, 'mise install')
+  assert.equal(resolved.config.repos.web.command, 'pnpm run check')
+  assert.equal(resolved.config.repos.web.setup, 'pnpm install')
 })

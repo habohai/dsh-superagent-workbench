@@ -25,7 +25,8 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
 3. Read the spec first. Read `.scratch/<feature>/spec.md` and the existing
    tickets under `.scratch/<feature>/issues/`. If the spec is missing, stop and
    tell the human to run `/workspace-to-spec` first; do not split tickets from
-   nothing. Do not rewrite the spec or existing tickets.
+   nothing. Do not rewrite the spec or existing tickets, except for the
+   late-add `Blocked by` and acceptance backfill described in step 5.
 4. Check `## 未决问题` before proposing a breakdown. If the section has items,
    list every item and the scope it affects (the spec sections, tickets,
    repositories, or modules it touches). Tell the human they can stop, go back
@@ -41,9 +42,29 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    create layer-only horizontal tickets. Number tickets from the dependency
    upstream (blockers first) and keep the `Blocked by` relations between
    slices. Show the intended local file names.
+
+   **Late-add rescan.** When the feature already has tickets and you are adding
+   another one (a late add), re-scan every existing ticket's `Blocked by` and
+   acceptance scope before proposing the new ticket. If an existing regression,
+   acceptance, or integration ticket should wait for the new ticket, add the
+   new ticket to that ticket's `Blocked by` and extend its acceptance to cover
+   the new ticket's acceptance. Show those edits to the existing tickets in the
+   proposal and make them only after the human confirms. If you skip this
+   rescan, the DAG will make that existing ticket ready too early: it becomes
+   ready as soon as its old blockers are done, before the new ticket finishes.
+   For example, on 2026-12-25 in model-distillation-v2 ticket 13 was added
+   after ticket 12 but 12's `Blocked by` did not include 13, so 12 would have
+   become ready without 13. This late-add backfill is the one exception to the
+   "do not rewrite existing tickets" rule above: change only the affected
+   `Blocked by` line and acceptance scope, and leave the rest untouched. This
+   is a ticket-text rule only: no ticket is rewritten automatically, and the
+   parser, `Blocked by` semantics and scheduling do not change.
+
    Do not write anything until the human explicitly confirms the proposal or
    asks for changes; revise and show it again until confirmed.
-6. Write the confirmed tickets locally. Create one file per ticket at
+6. Write the confirmed tickets locally. For a confirmed late add, also apply
+   the existing tickets' `Blocked by` and acceptance-scope backfill from the
+   confirmed proposal. Create one file per ticket at
    `.scratch/<feature>/issues/NN-<slug>.md` using the plugin Task ticket
    format: a `# NN: <title>` heading, `**What to build:**`, the mandatory
    `**Docs domain:** <domain>[, <domain>...]` line, `**Blocked by:**`,
@@ -57,23 +78,28 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
    `Docs domain` is mandatory whenever this skill writes tickets. Its values are
    exactly the six documentation domains and nothing else: `runs`, `tasks`,
-   `portfolio`, `verify`, `repos`, `client`. A ticket that touches more than one
+   `portfolio`, `verify`, `repos`, `client`. The six domains are semantic
+   labels — they say which part of the Workspace a ticket affects; they do not
+   promise a fixed documentation path. A ticket that touches more than one
    domain lists every domain, comma-separated (for example `runs, portfolio`);
    it does not record only its primary domain and does not add a note pointing
-   at another document. Each listed domain is a promise that the ticket updates
-   that domain's `docs/detail/<domain>.md` and `docs/detail/<domain>.en.md`.
-   There is no seventh domain and no catch-all value: when a change fits none of
-   the six, stop and ask the human to revise the spec's domain split instead of
-   inventing a domain.
+   at another document. There is no seventh domain and no catch-all value: when
+   a change fits none of the six, stop and ask the human to revise the spec's
+   domain split instead of inventing a domain.
 
-   The documentation part of a ticket's acceptance is
-   「只更新 docs/detail/<domain>.md 与其 .en.md」 for every listed domain, never
-   a README / DETAIL sweep. A ticket does not touch `README.md`,
-   `README.en.md`, `docs/DETAIL.md`, or `docs/DETAIL.en.md`: the Domain Lead
-   updates the README pair once at feature closeout, not ticket by
-   ticket. Self-check the acceptance before writing the file; if it still asks
-   for a README / DETAIL sweep, it came from the old template — rewrite it to
-   the domain-detail form.
+   The documentation part of a ticket's acceptance follows the Workspace's own
+   docs convention. When the Workspace has `docs/detail/<domain>.md` for a
+   listed domain, it is 「只更新 docs/detail/<domain>.md 与其 .en.md」 — update
+   that file and its `.en.md` sibling, and nothing else. When the Workspace has
+   no such file, follow its own docs convention (`docs/prd.md`,
+   `docs/design.md`, `docs/bugs/`, ...); when there is no document to update,
+   write 「无文档改动」. Never create `docs/detail/` just to satisfy this rule.
+   Whatever the convention, never do a per-ticket README / DETAIL sweep. A
+   ticket does not touch `README.md`, `README.en.md`, `docs/DETAIL.md`, or
+   `docs/DETAIL.en.md`: the Domain Lead updates the README pair once at feature
+   closeout, not ticket by ticket. Self-check the acceptance before writing the
+   file; if it still asks for a README / DETAIL sweep, it came from the old
+   template — rewrite it to the Workspace's docs convention.
 
    A ticket whose acceptance requires tests to pass must also settle the test
    scope in that acceptance: either name the affected test files and include

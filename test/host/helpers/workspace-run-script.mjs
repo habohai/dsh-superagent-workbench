@@ -18,17 +18,9 @@ export async function* emitText(text) {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-export async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+/** The final assistant output of a Worker or auxiliary reviewer: one JSON object. */
+export async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
 }
 
 export async function* emitToolCall(name, value, id = 'tool-call') {
@@ -143,8 +135,8 @@ export async function waitFor(predicate, label, timeoutMs = 8000) {
   }
 }
 
-function parseWorkerPrompt(options) {
-  const text = (options.messages ?? []).map((message) => {
+function requestText(options) {
+  return (options.messages ?? []).map((message) => {
     if (typeof message.content === 'string') return message.content
     if (!Array.isArray(message.content)) return ''
     return message.content
@@ -152,6 +144,15 @@ function parseWorkerPrompt(options) {
       .map(block => block.text)
       .join('')
   }).join('\n')
+}
+
+/** Whether this model request carries a Worker Task Packet prompt. */
+export function isWorkerRequest(options) {
+  return /# Task Packet \S+ — /u.test(requestText(options))
+}
+
+function parseWorkerPrompt(options) {
+  const text = requestText(options)
   return {
     text,
     taskId: /# Task Packet (\S+) —/u.exec(text)?.[1],
@@ -197,7 +198,7 @@ export function scriptedWorker(behaviors = {}) {
       }
     }
     behavior.onEnd?.({ ...info, attempt })
-    yield* emitStructured(value)
+    yield* emitReport(value)
   }
 }
 
@@ -218,7 +219,7 @@ export function scriptedMain({ mainRunArgs, worker, ctx }) {
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (toolNames.includes('structured_output')) {
+    if (isWorkerRequest(options)) {
       yield* worker(options)
       return
     }

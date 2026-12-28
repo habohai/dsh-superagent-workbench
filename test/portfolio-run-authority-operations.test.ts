@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { test } from 'node:test'
@@ -12,11 +12,13 @@ import {
   PortfolioAuthorityError,
   createPortfolioRunAuthorityOperations,
   parsePortfolioAuthorityCommandInput,
+  removeArchivedFeatureFromPortfolioRunAuthority,
 } from '../src/portfolio-run-authority-operations.js'
 import { finalReviewStateKey } from '../src/final-review.js'
 import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
+  portfolioRunAuthorityStatePath,
   runAuthorityCovers,
 } from '../src/portfolio-run-authority.js'
 import type { TaskOperations, TaskView } from '../src/task-operations.js'
@@ -925,6 +927,324 @@ test('authority options skip archived features and expose them only in the read-
       const own = await operations.options({ agent: AGENT, workspaceRoot: root })
       assert.deepEqual(own.workspaces[0]?.features, ['beta'])
       assert.deepEqual(own.workspaces[0]?.archived.map(state => state.feature), ['alpha'])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+
+test('an archived feature leaves the selected run-authority scope without touching grant facts or status', async () => {
+  await withHome('authority-ops-archive-clear', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'authority-ops-archive-workspace-')))
+    try {
+      const events = [humanCommandEvent(HUMAN_COMMAND_ID)]
+      const store = new PortfolioRunAuthorityStore()
+      const operations = createPortfolioRunAuthorityOperations(contextWith(events), {
+        workspace: workspaceOperations(root),
+        store,
+      })
+      const granted = await operations.grant({
+        agent: AGENT,
+        commandId: HUMAN_COMMAND_ID,
+        scope: {
+          kind: 'selected',
+          items: [
+            { workspace: root, feature: 'alpha' },
+            { workspace: root, feature: 'beta' },
+          ],
+        },
+      })
+
+      // archive-feature removes only its (workspace, feature) pair.
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha'), true)
+      const afterAlpha = (await store.read()).authority
+      assert.deepEqual(afterAlpha?.scope, {
+        kind: 'selected',
+        items: [{ workspace: root, feature: 'beta' }],
+      })
+      assert.equal(afterAlpha?.id, granted.authority.id)
+      assert.equal(afterAlpha?.grantedBy, granted.authority.grantedBy, 'grantedBy is untouched')
+      assert.equal(afterAlpha?.grantedAt, granted.authority.grantedAt, 'grantedAt is untouched')
+      assert.equal(afterAlpha?.status, 'active', 'status is untouched')
+      assert.equal(runAuthorityCovers(afterAlpha, root, 'alpha'), false)
+      const statusText = (await operations.status()).message
+      assert.match(statusText, /Authority fixture\.beta/u, 'the narrowed scope is what status reports')
+      assert.doesNotMatch(statusText, /Authority fixture\.alpha/u)
+
+      // Unarchive does not restore the pair: the archive writes nothing back.
+      assert.deepEqual((await store.read()).authority?.scope, {
+        kind: 'selected',
+        items: [{ workspace: root, feature: 'beta' }],
+      }, 'unarchiving leaves the archived pair out of scope')
+
+      // Removing the last pair keeps the record active with an empty selected
+      // scope (it does not revoke). A repeated archive is a no-op.
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'beta'), true)
+      const empty = (await store.read()).authority
+      assert.deepEqual(empty?.scope, { kind: 'selected', items: [] })
+      assert.equal(empty?.status, 'active')
+      assert.equal(empty?.grantedBy, granted.authority.grantedBy)
+      assert.equal(empty?.grantedAt, granted.authority.grantedAt)
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'beta'), false)
+      assert.deepEqual((await store.read()).authority?.scope, { kind: 'selected', items: [] })
+
+      // The one active record is still there, so the human revoke still ends it.
+      const revoked = await operations.revoke({ agent: AGENT, commandId: HUMAN_COMMAND_ID })
+      assert.equal(revoked.status, 'revoked')
+      assert.equal(revoked.authority?.status, 'revoked')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('the archive consequence leaves an all scope untouched and writes nothing without a record', async () => {
+  await withHome('authority-ops-archive-all', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'authority-ops-archive-all-workspace-')))
+    try {
+      const store = new PortfolioRunAuthorityStore()
+      // No record: archiving creates no authority file and removes nothing.
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha'), false)
+      await assert.rejects(() => readFile(portfolioRunAuthorityStatePath(), 'utf8'),
+        'the archive consequence never creates an authority record')
+
+      const operations = createPortfolioRunAuthorityOperations(
+        contextWith([humanCommandEvent(HUMAN_COMMAND_ID)]),
+        { workspace: workspaceOperations(root), store },
+      )
+      const granted = await operations.grant({
+        agent: AGENT,
+        commandId: HUMAN_COMMAND_ID,
+        scope: { kind: 'all' },
+      })
+      const before = await store.read()
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha'), false)
+      assert.deepEqual(await store.read(), before,
+        'an all scope, the grant facts, updatedAt and status are completely untouched')
+      assert.equal(granted.authority.scope.kind, 'all')
+      assert.equal(runAuthorityCovers((await store.read()).authority, root, 'alpha'), true,
+        'an all scope keeps covering every feature after an archive')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+
+function deferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => undefined
+  const promise = new Promise<void>((settle) => {
+    resolve = settle
+  })
+  return { promise, resolve }
+}
+
+/**
+ * Hold the first `store.run` mutation that reports a successful archive
+ * cleanup after its callback changed the state but before `store.run` writes
+ * it. A concurrent authority mutation then has to wait behind this shared
+ * store instead of reading the pre-cleanup record through a second store.
+ */
+function holdFirstTrueMutation(store: PortfolioRunAuthorityStore): {
+  reached: Promise<void>
+  release: () => void
+  restore: () => void
+} {
+  const reached = deferredVoid()
+  const gate = deferredVoid()
+  const originalRun = store.run.bind(store)
+  let held = false
+  store.run = (mutate) => originalRun(async (state) => {
+    const result = await mutate(state)
+    if (!held && result === true) {
+      held = true
+      reached.resolve()
+      await gate.promise
+    }
+    return result
+  })
+  return {
+    reached: reached.promise,
+    release: () => gate.resolve(),
+    restore: () => {
+      store.run = originalRun
+    },
+  }
+}
+
+test('the archive scope cleanup decides existence inside its one serialized store mutation', async () => {
+  await withHome('authority-ops-archive-serial', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'authority-ops-archive-serial-workspace-')))
+    try {
+      const store = new PortfolioRunAuthorityStore()
+      const operations = createPortfolioRunAuthorityOperations(
+        contextWith([humanCommandEvent(HUMAN_COMMAND_ID)]),
+        { workspace: workspaceOperations(root), store },
+      )
+      await operations.grant({
+        agent: AGENT,
+        commandId: HUMAN_COMMAND_ID,
+        scope: {
+          kind: 'selected',
+          items: [
+            { workspace: root, feature: 'alpha' },
+            { workspace: root, feature: 'beta' },
+          ],
+        },
+      })
+
+      const originalRead = store.read.bind(store)
+      const originalRun = store.run.bind(store)
+      let reads = 0
+      let callbacks = 0
+      store.read = async () => {
+        reads += 1
+        return await originalRead()
+      }
+      store.run = (mutate) => originalRun(async (state) => {
+        callbacks += 1
+        return await mutate(state)
+      })
+
+      assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha'), true)
+      assert.equal(callbacks, 1, 'the existence check and removal are one store.run callback')
+      assert.equal(reads, 1, 'store.run performs the only read; the helper does no pre-read outside it')
+      assert.deepEqual((await store.read()).authority?.scope, {
+        kind: 'selected',
+        items: [{ workspace: root, feature: 'beta' }],
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('an archive cleanup interleaved with a union grant keeps the new grant and never restores the archived pair', async () => {
+  await withHome('authority-ops-archive-grant-race', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'authority-ops-archive-grant-workspace-')))
+    try {
+      const store = new PortfolioRunAuthorityStore()
+      const operations = createPortfolioRunAuthorityOperations(
+        contextWith([humanCommandEvent(HUMAN_COMMAND_ID)]),
+        { workspace: workspaceOperations(root), store },
+      )
+      const granted = await operations.grant({
+        agent: AGENT,
+        commandId: HUMAN_COMMAND_ID,
+        scope: {
+          kind: 'selected',
+          items: [
+            { workspace: root, feature: 'alpha' },
+            { workspace: root, feature: 'beta' },
+          ],
+        },
+      })
+
+      const gate = holdFirstTrueMutation(store)
+      try {
+        const cleanup = removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha')
+        await gate.reached
+        let grantSettled = false
+        const grant = operations.grant({
+          agent: AGENT,
+          commandId: HUMAN_COMMAND_ID,
+          mode: 'union',
+          scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+        })
+        void grant.then(() => {
+          grantSettled = true
+        })
+        await new Promise(resolve => setTimeout(resolve, 25))
+        assert.equal(grantSettled, false, 'the union grant waits behind the held shared-store cleanup')
+        gate.release()
+        assert.equal(await cleanup, true)
+        const grantedWhileArchiving = await grant
+        assert.equal(grantedWhileArchiving.status, 'granted')
+
+        const after = (await store.read()).authority
+        assert.equal(after?.status, 'active')
+        assert.equal(after?.id, granted.authority.id, 'the union keeps the active record and its grant facts')
+        assert.deepEqual(after?.scope, {
+          kind: 'selected',
+          items: [
+            { workspace: root, feature: 'beta' },
+            { workspace: root, feature: 'gamma' },
+          ],
+        }, 'the new grant survives and the archived pair is not restored')
+        assert.equal(runAuthorityCovers(after, root, 'gamma'), true)
+        assert.equal(runAuthorityCovers(after, root, 'alpha'), false)
+      } finally {
+        gate.release()
+        gate.restore()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('an archive cleanup interleaved with a revoke cannot turn the revoked record active again', async () => {
+  await withHome('authority-ops-archive-revoke-race', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'authority-ops-archive-revoke-workspace-')))
+    try {
+      const store = new PortfolioRunAuthorityStore()
+      const operations = createPortfolioRunAuthorityOperations(
+        contextWith([humanCommandEvent(HUMAN_COMMAND_ID)]),
+        { workspace: workspaceOperations(root), store },
+      )
+      await operations.grant({
+        agent: AGENT,
+        commandId: HUMAN_COMMAND_ID,
+        scope: {
+          kind: 'selected',
+          items: [
+            { workspace: root, feature: 'alpha' },
+            { workspace: root, feature: 'beta' },
+          ],
+        },
+      })
+
+      const gate = holdFirstTrueMutation(store)
+      try {
+        const cleanup = removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'alpha')
+        await gate.reached
+        let revokeSettled = false
+        const revoke = operations.revoke({ agent: AGENT, commandId: HUMAN_COMMAND_ID })
+        void revoke.then(() => {
+          revokeSettled = true
+        })
+        await new Promise(resolve => setTimeout(resolve, 25))
+        assert.equal(revokeSettled, false, 'the revoke waits behind the held shared-store cleanup')
+        gate.release()
+        assert.equal(await cleanup, true)
+        const revoked = await revoke
+        assert.equal(revoked.status, 'revoked')
+
+        const after = (await store.read()).authority
+        assert.equal(after?.status, 'revoked', 'the cleanup did not write back its pre-revoke active record')
+        assert.ok(after?.revokedAt)
+        assert.deepEqual(after?.scope, {
+          kind: 'selected',
+          items: [{ workspace: root, feature: 'beta' }],
+        }, 'the cleanup removed only the archived pair. It did not undo the revoke')
+        assert.equal(runAuthorityCovers(after, root, 'beta'), false)
+
+        // A revoked record still has a selected scope: a later archive cleanup
+        // may remove the pair but must keep the record revoked with its
+        // revocation fields intact.
+        const revokedAt = after?.revokedAt
+        const revokedBy = after?.revokedBy
+        assert.equal(await removeArchivedFeatureFromPortfolioRunAuthority(store, root, 'beta'), true)
+        const emptied = (await store.read()).authority
+        assert.deepEqual(emptied?.scope, { kind: 'selected', items: [] })
+        assert.equal(emptied?.status, 'revoked')
+        assert.equal(emptied?.revokedAt, revokedAt)
+        assert.equal(emptied?.revokedBy, revokedBy)
+      } finally {
+        gate.release()
+        gate.restore()
+      }
     } finally {
       await rm(root, { recursive: true, force: true })
     }

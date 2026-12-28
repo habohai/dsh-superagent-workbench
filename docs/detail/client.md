@@ -4,6 +4,8 @@
 
 返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「Workspace 入口与面板」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
+- DSH 0.4.0-rc.1 迁移（dsh-0.4-compat/01）：Client 的 Cordis `inject` 改用关联服务键的冒号写法 `remote:commands`（`ctx` 属性访问保持点号）；LLM 类型表的 module augmentation 改到 `@deepseek-ai/dsh-llm/types`。
+
 ### Workspace 入口与面板
 
 - 识别并校验现有 Workbench 布局；显式导入是只读检查，不修改现有仓库或文档。
@@ -463,3 +465,21 @@ notify-ui/03 的 `QuietHoursSection` 已在发 `notify-quiet-hours` / `notify-qu
 #### 决策记录：编排者 / Worker 会话的 composer 置为 inert（2026-12-24）
 
 `src/client/composer-blocks.ts` 订阅 `ctx.sessions.list`：`origin === 'subagent'` 且 `projectionValues.subagent.label` 以 `编排者 · ` / `Orchestrator · ` / `Worker · ` 开头的 Session 是本插件的编排者 / Worker，用 DSH 官方 `ctx.conversation.blocks.set(sessionId, { reason })` 把 composer 置为 inert，并显示 `composer.block.reason`（zh：「这是 Superagent 工作台自动驱动的会话，不能在此手动输入。」/ en: "This Session is driven by Superagent Workbench; manual input is disabled here."）。不再匹配的 Session 与插件 dispose 时用 `set(id, undefined)` 清掉（只清自己设过的）。`inject` 因此增加 `sessions`、`conversation`。其它 subagent 与非 subagent 会话不封。测试：`test/client-composer-blocks.test.ts`。
+
+
+#### 决策记录：「总控 run 权限」的生效范围按 archived 投影过滤已归档 feature（portfolio-run-authority/05）
+
+2026-12-24 Client 的「总控 run 权限」状态区 `authorityScopeList` 会把 `authorityRecord.scope.items` 原样列成「生效 · 范围」；authority options 的 `features` 早已跳过归档 feature，但 old / 半途数据里 selected scope 的归档 pair 仍会出现在这里。Host 归档写路径现在会移除该 pair（见 `docs/detail/portfolio.md` 的同名记录）；Client 再用只读的 `authorityOptions.archived` 过滤兜底，旧数据 / 半途操作 / 未升级 Host 的记录也不会再显示。
+
+1. **过滤来源。** `authorityScopeList` 先遍历 `authorityOptions` 每个 Workspace option 的只读 `archived` 投影（每项的 `feature` 字段，配 `workspace.root`），得到已归档的 `(workspace root, feature)` 集合，再过滤 selected scope 的 items。不在任何 `archived` 列表里的 pair（含未知 Workspace 的 pair、旧 Host 没有 `archived` 字段时）照旧显示，不隐藏未知项。`all` scope 仍渲染原来的 `authority.scopeAll` fallback 行，不变。
+2. **兜底而非唯一防线。** 过滤后 selected scope 为空（例如旧记录里的 pair 全都归档了）时渲染原来的 `authority.scopeEmpty` fallback，而不是空的 `<ul>`；过滤只读已读回的数据，不写状态。Host 侧成功归档（含幂等重归档）已清过 selected pair，这一层只处理旧数据或尚未升级 Host 的残留。
+3. **测试。** `test/client-authority.test.ts` 覆盖：stale selected scope 里的已归档 pair 被隐藏而 active pair 保留（来源是 `archived` 投影而非 `features` 列表）、全部 pair 都归档时回到 empty fallback。Host 侧清除、`all` 不动与 unarchive 不恢复的测试见 `test/host/feature-archive.test.mjs`、`test/host/portfolio-run-authority.test.mjs` 和两个 authority 单元测试文件。
+
+#### 决策记录：等待进度两处共用结构化去重并改为最新在上（run-progress-dedupe-order/01）
+
+2026-12-25 的 `run.activity`（`run.progress.activity`）在编排者会话的 `RunWaitDockView` 与「运行」分栏的 `RunActivityProgress` 里都直接 `entries.map`，既没去重也是旧 → 新：同一次 cleanup 的 `0s elapsed` 与 `9s elapsed` 会渲染成两行，两个不同请求的「排队第 1 位」又看起来一样。本票让两个列表共用同一个显示 list helper，按结构化字段去重并按 `at` 倒序，排队位次短语带上任务号。
+
+1. **共用的显示 list helper。** `src/client/run-activity.tsx` 的 `progressDisplayListOf(entries)` 同时被 `RunWaitDockView` 与 `RunActivityProgress` 使用（输入数组不被修改）。它先用 `progressDisplayKeyOf` 按结构化身份 `requestId` + `phase` + `kind` + `task` + `detail` + `output` + `position` + `ahead` 分组，同一组只保留 `at` 最大的一条（`at` 相同则保留读取顺序里更靠后的一条），再按 `at` 倒序（最新在上；相同 `at` 维持读取顺序）。`at` 与原始诊断 `text` 不进去重键：`text` 里的 elapsed 每秒都会变，不能当成记录身份。
+2. **旧 text-only 记录照旧可读。** 去重前先用 `progressFieldsOf` 取结构化字段；没有结构化字段的旧记录仍按 `legacyProgressFieldsOf` 的已知 `[queue]` 行形状解析成同样的字段（preparing / merging / verifying / cleanup / waiting / done / 排队位次 / 验证输出）。因此旧记录仍显示本地化短语，并能与字段相同的新记录合并；`text` 本身从不渲染。
+3. **排队位次短语带任务号。** `activity.progress.position` 改为 `排队第 {position} 位 · {task}` / `Queued at position {position} · {task}`，`activity.progress.positionAhead` 为 `排队第 {position} 位 · {task} · 前面还有 {ahead} 个` / `Queued at position {position} · {task} · {ahead} ahead`：有 ahead 时仍保留「前面还有」，没有 task 的位次记录退回 `activity.progress.other`。不同 `requestId` 的位次记录本来就不在同一去重组里，现在文案也能按任务号区分。
+4. **测试。** `test/client-run-activity.test.ts` 新增用例在 zh/en 下同时渲染两个视图，断言：同 `requestId` + 同 `phase` 的 cleanup 0s / 9s 重复记录只显示最新一条、不同 `requestId` 的「排队第 1 位」不并、列表按 `at` 倒序（最新在上）、旧 text-only 记录仍解析成「正在准备 16 的 worktree / Preparing the worktree for 16」、位次短语带任务号且 ahead 仍在、原始 `[queue]` / elapsed 文本不渲染。既有的两个列表用例同步改为最新在上的顺序与新的位次短语。

@@ -11,6 +11,12 @@ import {
 } from './helpers/workspace-fixture.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
+const INIT_TOOL = 'superagent_init'
+// A profile that covers only one of the two repository slots (repo-a).
+const PARTIAL_PROFILE = {
+  timing: 'closeout',
+  repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 123_456 } },
+}
 
 let host
 let ctx
@@ -26,7 +32,7 @@ before(async () => {
   verifyConfigModule = await import(
     pathToFileURL(join(host.workspace, 'lib', 'workspace-verify-config.js')).href
   )
-  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  await ctx.plugin(pluginModule, pluginModule.Config({ verify: PARTIAL_PROFILE }))
   // Import resolves and binds a Domain Lead whose queued handover prompt runs
   // the profile's fake model, so the fake adapter must answer instead of
   // leaving a failing turn behind.
@@ -284,4 +290,186 @@ test('invalid verify-config input is refused readably and an unauthorized Sessio
 
   assert.equal(await readFile(configPath, 'utf8'), beforeIntruder, 'the unauthorized call changed nothing')
   assert.equal(await readFile(auditPath, 'utf8'), auditBeforeIntruder, 'the unauthorized call appended no record')
+})
+
+test('set-verify-config writes the optional setup convention, get-verify-config reads it back, and partial updates keep it in the audit trail', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-setup')
+  const { lead, root, configPath, auditPath } = fixture
+
+  const written = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    timing: 'closeout',
+    repos: [
+      { slot: 'repo-a', command: 'pnpm test -- a', timeoutMs: 12_000, setup: 'pnpm install' },
+      { slot: 'repo-b', command: 'mvn verify', timeoutMs: 22_000 },
+    ],
+    reason: '用户确认：repo-a 的 setup 约定',
+  })
+  assert.equal(written.isError, false, written.text)
+  assert.equal(written.result.value.verifyConfig.repos['repo-a'].setup, 'pnpm install')
+  assert.equal('setup' in written.result.value.verifyConfig.repos['repo-b'], false,
+    'a slot without a confirmed setup keeps the old shape')
+  assert.match(written.result.value.verifyConfigAudit[0], /"setup":"pnpm install"/)
+
+  const read = await callTool(ctx, lead, WORKSPACE_TOOL, { action: 'get-verify-config' })
+  assert.equal(read.isError, false, read.text)
+  assert.equal(read.result.value.verifyConfig.repos['repo-a'].setup, 'pnpm install')
+  assert.equal(read.result.value.verifyConfig.repos['repo-a'].command, 'pnpm test -- a')
+  assert.match(read.text, /setup/)
+
+  const onDisk = JSON.parse(await readFile(configPath, 'utf8'))
+  assert.equal(onDisk.repos['repo-a'].setup, 'pnpm install')
+
+  // A setup-only row keeps the command and timeoutMs of that slot.
+  const second = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', setup: 'mise install && pnpm install' }],
+    reason: '用户确认：只更新 repo-a 的 setup',
+  })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.verifyConfig.repos['repo-a'].setup, 'mise install && pnpm install')
+  assert.equal(second.result.value.verifyConfig.repos['repo-a'].command, 'pnpm test -- a')
+  assert.equal(second.result.value.verifyConfig.repos['repo-a'].timeoutMs, 12_000)
+
+  // A command-only row keeps the already confirmed setup.
+  const third = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', command: 'pnpm check', timeoutMs: 9_000 }],
+    reason: '用户确认：只更新 repo-a 的验证命令',
+  })
+  assert.equal(third.isError, false, third.text)
+  assert.equal(third.result.value.verifyConfig.repos['repo-a'].command, 'pnpm check')
+  assert.equal(third.result.value.verifyConfig.repos['repo-a'].setup, 'mise install && pnpm install')
+  assert.deepEqual(third.result.value.verifyConfig.repos['repo-b'], {
+    command: 'mvn verify',
+    timeoutMs: 22_000,
+  })
+
+  const allAudit = await verifyConfigModule.readWorkspaceVerifyConfigAudit(root)
+  assert.equal(allAudit.status, 'valid')
+  assert.equal(allAudit.entries.length, 3)
+  assert.equal(allAudit.entries[0].after.repos['repo-a'].setup, 'pnpm install')
+  assert.equal(allAudit.entries[1].before.repos['repo-a'].setup, 'pnpm install')
+  assert.equal(allAudit.entries[1].after.repos['repo-a'].setup, 'mise install && pnpm install')
+  assert.equal(allAudit.entries[2].after.repos['repo-a'].setup, 'mise install && pnpm install')
+  assert.ok(await readFile(auditPath, 'utf8').then(text => text.includes('mise install && pnpm install')))
+
+  // A slot may record only a setup convention; get-verify-config still reads it.
+  const fourth = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-b', setup: 'uv sync' }],
+    reason: '用户确认：repo-b 的 setup 约定',
+  })
+  assert.equal(fourth.isError, false, fourth.text)
+  assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].setup, 'uv sync')
+  assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].command, 'mvn verify')
+})
+
+test('a setup-only Host write leaves the profile verify config effective and visibility reports the profile or unconfigured', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-setup-only-profile')
+  const { lead, root } = fixture
+
+  const written = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', setup: 'mise install' }],
+    reason: '用户确认：先只记下 repo-a 的 setup',
+  })
+  assert.equal(written.isError, false, written.text)
+  assert.equal(written.result.value.verifyConfig.repos['repo-a'].setup, 'mise install')
+  assert.equal(written.result.value.verifyConfig.repos['repo-a'].command, undefined)
+
+  const profile = {
+    timing: 'closeout',
+    repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 1234 } },
+  }
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace: root, profile })
+  assert.equal(resolved.source, 'profile', 'the setup-only write does not suppress the profile fallback')
+  assert.deepEqual(resolved.config, profile,
+    'both the profile command and its closeout timing stay effective')
+
+  const visibility = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace: root, profile })
+  assert.deepEqual(visibility, {
+    status: 'configured',
+    source: 'profile',
+    path: join(root, '.scratch', 'verify-config.json'),
+    unconfigured: false,
+  })
+  const withoutProfile = await verifyConfigModule.readWorkspaceVerifyVisibility({ workspace: root })
+  assert.equal(withoutProfile.status, 'unconfigured',
+    'with no executable command anywhere, a setup-only file is unconfigured, not configured')
+  assert.equal(withoutProfile.unconfigured, true)
+
+  const withCommand = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-b', command: 'pnpm test', timeoutMs: 4321 }],
+    reason: '用户确认：给 repo-b 写验证命令',
+  })
+  assert.equal(withCommand.isError, false, withCommand.text)
+  const afterCommand = await verifyConfigModule.resolveWorkspaceVerifyConfig({ workspace: root, profile })
+  assert.equal(afterCommand.source, 'workspace', 'a command-bearing Workspace file is authoritative')
+  if (afterCommand.source !== 'workspace') throw new Error('expected the Workspace file to win')
+  assert.equal(afterCommand.config.timing, 'each')
+  assert.deepEqual(afterCommand.config.repos['repo-b'], { command: 'pnpm test', timeoutMs: 4321 })
+  assert.equal(afterCommand.config.repos['repo-a'], undefined,
+    'the command-bearing file is not merged with the profile slots')
+})
+
+
+test('init confirmation over a partially covering profile materializes the profile command and timing', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-init-partial-profile')
+  const { root, lead, configPath } = fixture
+
+  const selected = await callPanel(ctx, lead, { action: 'init-select', path: root, range: 1 })
+  assert.equal(selected.ok, true, selected.text)
+  assert.equal(selected.value.range, 1)
+  await waitIdle(lead)
+
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:repo-b') {
+          return { id: question.id, selected: [], custom: 'pnpm --filter repo-b check' }
+        }
+        if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id.startsWith('workspace-init-setup:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, lead, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  assert.deepEqual(
+    questions.filter(question => question.id.startsWith('workspace-init-verify:'))
+      .map(question => question.id),
+    ['workspace-init-verify:repo-b'],
+    'the profile-covered repo-a is not asked; only the remaining slot gets a verification card',
+  )
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['repo-b'])
+
+  const config = JSON.parse(await readFile(configPath, 'utf8'))
+  assert.equal(config.timing, 'closeout', 'the profile timing is materialized with the confirmation')
+  assert.deepEqual(config.repos['repo-a'], PARTIAL_PROFILE.repos['repo-a'],
+    'the profile-covered command and timeoutMs are materialized into the Workspace file')
+  assert.equal(config.repos['repo-b'].command, 'pnpm --filter repo-b check')
+
+  const resolved = await verifyConfigModule.resolveWorkspaceVerifyConfig({
+    workspace: root,
+    profile: PARTIAL_PROFILE,
+  })
+  assert.equal(resolved.source, 'workspace')
+  if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+  assert.equal(resolved.config.timing, 'closeout')
+  assert.deepEqual(resolved.config.repos['repo-a'], PARTIAL_PROFILE.repos['repo-a'])
+  assert.equal(resolved.config.repos['repo-b'].command, 'pnpm --filter repo-b check')
 })

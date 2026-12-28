@@ -41,6 +41,11 @@ import {
 } from './task-context.js'
 import { checkContractTags } from './contract-tags.js'
 import type { RepositoryContractRow, TaskContextFiles } from './task-context.js'
+import {
+  DEFAULT_TASK_TEST_ENVIRONMENT,
+  readTaskPacketSetupDefaults,
+  taskTestEnvironmentForSetup,
+} from './scheduling-wake.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -53,8 +58,8 @@ export const TASK_PACKET_REPORT_FIELDS = [
   'needs',
 ] as const
 
-/** Reserved model-facing tool through which the Worker submits its Report. */
-export const TASK_PACKET_REPORT_TOOL = 'structured_output'
+/** Delivery channel of the Worker Report: one JSON object in the final assistant message. */
+export const TASK_PACKET_REPORT_CHANNEL = 'final-assistant-message'
 
 /**
  * Prefixes a bug fix Task must use in its done Report verification so the
@@ -313,7 +318,8 @@ export interface TaskPacketRegressionPlan {
 /** Delivery contract block of a validated Task Packet. */
 export interface TaskPacketDelivery {
   report: {
-    tool: typeof TASK_PACKET_REPORT_TOOL
+    channel: typeof TASK_PACKET_REPORT_CHANNEL
+    format: 'json'
     fields: string[]
     statuses: string[]
     rules: string[]
@@ -381,12 +387,17 @@ export const TASK_PACKET_OLD_FULL_CHECK_RULE =
 
 /** Delivery rules shared by every Task Packet; bug-only rules are appended. */
 export const TASK_PACKET_REPORT_RULES = [
-  'Submit exactly one Report through structured_output before finishing.',
+  'Submit exactly one Report as the final assistant message: the entire final message must be one JSON object with the fields below and no surrounding prose or code fence.',
+  'Report JSON field types: status is a string, artifacts/verification/unresolved/commits are arrays of non-empty strings, continuation is a string, and needs is an optional array of the needs values described below.',
   'status must be one of done, blocked, needs-decision, failed.',
   'Run the tests relevant to this change plus build/typecheck, not the full suite unless it is relevant; '
     + 'write the actual commands you ran and their results under Report Verification. '
     + 'The Host does not parse or re-run your commands; after integration it runs the configured full verification itself.',
   TASK_PACKET_OLD_FULL_CHECK_RULE,
+  'Verification evidence must show actually executed pass/fail results. A run that reports 0 passed with every check skipped '
+    + '(for example Playwright "8 skipped / 0 passed") is not a verification pass, even when the command exited 0: '
+    + 'do not submit a done Report for it. Report blocked or needs-decision with the reason every skipped acceptance check '
+    + 'could not run and the missing environment or condition.',
   'A done Report must include non-empty verification evidence.',
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
@@ -695,13 +706,6 @@ function normalizePermissions(raw: unknown): TaskPacketPermissions {
         { tool },
       )
     }
-    if (tool === TASK_PACKET_REPORT_TOOL) {
-      fail(
-        'invalid-tools',
-        `${TASK_PACKET_REPORT_TOOL} is provided automatically by the Worker runtime and must not be listed in permissions.tools.`,
-        { tool },
-      )
-    }
   }
   const skills = candidate.skills === undefined
     ? fail('invalid-permissions', 'Task Packet permissions.skills must be an explicit array of skill ids (it may be empty).')
@@ -741,6 +745,17 @@ function requireTaskIdText(value: unknown): string {
     fail('invalid-contract', 'Task Packet task must be a feature-qualified task id such as <feature>/<NN>.')
   }
   return value.trim()
+}
+
+/**
+ * Push one `- Name: value` list field. A value that spans several lines keeps
+ * every continuation line indented to the list item's content column so the
+ * markdown still reads as the same field instead of leaking bare lines.
+ */
+function pushTaskPacketTextField(lines: string[], name: string, value: string): void {
+  const [first = '', ...continuations] = value.split(/\r\n?|\n/u)
+  lines.push(`  - ${name}: ${first}`)
+  for (const continuation of continuations) lines.push(`    ${continuation}`)
 }
 
 function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
@@ -788,10 +803,10 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
       for (const module of repo.writableModules) lines.push(`    - ${module}`)
     }
     if (repo.testEnvironment !== undefined) {
-      lines.push(`  - Test environment: ${repo.testEnvironment}`)
+      pushTaskPacketTextField(lines, 'Test environment', repo.testEnvironment)
       lines.push('  - Test environment note: context for the change-relevant tests you run; the Host runs the configured full verification after integration, so do not run a full-suite command such as `pnpm check` yourself.')
     }
-    if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
+    if (repo.testEvidence !== undefined) pushTaskPacketTextField(lines, 'Test evidence', repo.testEvidence)
   }
   lines.push('', '## Confirmed facts')
   lines.push(`- Facts file: ${packet.context.facts}`)
@@ -833,7 +848,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
         + (effort === undefined ? '' : ` (reasoning effort ${effort})`),
     )
   }
-  lines.push('', '## Delivery contract', `- Submit the Report through ${packet.delivery.report.tool}.`)
+  lines.push('', '## Delivery contract', '- Deliver the Report as the final assistant message: one JSON object with the fields below and nothing else.')
   lines.push(`- Fields: ${packet.delivery.report.fields.join(', ')}`)
   lines.push(`- Statuses: ${packet.delivery.report.statuses.join(', ')}`)
   lines.push('- Rules:')
@@ -891,6 +906,9 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
   }
   let current: DraftRepo | undefined
   let listField: 'writablePaths' | 'writableModules' | undefined
+  // The free-text fields keep the lines indented to the list item's content
+  // column as continuation lines of the same field.
+  let textField: 'testEnvironment' | 'testEvidence' | undefined
   const finalize = (): void => {
     if (current === undefined) return
     if (current.requirementWorktree === undefined || current.requirementWorktree.trim() === '') {
@@ -920,6 +938,13 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
     current = undefined
   }
   for (const line of section) {
+    if (textField !== undefined) {
+      if (current !== undefined && line.startsWith('    ')) {
+        current[textField] = `${current[textField] ?? ''}\n${line.slice(4)}`
+        continue
+      }
+      textField = undefined
+    }
     if (line.startsWith('- ')) {
       listField = undefined
       const value = line.slice(2).trim()
@@ -983,8 +1008,13 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       else if (name === 'Branch') current.branch = rawValue
       else if (name === 'Baseline') current.baseline = rawValue
       else if (name === 'Contract tag') current.contractTag = rawValue
-      else if (name === 'Test environment') current.testEnvironment = rawValue
-      else if (name === 'Test evidence') current.testEvidence = rawValue
+      else if (name === 'Test environment') {
+        current.testEnvironment = rawValue
+        textField = 'testEnvironment'
+      } else if (name === 'Test evidence') {
+        current.testEvidence = rawValue
+        textField = 'testEvidence'
+      }
       else if (name === 'Writable paths') {
         if (rawValue === '') listField = 'writablePaths'
         else if (rawValue === '(none)') current.writablePaths = []
@@ -1069,7 +1099,8 @@ function buildRegressionPlan(task: TaskView): TaskPacketRegressionPlan {
 function deliveryContract(bug: boolean): TaskPacketDelivery {
   return {
     report: {
-      tool: TASK_PACKET_REPORT_TOOL,
+      channel: TASK_PACKET_REPORT_CHANNEL,
+      format: 'json',
       fields: [...TASK_PACKET_REPORT_FIELDS],
       statuses: [...REPORT_STATUSES],
       rules: [...TASK_PACKET_REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
@@ -1146,6 +1177,19 @@ export function createTaskPacketOperations(deps: {
           )
         }
         seenRepos.add(resource.repo)
+      }
+
+      // An explicit testEnvironment wins. Only an omitted one or the derived
+      // plan's default guidance text gives way to the repo slot's confirmed
+      // environment setup convention. Without a setup the packet stays exactly
+      // as before. This is a hint, never a gate: the Host does not run setup or
+      // check for `.venv` / `node_modules`.
+      const setupByRepo = await readTaskPacketSetupDefaults(root)
+      for (const resource of resources) {
+        const setup = Object.hasOwn(setupByRepo, resource.repo) ? setupByRepo[resource.repo] : undefined
+        if (setup === undefined) continue
+        if (resource.testEnvironment !== undefined && resource.testEnvironment !== DEFAULT_TASK_TEST_ENVIRONMENT) continue
+        resource.testEnvironment = taskTestEnvironmentForSetup(setup)
       }
       if (!readOnly && resources.length === 0) {
         fail(

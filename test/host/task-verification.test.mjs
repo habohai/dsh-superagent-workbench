@@ -10,6 +10,7 @@ import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs
 import {
   deferred,
   executionEntries,
+  report,
   runPlan,
   scriptedMain,
   scriptedWorker,
@@ -305,6 +306,36 @@ function branchExists(requirementPath, branch) {
   } catch {
     return false
   }
+}
+
+/**
+ * A Worker for a two-repository Task that commits only repo-a: repo-b is in
+ * the write scope but carries 0 commits after its baseline (a no-op). The done
+ * Report names only the commit that was really made.
+ */
+function mixedZeroCommitWorker() {
+  const workerStarts = []
+  const doneReport = report()
+  const worker = scriptedWorker({
+    'demo/01': {
+      reports: [doneReport],
+      onStart(info) {
+        workerStarts.push(info.taskId)
+      },
+      async commit(info) {
+        for (const worktree of info.worktrees) {
+          if (basename(worktree) !== 'repo-a') continue
+          await mkdir(join(worktree, 'src'), { recursive: true })
+          await writeFile(join(worktree, 'src', 'task-01.ts'), 'task demo/01 repo-a\n', 'utf8')
+          runGit(['add', 'src/task-01.ts'], worktree)
+          runGit(['commit', '-q', '-m', 'task demo/01 repo-a'], worktree)
+        }
+        const integratedWorktree = info.worktrees.find(worktree => basename(worktree) === 'repo-a')
+        doneReport.commits = [runGit(['rev-parse', 'HEAD'], integratedWorktree).trim()]
+      },
+    },
+  })
+  return { worker, workerStarts }
 }
 
 test('runs the configured verification after each integration and continues the run', async () => {
@@ -1039,6 +1070,118 @@ test('superagent_task integrate re-runs only verification for a verification-blo
   assert.equal(executionEntries(ticket).filter(entry => entry.status === 'done'
     && entry.reference === 'integration:demo/01').length, 1,
   'the superagent_task integrate retry path records the same integration evidence')
+})
+
+test('a mixed zero-commit Task verifies inline only the repository it integrated', async () => {
+  const provider = nextProvider('mixed-zero-inline')
+  const { worker, workerStarts } = mixedZeroCommitWorker()
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-mixed-zero-inline', ['repo-a', 'repo-b'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirementB = join(workspace, 'repo-b')
+  const headBBefore = runGit(['rev-parse', 'HEAD'], requirementB).trim()
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.equal(workerStarts.length, 1)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'the inline verification skipped the 0-commit no-op repository')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementB).trim(), headBBefore,
+    'the no-op repository was not merged')
+  assert.equal(runGit(['status', '--porcelain'], requirementB).trim(), '')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /Post-integration verification passed/)
+  assert.match(ticket, /no-op/i, 'the integration record states the zero-commit repository was a no-op')
+})
+
+test('a mixed zero-commit Task whose inline verification fails retries only its integrated repository and reaches done', async () => {
+  const provider = nextProvider('mixed-zero-retry')
+  const { worker, workerStarts } = mixedZeroCommitWorker()
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-mixed-zero-retry', ['repo-a', 'repo-b'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirementA = join(workspace, 'repo-a')
+  const requirementB = join(workspace, 'repo-b')
+  const headBBefore = runGit(['rev-parse', 'HEAD'], requirementB).trim()
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(workerStarts.length, 1)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'the failing inline verification ran only inside the integrated repository')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* blocked$/m)
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirementA).trim()
+
+  // On the retry, repo-b's command would fail (and dirty its worktree) if the
+  // no-op repository were verified at all. It must never run.
+  await setVerifyControl(workspace, { 'repo-a': 'pass', 'repo-b': 'fail' })
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed', second.result.value.stopMessage ?? '')
+  assert.equal(workerStarts.length, 1, 'the verification retry dispatches no Worker again')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementA).trim(), mergeHead,
+    'the verification-only retry merges nothing again')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementB).trim(), headBBefore)
+  assert.equal(runGit(['status', '--porcelain'], requirementB).trim(), '',
+    'the no-op repository is not dirtied by the retry')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the retry ran only inside the integrated repository; the no-op command never ran')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /Post-integration verification passed/)
+})
+
+test('superagent_task integrate retry on a mixed zero-commit Task verifies only its integrated repository', async () => {
+  const provider = nextProvider('mixed-zero-direct-retry')
+  const { worker, workerStarts } = mixedZeroCommitWorker()
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-mixed-zero-direct-retry', ['repo-a', 'repo-b'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirementB = join(workspace, 'repo-b')
+  const headBBefore = runGit(['rev-parse', 'HEAD'], requirementB).trim()
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(workerStarts.length, 1)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'])
+
+  await setVerifyControl(workspace, { 'repo-a': 'pass', 'repo-b': 'fail' })
+  const retried = await callTool(ctx, agent, 'superagent_task', {
+    action: 'integrate',
+    feature: 'demo',
+    task: 'demo/01',
+  })
+  assert.equal(retried.isError, false, retried.text)
+  const integration = retried.result.value.integration
+  assert.equal(integration.outcome, 'integrated')
+  assert.equal(integration.execution, 'done')
+  assert.equal(integration.verification.outcome, 'passed')
+  assert.deepEqual(integration.integratedRepos, ['repo-a'],
+    'the direct verification-retry path never reports the no-op repository in integratedRepos')
+  assert.equal(integration.integratedRepos.includes('repo-b'), false)
+  assert.equal(workerStarts.length, 1, 'the direct integrate retry dispatches no Worker again')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the direct retry verified only the integrated repository; the no-op command never ran')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementB).trim(), headBBefore)
+  assert.equal(runGit(['status', '--porcelain'], requirementB).trim(), '')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
 })
 
 test('a requirement HEAD advanced by another feature during verification is requeued once and still passes', async () => {

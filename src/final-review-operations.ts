@@ -44,11 +44,13 @@ import type { TrackerPlatform } from './issue-tracker.js'
 import { TICKET_DOCS_DOMAINS, isBugKind } from './task-tickets.js'
 import { clearOrchestratorFailures } from './orchestrator.js'
 import { notifyFeatureChanged } from './notification-observer.js'
-import { partitionFinalisedTasks } from './task-operations.js'
-import type { TaskOperations, TaskView } from './task-operations.js'
+import { hostLanguage } from './host-language.js'
+import { findLateDependencyHints, partitionFinalisedTasks } from './task-operations.js'
+import type { LateDependencyHint, TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
+import { parseFinalAssistantJsonOutput } from './worker-report.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
@@ -239,6 +241,13 @@ export interface FinalReviewRecordResult extends FinalReviewStatusResult {
   alreadyRecorded: boolean
   changed: boolean
   createdTaskIds: string[]
+  /**
+   * Read-only late-dependency reminders for the finding Tasks this record
+   * created: one per new ticket that still has unfinished regression/acceptance
+   * candidates whose Blocked by does not name it yet. Empty when none; absent
+   * from idempotent / failed auxiliary results, which created no ticket.
+   */
+  lateDependencyHints?: LateDependencyHint[]
 }
 
 /** Outcome of an auxiliary-reviewer dispatch. */
@@ -1208,6 +1217,56 @@ function validateAuxiliaryOutput(value: unknown, defaultReviewer: string): {
 }
 
 /**
+ * Overall-review criterion: evidence from a command that exited 0 while
+ * skipping every check is not a verification pass. It is shared by the
+ * read-only auxiliary reviewer prompt and exported so a test can pin it.
+ */
+export const FINAL_REVIEW_ALL_SKIPPED_VERIFICATION_RULE =
+  'Verification evidence must come from checks that actually executed. '
+  + 'An exit code of 0 whose output reports every check skipped (for example Playwright "8 skipped / 0 passed") '
+  + 'is not a verification pass: report verdict "findings" naming the skipped acceptance checks and the missing '
+  + 'evidence instead of a pass. When acceptance-critical checks were skipped, require the missing environment or '
+  + 'condition to be named; with real pass/fail evidence the normal review applies.'
+
+/**
+ * Render the initial prompt of the read-only auxiliary reviewer.
+ * @param root - Workspace root.
+ * @param feature - feature name.
+ * @param tasksNow - all done and integrated Tasks the review covers.
+ * @param focus - optional extra focus for the reviewer.
+ * @returns the reviewer prompt.
+ */
+export function auxiliaryReviewPrompt(
+  root: string,
+  feature: string,
+  tasksNow: readonly TaskView[],
+  focus: string | undefined,
+): string {
+  const lines = [
+    '# Read-only auxiliary review',
+    '',
+    `You are the read-only auxiliary reviewer for feature "${feature}" of Superagent Workbench Workspace "${root}".`,
+    'You have no Task ticket and you are not a formal Worker. You must not modify any file, Task ticket, Context record, or implementation.',
+    'Only read-only tools are available. Do not request, create, push, or merge a PR, and never merge a trunk branch.',
+    'Perform the single overall code review on both axes:',
+    '- Standards: the repository coding standards and the Workspace documentation conventions.',
+    '- Spec: read the feature spec as the contract and check every completed Task against it.',
+    FINAL_REVIEW_ALL_SKIPPED_VERIFICATION_RULE,
+    '',
+    `Spec contract: .scratch/${feature}/spec.md`,
+    'Workspace review convention: docs/agents/review.md',
+    `Feature Task list (all done and integrated):`,
+    ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
+    '',
+    focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
+    'Finish with the read-only review as your final assistant message: the entire message must be one JSON object with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts; no surrounding prose or code fence. Do not call a tool to submit the review: the JSON is your final assistant text.',
+    'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
+    'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
+  ]
+  return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
+}
+
+/**
  * Create the overall-review operations bound to the real Host.
  * @param ctx - real Host context providing the official subagent runtime.
  * @param deps - shared Workspace/Task operations, Git runner, Worker policy registry.
@@ -1600,45 +1659,30 @@ export function createFinalReviewOperations(
       feature,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
+    // Same read-only late-dependency check as report_bug: after the finding
+    // Task drafts exist and the feature was re-read, name any unfinished
+    // regression/acceptance ticket whose Blocked by does not include a new
+    // finding Task yet. The helper is pure: it never edits a ticket and adds
+    // nothing (empty list, no message text) when there is no candidate.
+    const lateDependencyHints = findLateDependencyHints(
+      refreshed.tasks,
+      findingTaskIds,
+      hostLanguage(ctx),
+    )
     const status = await statusFor(root, feature, agent, refreshed.tasks, record, options.signal)
     const prefix = `Recorded overall review cycle ${cycle} for feature ${feature} (${record.verdict}, reviewer ${record.reviewer}) in ${relativePath}. `
       + `Referenced from Task ${lastTask.id}.`
+    const hintBlock = lateDependencyHints.map(hint => hint.hint).join('\n')
     return {
       ...status,
       alreadyRecorded: false,
       changed: true,
       createdTaskIds: findingTaskIds,
-      message: `${prefix}\n\n${status.closeout.message}`,
+      lateDependencyHints,
+      message: hintBlock === ''
+        ? `${prefix}\n\n${status.closeout.message}`
+        : `${prefix}\n\n${status.closeout.message}\n${hintBlock}`,
     }
-  }
-
-  function auxiliaryPrompt(
-    root: string,
-    feature: string,
-    tasksNow: readonly TaskView[],
-    focus: string | undefined,
-  ): string {
-    const lines = [
-      '# Read-only auxiliary review',
-      '',
-      `You are the read-only auxiliary reviewer for feature "${feature}" of Superagent Workbench Workspace "${root}".`,
-      'You have no Task ticket and you are not a formal Worker. You must not modify any file, Task ticket, Context record, or implementation.',
-      'Only read-only tools are available. Do not request, create, push, or merge a PR, and never merge a trunk branch.',
-      'Perform the single overall code review on both axes:',
-      '- Standards: the repository coding standards and the Workspace documentation conventions.',
-      '- Spec: read the feature spec as the contract and check every completed Task against it.',
-      '',
-      `Spec contract: .scratch/${feature}/spec.md`,
-      'Workspace review convention: docs/agents/review.md',
-      `Feature Task list (all done and integrated):`,
-      ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
-      '',
-      focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
-      'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
-      'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
-      'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
-    ]
-    return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
   }
 
   return {
@@ -1729,7 +1773,7 @@ export function createFinalReviewOperations(
         requireReviewReady(tasksNow, feature, readiness)
 
         const reviewerSessionId = String(SessionId(randomUUID()))
-        const prompt = auxiliaryPrompt(root, feature, readiness.finalised, focus)
+        const prompt = auxiliaryReviewPrompt(root, feature, readiness.finalised, focus)
         policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
         const signal = input.signal ?? new AbortController().signal
         const reviewerModel = agentModelOptions(input.agent)
@@ -1743,7 +1787,6 @@ export function createFinalReviewOperations(
             signal,
             cwd: root,
             prompt: [{ type: 'text', text: prompt }] as ContentBlock[],
-            outputSchema: AUXILIARY_REVIEW_JSON_SCHEMA,
             delivery: 'caller',
             ...(reviewerModel === undefined ? {} : { agentOptions: reviewerModel }),
           })
@@ -1793,7 +1836,10 @@ export function createFinalReviewOperations(
             message: `The read-only auxiliary reviewer stopped with reason ${String(result.stopReason)}${diagnostic}. No overall review was recorded.\n\n${status.closeout.message}`,
           }
         }
-        const validated = validateAuxiliaryOutput(result.structured, reviewer)
+        const parsed = parseFinalAssistantJsonOutput(result.output)
+        const validated = parsed.ok
+          ? validateAuxiliaryOutput(parsed.value, reviewer)
+          : { ok: false as const, reason: parsed.reason }
         if (!validated.ok) {
           const status = await statusFor(root, feature, input.agent, tasksNow, existing, input.signal)
           return {

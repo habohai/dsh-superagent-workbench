@@ -119,18 +119,21 @@ test('a monotonic tool guard denies a real Host tool call', async () => {
   }
 })
 
-test('subagent service passes explicit cwd and output schema to a provider', async () => {
+test('subagent service passes explicit cwd and prompt to a provider and returns final assistant output', async () => {
   const childDir = await mkdtemp(join(host.home, 'child-'))
   const seen = []
   const provider = {
     name: 'contract-provider',
-    capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+    capabilities: { agentOptions: true, agentPreset: false, depthLimit: true },
     inheritsParentContext: false,
     async start(request) {
       seen.push(request)
       return {
         id: randomUUID(),
-        result: Promise.resolve({ output: [], structured: { ok: true }, stopReason: 'completed' }),
+        result: Promise.resolve({
+          output: [{ type: 'text', text: 'contract probe result' }],
+          stopReason: 'completed',
+        }),
         async dispose() {},
       }
     },
@@ -144,45 +147,26 @@ test('subagent service passes explicit cwd and output schema to a provider', asy
       parent,
       signal: new AbortController().signal,
       cwd: childDir,
-      outputSchema: {
-        type: 'object',
-        properties: { ok: { type: 'boolean' } },
-        required: ['ok'],
-        additionalProperties: false,
-      },
       delivery: 'caller',
     })
     const result = await activation.result
     assert.equal(seen.length, 1)
     assert.equal(seen[0].cwd, childDir)
-    assert.ok(seen[0].outputSchema)
-    assert.deepEqual(result.structured, { ok: true })
+    assert.deepEqual(seen[0].prompt, [{ type: 'text', text: 'contract probe' }])
+    assert.deepEqual(result.output, [{ type: 'text', text: 'contract probe result' }])
+    assert.equal(result.stopReason, 'completed')
     await activation.dispose()
   } finally {
     release()
   }
 })
 
-test('real spawn starts a fresh child with effective cwd and structured output', async () => {
+test('real spawn starts a fresh child with effective cwd and final assistant text', async () => {
   const { LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   )
   class ScriptedAdapter extends LlmAdapter {
-    async *stream(options) {
-      const wantsStructured = options.tools?.some(tool => tool.name === 'structured_output')
-      if (wantsStructured && options.messages.at(-1)?.role !== 'tool') {
-        const args = JSON.stringify({ ok: true })
-        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'structured_output', argumentsDelta: args }
-        yield {
-          type: 'block-end',
-          index: 0,
-          block: { type: 'tool-call', id: 'call-1', name: 'structured_output', arguments: args },
-        }
-        yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-        return
-      }
+    async *stream() {
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: 'final answer' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: 'final answer' } }
@@ -225,17 +209,11 @@ test('real spawn starts a fresh child with effective cwd and structured output',
       prompt: [{ type: 'text', text: 'contract real spawn probe' }],
       parent: fakeParent,
       cwd: childDir,
-      outputSchema: {
-        type: 'object',
-        properties: { ok: { type: 'boolean' } },
-        required: ['ok'],
-        additionalProperties: false,
-      },
       delivery: 'caller',
       signal: AbortSignal.timeout(15_000),
     })
     const result = await activation.result
-    assert.deepEqual(result.structured, { ok: true })
+    assert.deepEqual(result.output, [{ type: 'text', text: 'final answer' }])
     assert.equal(result.stopReason, 'completed')
     assert.ok(childAgent, 'spawn emitted a subagent-origin child Agent')
     assert.equal(childAgent.session.header.parentSession, fakeParent.id)

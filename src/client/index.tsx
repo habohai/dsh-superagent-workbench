@@ -39,7 +39,7 @@ export { LOCALE_NAMESPACE, messages } from './messages.js'
 export const name = 'dsh-superagent-workbench'
 
 /** Client services the tab needs; the Host drops the tab when they are absent. */
-export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands', 'sessions', 'conversation'] as const
+export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote:commands', 'sessions', 'conversation'] as const
 
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'

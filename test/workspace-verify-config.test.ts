@@ -6,13 +6,18 @@ import { describe, test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
+  MAX_SETUP_CANDIDATES,
   MAX_VERIFY_CANDIDATES,
   WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH,
   WORKSPACE_VERIFY_CONFIG_RELATIVE_PATH,
+  applyWorkspaceVerifyConfigUpdate,
+  materializeProfileVerifyConfigUpdate,
   parseWorkspaceVerifyConfig,
+  probeWorkspaceSetupCandidates,
   probeWorkspaceVerifyCandidates,
   readWorkspaceVerifyConfig,
   readWorkspaceVerifyConfigAudit,
+  readWorkspaceVerifyVisibility,
   resolveWorkspaceVerifyConfig,
   workspaceVerifyConfigAuditPath,
   workspaceVerifyConfigPath,
@@ -82,6 +87,60 @@ describe('Workspace verification config parser', () => {
     }))
     assert.equal(parsed.ok, true)
     assert.equal(parsed.ok ? parsed.config.repos['repo-a']?.timeoutMs : undefined, DEFAULT_VERIFY_TIMEOUT_MS)
+  })
+
+  test('keeps the optional setup convention next to command and timeoutMs', () => {
+    const parsed = parseWorkspaceVerifyConfig(JSON.stringify({
+      timing: 'closeout',
+      repos: {
+        'repo-a': { command: 'pnpm check', timeoutMs: 10, setup: 'pnpm install' },
+      },
+    }))
+    assert.equal(parsed.ok, true)
+    assert.deepEqual(parsed.ok ? parsed.config.repos['repo-a'] : undefined, {
+      command: 'pnpm check',
+      timeoutMs: 10,
+      setup: 'pnpm install',
+    })
+  })
+
+  test('a setup-only repo entry is valid and no-setup entries keep their exact old shape', () => {
+    const setupOnly = parseWorkspaceVerifyConfig(JSON.stringify({
+      repos: { docs: { setup: 'uv sync' } },
+    }))
+    assert.equal(setupOnly.ok, true)
+    assert.deepEqual(setupOnly.ok ? setupOnly.config.repos.docs : undefined, {
+      timeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
+      setup: 'uv sync',
+    })
+    const legacy = parseWorkspaceVerifyConfig(JSON.stringify({
+      repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 10 } },
+    }))
+    assert.equal(legacy.ok, true)
+    assert.equal('setup' in (legacy.ok ? legacy.config.repos['repo-a'] ?? {} : {}), false,
+      'the parser omits setup entirely when the file does not set it')
+    if (legacy.ok) {
+      assert.deepEqual(legacy.config.repos['repo-a'], { command: 'pnpm check', timeoutMs: 10 })
+      assert.equal(JSON.stringify(legacy.config), JSON.stringify({
+        timing: 'each',
+        repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 10 } },
+      }))
+    }
+  })
+
+  test('a setup that is not a non-empty string is rejected readably', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['{"repos":{"repo-a":{"command":"pnpm check","setup":""}}}', /slot "repo-a" needs a non-empty string setup/],
+      ['{"repos":{"repo-a":{"command":"pnpm check","setup":"  "}}}', /slot "repo-a" needs a non-empty string setup/],
+      ['{"repos":{"repo-a":{"command":"pnpm check","setup":5}}}', /slot "repo-a" needs a non-empty string setup/],
+      ['{"repos":{"repo-a":{"setup":null}}}', /slot "repo-a" needs a non-empty string setup/],
+      ['{"repos":{"repo-a":{}}}', /slot "repo-a" needs a non-empty string command/],
+    ]
+    for (const [text, expected] of cases) {
+      const parsed = parseWorkspaceVerifyConfig(text)
+      assert.equal(parsed.ok, false, text)
+      assert.match(parsed.ok ? '' : parsed.error, expected, text)
+    }
   })
 
   test('invalid JSON is a readable parse problem', () => {
@@ -197,6 +256,108 @@ describe('Workspace verification config read path', () => {
     assert.equal(read.status, 'invalid')
     assert.match(read.status === 'invalid' ? read.message : '', /slot "repo-b" needs a positive number timeoutMs/)
     assert.equal((await resolveWorkspaceVerifyConfig({ workspace: root, profile })).source, 'invalid')
+  })
+
+  test('setup is read back and kept in the gate view, while a setup-only slot is not a verification command', async () => {
+    const root = await makeWorkspace(JSON.stringify({
+      timing: 'closeout',
+      repos: {
+        api: { command: 'pnpm check', timeoutMs: 30_000, setup: 'pnpm install' },
+        docs: { setup: 'uv sync' },
+      },
+    }))
+    const read = await readWorkspaceVerifyConfig(root)
+    assert.equal(read.status, 'valid')
+    assert.equal(read.status === 'valid' ? read.config.repos.api?.setup : undefined, 'pnpm install')
+    assert.equal(read.status === 'valid' ? read.config.repos.docs?.setup : undefined, 'uv sync')
+    assert.equal(read.status === 'valid' ? read.config.repos.docs?.command : undefined, undefined)
+
+    const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile })
+    assert.equal(resolved.source, 'workspace')
+    if (resolved.source !== 'workspace') throw new Error('expected the Workspace file to win')
+    assert.deepEqual(resolved.config.repos.api, {
+      command: 'pnpm check',
+      timeoutMs: 30_000,
+      setup: 'pnpm install',
+    })
+    assert.equal(resolved.config.repos.docs, undefined,
+      'a slot that records only a setup convention has no verification command to run')
+  })
+
+  test('a setup-only Workspace file does not suppress profile commands or timing', async () => {
+    const root = await makeWorkspace(JSON.stringify({
+      timing: 'each',
+      repos: { docs: { setup: 'uv sync' } },
+    }))
+    const closeoutProfile: VerificationConfig = {
+      timing: 'closeout',
+      repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } },
+    }
+    const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: closeoutProfile })
+    assert.deepEqual(resolved, { source: 'profile', config: closeoutProfile },
+      'the setup-only file neither hides the profile command nor replaces its closeout timing')
+    const visibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: closeoutProfile })
+    assert.deepEqual(visibility, {
+      status: 'configured',
+      source: 'profile',
+      path: workspaceVerifyConfigPath(root),
+      unconfigured: false,
+    }, 'visibility reports the profile that actually supplies the command, not the setup-only file')
+
+    const emptyProfile: VerificationConfig = { timing: 'closeout', repos: {} }
+    const emptyResolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: emptyProfile })
+    assert.deepEqual(emptyResolved, { source: 'profile', config: emptyProfile })
+    const emptyVisibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: emptyProfile })
+    assert.equal(emptyVisibility.status, 'unconfigured',
+      'with no executable command anywhere a setup-only file must not count as configured')
+    assert.equal(emptyVisibility.unconfigured, true)
+    assert.equal(emptyVisibility.source, undefined)
+    assert.equal(emptyVisibility.nextStep, 'probe-and-confirm')
+    assert.match(emptyVisibility.reminder ?? '', /no verification configured/i)
+
+    const blankProfile: VerificationConfig = {
+      timing: 'each',
+      repos: { 'repo-a': { command: '   ', timeoutMs: 1111 } },
+    }
+    assert.equal((await readWorkspaceVerifyVisibility({ workspace: root, profile: blankProfile })).status,
+      'unconfigured', 'a profile entry without an executable command is not a verification command')
+  })
+
+  test('command-bearing Workspace files stay authoritative and old timing-only files keep their behavior', async () => {
+    const withCommand = await makeWorkspace(JSON.stringify({
+      timing: 'each',
+      repos: {
+        'repo-a': { command: 'workspace-a', timeoutMs: 31_000, setup: 'pnpm install' },
+      },
+    }))
+    const resolved = await resolveWorkspaceVerifyConfig({
+      workspace: withCommand,
+      profile: {
+        timing: 'closeout',
+        repos: { 'repo-b': { command: 'profile-b', timeoutMs: 2222 } },
+      },
+    })
+    assert.equal(resolved.source, 'workspace')
+    if (resolved.source !== 'workspace') throw new Error('expected the command-bearing Workspace file to win')
+    assert.equal(resolved.config.timing, 'each')
+    assert.deepEqual(resolved.config.repos['repo-a'], {
+      command: 'workspace-a',
+      timeoutMs: 31_000,
+      setup: 'pnpm install',
+    })
+    assert.equal(resolved.config.repos['repo-b'], undefined,
+      'a command-bearing Workspace file is not merged with profile slots')
+
+    const timingOnly = await makeWorkspace(JSON.stringify({ timing: 'closeout' }))
+    const legacyResolution = await resolveWorkspaceVerifyConfig({
+      workspace: timingOnly,
+      profile: { timing: 'each', repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } } },
+    })
+    assert.equal(legacyResolution.source, 'workspace')
+    assert.equal(legacyResolution.source === 'workspace' ? legacyResolution.config.timing : undefined, 'closeout')
+    const legacyVisibility = await readWorkspaceVerifyVisibility({ workspace: timingOnly })
+    assert.equal(legacyVisibility.status, 'configured')
+    assert.equal(legacyVisibility.source, 'workspace')
   })
 
   test('an unreadable path is invalid, not absent', async () => {
@@ -405,6 +566,101 @@ describe('Workspace verification config writer and audit trail', () => {
     })
   })
 
+  test('setup is written, read back, audited, and survives partial updates of command or timeoutMs', async () => {
+    await withVerifyHome('verify-config-setup-write', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const first = await operations.setVerifyConfig({
+        agent: main,
+        timing: 'closeout',
+        repos: [{
+          slot: 'repo-a',
+          command: 'pnpm test',
+          timeoutMs: 12_000,
+          setup: 'pnpm install',
+        }],
+        reason: '用户确认：repo-a 的 setup 约定',
+      })
+      assert.equal(first.config.repos['repo-a']?.setup, 'pnpm install')
+      assert.equal(first.config.repos['repo-a']?.command, 'pnpm test')
+      const audit = await readWorkspaceVerifyConfigAudit(root)
+      assert.equal(audit.status, 'valid')
+      assert.equal(audit.entries[0]?.after.repos['repo-a']?.setup, 'pnpm install')
+      assert.match(audit.entries[0]?.reason ?? '', /setup/)
+
+      const snapshot = await operations.readVerifyConfig({ agent: main })
+      assert.equal(snapshot.status, 'valid')
+      assert.equal(snapshot.config?.repos['repo-a']?.setup, 'pnpm install')
+      assert.match(snapshot.message, /setup/)
+      assert.match(snapshot.message, /pnpm install/)
+
+      // A setup-only row keeps the verification command and the timeout it had.
+      const second = await operations.setVerifyConfig({
+        agent: main,
+        repos: [{ slot: 'repo-a', setup: 'mise install && pnpm install' }],
+        reason: '用户确认：更新 setup 约定',
+      })
+      assert.equal(second.config.repos['repo-a']?.setup, 'mise install && pnpm install')
+      assert.equal(second.config.repos['repo-a']?.command, 'pnpm test')
+      assert.equal(second.config.repos['repo-a']?.timeoutMs, 12_000)
+
+      // A command-only row keeps the confirmed setup convention.
+      const third = await operations.setVerifyConfig({
+        agent: main,
+        repos: [{ slot: 'repo-a', command: 'pnpm check' }],
+        reason: '用户确认：更新验证命令',
+      })
+      assert.equal(third.config.repos['repo-a']?.command, 'pnpm check')
+      assert.equal(third.config.repos['repo-a']?.setup, 'mise install && pnpm install')
+      assert.equal(third.config.repos['repo-a']?.timeoutMs, 12_000,
+        'an omitted timeoutMs keeps the existing slot value')
+
+      const fullAudit = await readWorkspaceVerifyConfigAudit(root)
+      assert.equal(fullAudit.status, 'valid')
+      assert.equal(fullAudit.entries.length, 3)
+      assert.deepEqual(fullAudit.entries.map(entry => entry.after.repos['repo-a']?.setup), [
+        'pnpm install',
+        'mise install && pnpm install',
+        'mise install && pnpm install',
+      ])
+      assert.deepEqual(fullAudit.entries.map(entry => entry.before?.repos['repo-a']?.setup), [
+        undefined,
+        'pnpm install',
+        'mise install && pnpm install',
+      ])
+    })
+  })
+
+  test('setup can be written for a slot without a verification command; with no profile command it resolves as unconfigured', async () => {
+    await withVerifyHome('verify-config-setup-only', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const written = await operations.setVerifyConfig({
+        agent: main,
+        repos: [{ slot: 'repo-b', setup: 'uv sync' }],
+        reason: '用户确认：先记下 setup',
+      })
+      assert.equal(written.config.repos['repo-b']?.setup, 'uv sync')
+      assert.equal(written.config.repos['repo-b']?.command, undefined)
+      const read = await readWorkspaceVerifyConfig(root)
+      assert.equal(read.status, 'valid')
+      assert.equal(read.status === 'valid' ? read.config.repos['repo-b']?.setup : undefined, 'uv sync')
+
+      const emptyProfile: VerificationConfig = { timing: 'each', repos: {} }
+      const resolved = await resolveWorkspaceVerifyConfig({
+        workspace: root,
+        profile: emptyProfile,
+      })
+      assert.equal(resolved.source, 'profile',
+        'a setup-only file does not suppress the profile fallback when there is no Workspace command')
+      if (resolved.source !== 'profile') throw new Error('expected the profile fallback')
+      assert.deepEqual(resolved.config, emptyProfile)
+      assert.equal(resolved.config.repos['repo-b'], undefined)
+
+      const visibility = await readWorkspaceVerifyVisibility({ workspace: root, profile: emptyProfile })
+      assert.equal(visibility.status, 'unconfigured')
+      assert.equal(visibility.unconfigured, true)
+    })
+  })
+
   test('an omitted timeoutMs takes the read-path default, exactly like the parser', async () => {
     await withVerifyHome('verify-config-default-timeout', async (home) => {
       const { root, operations, main } = await verifyFixture(home)
@@ -532,6 +788,78 @@ describe('Workspace verification config writer and audit trail', () => {
       assert.equal(allowed.status, 'absent')
     })
   })
+
+  test('the profile materialization only carries profile commands for Workspace slots', () => {
+    const profile: VerificationConfig = {
+      timing: 'closeout',
+      repos: {
+        'repo-a': { command: 'profile-a', timeoutMs: 1111 },
+        ghost: { command: 'ghost-command', timeoutMs: 2222 },
+      },
+    }
+    assert.deepEqual(materializeProfileVerifyConfigUpdate({ profile, slots: ['repo-a', 'repo-b'] }), {
+      timing: 'closeout',
+      repos: [{ slot: 'repo-a', command: 'profile-a', timeoutMs: 1111 }],
+    }, 'only profile slots listed by this Workspace are materialized')
+    assert.equal(materializeProfileVerifyConfigUpdate({ profile: undefined, slots: ['repo-a'] }), undefined)
+    assert.equal(materializeProfileVerifyConfigUpdate({
+      profile: { timing: 'closeout', repos: { ghost: { command: 'ghost-command', timeoutMs: 1 } } },
+      slots: ['repo-a'],
+    }), undefined, 'a profile that covers no Workspace slot leaves the init write unchanged')
+    assert.equal(materializeProfileVerifyConfigUpdate({
+      profile: { timing: 'closeout', repos: { 'repo-a': { command: '   ', timeoutMs: 1 } } },
+      slots: ['repo-a'],
+    }), undefined, 'a profile entry without an executable command is not materialized')
+  })
+
+  test('an init confirmation over a partially covering profile materializes its command and timing', async () => {
+    await withVerifyHome('verify-config-partial-profile-init', async (home) => {
+      const { root } = await verifyFixture(home)
+      const partialProfile: VerificationConfig = {
+        timing: 'closeout',
+        repos: { 'repo-a': { command: 'profile-a', timeoutMs: 1111 } },
+      }
+      const slots = ['repo-a', 'repo-b']
+      // Init asks only repo-b (repo-a is covered by the profile) and writes
+      // the human-confirmed command together with the profile materialization.
+      const materialized = materializeProfileVerifyConfigUpdate({ profile: partialProfile, slots })
+      assert.deepEqual(materialized, {
+        timing: 'closeout',
+        repos: [{ slot: 'repo-a', command: 'profile-a', timeoutMs: 1111 }],
+      })
+
+      const updated = await applyWorkspaceVerifyConfigUpdate({
+        workspace: root,
+        allowedSlots: slots,
+        ...(materialized?.timing === undefined ? {} : { timing: materialized.timing }),
+        repos: [
+          ...(materialized?.repos ?? []),
+          { slot: 'repo-b', command: 'human-b' },
+        ],
+        reason: 'workspace-init: the human confirmed verification command',
+        by: 'main-session',
+      })
+      if (!updated.ok) throw new Error(updated.error)
+      assert.equal(updated.ok, true)
+      assert.equal(updated.after.timing, 'closeout')
+      assert.deepEqual(updated.after.repos['repo-a'], { command: 'profile-a', timeoutMs: 1111 })
+      assert.equal(updated.after.repos['repo-b']?.command, 'human-b')
+
+      const onDisk = await readWorkspaceVerifyConfig(root)
+      assert.equal(onDisk.status, 'valid')
+      if (onDisk.status !== 'valid') throw new Error('expected a written config')
+      assert.deepEqual(onDisk.config, updated.after)
+
+      const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: partialProfile })
+      assert.equal(resolved.source, 'workspace',
+        'the command-bearing Workspace file is authoritative after the init write')
+      if (resolved.source !== 'workspace') throw new Error('expected the written Workspace file to win')
+      assert.equal(resolved.config.timing, 'closeout')
+      assert.deepEqual(resolved.config.repos['repo-a'], { command: 'profile-a', timeoutMs: 1111 },
+        'the previously effective profile command and timeoutMs stay effective')
+      assert.equal(resolved.config.repos['repo-b']?.command, 'human-b')
+    })
+  })
 })
 
 async function makeRepoWorkspace(slots: Record<string, Record<string, string>>): Promise<string> {
@@ -653,5 +981,118 @@ describe('Workspace verification candidate probe', () => {
     assert.equal(new Set(probe.candidates.map(candidate => candidate.command)).size, MAX_VERIFY_CANDIDATES)
     assert.equal(probe.candidates[0]?.command, 'pnpm run check')
     assert.match(probe.notes.join(' '), /not offered/)
+  })
+})
+
+
+describe('Workspace environment setup candidate probe', () => {
+  test('reads setup candidates from .mise.toml, uv.lock, pyproject.toml, packageManager and local dev docs', async () => {
+    const root = await makeRepoWorkspace({
+      api: {
+        '.mise.toml': '[tools]\nnode = "24.15.0"\npnpm = "11.5.1"\n\n[tasks.setup]\nrun = "pnpm install"\n',
+        'package.json': JSON.stringify({ packageManager: 'pnpm@11.5.1' }),
+        'README.md': '# API\n\n```bash\nmise install\npnpm install\npnpm check\n```\n',
+        '.agents/skills/local-dev-validation/SKILL.md': '# Local dev\n\n```bash\nmise exec -- uv venv .venv --python 3.9.25\nuv pip install -r requirements.txt\n```\n',
+      },
+      worker: {
+        'uv.lock': 'version = 1\n',
+        'pyproject.toml': '[project]\nname = "worker"\n',
+      },
+      poetry: {
+        'pyproject.toml': '[tool.poetry]\nname = "poetry"\n',
+      },
+    })
+    const probes = await probeWorkspaceSetupCandidates({
+      workspace: root,
+      slots: ['api', 'worker', 'poetry'],
+    })
+    const api = probes[0]
+    assert.ok(api)
+    assert.deepEqual(api.candidates.map(candidate => candidate.command), [
+      'mise install',
+      'mise run setup',
+      'pnpm install',
+      'mise exec -- uv venv .venv --python 3.9.25',
+      'uv pip install -r requirements.txt',
+    ])
+    assert.equal(api.candidates[0]?.source, '.mise.toml')
+    assert.equal(api.candidates[0]?.origin, '[tools]')
+    assert.equal(api.candidates[1]?.origin, 'tasks.setup')
+    assert.equal(api.candidates[2]?.origin, 'packageManager')
+    assert.equal(api.candidates[2]?.source, 'package.json')
+    assert.equal(api.candidates[3]?.source, '.agents/skills/local-dev-validation/SKILL.md')
+    assert.match(api.candidates[3]?.origin ?? '', /line \d+/)
+    assert.ok(api.readFiles.includes('.mise.toml'))
+    assert.ok(api.readFiles.includes('package.json'))
+    assert.ok(api.readFiles.includes('README.md'))
+    assert.ok(api.readFiles.includes('.agents/skills/local-dev-validation/SKILL.md'))
+    assert.ok(!api.candidates.some(candidate => candidate.command.includes('check')),
+      'a verification command is not a setup candidate')
+
+    assert.deepEqual(probes[1]?.candidates.map(candidate => candidate.command), ['uv sync'])
+    assert.equal(probes[1]?.candidates[0]?.source, 'uv.lock')
+    assert.deepEqual(probes[2]?.candidates.map(candidate => candidate.command), ['poetry install'])
+    assert.equal(probes[2]?.candidates[0]?.origin, '[tool.poetry]')
+  })
+
+  test('reports no setup candidates when nothing is detected, without inventing one', async () => {
+    const root = await makeRepoWorkspace({
+      docs: {
+        'README.md': '# Docs\n\nThis repository only holds prose.\n',
+        'package.json': JSON.stringify({ scripts: { check: 'node --test' } }),
+      },
+    })
+    const [probe] = await probeWorkspaceSetupCandidates({ workspace: root, slots: ['docs'] })
+    assert.deepEqual(probe?.candidates, [])
+    assert.ok(probe?.readFiles.includes('README.md'))
+    assert.ok(probe?.readFiles.includes('package.json'))
+  })
+
+  test('reports malformed package.json and a missing directory instead of guessing', async () => {
+    const root = await makeRepoWorkspace({
+      broken: { 'package.json': '{ not json' },
+      odd: { 'package.json': JSON.stringify({ packageManager: 'cargo@1.0.0' }) },
+    })
+    const probes = await probeWorkspaceSetupCandidates({
+      workspace: root,
+      slots: ['broken', 'odd', 'missing', '../outside'],
+    })
+    assert.deepEqual(probes[0]?.candidates, [])
+    assert.match(probes[0]?.notes.join(' ') ?? '', /not valid JSON/)
+    assert.deepEqual(probes[1]?.candidates, [])
+    assert.match(probes[1]?.notes.join(' ') ?? '', /not a recognised package manager/)
+    assert.deepEqual(probes[2]?.candidates, [])
+    assert.match(probes[2]?.notes.join(' ') ?? '', /could not be read/)
+    assert.deepEqual(probes[3]?.candidates, [])
+    assert.match(probes[3]?.notes.join(' ') ?? '', /not a safe directory name/)
+  })
+
+  test('deduplicates setup candidates and caps how many are offered', async () => {
+    const doc = [
+      '# Dev',
+      '',
+      '```bash',
+      'mise install',
+      'pnpm install',
+      'uv sync',
+      'uv venv .venv',
+      'pip install -r requirements.txt',
+      'python -m venv .venv',
+      'poetry install',
+      'make setup',
+      '```',
+      '',
+    ].join('\n')
+    const root = await makeRepoWorkspace({
+      api: {
+        'README.md': doc,
+        'CONTRIBUTING.md': 'Run `mise install` first.\n',
+      },
+    })
+    const [probe] = await probeWorkspaceSetupCandidates({ workspace: root, slots: ['api'] })
+    assert.equal(probe?.candidates.length, MAX_SETUP_CANDIDATES)
+    assert.equal(new Set(probe?.candidates.map(candidate => candidate.command)).size, MAX_SETUP_CANDIDATES)
+    assert.match(probe?.notes.join(' ') ?? '', /not offered/)
+    assert.equal(probe?.candidates.filter(candidate => candidate.command === 'mise install').length, 1)
   })
 })

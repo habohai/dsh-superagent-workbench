@@ -158,7 +158,7 @@ test('recognizes a real Workbench layout, reports missing items, and imports wit
   assert.match(imported.text, /Import Me/)
   assert.deepEqual(await snapshotDirectory(workspace), before, 'import is read-only for the Workspace')
   assert.ok(
-    ctx.workspaceRegistry.list().some(project => project.path === canonical),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === canonical),
     'the imported Workspace is registered as a DSH project',
   )
 
@@ -211,7 +211,7 @@ test('incomplete or inconsistent layout is reported and rejected without side ef
   assert.deepEqual(await snapshotDirectory(workspace), before)
   const canonical = await realpath(workspace)
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path === canonical),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === canonical),
     false,
   )
 })
@@ -328,7 +328,7 @@ test('import refuses every v1 old workbench shape with a readable reason and wri
     assert.deepEqual(await snapshotDirectory(path), before, `${path} stays byte-identical`)
     const canonical = await realpath(path)
     assert.equal(
-      ctx.workspaceRegistry.list().some(project => project.path === canonical),
+      ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === canonical),
       false,
       `${path} is not registered`,
     )
@@ -362,7 +362,7 @@ test('creates a minimal workspace, registers the DSH project, binds a new Domain
   assert.equal(await pathExists(join(canonical, 'docs/design.md')), false)
   assert.equal(await pathExists(join(canonical, 'docs/notes/context.md')), false)
 
-  const project = ctx.workspaceRegistry.list().find(row => row.path === canonical)
+  const project = ctx.workspaceRegistry.list().find(row => ctx.workspaceRegistry.environments.mainDirectory(row.defaultEnvironmentId) === canonical)
   assert.ok(project, 'created Workspace is a DSH project')
   assert.equal(project.title, 'Created Workbench')
   assert.equal(ctx.workingDirectory.get(agent.session), base, 'the initiating Session keeps its cwd')
@@ -418,7 +418,7 @@ test('create refuses an existing non-empty directory without touching it', async
   assert.deepEqual(await snapshotDirectory(workspace), before)
   const canonical = await realpath(workspace)
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path === canonical),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === canonical),
     false,
   )
 })
@@ -433,7 +433,7 @@ test('a Worker Session can never create a workspace as its Domain Lead', async (
   assert.match(rejected.text, /Worker|subagent/i)
   assert.equal(await pathExists(workspace), false)
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path.endsWith('feat-worker-created')),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId).endsWith('feat-worker-created')),
     false,
   )
 })
@@ -604,7 +604,7 @@ test('the panel session command and Agent tool share the same Host operations an
   })
   assert.equal(created.ok, true, created.text)
   const canonicalCreated = await realpath(createdPath)
-  assert.ok(ctx.workspaceRegistry.list().some(project => project.path === canonicalCreated))
+  assert.ok(ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === canonicalCreated))
   const toolList = await callTool(ctx, sessionB, TOOL, { action: 'list' })
   assert.equal(toolList.isError, false, toolList.text)
   assert.match(toolList.text, /Command Created/)
@@ -703,7 +703,7 @@ test('a duplicate Workspace title is refused on create, and a renamed title can 
   assert.match(refused.text, /Shared Create Title/)
   assert.equal(await pathExists(duplicatePath), false, 'a refused duplicate leaves no empty Workspace directory')
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path.endsWith('feat-title-duplicate')),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId).endsWith('feat-title-duplicate')),
     false,
     'a refused duplicate is not registered as a DSH project',
   )
@@ -759,7 +759,7 @@ test('import and enter apply the duplicate title check, while historic duplicate
   assert.match(refusedImport.text, /rename/i)
   assert.deepEqual(await snapshotDirectory(second), secondBefore, 'a refused import does not modify the layout')
   assert.equal(
-    ctx.workspaceRegistry.list().some(project => project.path === secondCanonical),
+    ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === secondCanonical),
     false,
     'a refused import is not registered as a DSH project',
   )
@@ -774,7 +774,7 @@ test('import and enter apply the duplicate title check, while historic duplicate
   })
   assert.equal(panelRefused.ok, false, panelRefused.text)
   assert.equal(JSON.parse(panelRefused.text).error.code, 'workspace-title-duplicate')
-  assert.equal(ctx.workspaceRegistry.list().some(project => project.path === thirdCanonical), false)
+  assert.equal(ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === thirdCanonical), false)
 
   const renamedImport = await callPanel(ctx, agent, {
     action: 'import',
@@ -792,7 +792,7 @@ test('import and enter apply the duplicate title check, while historic duplicate
   assert.equal(refusedEnter.isError, true, refusedEnter.text)
   assert.match(refusedEnter.text, /rename/i)
   assert.equal(ctx.workingDirectory.get(agent.session), cwdBefore, 'a refused enter leaves the Session cwd unchanged')
-  assert.equal(ctx.workspaceRegistry.list().some(project => project.path === fourthCanonical), false)
+  assert.equal(ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === fourthCanonical), false)
 
   const layoutPath = join(fourth, 'WORKSPACE.md')
   const layout = await readFile(layoutPath, 'utf8')
@@ -1007,7 +1007,7 @@ test('migrate previews without writing and applies only with confirmed: true and
   assert.equal(value.repositories[0].type, 'dev')
   assert.equal(value.repositories[0].branch, 'feat/entry')
   assert.equal(runGit(['rev-parse', '--abbrev-ref', 'HEAD'], join(root, 'svc')).trim(), 'feat/entry')
-  assert.ok(ctx.workspaceRegistry.list().some(project => project.path === root))
+  assert.ok(ctx.workspaceRegistry.list().some(project => ctx.workspaceRegistry.environments.mainDirectory(project.defaultEnvironmentId) === root))
   assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the old directory is byte-identical after the apply')
 })
 

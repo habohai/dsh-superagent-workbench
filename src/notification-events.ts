@@ -27,6 +27,15 @@
  * Rendering and sending are ticket 02's other halves (`notification-send.ts`);
  * coalescing, rate limiting and quiet hours are tickets 03–05 and are not
  * implemented here.
+ *
+ * Two further human-waiting states also reuse `run.needs-human` instead of
+ * adding a new kind (progress-notify/08): an overall review verdict `findings`
+ * whose run sits in `needs-decision`, and a `draft` ticket awaiting
+ * finalisation. They set `deferred: true`, which tells the policy to keep
+ * them on the coalescing-window / quiet-hours-pending path rather than the
+ * immediate needs-human path. Their facts join the same needs-human state
+ * version, so they never open a second dedupe slot next to an existing
+ * needs-human event.
  */
 
 import type { NotifyEventKind } from './notification-store.js'
@@ -88,7 +97,8 @@ export interface NotificationReviewState {
   /**
    * Task ids the review covered. When present, the pass only counts for the
    * current ticket set: a stale pass that misses a newly added Task (or covers
-   * a removed one) is not a completion.
+   * a removed one) is not a completion. A `dropped` ticket is cancelled, not
+   * reviewed, so it is not part of that set.
    */
   reviewedTaskIds?: readonly string[]
 }
@@ -209,6 +219,13 @@ export interface NotifyEvent {
   orchestratorFailure?: NotifyEventOrchestratorFailureFact
   /** Present on a `run.failed` event: the primary ticket's failure streak length. */
   verificationFailures?: number
+  /**
+   * True for the needs-human states that still wait for a person but are not
+   * immediate blockers: overall review findings and unfinalised draft tickets.
+   * The policy keeps them on the coalescing-window / quiet-hours pending path
+   * instead of the immediate needs-human path. Absent for urgent states.
+   */
+  deferred?: boolean
 }
 
 /**
@@ -336,7 +353,8 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
  * The fixed evaluation order is `run.needs-human`, `run.failed`,
  * `run.completed`, `batch.advanced`, `run.orchestrator-failed`. An observation
  * that matches no trigger returns an empty array; process noise never
- * synthesizes an event.
+ * synthesizes an event. Review-findings and draft-pending states are the
+ * `deferred` variants of `run.needs-human` (see `detectNeedsHuman`).
  * @param observation - the feature state the Host just observed.
  * @returns the events to consider, possibly empty.
  */
@@ -373,7 +391,22 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
   const personTickets = observation.tickets.filter(ticket => !isVerificationBlocked(ticket)
     && (ticket.execution === 'blocked' || ticket.execution === 'needs-decision'))
   const dispatchFailed = observation.run?.stopReason === 'dispatch-failed'
-  if (personTickets.length === 0 && !dispatchFailed) return undefined
+  // A draft ticket is outside the schedulable Task set: a person must approve
+  // and finalise it before anything can run. It is a human-waiting state too,
+  // but not an immediate blocker; the draft facts below share the one
+  // needs-human event so this feature never opens a second dedupe slot.
+  const draftTickets = observation.tickets
+    .filter(ticket => ticket.execution === 'draft')
+    .sort((left, right) => left.id.localeCompare(right.id))
+  // An overall review that recorded findings left its run in needs-decision:
+  // the run is not complete and a person has to decide what happens next. A
+  // pass review is still the `run.completed` trigger and never lands here.
+  const reviewFindings = observation.review?.verdict === 'findings'
+    && observation.run?.status === 'needs-decision'
+    ? observation.review
+    : undefined
+  if (personTickets.length === 0 && !dispatchFailed
+    && draftTickets.length === 0 && reviewFindings === undefined) return undefined
 
   // The version is a stable snapshot of the state that needs a person: a new
   // blocked ticket or a new dispatch failure changes it (send once more), while
@@ -382,35 +415,74 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
     .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`)
     .sort()
     .join(',')
+  // Draft ids are part of the version (a new or changed draft notifies again);
+  // the title snapshot makes a changed draft distinct, and finalising the
+  // ticket (execution leaving `draft`) removes this part entirely.
+  const draftVersion = draftTickets
+    .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`
+      + (ticket.title === undefined ? '' : `~${ticket.title}`))
+    .sort()
+    .join(',')
+  // The review cycle and the explicit findings marker together version a
+  // review-findings state: the same cycle stays suppressed, a new one notifies.
+  const reviewVersion = reviewFindings === undefined
+    ? ''
+    : `review@findings@cycle-${reviewFindings.cycle ?? 'unknown'}`
   const runVersion = dispatchFailed
     ? `run@dispatch-failed@${observation.run?.updatedAt ?? 'unknown'}`
     : ''
-  const stateVersion = `needs-human:${[runVersion, ticketVersion].filter(part => part !== '').join(';')}`
+  const stateVersion = `needs-human:${[runVersion, reviewVersion, ticketVersion, draftVersion]
+    .filter(part => part !== '').join(';')}`
+  // Only the review-findings / draft states are deferred. A blocked ticket or
+  // dispatch failure is still the immediate needs-human path, even when the
+  // same observation also lists drafts.
+  const immediate = personTickets.length > 0 || dispatchFailed
+  const triggeredTickets = [...personTickets, ...draftTickets]
+  const runFact = dispatchFailed
+    ? {
+      ...(observation.run?.status === undefined ? {} : { status: observation.run.status }),
+      stopReason: observation.run?.stopReason as string,
+      ...(observation.run?.stopMessage === undefined ? {} : { detail: observation.run.stopMessage }),
+    }
+    : (reviewFindings === undefined || observation.run === undefined
+      ? undefined
+      : {
+        ...(observation.run.status === undefined ? {} : { status: observation.run.status }),
+        ...(observation.run.stopReason === undefined ? {} : { stopReason: observation.run.stopReason }),
+        ...(observation.run.stopMessage === undefined ? {} : { detail: observation.run.stopMessage }),
+      })
 
   return {
     kind: 'run.needs-human',
     workspace: observation.workspace,
     feature: observation.feature,
     stateVersion,
-    tickets: personTickets.map(toEventTicket),
-    ...(dispatchFailed
-      ? {
-        run: {
-          ...(observation.run?.status === undefined ? {} : { status: observation.run.status }),
-          stopReason: observation.run?.stopReason as string,
-          ...(observation.run?.stopMessage === undefined ? {} : { detail: observation.run.stopMessage }),
+    tickets: triggeredTickets.map(toEventTicket),
+    ...(runFact === undefined ? {} : { run: runFact }),
+    ...(reviewFindings === undefined
+      ? {}
+      : {
+        review: {
+          verdict: 'findings' as const,
+          ...(reviewFindings.cycle === undefined ? {} : { cycle: reviewFindings.cycle }),
         },
-      }
-      : {}),
+      }),
+    ...(immediate ? {} : { deferred: true }),
   }
 }
 
 function detectCompleted(observation: NotificationObservation): NotifyEvent | undefined {
   const review = observation.review
   if (review === undefined || review.verdict !== 'pass') return undefined
-  if (observation.tickets.length === 0) return undefined
-  if (!observation.tickets.every(ticket => ticket.execution === 'done')) return undefined
-  if (!reviewCoversEveryTicket(review, observation.tickets)) return undefined
+  // A dropped ticket is a human decision to cancel it, not unfinished work
+  // (the same rule as feature-state's done stage): it no longer belongs to the
+  // Task set, so it neither blocks completion nor needs review coverage.
+  const completed = observation.tickets.filter(ticket => ticket.execution !== 'dropped')
+  // At least one ticket must actually be done. An all-dropped feature delivered
+  // nothing and must never produce run.completed.
+  if (completed.length === 0) return undefined
+  if (!completed.every(ticket => ticket.execution === 'done')) return undefined
+  if (!reviewCoversEveryTicket(review, completed)) return undefined
 
   const cycle = review.cycle
   return {
@@ -418,7 +490,9 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     workspace: observation.workspace,
     feature: observation.feature,
     stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
-    tickets: observation.tickets.map(toEventTicket),
+    // Only the tickets that count as the delivery: the dropped ones are not
+    // done and must not make the rendered count claim they are.
+    tickets: completed.map(toEventTicket),
     review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
   }
 }
@@ -555,6 +629,11 @@ function toEventTicket(ticket: NotificationTicketState): NotifyEventTicket {
   }
 }
 
+/**
+ * Whether the review's reviewed id set is exactly the ticket set that counts
+ * for completion. The caller passes the non-dropped tickets: a cancelled
+ * ticket is not reviewed, so it is neither required nor allowed in the set.
+ */
 function reviewCoversEveryTicket(
   review: NotificationReviewState,
   tickets: readonly NotificationTicketState[],

@@ -64,6 +64,23 @@ never invent them.
      Do not ask these confirmation questions yourself, call
      `superagent_workspace` `set-verify-config` yourself for this discovery, or
      write `.scratch/verify-config.json` yourself.
+   - Environment setup convention discovery (ranges 1 and 2): in the same
+     `superagent_init` `execute` call, after the verification-command probe,
+     the tool probes each repository slot that has no `setup` yet for real
+     environment setup candidates: `.mise.toml` (`mise install` and setup-like
+     tasks), `uv.lock` (`uv sync`), `pyproject.toml`, `package.json`'s
+     `packageManager`, and the repository's local dev documentation (for
+     example `.agents/skills/local-dev-validation/SKILL.md`, README, AGENTS,
+     and CONTRIBUTING). It asks the human through a fixed `ask_user_question`
+     card to confirm one setup command text per slot. Only a confirmed answer
+     is written, as `repos[slot].setup` in `.scratch/verify-config.json`, via
+     the same shared Domain Lead verify-config write entry (with an audit
+     record). A skipped or unanswered card writes nothing and does not block
+     initialization. When nothing is detected the tool says so plainly; it
+     never invents a setup command. Existing setup conventions are not asked
+     again and are never overwritten. Do not ask these confirmation questions
+     yourself, call `superagent_workspace` `set-verify-config` yourself for
+     this discovery, or write `.scratch/verify-config.json` yourself.
 3. Use only the plugin's initialization tools for the range work. Never widen
    the selected range, never invent extra interview questions for range 2 or
    ask any for range 3 or 4, and never ask for the range or requirement source

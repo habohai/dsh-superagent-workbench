@@ -64,14 +64,33 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `**Docs domain:** <domain>[, <domain>...]` from the same six documentation
    domains as `/workspace-to-tickets` (`runs`, `tasks`, `portfolio`, `verify`,
    `repos`, `client`), listing every domain the fix will touch comma-separated
-   (for example `verify, tasks`). The Host-written head does not carry that
-   field, so add the one header line to the returned ticket and change nothing
-   else in it. Its documentation acceptance is
-   「只更新 docs/detail/<domain>.md 与其 .en.md」, never a README / DETAIL sweep:
+   (for example `verify, tasks`). These six are semantic labels, not a promise
+   of a fixed documentation path; no other value is valid, so do not invent a
+   seventh domain. The Host-written head does not carry that field, so add the
+   one header line to the returned ticket and change nothing else in it. Its
+   documentation acceptance follows the Workspace's own docs convention: when
+   the Workspace has `docs/detail/<domain>.md` for a listed domain, it is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」; otherwise follow that
+   Workspace's own docs convention, or write 「无文档改动」 when there is no
+   document to update. Never create `docs/detail/`. Never a README / DETAIL sweep:
    `README.md` / `README.en.md` are updated once by the Domain Lead at
    feature closeout. Do not write the ticket body by hand and do not
    write `docs/bugs/`: the Task ticket is the single source of truth for this
    bug.
+
+   **Bug tickets are often late adds.** When a bug ticket joins a feature that
+   already has tickets, apply the same late-add rescan as
+   `/workspace-to-tickets`: re-scan every existing ticket's `Blocked by` and
+   acceptance scope; if an existing regression, acceptance, or integration
+   ticket should wait for this bug's fix, add the new bug ticket to that
+   ticket's `Blocked by` and extend its acceptance to cover the bug fix's
+   acceptance. Show those edits to the existing tickets to the human and make
+   them only after the human confirms. If you leave them unchanged, the DAG
+   makes that existing ticket ready too early: it becomes ready as soon as its
+   old blockers are done, before the bug fix. This never reopens or edits the
+   original done Task. Only the affected `Blocked by` line and acceptance
+   scope change; parser, `Blocked by` semantics and scheduling do not change,
+   and no ticket is rewritten automatically.
 
    The returned ticket has no `**Execution:**` field, so it reads as `draft`:
    it is not ready and is not dispatchable, and it stays `draft` until the

@@ -5,7 +5,7 @@ import type { QuietHoursAllowValue } from '../src/config.js'
 import { normalizeQuietHoursConfig } from '../src/notification-quiet-hours.js'
 
 const validate = Config as unknown as (value: unknown) => {
-  worker: { maxConcurrent: number; globalMaxConcurrent: number }
+  worker: { maxConcurrent: number; globalMaxConcurrent: number; timeoutMs: number }
   git: { timeoutMs: number; concurrency: number }
   run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number; outputTailLines: number }
   verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
@@ -28,7 +28,7 @@ const validate = Config as unknown as (value: unknown) => {
 describe('Config', () => {
   test('fills the official defaults', () => {
     assert.deepEqual(validate({}), {
-      worker: { maxConcurrent: 3, globalMaxConcurrent: 6 },
+      worker: { maxConcurrent: 3, globalMaxConcurrent: 6, timeoutMs: 1_800_000 },
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
@@ -55,11 +55,11 @@ describe('Config', () => {
 
   test('accepts explicit valid values', () => {
     assert.deepEqual(validate({
-      worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
+      worker: { maxConcurrent: 64, globalMaxConcurrent: 12, timeoutMs: 1_800_000 },
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
     }), {
-      worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
+      worker: { maxConcurrent: 64, globalMaxConcurrent: 12, timeoutMs: 1_800_000 },
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
@@ -71,6 +71,18 @@ describe('Config', () => {
   test('fills an omitted heartbeat value from its default', () => {
     assert.deepEqual(validate({ run: { heartbeatTimeoutMs: 20_000 } }).run,
       { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 20_000, outputTailLines: 20 })
+  })
+
+  test('enables the Worker wall-clock watchdog by default and accepts an explicit timeout or 0 to disable it', () => {
+    assert.equal(validate({}).worker.timeoutMs, 1_800_000)
+    assert.equal(validate({ worker: { maxConcurrent: 2 } }).worker.timeoutMs, 1_800_000)
+    assert.equal(validate({ worker: { timeoutMs: 250 } }).worker.timeoutMs, 250)
+    assert.equal(validate({ worker: { timeoutMs: 0 } }).worker.timeoutMs, 0)
+  })
+
+  test('rejects an invalid Worker timeout', () => {
+    assert.throws(() => validate({ worker: { timeoutMs: -1 } }), /worker\.timeoutMs/u)
+    assert.throws(() => validate({ worker: { timeoutMs: 1.5 } }), /worker\.timeoutMs/u)
   })
 
   test('rejects invalid worker concurrency', () => {

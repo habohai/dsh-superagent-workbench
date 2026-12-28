@@ -552,12 +552,13 @@ function progressEntryPhraseOf(entry: RunActivityProgressEntry, t: Translator): 
   if (fields.output !== undefined) {
     return t('activity.progress.output', { output: singleLine(fields.output) })
   }
-  if (fields.position !== undefined && Number.isFinite(fields.position)) {
-    return fields.ahead !== undefined && fields.ahead > 0
-      ? t('activity.progress.positionAhead', { position: fields.position, ahead: fields.ahead })
-      : t('activity.progress.position', { position: fields.position })
-  }
   const task = singleLine(fields.task ?? '')
+  if (fields.position !== undefined && Number.isFinite(fields.position)) {
+    if (task === '') return t('activity.progress.other')
+    return fields.ahead !== undefined && fields.ahead > 0
+      ? t('activity.progress.positionAhead', { position: fields.position, task, ahead: fields.ahead })
+      : t('activity.progress.position', { position: fields.position, task })
+  }
   const detail = singleLine(fields.detail ?? '')
   const kind = singleLine(fields.kind ?? '')
   switch (entry.phase) {
@@ -588,6 +589,56 @@ function progressEntryPhraseOf(entry: RunActivityProgressEntry, t: Translator): 
     default:
       return t('activity.progress.other')
   }
+}
+
+/**
+ * The stable identity of one waiting-progress record for the shared display
+ * list. Only structured fields take part: the clock (`at`) and the raw
+ * diagnostic `text` (whose elapsed suffix changes on each recording) never
+ * do. Older text-only records are parsed into the same shape first, so a
+ * legacy line and its structured successor dedupe alike.
+ */
+function progressDisplayKeyOf(entry: RunActivityProgressEntry): string {
+  const fields = progressFieldsOf(entry)
+  return JSON.stringify([
+    entry.requestId,
+    entry.phase,
+    fields.kind ?? '',
+    fields.task ?? '',
+    fields.detail ?? '',
+    fields.output ?? '',
+    fields.position ?? null,
+    fields.ahead ?? null,
+  ])
+}
+
+function progressAtMs(entry: RunActivityProgressEntry): number {
+  return isoMs(entry.at) ?? 0
+}
+
+/**
+ * The shared display list both waiting-progress views render: one row per
+ * structured record identity, keeping the record with the latest `at` (on a
+ * tie, the later record in the read), then newest first. Different request
+ * ids never merge, and `at` / `text` are not part of the identity. The input
+ * array is not mutated.
+ * @param entries - recorded waiting-progress lines, oldest first.
+ * @returns the deduplicated display list ordered newest first.
+ */
+function progressDisplayListOf(entries: readonly RunActivityProgressEntry[]): RunActivityProgressEntry[] {
+  const latest = new Map<string, { readonly entry: RunActivityProgressEntry; readonly index: number }>()
+  entries.forEach((entry, index) => {
+    const key = progressDisplayKeyOf(entry)
+    const kept = latest.get(key)
+    if (kept === undefined || progressAtMs(entry) >= progressAtMs(kept.entry)) {
+      latest.set(key, { entry, index })
+    }
+  })
+  return [...latest.values()]
+    .sort((left, right) => (
+      progressAtMs(right.entry) - progressAtMs(left.entry) || left.index - right.index
+    ))
+    .map(item => item.entry)
 }
 
 /**
@@ -653,12 +704,13 @@ function waitDockWhatOf(run: RunActivityRun, t: Translator): string {
  * (`state · feature · elapsed — localized activity`) anchored to
  * `run.startedAt`, with no border or background. The whole line is an
  * accessible toggle: it is collapsed by default and expands in place into the
- * full localized waiting-progress list (all entries, time plus phrase).
+ * shared deduplicated, newest-first localized waiting-progress list (time plus
+ * phrase).
  */
 function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
   const [expanded, setExpanded] = useState(false)
   const listId = useId()
-  const entries = run.activity ?? []
+  const entries = progressDisplayListOf(run.activity ?? [])
   const startedAt = isoMs(run.startedAt)
   const seconds = startedAt === undefined ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000))
   const headline = t('activity.dock.headline', {
@@ -1045,9 +1097,10 @@ function progressClock(at: string): string {
 
 /**
  * The expanded body's bounded waiting-progress log, read from the run record's
- * `progress.activity`: all entries, each a local clock plus a localized
- * phrase (never the diagnostic `text`). The entries stay out of the
- * orchestrator Session event stream, messages and model context.
+ * `progress.activity`: the shared structured-dedupe display list, newest
+ * first, each entry a local clock plus a localized phrase (never the
+ * diagnostic `text`). The entries stay out of the orchestrator Session event
+ * stream, messages and model context.
  */
 function RunActivityProgress({
   entries,
@@ -1056,6 +1109,7 @@ function RunActivityProgress({
   readonly entries: readonly RunActivityProgressEntry[]
   readonly t: Translator
 }): ReactNode {
+  const entriesNewestFirst = progressDisplayListOf(entries)
   return (
     <section
       data-run-activity-progress=""
@@ -1066,7 +1120,7 @@ function RunActivityProgress({
         {t('activity.progress.title')}
       </div>
       <ol data-run-activity-progress-list="" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-        {entries.map((entry, index) => (
+        {entriesNewestFirst.map((entry, index) => (
           <li
             key={`${entry.requestId}:${entry.at}:${index}`}
             data-run-activity-progress-entry=""

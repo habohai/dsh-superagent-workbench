@@ -217,6 +217,9 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.ok(created.result.value.message.includes(`task ${created.result.value.task.id} and state pending`),
     'the report_bug success message tells the Domain Lead which set_execution pending call finalises the ticket')
   assert.match(created.result.value.message, /do not present \/workspace-dispatch as the next step until it is pending/)
+  assert.deepEqual(created.result.value.lateDependencyHints, [],
+    'no regression/acceptance candidate: the result carries an empty list and no hint text')
+  assert.equal(created.result.value.message.includes('Late-dependency'), false)
   assert.deepEqual(created.result.value.experience, [],
     'an empty experience pool injects nothing into the ticket write')
   assert.equal(created.result.value.experienceHint, '')
@@ -272,6 +275,58 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.match(untraceableTicket, /^\*\*Originating Task:\*\* 无$/m)
   assert.equal(untraceable.result.value.task.execution, 'draft')
   assert.equal(untraceable.result.value.task.ready, false)
+})
+
+test('report_bug hints at a pending regression/acceptance ticket and leaves its Blocked by unchanged', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-late-dependency')
+  await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+  const candidatePath = await writeTicket(workspace, 'demo', '12-regression-acceptance.md', `# 12: 回归与验收
+
+**What to build:** Verify the regression and acceptance scope.
+
+**Blocked by:** 01
+
+**Status:** ready-for-agent
+
+**Execution:** pending
+**Worker:** none
+**Reports:** none
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`)
+  const candidateBefore = await readFile(candidatePath, 'utf8')
+
+  const created = await callTask(agent, {
+    action: 'report_bug',
+    feature: 'demo',
+    title: 'Host fixture fails',
+    phenomenon: 'The existing host fixture stops matching.',
+    reproduction: '1) run the host test 2) observe the mismatch',
+    expected: 'The fixture keeps matching.',
+    actual: 'The fixture fails.',
+    regressionOf: 'demo/01',
+  })
+  assert.equal(created.isError, false, created.text)
+  assert.equal(created.result.value.task.id, 'demo/13')
+  assert.equal(created.result.value.changed, true, 'the hint does not block or undo ticket creation')
+
+  const hints = created.result.value.lateDependencyHints
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].newTicket, 'demo/13')
+  assert.deepEqual(hints[0].candidates.map(candidate => candidate.id), ['demo/12'])
+  assert.equal(hints[0].candidates[0].execution, 'pending')
+  assert.match(hints[0].hint, /demo\/12/)
+  assert.match(hints[0].hint, /demo\/13/)
+  assert.match(hints[0].hint, /Blocked by/)
+  assert.ok(created.result.value.message.includes(hints[0].hint),
+    'the tool message carries the read-only late-dependency hint')
+  assert.equal(await readFile(candidatePath, 'utf8'), candidateBefore,
+    'the candidate Blocked by is never rewritten; the Domain Lead must add demo/13 by hand')
+
+  const newTicket = await readFile(join(workspace, created.result.value.file), 'utf8')
+  assert.match(newTicket, /^\*\*Blocked by:\*\* None \(can start immediately\)$/m)
 })
 
 test('push_issue names a missing credential and leaves the local ticket unchanged', async () => {

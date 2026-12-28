@@ -45,6 +45,7 @@ import {
   describePortfolioRunAuthorityScope,
   grantPortfolioRunAuthority,
   normalizePortfolioRunAuthorityScope,
+  removePortfolioRunAuthorityScopeItem,
   revokePortfolioRunAuthority,
 } from './portfolio-run-authority.js'
 import type {
@@ -676,6 +677,55 @@ function sameAuthorityScope(
   if (left.items.length !== right.items.length) return false
   return left.items.every(item => right.items.some(other => sameAuthorityItem(item, other)))
 }
+
+/**
+ * Drop one archived feature's `(workspace, feature)` pair from a selected
+ * run-authority scope.
+ *
+ * This is the archive path's consequence, not a grant / revoke entry point:
+ * `WorkspaceOperations.archiveFeature` calls it after the feature is durably
+ * archived (the archive itself is already a Domain Lead action), so it takes
+ * no human command record. The existence check and the removal both happen
+ * inside the serialized `store.run` callback, so a grant or revoke queued
+ * before or after it can never be overwritten by a stale pre-read. A
+ * `selected` scope loses only that pair and keeps the record's id / grantedBy
+ * / grantedAt / status untouched; an `all` scope is not rewritten, and neither
+ * is a missing record or a record that does not name this pair (the callback
+ * aborts before the store persists anything). A revoked selected record that
+ * still names the pair loses it but stays revoked with its revocation fields
+ * intact. Removing the last pair leaves a selected scope with an empty items
+ * list and an active record, and an unarchive never adds the pair back: the
+ * human has to grant it again.
+ * @param store - the shared run-authority store (an isolated store only for a
+ * standalone caller that has no shared registration).
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when a selected pair was removed.
+ */
+export async function removeArchivedFeatureFromPortfolioRunAuthority(
+  store: Pick<PortfolioRunAuthorityStore, 'run'> | undefined,
+  workspace: string,
+  feature: string,
+): Promise<boolean> {
+  const targetStore = store ?? new PortfolioRunAuthorityStore()
+  try {
+    return await targetStore.run(async (state) => {
+      if (!removePortfolioRunAuthorityScopeItem(state, { workspace, feature })) {
+        // `PortfolioRunAuthorityStore.run` leaves the file unchanged when the
+        // callback throws. Reuse that contract so a no-op archive neither
+        // creates the authority file nor rewrites an unrelated record.
+        throw NOTHING_TO_REMOVE
+      }
+      return true
+    })
+  } catch (error) {
+    if (error === NOTHING_TO_REMOVE) return false
+    throw error
+  }
+}
+
+/** Private sentinel: abort one serialized mutation without persisting it. */
+const NOTHING_TO_REMOVE = Symbol('portfolio-run-authority-nothing-to-remove')
 
 /**
  * The minimal Workspace list the short-id formatter needs: every known root

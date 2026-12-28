@@ -14,6 +14,7 @@ const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
 const workspaceDispatch = readSkillBody('assets/skills/workspace-dispatch.md')
 const workspaceRetro = readSkillBody('assets/skills/workspace-retro.md')
+const workspaceInit = readSkillBody('assets/skills/workspace-init.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -63,6 +64,83 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /does not create Task worktrees/)
   assert.match(toTickets, /dispatch Workers/)
   assert.match(toTickets, /workspace-dispatch/)
+})
+
+test('the Docs domain is a semantic label and docs follow the Workspace convention', () => {
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-dispatch', workspaceDispatch],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    assert.match(body, /six\s+(?:domains\s+)?are\s+semantic\s+labels/i,
+      `${name} treats the six domains as semantic labels`)
+    assert.match(body, /`runs`,\s*`tasks`,\s*`portfolio`,\s*`verify`,\s*`repos`,\s*`client`/,
+      `${name} keeps the six domain values`)
+    assert.match(body, /\*\*Docs domain:\*\*/, `${name} keeps the Docs domain line`)
+    assert.match(body, /mandatory/i, `${name} says Docs domain is mandatory`)
+    assert.match(body, /Workspace\s+has\s+`docs\/detail\/<domain>\.md`/,
+      `${name} updates an existing docs/detail/<domain>.md`)
+    assert.match(body, /docs\/detail\/<domain>\.md 与其 \.en\.md/,
+      `${name} names the .en.md sibling`)
+    assert.match(body, /Workspace's\s+(?:own\s+)?docs convention/i,
+      `${name} falls back to the Workspace's own docs convention`)
+    assert.match(body, /无文档改动/, `${name} writes 无文档改动 when no document applies`)
+    assert.match(body, /Never create `docs\/detail\/`/, `${name} never creates docs/detail`)
+    assert.match(body, /README\s*\/\s*DETAIL sweep/, `${name} keeps the no per-ticket README/DETAIL sweep rule`)
+    assert.match(body, /invent\w*\s+(?:a\s+)?(?:seventh\s+)?domain/i,
+      `${name} does not invent a domain`)
+  }
+  assert.equal(toTickets.includes('Each listed domain is a promise that the ticket updates'), false,
+    'workspace-to-tickets no longer promises a fixed docs/detail path per domain')
+  assert.equal(
+    workspaceDispatch.includes('documentation acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」 for'),
+    false,
+    'workspace-dispatch no longer states the fixed docs/detail path unconditionally',
+  )
+  assert.equal(
+    reportBug.includes('Its documentation acceptance is 「只更新 docs/detail/<domain>.md 与其 .en.md」'),
+    false,
+    'workspace-report-bug no longer states the fixed docs/detail path unconditionally',
+  )
+})
+
+test('a late-added ticket rescans existing Blocked by and acceptance scope', () => {
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    assert.match(body, /late[- ]add/i, `${name} names the late-add case`)
+    assert.match(body, /re-?scan every existing ticket's `Blocked by` and\s+acceptance scope/i,
+      `${name} rescans existing tickets' Blocked by and acceptance scope`)
+    assert.match(body, /existing regression,\s*acceptance, or integration\s+ticket/i,
+      `${name} names the existing regression / acceptance / integration tickets`)
+    assert.match(body, /add the\s+new (?:bug\s+)?ticket to that\s+ticket's `Blocked by` and extend its acceptance/i,
+      `${name} adds the new ticket to that ticket's Blocked by and extends its acceptance`)
+    assert.match(body, /only after the human confirms/i,
+      `${name} writes the backfill only after human confirmation`)
+    assert.match(body, /DAG[\s\S]{0,80}?ready too early/i,
+      `${name} states the DAG-ready-too-early consequence of skipping the rescan`)
+    assert.match(body, /no ticket is rewritten automatically/i,
+      `${name} says no ticket is rewritten automatically`)
+  }
+  assert.match(reportBug, /bug tickets are often late adds/i)
+  assert.match(toTickets, /model-distillation-v2/)
+  assert.match(toTickets, /13 was added\s+after ticket 12/)
+  assert.match(toTickets, /12's `Blocked by` did not include 13/)
+  assert.match(toTickets, /do not rewrite existing tickets/i)
+})
+
+test('the tasks docs record the 2026-12-25 late-add rescan decision', () => {
+  for (const path of ['docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
+    const text = read(path)
+    assert.match(text, /late-ticket-dependencies\/01/, `${path} names the task that made the decision`)
+    assert.match(text, /2026-12-25/, `${path} dates the decision`)
+    assert.match(text, /model-distillation-v2/, `${path} records the model-distillation-v2 example`)
+    assert.match(text, /13→12/, `${path} records the 13→12 example`)
+    assert.match(text, /late[- ]add|晚加票/i, `${path} names the late-add case`)
+    assert.match(text, /rescan|回扫/i, `${path} names the rescan`)
+    assert.match(text, /DAG[^\n]*ready/i, `${path} states the DAG-ready consequence`)
+  }
 })
 
 test('ticket-creation skills keep a new draft and ask the human before any set_execution pending', () => {
@@ -348,4 +426,19 @@ test('workspace-retro is a human-only Workspace retrospective over existing reco
   assert.match(workspaceRetro, /Do not write a markdown retro report/i)
   assert.match(workspaceRetro, /draft Task ticket/i)
   assert.match(workspaceRetro, /"action": "finish"/)
+})
+
+test('workspace-init documents the environment setup convention probe and human confirmation', () => {
+  assert.match(workspaceInit, /Environment setup convention discovery/)
+  assert.match(workspaceInit, /after the verification-command probe/)
+  assert.match(workspaceInit, /\.mise\.toml/)
+  assert.match(workspaceInit, /uv\.lock/)
+  assert.match(workspaceInit, /pyproject\.toml/)
+  assert.match(workspaceInit, /packageManager/)
+  assert.match(workspaceInit, /local dev documentation/)
+  assert.match(workspaceInit, /ask_user_question/)
+  assert.match(workspaceInit, /repos\[slot\]\.setup/)
+  assert.match(workspaceInit, /skipped or unanswered card writes nothing/)
+  assert.match(workspaceInit, /never invents a setup command/)
+  assert.match(workspaceInit, /Existing setup conventions are not asked/)
 })

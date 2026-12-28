@@ -7,7 +7,7 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { provisionTestOrchestrator, setTestAutoReviewPass } from './helpers/test-orchestrator-grant.mjs'
 import {
-  emitStructured,
+  emitReport,
   emitText,
   report,
   runPlan,
@@ -98,14 +98,14 @@ function registerAdapter(provider, handler) {
 
 function providerHandler({ worker = scriptedWorker(), reviewer } = {}) {
   return async function* handler(options) {
-    const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (!toolNames.includes('structured_output')) {
-      yield* emitText('acknowledged')
-      return
-    }
-    if (promptText(options).includes(REVIEW_HEADING)) {
+    const text = promptText(options)
+    if (text.includes(REVIEW_HEADING)) {
       if (reviewer === undefined) throw new Error('the test was not prepared for an auxiliary reviewer turn')
       yield* reviewer(options)
+      return
+    }
+    if (!/# Task Packet \S+ — /u.test(text)) {
+      yield* emitText('acknowledged')
       return
     }
     yield* worker(options)
@@ -843,21 +843,21 @@ test('an auxiliary reviewer is read-only, has no Task ticket, and records the re
   let reviewerOptions
   let reviewerStreams = 0
   registerAdapter(provider, async function* handler(options) {
-    const toolNames = (options.tools ?? []).map(tool => tool.name)
-    if (!toolNames.includes('structured_output')) {
-      yield* emitText('acknowledged')
-      return
-    }
-    if (promptText(options).includes(REVIEW_HEADING)) {
+    const text = promptText(options)
+    if (text.includes(REVIEW_HEADING)) {
       reviewerOptions = options
       reviewerStreams += 1
       reviewerStarted.resolve()
       await reviewerGate.promise
-      yield* emitStructured({
+      yield* emitReport({
         verdict: 'pass',
         summary: 'The read-only auxiliary review found no issues.',
         findings: [],
       })
+      return
+    }
+    if (!/# Task Packet \S+ — /u.test(text)) {
+      yield* emitText('acknowledged')
       return
     }
     yield* scriptedWorker()(options)
@@ -910,7 +910,7 @@ test('an auxiliary reviewer is read-only, has no Task ticket, and records the re
     assert.equal(child.session.header.parentSession, agent.id)
 
     const visible = ctx.tools.getAll(reviewerAgent).map(entry => entry.name)
-    for (const allowed of ['read', 'glob', 'grep', 'structured_output']) {
+    for (const allowed of ['read', 'glob', 'grep']) {
       assert.ok(visible.includes(allowed), `read-only reviewer includes ${allowed}: ${visible.join(', ')}`)
     }
     for (const denied of [
@@ -1008,7 +1008,7 @@ test('an auxiliary reviewer findingTasks are stored with Docs domain, write scop
   registerAdapter(provider, providerHandler({
     worker: scriptedWorker(),
     reviewer: async function* () {
-      yield* emitStructured({
+      yield* emitReport({
         verdict: 'findings',
         summary: 'The auxiliary review found one gap.',
         findings: ['The header validation is missing.'],

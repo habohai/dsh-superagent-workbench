@@ -10,6 +10,7 @@ import {
   createWorkbenchWorkspace,
   runGit,
 } from './helpers/workspace-fixture.mjs'
+import { isWorkerRequest } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
@@ -195,24 +196,14 @@ async function* emitText(text, id = 'text-1') {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
 }
 
 async function reportOnce(value) {
   return async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
-      yield* emitStructured(value)
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+      yield* emitReport(value)
       return
     }
     yield* emitText('final answer')
@@ -248,6 +239,7 @@ async function setupWorkerTask({
   ticket = defaultTicket,
   dispatch = true,
   reportCommits,
+  reportCommitSlots = slots,
 }) {
   const provider = nextProvider(label)
   const { base, workspace, agent } = await createBoundWorkspaceWithRepos(label, slots, provider)
@@ -265,12 +257,12 @@ async function setupWorkerTask({
     for (const slot of slots) await prepare(join(taskRoot, slot), slot)
   }
   const explicitCommits = reportCommits === 'baseline'
-    ? slots.map(slot => runGit(['rev-parse', 'HEAD'], join(workspace, slot)).trim())
+    ? reportCommitSlots.map(slot => runGit(['rev-parse', 'HEAD'], join(workspace, slot)).trim())
     : reportCommits
   const effectiveReport = reportValue.status === 'done' && reportCommits !== null
     ? {
         ...reportValue,
-        commits: explicitCommits ?? slots.map(slot => (
+        commits: explicitCommits ?? reportCommitSlots.map(slot => (
           runGit(['rev-parse', 'HEAD'], join(taskRoot, slot)).trim()
         )),
       }
@@ -654,7 +646,7 @@ test('integrates a multi-repository Task per repository and cleans up only after
   assert.equal(value.task.execution, 'done')
 })
 
-test('refuses an empty task branch with no-new-commits before merging', async () => {
+test('still refuses a Task whose only repository has no commits after baseline', async () => {
   const {
     workspace,
     agent,
@@ -677,12 +669,148 @@ test('refuses an empty task branch with no-new-commits before merging', async ()
   assert.match(refused.text, /repo-a/)
   assert.match(refused.text, new RegExp(taskBranch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')))
   assert.match(refused.text, new RegExp(requirementHead))
-  assert.match(refused.text, /empty merge/i)
+  assert.match(refused.text, /0 commits in every repository/i)
+  assert.match(refused.text, /at least one repository/i)
 
   assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead,
-    'no merge commit is created for an empty task branch')
+    'no merge commit is created when the whole Task has no commits')
   assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true, 'the task worktree is preserved')
+  assert.equal(branchExists(requirement, taskBranch), true, 'the task branch is preserved')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m,
+    'the ticket stays in review')
+})
+
+test('treats a zero-commit write-scope repository as a no-op and integrates the repository with commits', async () => {
+  const {
+    workspace,
+    agent,
+    taskRoot,
+    taskBranch,
+  } = await setupWorkerTask({
+    label: 'integrate-zero-commit-repo',
+    slots: ['repo-a', 'repo-b'],
+    prepare: async (worktree, slot) => {
+      if (slot === 'repo-a') await commitWidget(worktree, slot)
+    },
+    reportCommitSlots: ['repo-a'],
+  })
+  const requirementA = requirePath(workspace, 'repo-a')
+  const requirementB = requirePath(workspace, 'repo-b')
+  const headABefore = runGit(['rev-parse', 'HEAD'], requirementA).trim()
+  const headBBefore = runGit(['rev-parse', 'HEAD'], requirementB).trim()
+  const taskHeadA = runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-a')).trim()
+  const taskHeadB = runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-b')).trim()
+  assert.equal(taskHeadB, headBBefore,
+    'repo-b is inside the write scope but carries 0 commits after the baseline')
+
+  const integrated = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(integrated.isError, false, integrated.text)
+  const value = integrated.result.value
+  assert.equal(value.integration.outcome, 'integrated')
+  assert.equal(value.integration.execution, 'done')
+  assert.deepEqual(value.integration.integratedRepos, ['repo-a'])
+  assert.deepEqual(value.integration.notIntegratedRepos, ['repo-b'])
+  const repoA = value.integration.repos.find(repo => repo.repo === 'repo-a')
+  const repoB = value.integration.repos.find(repo => repo.repo === 'repo-b')
+  assert.equal(repoA.status, 'integrated')
+  assert.equal(repoA.taskHead, taskHeadA)
+  assert.equal(repoB.status, 'not-integrated')
+  assert.equal(repoB.taskHead, taskHeadB)
+  assert.equal(repoB.mergeCommit, undefined)
+  assert.match(repoB.reason, /no-op/i)
+  assert.match(repoB.reason, /0 commits after baseline/i)
+  assert.match(repoB.reason, /write scope/i)
+
+  const parentsA = mergeParents(requirementA)
+  assert.deepEqual([parentsA[1], parentsA[2]], [headABefore, taskHeadA],
+    'the repository with a real commit is merged normally')
+  assert.notEqual(runGit(['rev-parse', 'HEAD'], requirementA).trim(), headABefore)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementB).trim(), headBBefore,
+    'the zero-commit repository is not merged')
+  assert.equal(mergeParents(requirementB).length, 1,
+    'no merge commit is created in the zero-commit repository')
+  assert.equal(runGit(['status', '--porcelain'], requirementB).trim(), '')
+  assert.equal(await pathExists(taskRoot), false,
+    'the whole Task scene is cleaned after the partial integration succeeds')
+  assert.equal(branchExists(requirementA, taskBranch), false)
+  assert.equal(branchExists(requirementB, taskBranch), false)
+  assert.equal(value.task.execution, 'done')
+  assert.ok(value.task.executionEntries.at(-1).verification.some(line => /no-op/i.test(line)),
+    'the integration record states the zero-commit repository was a no-op')
+})
+
+test('still refuses a Task where every repository has zero commits', async () => {
+  const {
+    workspace,
+    agent,
+    taskRoot,
+    taskBranch,
+    ticketPath,
+  } = await setupWorkerTask({
+    label: 'integrate-all-zero-commits',
+    slots: ['repo-a', 'repo-b'],
+    prepare: async () => {},
+    reportCommits: null,
+  })
+  const requirementA = requirePath(workspace, 'repo-a')
+  const requirementB = requirePath(workspace, 'repo-b')
+  const headA = runGit(['rev-parse', 'HEAD'], requirementA).trim()
+  const headB = runGit(['rev-parse', 'HEAD'], requirementB).trim()
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /no-new-commits/)
+  assert.match(refused.text, /repo-a/)
+  assert.match(refused.text, /repo-b/)
+  assert.match(refused.text, new RegExp(taskBranch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')))
+  assert.match(refused.text, new RegExp(headA))
+  assert.match(refused.text, new RegExp(headB))
+  assert.match(refused.text, /0 commits in every repository/i)
+  assert.match(refused.text, /at least one repository/i)
+
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementA).trim(), headA)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirementB).trim(), headB)
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
+  assert.equal(await pathExists(join(taskRoot, 'repo-b')), true)
+  assert.equal(branchExists(requirementA, taskBranch), true)
+  assert.equal(branchExists(requirementB, taskBranch), true)
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m,
+    'the ticket stays in review')
+})
+
+test('refuses uncommitted work in a zero-commit task worktree as dirty-task-worktree', async () => {
+  const {
+    workspace,
+    agent,
+    taskRoot,
+    taskBranch,
+    ticketPath,
+  } = await setupWorkerTask({
+    label: 'integrate-zero-commit-dirty',
+    prepare: async () => {},
+    reportCommits: null,
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+  const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const taskHead = runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-a')).trim()
+  assert.equal(taskHead, requirementHead, 'the worker committed nothing')
+  await writeFile(join(taskRoot, 'repo-a', 'leftover.txt'), 'uncommitted worker work\n', 'utf8')
+  await writeFile(join(taskRoot, 'repo-a', 'README.md'), 'uncommitted worker edit\n', 'utf8')
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /dirty-task-worktree/)
+  assert.match(refused.text, /leftover\.txt/)
+  assert.match(refused.text, /README\.md/)
+  assert.equal(/no-new-commits/.test(refused.text), false,
+    'the forgotten-commit case is identified by its dirty worktree, not as an empty task')
+
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead,
+    'a dirty zero-commit task worktree never creates a merge commit')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), true, 'the task worktree is preserved')
+  assert.equal(await readFile(join(taskRoot, 'repo-a', 'leftover.txt'), 'utf8'), 'uncommitted worker work\n')
   assert.equal(branchExists(requirement, taskBranch), true, 'the task branch is preserved')
   assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m,
     'the ticket stays in review')

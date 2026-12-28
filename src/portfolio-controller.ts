@@ -12,8 +12,9 @@
  *
  * It never defines: it cannot create tickets, change acceptance criteria, write
  * Context authority or change a permission boundary. That boundary is enforced
- * by its exact-Session-id role whitelist in worker-policy (only the read-only
- * tools and `superagent_portfolio`) plus the action whitelist below.
+ * by its exact-Session-id role whitelist in worker-policy (the read-only tools,
+ * `superagent_portfolio` and the `feishu_send_to_chat` notification transport)
+ * plus the action whitelist below.
  */
 
 import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
@@ -32,6 +33,7 @@ import type { FeatureRunTrigger } from './task-operations.js'
 import { needYouOwner, needYouRowHint } from './task-stage.js'
 import type { NeedYouOwner, NeedYouRowKind } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
+import { FEISHU_SEND_TOOL_NAME } from './notification-transport.js'
 import { classifyFeatureSchedulability, renderSchedulabilityLine } from './feature-schedulability.js'
 import { schedulabilityTickets } from './feature-schedulability-read.js'
 import type { FeatureSchedulability } from './feature-schedulability.js'
@@ -105,10 +107,17 @@ export const PORTFOLIO_CONTROLLER_WORKSPACE_TITLE = 'SuperAgent Portfolio Contro
 /** Read-only tools the controller may call in addition to its own tool. */
 export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'ask_user_question'] as const
 
-/** Every tool name a Portfolio Controller Session may call. */
+/**
+ * Every tool name a Portfolio Controller Session may call. The notification
+ * transport's `feishu_send_to_chat` is the one non-read-only addition: the
+ * Host executes it as the controller Session, so the guard admits it while
+ * the tool itself still delivers only to the conversation bound to that
+ * Session.
+ */
 export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
   ...PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  FEISHU_SEND_TOOL_NAME,
 ] as const
 
 /** `superagent_portfolio` actions that only schedule or read. */
@@ -138,7 +147,7 @@ export function portfolioControllerPrompt(): string {
     'You are the one persistent Portfolio Controller Session of Superagent Workbench. You are not bound to any Workspace.',
     'You schedule work across Workspaces; you never define it.',
     '',
-    'You may use only the read-only tools (read, glob, grep, ask_user_question) and `superagent_portfolio`:',
+    'You may use only the read-only tools (read, glob, grep, ask_user_question), `superagent_portfolio` and `feishu_send_to_chat` (the notification transport, which sends only to this controller Session\'s bound conversation):',
     '- action "workspaces": list the Superagent Workspaces and their roots.',
     '- action "dispatch_options": read-only choices for the human `/workspace-dispatch` command: every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card, or (with shortIds) resolve {workspaceTitle}.{feature} short ids into full Workspace roots — ambiguous ids return every candidate with its full path, unresolved ids are reported, and nothing is authorized.',
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
@@ -195,7 +204,8 @@ export function portfolioControllerToolDenial(
   if (!(PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the Portfolio Controller whitelist `
-        + '(superagent_portfolio and read-only tools). The Portfolio Controller schedules only: creating tickets, '
+        + '(superagent_portfolio, read-only tools and the feishu_send_to_chat notification transport). '
+        + 'The Portfolio Controller schedules only: creating tickets, '
         + 'changing acceptance criteria, writing Context authority and changing permission boundaries belong to '
         + 'each Workspace Domain Lead.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED' },

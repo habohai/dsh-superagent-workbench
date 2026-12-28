@@ -23,6 +23,7 @@ import {
   syncPortfolioControllerDshWorkspace,
 } from '../src/portfolio-controller.js'
 import { resolvePlanEntries } from '../src/workspace-run/plan.js'
+import { FEISHU_SEND_TOOL_NAME } from '../src/notification-transport.js'
 import { renderSchedulabilityLine } from '../src/feature-schedulability.js'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskPlan } from '../src/workspace-run/contracts.js'
@@ -121,12 +122,14 @@ test('a snapshot-only plan is complete until 13 turns pending, then the current 
   assert.deepEqual(missingPlanTaskIds(current, refreshed), [])
 })
 
-test('the Portfolio Controller whitelist allows only its own tool and read-only tools', () => {
+test('the Portfolio Controller whitelist allows its own tool, read-only tools and the notification transport', () => {
   assert.deepEqual(
     [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST],
-    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_CONTROLLER_TOOL_NAME],
+    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_CONTROLLER_TOOL_NAME, FEISHU_SEND_TOOL_NAME],
   )
   assert.equal(PORTFOLIO_CONTROLLER_TOOL_NAME, 'superagent_portfolio')
+  assert.equal(FEISHU_SEND_TOOL_NAME, 'feishu_send_to_chat')
+  assert.ok(portfolioControllerPrompt().includes('feishu_send_to_chat'))
 })
 
 test('only the exact controller Session is subject to the controller role guard', () => {
@@ -143,6 +146,15 @@ test('only the exact controller Session is subject to the controller role guard'
     assert.equal(portfolioControllerToolDenial('controller-session', 'ask_user_question', {}), undefined)
     assert.equal(
       portfolioControllerToolDenial('controller-session', 'superagent_portfolio', { action: 'workspaces' }),
+      undefined,
+    )
+    // The notification transport executes as the controller Session, so its
+    // send tool must pass the same guard; the tool's arguments stay its own.
+    assert.equal(
+      portfolioControllerToolDenial('controller-session', FEISHU_SEND_TOOL_NAME, {
+        chat: 'oc_notify',
+        text: 'a notification',
+      }),
       undefined,
     )
     for (const action of [

@@ -73,6 +73,7 @@ import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
   invalidVerificationConfigResults,
+  isVerificationReference,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   verificationGateResult,
@@ -343,6 +344,39 @@ function needsIntegrationEvidence(
   return !task.executionEntries.some(entry => (
     entry.status === 'done' && entry.reference === `integration:${task.id}`
   ))
+}
+
+/**
+ * The repository slots a Task actually integrated, read from the artifacts of
+ * its latest integration (`integration:<task>`) or post-integration
+ * verification (`verification:<task>`) Execution entry that recorded the
+ * per-repository outcome. A 0-commit write-scope repository is recorded as
+ * `not integrated` and is therefore absent: post-integration verification
+ * (inline and retry) covers only the repositories the Task actually merged.
+ * Returns undefined when no such record exists (for example an older ticket),
+ * so callers keep the previous all-repositories scope.
+ *
+ * @param task - one Task view carrying its append-only Execution entries.
+ * @returns the integrated repository slots, or undefined when unknown.
+ */
+export function integratedTaskRepos(task: TaskView): string[] | undefined {
+  for (let index = task.executionEntries.length - 1; index >= 0; index -= 1) {
+    const entry = task.executionEntries[index]
+    if (entry === undefined) continue
+    if (entry.reference !== `integration:${task.id}` && !isVerificationReference(entry.reference)) continue
+    if (entry.artifacts === undefined) continue
+    const repos: string[] = []
+    for (const artifact of entry.artifacts) {
+      // repoArtifact() writes `<repo>: merged <branch> (<head>) as merge commit ...`
+      // for every repository that was really merged.
+      const separator = artifact.indexOf(': merged ')
+      if (separator <= 0) continue
+      const repo = artifact.slice(0, separator)
+      if (!repos.includes(repo)) repos.push(repo)
+    }
+    return repos
+  }
+  return undefined
 }
 
 /**
@@ -694,10 +728,16 @@ export function createTaskIntegrationOperations(
       )
     }
     const recovered = input.sharedGate === undefined ? await recoverVerificationPacket(task) : undefined
+    // A verification re-run covers only the repositories the Task actually
+    // integrated. The artifacts of the latest integration / verification
+    // record list those repositories; a 0-commit no-op that was never merged
+    // is not among them, so its command is neither run nor able to block or
+    // dirty the retry. An explicit `repos` filter (closeout) still wins.
+    const scopedRepos = input.repos ?? integratedTaskRepos(task)
     const resources = recovered === undefined
       ? []
       : recovered.packet.resources.repos.filter(resource => (
-        input.repos === undefined || input.repos.includes(resource.repo)
+        scopedRepos === undefined || scopedRepos.includes(resource.repo)
       ))
     const directive = task.verify
     const skipReason = directive?.skip === true && directive.reason !== undefined && directive.reason !== ''
@@ -1015,12 +1055,16 @@ export function createTaskIntegrationOperations(
       if (isVerificationBlockedTask(task)) {
         // A Task blocked only by the post-integration verification gate can
         // re-run that verification after the next authorization. Nothing is
-        // merged again and no Worker is dispatched.
+        // merged again and no Worker is dispatched. The retry is scoped to
+        // the repositories the Task actually integrated: a 0-commit no-op is
+        // never verified and never reported in integratedRepos.
+        const retryRepos = integratedTaskRepos(task)
         const verified = await verifyTaskInternal({
           root,
           agent: input.agent,
           feature,
           task,
+          ...(retryRepos === undefined ? {} : { repos: retryRepos }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
           ...(input.progress === undefined ? {} : { onProgress: input.progress }),
@@ -1266,7 +1310,9 @@ export function createTaskIntegrationOperations(
         outcome: 'integrated',
         execution: recorded.task.execution as ExecutionState,
         integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
-        notIntegratedRepos: [],
+        notIntegratedRepos: repoResults
+          .filter(repo => repo.status === 'not-integrated')
+          .map(repo => repo.repo),
         repos: repoResults,
         cleanup,
         ...(gate === undefined ? {} : { verification: gate }),
@@ -1523,29 +1569,10 @@ export function createTaskIntegrationOperations(
       return await blocked(joined, problems)
     }
 
-    const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
-    if (emptyMerges.length > 0) {
-      const facts = emptyMerges.map(check => (
-        `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
-          + `0 commits after baseline ${check.baseline}`
-          + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
-      ))
-      throw new TaskIntegrationError(
-        'no-new-commits',
-        `no-new-commits: ${facts.join('; ')}. Refusing to integrate an empty merge; `
-          + 'the task worktree, task branch, and ticket stay in review.',
-        {
-          task: task.id,
-          repos: emptyMerges.map(check => ({
-            repo: check.repo,
-            branch: check.taskBranch,
-            baseline: check.baseline,
-            newCommits: check.newCommits,
-          })),
-        },
-      )
-    }
-
+    // A dirty task worktree is the reliable sign of a forgotten commit: the
+    // Worker changed files but never committed them. Check it before the
+    // all-zero refusal so that case is still refused naming the dirty paths,
+    // and never merge a partially committed Task. This gate is unchanged.
     const dirtyWorktrees = gateChecks.filter(check => check.dirtyPaths.length > 0)
     if (dirtyWorktrees.length > 0) {
       const facts = dirtyWorktrees.map((check) => {
@@ -1570,6 +1597,45 @@ export function createTaskIntegrationOperations(
           })),
         },
       )
+    }
+
+    // A write scope is permission to change, not an obligation to change.
+    // A repository with 0 commits after its baseline is a no-op: merge nothing
+    // for it, record not-integrated + reason in its result, and integrate the
+    // remaining repositories that carry real commits. Only a Task whose every
+    // repository has 0 commits is still refused.
+    const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
+    if (gateChecks.length > 0 && emptyMerges.length === gateChecks.length) {
+      const facts = emptyMerges.map(check => (
+        `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
+          + `0 commits after baseline ${check.baseline}`
+          + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
+      ))
+      throw new TaskIntegrationError(
+        'no-new-commits',
+        `no-new-commits: ${facts.join('; ')}. Refusing to integrate a Task with 0 commits in every repository: `
+          + 'at least one repository must carry a real commit after its baseline. '
+          + 'The task worktree, task branch, and ticket stay in review.',
+        {
+          task: task.id,
+          repos: emptyMerges.map(check => ({
+            repo: check.repo,
+            branch: check.taskBranch,
+            baseline: check.baseline,
+            newCommits: check.newCommits,
+          })),
+        },
+      )
+    }
+    const emptyMergeRepos = new Set(emptyMerges.map(check => check.repo))
+    for (const check of emptyMerges) {
+      const result = repoResults.find(candidate => candidate.repo === check.repo)
+      if (result === undefined) continue
+      result.status = 'not-integrated'
+      result.reason = `no-op: repository ${JSON.stringify(check.repo)} task branch `
+        + `${JSON.stringify(check.taskBranch)} has 0 commits after baseline ${check.baseline}; `
+        + 'a write scope permits changes but does not require them, so there is nothing to merge '
+        + 'and the repository was not integrated'
     }
 
     // A done Report for a write Task must name at least one commit that is
@@ -1659,6 +1725,11 @@ export function createTaskIntegrationOperations(
           if (result !== undefined) result.reason = stopReason
           break
         }
+        if (emptyMergeRepos.has(resource.repo)) {
+          // 0 commits after baseline is a no-op (recorded before this merge
+          // loop): do not merge anything for this repository.
+          continue
+        }
         let merged
         try {
           merged = await mergeTaskBranch(git, resource.requirementWorktree, resource.branch, input.signal)
@@ -1736,8 +1807,13 @@ export function createTaskIntegrationOperations(
     }
 
     // After the merge the Host runs the configured full verification in the
-    // requirement worktree of every repository the Task integrated. The
-    // ticket body may opt out explicitly with a reasoned `**Verify:** skip`.
+    // requirement worktree of every repository the Task integrated (never in
+    // a 0-commit no-op repository that was not merged). The ticket body may
+    // opt out explicitly with a reasoned `**Verify:** skip`.
+    const integratedRepoResults = repoResults.filter(result => result.status === 'integrated')
+    const integratedResources = packet.resources.repos.filter(resource => (
+      integratedRepoResults.some(result => result.repo === resource.repo)
+    ))
     let gate: VerificationGateResult | undefined
     if (!packet.readOnly) {
       const directive = task.verify
@@ -1745,7 +1821,7 @@ export function createTaskIntegrationOperations(
         ? directive.reason
         : undefined
       if (skipReason !== undefined) {
-        gate = verificationGateResult(packet.resources.repos.map(resource => ({
+        gate = verificationGateResult(integratedResources.map(resource => ({
           repo: resource.repo,
           requirementPath: resource.requirementWorktree,
           status: 'skipped' as const,
@@ -1758,7 +1834,7 @@ export function createTaskIntegrationOperations(
         // `verify` table is only the fallback when that file is absent.
         const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: verifyConfig })
         if (resolved.source === 'invalid') {
-          gate = verificationGateResult(invalidVerificationConfigResults(packet.resources.repos, resolved.message))
+          gate = verificationGateResult(invalidVerificationConfigResults(integratedResources, resolved.message))
         } else if (resolved.config.timing === 'each') {
           // The inline post-merge verification shares the verification read
           // lock: a concurrent merge waits for it, while the write lock the
@@ -1775,6 +1851,11 @@ export function createTaskIntegrationOperations(
             const outputs = new Map<string, VerificationOutput>()
             const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
             for (const resource of packet.resources.repos) {
+              // A 0-commit write-scope repository is a no-op and was not
+              // merged; post-integration verification only covers the
+              // repositories this Task actually integrated.
+              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
+              if (repoResult?.status !== 'integrated') continue
               const repoConfig = resolved.config.repos[resource.repo]
               await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
               const result = await verifyRequirementWorktree({
@@ -1794,7 +1875,6 @@ export function createTaskIntegrationOperations(
                   .join('\n'),
               })
               results.push(result)
-              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
               if (repoResult !== undefined) repoResult.verification = result
             }
             // Persist the full failed output and name its path on the failed repos.
@@ -1871,12 +1951,15 @@ export function createTaskIntegrationOperations(
     }
 
     const verification = [
-      ...repoResults.map(result => (
+      ...integratedRepoResults.map(result => (
         `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
           + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
       )),
-      ...repoResults.map(result => (
+      ...integratedRepoResults.map(result => (
         `repository ${result.repo}: requirement HEAD ${result.mergeCommit} differs from baseline ${result.baseline}`
+      )),
+      ...repoResults.filter(result => result.status === 'not-integrated').map(result => (
+        `repository ${result.repo}: no-op, 0 commits after baseline ${result.baseline}; not merged: ${result.reason}`
       )),
       `Worker Report commits verified inside baseline..taskBranch: ${commitCheck.verified.join(', ')}`,
       ...(gate === undefined ? [] : gate.verification),
@@ -1944,8 +2027,11 @@ export function createTaskIntegrationOperations(
         if (resolved.source !== 'invalid' && resolved.config.timing !== 'closeout') return undefined
       }
       const recovered = await recoverVerificationPacket(task)
+      // Share only over the repositories this verification will really cover:
+      // without an explicit filter that is the Task's integrated repositories.
+      const scopedRepos = target.repos ?? integratedTaskRepos(task)
       const resources = recovered.packet.resources.repos.filter(resource => (
-        target.repos === undefined || target.repos.includes(resource.repo)
+        scopedRepos === undefined || scopedRepos.includes(resource.repo)
       ))
       if (resources.length === 0) return undefined
       const pairs: string[] = []

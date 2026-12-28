@@ -31,6 +31,7 @@ import type { WorkspaceRunExecution } from '../src/workspace-run/run-state.js'
 import type {
   ActiveRunControl,
   SettledDispatch,
+  StopState,
   WorkspaceRunTaskPlan,
   WorkspaceRunTaskResult,
 } from '../src/workspace-run/contracts.js'
@@ -341,6 +342,138 @@ function pendingVerificationRun(overrides: { integration?: unknown; requestId?: 
     { applyWorktreeRequest: async () => undefined } as never,
   )
   return { run, queue, queueOperations }
+}
+
+/**
+ * Build one run execution whose only work is a reviewed Task waiting for its
+ * integration request, plus a fake queue that records every submission.
+ * `autoFail` makes the first request terminal `failed` at submission time;
+ * otherwise it starts `running` and `failRequest` marks it terminal later.
+ */
+function reviewedIntegrationRun(options: { autoFail?: boolean } = {}) {
+  const key = 'ws\u0000demo'
+  const grantId = 'grant-1'
+  const task = blockedTask('review')
+  const requests = new Map<string, IntegrationQueueRequest>()
+  const submitted: IntegrationQueueRequest[] = []
+  let nextRequest = 0
+  const failure = {
+    name: 'TaskIntegrationError',
+    code: 'dirty-task-worktree',
+    message: 'dirty-task-worktree: repository "repo-a" task worktree is not clean: leftover.txt',
+  }
+  const failedResult = { outcome: 'error', message: failure.message, failure }
+  const integration = {
+    async enqueueIntegrate(input: { task: string }): Promise<IntegrationQueueRequest> {
+      nextRequest += 1
+      const at = `2026-12-22T10:00:0${nextRequest}.000Z`
+      const request: IntegrationQueueRequest = {
+        id: `req-${nextRequest}`,
+        kind: 'integrate',
+        workspace: '/ws',
+        feature: 'demo',
+        task: input.task,
+        submitter: 's1',
+        status: options.autoFail === true ? 'failed' : 'running',
+        attempts: 1,
+        result: options.autoFail === true ? failedResult : null,
+        createdAt: at,
+        updatedAt: at,
+      }
+      requests.set(request.id, request)
+      submitted.push(request)
+      return request
+    },
+    async enqueueVerify(): Promise<IntegrationQueueRequest> {
+      throw new Error('an integration-only fixture must not submit a verification request')
+    },
+    async enqueueCreateWorktree(): Promise<IntegrationQueueRequest> {
+      throw new Error('an integration-only fixture must not submit a worktree request')
+    },
+    async queueRequest(id: string): Promise<IntegrationQueueRequest | undefined> {
+      return requests.get(id)
+    },
+    async waitQueueRequest(): Promise<IntegrationQueueRequest> {
+      throw new Error('an integration-only fixture does not block in the queue wait')
+    },
+    onQueueProgress(): () => void {
+      return () => undefined
+    },
+  }
+  const runControl: ActiveRunControl = {
+    workspace: '/ws',
+    feature: 'demo',
+    ownerSessionId: 's1',
+    grantId,
+    hardStop: new AbortController(),
+    stopInterrupt: new AbortController(),
+    runningWorkers: new Set<string>(),
+    taskStops: new Map<string, AbortController>(),
+    taskWorkers: new Map<string, string>(),
+  }
+  const progress = emptyRunProgress()
+  const run = {
+    rt: {
+      ctx: { logger: { warn: () => undefined } },
+      tasks: {
+        async readiness() {
+          return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
+        },
+        async read() {
+          return { workspace: '/ws', feature: 'demo', task }
+        },
+      },
+      store: fakeStore(key, grantId),
+      integration: integration as never,
+      context: { async append() { return { id: 'ctx-1' } } },
+      verifyTiming: 'each',
+      heartbeatIntervalMs: 1_000,
+      blockedIntegrationWaits: new Set<string>(),
+    },
+    input: { agent: { id: 's1' }, plan: [] },
+    agent: { id: 's1' },
+    sessionId: 's1',
+    root: '/ws',
+    feature: 'demo',
+    key,
+    runGrantId: grantId,
+    invocationSeq: 0,
+    maxConcurrent: 3,
+    orchestratorScope: undefined,
+    lease: { release: async () => undefined },
+    runControl,
+    progress,
+    taskResults: new Map<string, WorkspaceRunTaskResult>(),
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    attempts: new Map<string, number>([[task.id, 1]]),
+    launched: new Set<string>(),
+    inFlight: new Map<string, Promise<void>>(),
+    settled: [] as SettledDispatch[],
+    plans: new Map<string, WorkspaceRunTaskPlan>(),
+    closeoutRepos: new Map<string, { repo: string; requirementPath: string; taskId: string }>(),
+    pendingOps: progress.pending,
+    integrationDue: new Set<string>([task.id]),
+    warnings: [] as string[],
+    verificationTaskIds: [],
+    closeoutVerifiedRepos: [] as string[],
+    capacityWaits: new Map<string, string>(),
+    stop: undefined as StopState | undefined,
+  }
+  const helpers = createRunStateHelpers(run as unknown as WorkspaceRunExecution)
+  const queueOperations = createIntegrationQueue(
+    run as unknown as WorkspaceRunExecution,
+    helpers,
+    { applyWorktreeRequest: async () => undefined } as never,
+  )
+  const failRequest = (id: string): void => {
+    const request = requests.get(id)
+    assert.ok(request)
+    requests.set(id, { ...request, status: 'failed', result: failedResult })
+  }
+  return { run, queueOperations, submitted, failRequest }
 }
 
 test('a ticket absorbed while waiting on verification is dispatched without touching the queue request', async () => {
@@ -1517,4 +1650,72 @@ test('the verify lane priority does not change the integration lane FIFO order',
     assert.deepEqual([...verifySeen].sort(), ['demo/08', 'demo/09'], 'the verify lane still drains its own queued requests')
     queue.stop()
   })
+})
+
+test('an integrate failure stops the run after one request instead of requeueing the review ticket', async () => {
+  const { run, queueOperations, submitted } = reviewedIntegrationRun({ autoFail: true })
+
+  assert.equal(await queueOperations.integrateReviewed(), true, 'the reviewed Task starts its integration')
+  assert.equal(submitted.length, 1)
+  assert.equal(run.stop?.reason, 'integration-failed')
+  assert.equal(run.stop?.taskId, 'demo/01')
+  assert.match(run.stop?.message ?? '', /Task demo\/01 integration could not run: dirty-task-worktree/u)
+  assert.match(run.stop?.message ?? '', /leftover\.txt/u)
+  assert.equal(run.taskResults.get('demo/01')?.outcome, 'integration-error')
+  assert.deepEqual(run.stoppedTaskIds, ['demo/01'])
+  assert.equal(run.integrationDue.has('demo/01'), false,
+    'submitting the integration consumed the one-shot integrationDue entitlement')
+
+  assert.equal(await queueOperations.integrateReviewed(), false,
+    'the failed integration must not be requeued through integrationDue while run.stop exists')
+  assert.equal(submitted.length, 1, 'exactly one integrate request was sent')
+  assert.equal(await queueOperations.integrateReviewed(), false)
+  assert.equal(submitted.length, 1, 'no tight loop of repeated integrate requests')
+})
+
+test('a queued integrate that ends failed sets run.stop and is never resubmitted from the same review ticket', async () => {
+  const { run, queueOperations, submitted, failRequest } = reviewedIntegrationRun()
+
+  assert.equal(await queueOperations.integrateReviewed(), true)
+  assert.equal(submitted.length, 1)
+  assert.equal(run.stop, undefined, 'a running integration has not failed yet')
+  assert.equal(run.pendingOps.length, 1)
+  assert.equal(run.integrationDue.has('demo/01'), false, 'the submission already consumed the entitlement')
+
+  failRequest('req-1')
+  assert.equal(await queueOperations.applyPendingResults(), true, 'the terminal failed request is reaped')
+  assert.equal(run.pendingOps.length, 0)
+  const failedStop = run.stop as StopState | undefined
+  assert.equal(failedStop?.reason, 'integration-failed')
+  assert.match(failedStop?.message ?? '', /dirty-task-worktree/u)
+
+  assert.equal(await queueOperations.integrateReviewed(), false)
+  assert.equal(submitted.length, 1, 'the same review ticket is not requeued after the failed request')
+})
+
+test('a Worker that finished before a soft stop is still integrated once, then the stop blocks new integrations', async () => {
+  const { run, queueOperations, submitted, failRequest } = reviewedIntegrationRun()
+  run.stop = { reason: 'soft-stop', message: 'A human requested a soft stop.' }
+
+  assert.equal(await queueOperations.integrateReviewed(), true,
+    'the reviewed result of the allowed-to-finish Worker is integrated')
+  assert.equal(submitted.length, 1)
+  assert.equal(run.integrationDue.has('demo/01'), false, 'the one-shot entitlement is spent')
+
+  failRequest('req-1')
+  assert.equal(await queueOperations.applyPendingResults(), true)
+  assert.equal(run.stop?.reason, 'soft-stop', 'the first recorded stop reason is kept')
+
+  assert.equal(await queueOperations.integrateReviewed(), false,
+    'the consumed entitlement cannot bypass the soft-stop filter again')
+  assert.equal(submitted.length, 1)
+})
+
+test('a review ticket is not integrated after an unrelated run.stop without an integrationDue entitlement', async () => {
+  const { run, queueOperations, submitted } = reviewedIntegrationRun()
+  run.integrationDue.clear()
+  run.stop = { reason: 'soft-stop', message: 'A human requested a soft stop.' }
+
+  assert.equal(await queueOperations.integrateReviewed(), false)
+  assert.equal(submitted.length, 0)
 })

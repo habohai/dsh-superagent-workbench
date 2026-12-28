@@ -182,17 +182,21 @@ async function* emitText(text, id = 'text-1') {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
+}
+
+/** Whether this model request carries a Worker Task Packet prompt. */
+function isWorkerRequest(options) {
+  const text = (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+  return /# Task Packet \S+ — /u.test(text)
 }
 
 async function* emitToolCall(name, value, id = 'tool-call') {
@@ -250,9 +254,8 @@ function watchAllSubagents() {
 
 async function reportOnce(value) {
   return async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
-      yield* emitStructured(value)
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+      yield* emitReport(value)
       return
     }
     yield* emitText('final answer')
@@ -394,6 +397,7 @@ Existing comment stays.
   const childLogText = JSON.stringify(childLog.events)
   assert.match(childLogText, /## Task contract/)
   assert.match(childLogText, /## Delivery contract/)
+  assert.match(childLogText, /8 skipped \/ 0 passed/, 'the Delivery contract teaches that all-skipped is not a verification pass')
   assert.match(childLogText, /Build the header widget\./)
   assert.equal(childLogText.includes(parentOnly), false, 'the Worker does not inherit parent conversation')
   assert.equal(childLogText.includes('UNRELATED-CONTEXT-STATEMENT-DO-NOT-INCLUDE'), false,
@@ -449,10 +453,9 @@ Existing comment stays.
 test('the Worker scope allows only Task Packet tools and skills; plugin tools and skills are denied and it cannot write tickets or Context', async () => {
   const gate = deferred()
   const calls = registerAdapter('harness-restrict', async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
       await gate.promise
-      yield* emitStructured(report())
+      yield* emitReport(report())
       return
     }
     yield* emitText('final answer')
@@ -498,7 +501,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(runningTask.worker, child.id, 'the ticket points at the active Worker while running')
 
     const visible = ctx.tools.getAll(childAgent).map(entry => entry.name)
-    for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
+    for (const allowed of ['read', 'write', 'bash', 'skill']) {
       assert.ok(visible.includes(allowed), `Worker tool list includes ${allowed}: ${visible.join(', ')}`)
     }
     for (const denied of [
@@ -580,7 +583,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   const workerCall = calls.find(call => String(call.sessionId) === child.id)
   assert.ok(workerCall, 'the Worker made a model request')
   const requestTools = workerCall.tools.map(tool => tool.name)
-  for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
+  for (const allowed of ['read', 'write', 'bash', 'skill']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
   for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
@@ -652,6 +655,61 @@ test('invalid business Reports do not fake success and preserve the task worktre
   }
 })
 
+test('all-skipped verification is not a verification pass for a done Report', async () => {
+  const skippedTask = await prepareTask(
+    'worker-all-skipped',
+    'harness-all-skipped',
+    await reportOnce(report({ verification: ['Playwright: 8 skipped / 0 passed'] })),
+  )
+  const skippedResult = await callTool(ctx, skippedTask.agent, WORKER_TOOL, packetArgs())
+  assert.equal(skippedResult.isError, false, skippedResult.text)
+  const skippedOutcome = skippedResult.result.value
+  assert.equal(skippedOutcome.outcome, 'invalid-report')
+  assert.equal(skippedOutcome.report, undefined)
+  assert.equal(skippedOutcome.execution, 'failed', 'an all-skipped done Report never reaches review')
+  assert.match(skippedOutcome.message, /all-skipped/i)
+  assert.match(skippedOutcome.message, /not a verification pass/i)
+  const skippedTicket = await readFile(skippedTask.ticketPath, 'utf8')
+  assert.match(skippedTicket, /^\*\*Execution:\*\* failed$/m)
+  assert.match(skippedTicket, /^\*\*Reports:\*\* 1:failed$/m)
+  assert.equal(skippedOutcome.reportStatus, 'failed')
+
+  // Real pass and fail evidence keeps the pre-existing behavior.
+  for (const [label, verification] of [
+    ['pass', ['pnpm test: 12 passed, 0 failed']],
+    ['fail', ['pnpm test: 2 failed, 0 passed']],
+  ]) {
+    const provider = `harness-verification-${label}`
+    const prepared = await prepareTask(
+      `worker-verification-${label}`,
+      provider,
+      await reportOnce(report({ verification })),
+    )
+    const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+    assert.equal(result.isError, false, result.text)
+    assert.equal(result.result.value.outcome, 'done', `${label} evidence is not rejected by the all-skipped rule`)
+    assert.equal(result.result.value.execution, 'review')
+  }
+
+  // A non-done Report may carry all-skipped evidence when it names the skip
+  // reason and what is missing for the acceptance checks to run.
+  const blockedTask = await prepareTask(
+    'worker-all-skipped-blocked',
+    'harness-all-skipped-blocked',
+    await reportOnce(report({
+      status: 'blocked',
+      verification: ['Playwright: 8 skipped / 0 passed'],
+      unresolved: ['The task worktree has no browser binaries for Playwright.'],
+      continuation: 'Blocked: all 8 Playwright acceptance checks were skipped because the browser binaries are missing.',
+    })),
+  )
+  const blockedResult = await callTool(ctx, blockedTask.agent, WORKER_TOOL, packetArgs())
+  assert.equal(blockedResult.isError, false, blockedResult.text)
+  assert.equal(blockedResult.result.value.outcome, 'blocked')
+  assert.equal(blockedResult.result.value.execution, 'blocked')
+  assert.equal(blockedResult.result.value.report.status, 'blocked')
+})
+
 test('a Worker that finishes without a structured Report is recorded as failed, never as success', async () => {
   const { agent, ticketPath, taskRoot, workspace } = await prepareTask(
     'worker-missing-report',
@@ -666,7 +724,7 @@ test('a Worker that finishes without a structured Report is recorded as failed, 
   assert.equal(outcome.outcome, 'invalid-report')
   assert.equal(outcome.report, undefined)
   assert.equal(outcome.execution, 'failed')
-  assert.match(outcome.message, /without submitting a structured Report|stopped with reason|Invalid structured Report/i)
+  assert.match(outcome.message, /not valid JSON|Invalid structured Report/i)
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* failed$/m)
   assert.match(ticket, /^\*\*Reports:\*\* 1:failed$/m)
@@ -768,7 +826,6 @@ test('a read-only Task runs at the Workspace root with a read-only tool scope an
   assert.ok(workerCall, 'the read-only Worker made a model request')
   const tools = workerCall.tools.map(tool => tool.name)
   assert.ok(tools.includes('read'))
-  assert.ok(tools.includes('structured_output'))
   for (const denied of ['write', 'edit', 'apply_patch', 'bash', 'subagent', 'superagent_task']) {
     assert.equal(tools.includes(denied), false, `read-only Worker excludes ${denied}`)
   }
@@ -909,8 +966,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
   const workerReady = deferred()
   const workerGate = deferred()
   registerAdapter('harness-aux', async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (!hasStructured) {
+    if (!isWorkerRequest(options)) {
       auxStarted.resolve()
       await auxGate.promise
       yield* emitText('auxiliary completed its read-only probe')
@@ -927,7 +983,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
     }
     workerReady.resolve()
     await workerGate.promise
-    yield* emitStructured(report())
+    yield* emitReport(report())
   })
   const { workspace, agent } = await createBoundWorkspaceWithRepos(
     'worker-aux',
@@ -1061,4 +1117,125 @@ test('a Worker Report whose needs conflict with its status is an invalid Report,
   assert.match(ticket, /^- \*\*Status:\*\* failed$/m)
   assert.match(ticket, /^- \*\*Summary:\*\* Invalid structured Report:/m)
   assert.equal(ticket.includes('**Needs:**'), false)
+})
+
+test('worker.timeoutMs cancels a stalled Worker, blocks the Ticket with worker-timeout and never re-dispatches', async () => {
+  const otherHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  let handle
+  const otherDisposers = []
+  try {
+    const otherCtx = otherHost.ctx
+    const otherPlugin = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'index.js')).href)
+    await otherCtx.plugin(otherPlugin, otherPlugin.Config({ worker: { timeoutMs: 300 } }))
+
+    const provider = 'worker-timeout-adapter'
+    let modelCalls = 0
+    class StalledAdapter extends LlmAdapter {
+      async *stream(options) {
+        modelCalls += 1
+        await new Promise(resolve => {
+          if (options.signal?.aborted) {
+            resolve()
+            return
+          }
+          options.signal?.addEventListener('abort', resolve, { once: true })
+        })
+      }
+    }
+    otherDisposers.push(otherCtx.llm.registerAdapter([provider], new StalledAdapter()))
+
+    const base = await mkdtemp(join(otherHost.home, 'worker-timeout-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'worker timeout workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/worker-timeout-0' }],
+    })
+    handle = await otherCtx.agents.create({
+      sessionId: 'worker-timeout-main',
+      meta: { cwd: base },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    const agent = handle.agent
+    const entered = await callTool(otherCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+    const root = await realpath(workspace)
+    const ticketPath = await writeTicket(
+      root,
+      'demo',
+      '01-build-widget.md',
+      '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None (can start immediately)\n\n'
+        + '**Status:** ready-for-agent\n**Execution:** pending\n\n- [ ] Preserve this checklist item\n',
+    )
+    const worktree = await callTool(otherCtx, agent, TASK_TOOL, {
+      action: 'create_worktree',
+      feature: 'demo',
+      task: 'demo/01',
+      repos: ['repo-a'],
+    })
+    assert.equal(worktree.isError, false, worktree.text)
+
+    const started = []
+    const release = otherCtx.on('subagent/start', info => { started.push(info) }, { global: true })
+    let dispatched
+    try {
+      dispatched = await callTool(otherCtx, agent, WORKER_TOOL, packetArgs())
+    } finally {
+      release()
+    }
+
+    assert.equal(dispatched.isError, false, dispatched.text)
+    const value = dispatched.result.value
+    assert.equal(value.outcome, 'blocked', 'the public outcome stays inside the Worker tool schema enum')
+    assert.equal(value.execution, 'blocked')
+    assert.equal(value.reportStatus, 'blocked')
+    assert.match(value.message, /worker-timeout/u)
+    assert.match(value.message, /worker\.timeoutMs=300/u)
+    assert.match(value.message, /timed out after \d+ms/u)
+    assert.match(value.message, /last progress:/u)
+    assert.equal(started.length, 1, 'exactly one Worker was ever published for the stalled dispatch')
+    assert.equal(modelCalls, 1, 'the stalled Worker made its model call once and was then cancelled')
+
+    const ticket = await readFile(ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+    assert.match(ticket, /^\*\*Worker:\*\* none$/m)
+    assert.match(ticket, /^\*\*Reports:\*\* 1:blocked$/m)
+    assert.match(ticket, /^### Execution 1$/m)
+    assert.match(ticket, /^- \*\*Status:\*\* blocked$/m)
+    assert.match(ticket, new RegExp(`^- \\*\\*Worker:\\*\\* ${value.worker}$`, 'm'))
+    assert.match(ticket, /^- \*\*Summary:\*\* .*worker-timeout/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*timed out after \d+ms/mu)
+    assert.match(ticket, /^- \*\*Summary:\*\* .*last progress:/mu)
+    assert.match(ticket, /^- \*\*Needs:\*\* blocked$/m)
+    assert.equal(ticket.includes('**Status:** failed'), false, 'a watchdog cancel never records failed')
+
+    const listed = await callTool(otherCtx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
+    assert.equal(listed.isError, false, listed.text)
+    const task = listed.result.value.tasks.find(candidate => candidate.id === 'demo/01')
+    assert.equal(task.execution, 'blocked')
+    assert.equal(task.worker, 'none')
+    assert.equal(task.reportsSummary, '1:blocked')
+
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(started.length, 1, 'the Host does not automatically re-dispatch the timed-out Worker')
+    assert.equal(modelCalls, 1, 'no second Worker model call was made')
+  } finally {
+    for (const dispose of otherDisposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the registration.
+      }
+    }
+    try {
+      await handle?.dispose()
+    } catch {
+      // The Host may already have disposed the handle.
+    }
+    await otherHost.close()
+  }
 })
