@@ -160,11 +160,11 @@ export interface VerificationRepoResult {
   /** Requirement HEAD after the judged (last) command run. */
   headAfter?: string
   /**
-   * The requirement HEAD the verification started from: the target commit it
-   * was pinned to before the first command ran. With the per-Workspace
-   * verify/merge lock held, a passing or failing verification is about this
-   * commit (HEAD stays unchanged during the command); a superseded verdict
-   * names it as the target that was invalidated.
+   * The requirement HEAD of the judged (last) verification attempt: the commit
+   * the verdict is about (the HEAD the last command run started from). Without
+   * a HEAD move that is the HEAD before the first command ran; after an
+   * automatic requeue it is the new HEAD the last attempt started from. A
+   * superseded verdict names the target of its invalidated last attempt.
    */
   verifiedCommit?: string
   /**
@@ -753,23 +753,27 @@ export async function verifyRequirementWorktree(input: {
 
   // Decide between reusing a passing verdict, running only the impacted tests,
   // or running the full configured command (verify-efficiency/02). Every
-  // undecidable case is the safe full-command fallback.
+  // undecidable case is the safe full-command fallback. The same planner runs
+  // again for after.head when a concurrent merge moves HEAD mid-verification
+  // (verify-efficiency/04), so a requeued attempt never runs a selection that
+  // was derived from the old HEAD's changed paths.
+  const planForHead = async (head: string): Promise<VerificationSelectionPlan> => await planVerificationSelection({
+    repo: input.repo,
+    requirementPath: input.requirementPath,
+    head,
+    config: {
+      command,
+      timeoutMs,
+      ...(config.affected === undefined ? {} : { affected: config.affected }),
+    },
+    ...(input.ledgerEntry === undefined ? {} : { ledgerEntry: input.ledgerEntry }),
+    ...(input.ledgerWarning === undefined ? {} : { ledgerWarning: input.ledgerWarning }),
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   let plan: VerificationSelectionPlan | undefined
   if (before.head !== undefined && before.head !== '') {
-    plan = await planVerificationSelection({
-      repo: input.repo,
-      requirementPath: input.requirementPath,
-      head: before.head,
-      config: {
-        command,
-        timeoutMs,
-        ...(config.affected === undefined ? {} : { affected: config.affected }),
-      },
-      ...(input.ledgerEntry === undefined ? {} : { ledgerEntry: input.ledgerEntry }),
-      ...(input.ledgerWarning === undefined ? {} : { ledgerWarning: input.ledgerWarning }),
-      git: input.git,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
+    plan = await planForHead(before.head)
   }
   let selection: VerificationSelectionEvidence | undefined = plan?.evidence
 
@@ -818,28 +822,44 @@ export async function verifyRequirementWorktree(input: {
     }
   }
 
-  const affectedRun = plan?.evidence.mode === 'affected' ? plan.affected : undefined
-  const runCommand = affectedRun?.command ?? command
-  const runTimeoutMs = affectedRun?.timeoutMs ?? timeoutMs
-  const runEnvironment = affectedRun?.env
+  // Run the commands of one selection plan: the affected command selected for
+  // this HEAD, or the configured full command. A replanned attempt can change
+  // both the command and its environment.
+  const runFor = async (chosen: VerificationSelectionPlan | undefined): Promise<{
+    run: VerificationCommandResult
+    command: string
+    timeoutMs: number
+  }> => {
+    const affectedRun = chosen?.evidence.mode === 'affected' ? chosen.affected : undefined
+    const chosenCommand = affectedRun?.command ?? command
+    const chosenTimeoutMs = affectedRun?.timeoutMs ?? timeoutMs
+    const result = await runVerificationCommand({
+      command: chosenCommand,
+      cwd: input.requirementPath,
+      timeoutMs: chosenTimeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
+      ...(affectedRun?.env === undefined ? {} : { env: affectedRun.env }),
+    })
+    return { run: result, command: chosenCommand, timeoutMs: chosenTimeoutMs }
+  }
 
   const problems: string[] = []
   const headMoves: VerificationHeadMove[] = []
   let headBefore = before.head
   let attempts = 1
-  let run = await runVerificationCommand({
-    command: runCommand,
-    cwd: input.requirementPath,
-    timeoutMs: runTimeoutMs,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-    ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
-    ...(runEnvironment === undefined ? {} : { env: runEnvironment }),
-  })
+  let attempt = await runFor(plan)
+  let run = attempt.run
+  let runCommand = attempt.command
+  let runTimeoutMs = attempt.timeoutMs
   let after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   // A concurrent merge by another feature advances the same requirement
   // worktree while the command runs, so the verdict belongs to a tree that no
-  // longer exists. Never judge that run: re-run the verification once on the
-  // new HEAD (the automatic requeue) and judge only the last attempt.
+  // longer exists. Never judge that run: re-plan for after.head and re-run the
+  // verification once on the new HEAD (the automatic requeue), judging only the
+  // last attempt. The new plan is derived from after.head — new HEAD, new
+  // changed paths, new selected tests — and an undecidable new HEAD falls back
+  // to the full command. The old HEAD's selection is never judged as a pass.
   while (
     attempts < VERIFICATION_ATTEMPTS
     && after.error === undefined
@@ -849,15 +869,33 @@ export async function verifyRequirementWorktree(input: {
   ) {
     headMoves.push({ from: headBefore, to: after.head })
     headBefore = after.head
+    const replanned = await planForHead(headBefore)
+    if (replanned.evidence.mode === 'reused') {
+      // The new HEAD is already covered by a passing ledger verdict (the same
+      // HEAD, or documentation-only changes since it). A requeued attempt
+      // must not report "reused; no command ran" for a HEAD that just moved
+      // under it, so re-verify this HEAD with the full configured command.
+      plan = {
+        evidence: {
+          mode: 'full',
+          verifiedHead: headBefore,
+          reason: `the requeued HEAD ${headBefore} matches a passing ledger verdict, but after a HEAD move `
+            + 'during verification the full command re-verifies it instead of reusing a command result',
+          ...(replanned.evidence.changedPaths === undefined
+            ? {}
+            : { changedPaths: replanned.evidence.changedPaths }),
+          fallback: true,
+        },
+      }
+    } else {
+      plan = replanned
+    }
+    selection = plan.evidence
     attempts += 1
-    run = await runVerificationCommand({
-      command: runCommand,
-      cwd: input.requirementPath,
-      timeoutMs: runTimeoutMs,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-      ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
-      ...(runEnvironment === undefined ? {} : { env: runEnvironment }),
-    })
+    attempt = await runFor(plan)
+    run = attempt.run
+    runCommand = attempt.command
+    runTimeoutMs = attempt.timeoutMs
     after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   }
   if (after.error !== undefined) {
@@ -915,10 +953,13 @@ export async function verifyRequirementWorktree(input: {
     timeoutMs: runTimeoutMs,
     durationMs: run.durationMs,
     ...(run.exitCode === null || run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
-    ...(before.head === undefined ? {} : { verifiedCommit: before.head, verifiedHead: before.head }),
+    // The judged (last) attempt is about the HEAD it started from: after a
+    // requeue that is the new after.head, never the target the invalidated
+    // first attempt started from.
+    ...(headBefore === undefined ? {} : { verifiedCommit: headBefore, verifiedHead: headBefore }),
     ...(selection === undefined ? {} : { selection }),
-    ...(plan?.evidence.mode === 'affected' && plan.evidence.selectedTests !== undefined
-      ? { selectedTests: plan.evidence.selectedTests }
+    ...(selection?.mode === 'affected' && selection.selectedTests !== undefined
+      ? { selectedTests: selection.selectedTests }
       : {}),
     ...(headBefore === undefined ? {} : { headBefore }),
     ...(after.head === undefined ? {} : { headAfter: after.head }),
@@ -1352,7 +1393,9 @@ function normalizeLedgerPass(value: unknown): VerificationLedgerPass | undefined
   return {
     head: value.head,
     kind: value.kind,
-    fullCommand: value.fullCommand,
+    // Normalize on read as well: older ledgers recorded the raw configured
+    // command while planning compares the trimmed one.
+    fullCommand: value.fullCommand.trim(),
     command: value.command,
     ...(selectedTests === undefined ? {} : { selectedTests }),
     ...(typeof value.affectedSignature === 'string' ? { affectedSignature: value.affectedSignature } : {}),
@@ -1489,7 +1532,11 @@ export async function recordVerificationLedgerPass(input: {
   const pass: VerificationLedgerPass = {
     head,
     kind,
-    fullCommand: input.fullCommand,
+    // The configured full command is compared after trimming (the planning
+    // side trims too), so store the same normalized value. Otherwise a
+    // command with leading/trailing whitespace never hits same-HEAD or
+    // docs-only reuse.
+    fullCommand: input.fullCommand.trim(),
     command: result.command ?? input.fullCommand,
     ...(selectedTests === undefined ? {} : { selectedTests: [...selectedTests] }),
     ...(kind === 'affected' && input.affectedSignature !== undefined
@@ -1703,7 +1750,11 @@ async function changedPathsSince(
     return { ok: false, error: `cannot prove ${from} is an ancestor of ${to}: ${errorText(error)}` }
   }
   try {
-    const diff = await git.run(['diff', '--name-only', from, to], options)
+    // --no-renames lists a rename as a deletion of the old path plus an
+    // addition of the new one. With rename detection on, git reports only the
+    // destination, so moving a source file into docs/ would look like a
+    // docs-only change and be reused without running any test.
+    const diff = await git.run(['diff', '--name-only', '--no-renames', from, to], options)
     return {
       ok: true,
       paths: diff.stdout.split(/\r?\n/u).map(line => line.trim()).filter(line => line !== ''),
@@ -1816,7 +1867,7 @@ export async function planVerificationSelection(input: {
   const lastPassed = entry?.lastPassed
   const lastPassedSignature = lastPassed?.kind === 'affected' ? lastPassed.affectedSignature : undefined
   const lastPassedValid = lastPassed !== undefined
-    && lastPassed.fullCommand === configCommand
+    && lastPassed.fullCommand.trim() === configCommand
     && (lastPassed.kind === 'full'
       || (lastPassedSignature !== undefined
         && lastPassedSignature === affectedConfigSignature(input.config.affected)))
@@ -1843,7 +1894,7 @@ export async function planVerificationSelection(input: {
       ? 'no passing full verification is recorded for this repository; the full verification must run'
       : `${input.ledgerWarning}; no previous passing full verification can be used, so the full verification must run`)
   }
-  if (lastFull.fullCommand !== configCommand) {
+  if (lastFull.fullCommand.trim() !== configCommand) {
     return full('the configured verification command changed since the last full verification; '
       + 'the old pass is not valid for the current command, so the full verification must run')
   }
