@@ -45,6 +45,9 @@ const FAILURE_ITEM_LIMIT = 300
  */
 const VERIFICATION_ATTEMPTS = 2
 
+/** How often a running verification reports its accumulated output while it runs. */
+const OUTPUT_STREAM_INTERVAL_MS = 250
+
 /** One captured verification command output for the persisted failure log. */
 export interface VerificationOutput {
   stdout: string
@@ -186,9 +189,11 @@ export interface VerificationRepoResult {
   /** One-line, human-readable result summary. */
   summary: string
   /**
-   * Workspace-relative path of the persisted full-output log. Present only
-   * for a failed, timed-out, dirty or superseded run whose output was saved;
-   * a passing verification never writes or names a log.
+   * Workspace-relative path of the persisted full-output log. Present for a
+   * failed, timed-out, dirty or superseded run whose output was saved, and for
+   * a passing verify request (closeout / verification retry), which also writes
+   * a log so its result stays locatable. Inline integration verification still
+   * writes a log only on failure.
    */
   logPath?: string
 }
@@ -375,7 +380,12 @@ function errorText(error: unknown): string {
  * Execute one verification command through the platform shell with a hard
  * timeout and optional abort signal. The whole process group is killed on
  * timeout/abort so a lingering child cannot keep the gate waiting.
- * @param input - command text, working directory, timeout, and signal.
+ *
+ * `onOutput` is called while the command is still running (throttled to one
+ * snapshot per `OUTPUT_STREAM_INTERVAL_MS`) and once more with the final
+ * output before this promise resolves, so a person watching the wait sees the
+ * live tail rather than only the post-exit output.
+ * @param input - command text, working directory, timeout, signal, and output callback.
  * @returns captured output and a readable outcome.
  */
 export async function runVerificationCommand(input: {
@@ -383,6 +393,8 @@ export async function runVerificationCommand(input: {
   cwd: string
   timeoutMs: number
   signal?: AbortSignal
+  /** Receives the output captured so far while the command runs, and the final output. */
+  onOutput?: (output: VerificationOutput) => void
 }): Promise<VerificationCommandResult> {
   return await new Promise<VerificationCommandResult>((resolve) => {
     const started = Date.now()
@@ -393,11 +405,38 @@ export async function runVerificationCommand(input: {
     let aborted = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let removeAbort = (): void => {}
+    let reportTimer: ReturnType<typeof setTimeout> | undefined
+    let lastReportAt = 0
+
+    const reportOutput = (): void => {
+      if (input.onOutput === undefined) return
+      lastReportAt = Date.now()
+      try {
+        input.onOutput({ stdout, stderr })
+      } catch {
+        // A progress consumer must never break the verification command.
+      }
+    }
+
+    /** Coalesce the chunk bursts: at most one live report per interval. */
+    const scheduleReport = (): void => {
+      if (input.onOutput === undefined || reportTimer !== undefined) return
+      const wait = Math.max(0, OUTPUT_STREAM_INTERVAL_MS - (Date.now() - lastReportAt))
+      reportTimer = setTimeout(() => {
+        reportTimer = undefined
+        reportOutput()
+      }, wait)
+      reportTimer.unref?.()
+    }
 
     const finish = (status: 'passed' | 'failed' | 'timeout', exitCode: number | null): void => {
       if (settled) return
       settled = true
       if (timer !== undefined) clearTimeout(timer)
+      if (reportTimer !== undefined) {
+        clearTimeout(reportTimer)
+        reportTimer = undefined
+      }
       removeAbort()
       const durationMs = Date.now() - started
       const tail = summarizeCommandOutput(stdout, stderr)
@@ -416,6 +455,8 @@ export async function runVerificationCommand(input: {
       // The whole failure summary, not only its failing-test list, stays inside
       // the failure budget; the list comes first so a cut only drops the tail.
       if (status === 'failed' && !aborted) summary = oneLine(summary, FAILURE_SUMMARY_LIMIT)
+      // The last live snapshot is always the complete captured output.
+      reportOutput()
       resolve({
         status,
         exitCode,
@@ -475,9 +516,11 @@ export async function runVerificationCommand(input: {
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
       stdout = appendOutput(stdout, chunk)
+      scheduleReport()
     })
     child.stderr?.on('data', (chunk: string) => {
       stderr = appendOutput(stderr, chunk)
+      scheduleReport()
     })
     child.on('error', (error) => {
       stderr = appendOutput(stderr, `\n${error.message}`)
@@ -618,7 +661,10 @@ export async function verifyRequirementWorktree(input: {
   config: VerificationRepoConfig | undefined
   git: GitRunner
   signal?: AbortSignal
-  /** Receives the judged command run's captured output for the failure log. */
+  /**
+   * Receives the judged command run's captured output: streamed while the
+   * command runs (throttled) and once with the final output for the log.
+   */
   onOutput?: (output: VerificationOutput) => void
   /**
    * True when this Task's previous verification verdict already ended with a
@@ -687,6 +733,7 @@ export async function verifyRequirementWorktree(input: {
     cwd: input.requirementPath,
     timeoutMs,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
   })
   let after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   // A concurrent merge by another feature advances the same requirement
@@ -708,6 +755,7 @@ export async function verifyRequirementWorktree(input: {
       cwd: input.requirementPath,
       timeoutMs,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
     })
     after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   }
@@ -740,7 +788,6 @@ export async function verifyRequirementWorktree(input: {
       `${DIRTY_WORKTREE_AFTER_VERIFICATION}: ${dirtyText(dirtyAfter)}`,
     )
   }
-  input.onOutput?.({ stdout: run.stdout, stderr: run.stderr })
   const headMoveText = verificationHeadMoveText(headMoves, superseded)
   const dirtySummary = dirtyWorktreeVerdict === undefined
     ? ''
@@ -852,25 +899,29 @@ function verificationLogContent(
   return lines.join('\n')
 }
 
-/**
- * Persist the full output of a failed verification so a person never has to
- * re-run a multi-minute suite to read it. The file lives under
- * `.scratch/<feature>/verifications/<task>-<timestamp>.log`; the same path is
- * attached to each failed repository result (workspace-relative) so the
- * ticket Execution record can name it. A passing verification never calls this
- * and never writes a log, so the success-path record does not grow.
- * @param input - workspace root, feature, task id, results and captured output.
- * @returns the workspace-relative log path, or undefined when nothing failed
- *   or the log could not be written (the verification verdict still stands).
- */
-export async function recordVerificationFailureLog(input: {
+/** Input of the persistent verification-output log writer. */
+export interface VerificationLogInput {
   workspace: string
   feature: string
   task: string
   results: VerificationRepoResult[]
   outputs: ReadonlyMap<string, VerificationOutput>
   now?: Date
-}): Promise<string | undefined> {
+}
+
+/**
+ * Persist the full output of a failed verification so a person never has to
+ * re-run a multi-minute suite to read it. The file lives under
+ * `.scratch/<feature>/verifications/<task>-<timestamp>.log`; the same path is
+ * attached to each failed repository result (workspace-relative) so the
+ * ticket Execution record can name it. A passing verification never calls this
+ * and never writes a log, so the success-path record does not grow; the verify
+ * request path uses {@link recordVerificationLog} to include a pass.
+ * @param input - workspace root, feature, task id, results and captured output.
+ * @returns the workspace-relative log path, or undefined when nothing failed
+ *   or the log could not be written (the verification verdict still stands).
+ */
+export async function recordVerificationFailureLog(input: VerificationLogInput): Promise<string | undefined> {
   const failed = input.results.filter(result => result.status === 'failed'
     || result.status === 'timeout' || result.status === 'dirty' || result.status === 'superseded')
   const entries: VerificationOutputEntry[] = []
@@ -878,6 +929,32 @@ export async function recordVerificationFailureLog(input: {
     const output = input.outputs.get(result.repo)
     if (output !== undefined) entries.push({ repo: result.repo, result, output })
   }
+  return await writeVerificationLog(input, entries)
+}
+
+/**
+ * Persist the full output of one verification request. Unlike
+ * {@link recordVerificationFailureLog} this includes a passing result too, so
+ * the success is locatable under `.scratch/<feature>/verifications/...` as
+ * well; a verify request (closeout or verification retry) calls this.
+ * @param input - workspace root, feature, task id, results and captured output.
+ * @returns the workspace-relative log path, or undefined when no result
+ *   produced output or the log could not be written (the verdict still stands).
+ */
+export async function recordVerificationLog(input: VerificationLogInput): Promise<string | undefined> {
+  const entries: VerificationOutputEntry[] = []
+  for (const result of input.results) {
+    const output = input.outputs.get(result.repo)
+    if (output !== undefined) entries.push({ repo: result.repo, result, output })
+  }
+  return await writeVerificationLog(input, entries)
+}
+
+/** Write the log body for the given output entries and attach its path to each result. */
+async function writeVerificationLog(
+  input: VerificationLogInput,
+  entries: readonly VerificationOutputEntry[],
+): Promise<string | undefined> {
   if (entries.length === 0) return undefined
   const now = input.now ?? new Date()
   const stem = logSafeSegment((input.task.split('/').pop() ?? input.task).trim())
@@ -885,9 +962,11 @@ export async function recordVerificationFailureLog(input: {
   const fileName = `${stem}-${stamp}.log`
   const relative = `.scratch/${input.feature}/verifications/${fileName}`
   const absolute = join(input.workspace, '.scratch', input.feature, 'verifications', fileName)
-  const outcome = failed.some(result => result.status === 'failed' || result.status === 'timeout')
+  const outcome = entries.some(({ result }) => result.status === 'failed' || result.status === 'timeout')
     ? 'failed'
-    : failed.some(result => result.status === 'superseded') ? 'superseded' : 'dirty'
+    : entries.some(({ result }) => result.status === 'superseded')
+      ? 'superseded'
+      : entries.some(({ result }) => result.status === 'dirty') ? 'dirty' : 'passed'
   try {
     await mkdir(dirname(absolute), { recursive: true })
     await writeFile(absolute, verificationLogContent({
@@ -914,13 +993,15 @@ export async function recordVerificationFailureLog(input: {
 export function verificationEvidence(result: VerificationRepoResult): string[] {
   const repo = JSON.stringify(result.repo)
   switch (result.status) {
-    case 'passed':
+    case 'passed': {
+      const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} passed for repository ${repo}: `
           + `command ${JSON.stringify(result.command ?? '')}; duration ${result.durationMs}ms; exit 0; `
           + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
-          + `summary: ${oneLine(result.summary)}`,
+          + `summary: ${oneLine(result.summary)}${log}`,
       ]
+    }
     case 'failed':
     case 'timeout':
     case 'dirty':

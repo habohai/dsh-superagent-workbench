@@ -65,3 +65,12 @@
 - **容量代价与配置 handoff**：阻塞让编排者在 turn 未结束时占 1 个 DSH active child 名额（`maxActiveSubagents` 默认 8，整棵 subagent 树共享的 ActivationPool）。按 grill 结论，DSH subagent 插件配置的 `maxActiveSubagents` 已从 8 提到 24：本机 Host profile `~/.dsh/profiles/desktop/cordis.patch.yml` 的 `- id: subagent` 行已设置 `maxDepth: 2` 与 `maxActiveSubagents: 24`。该设置位于 Host profile，不在本仓库 / 任务 worktree 内。`resolveRunCapacity` 仍只在每次 `start` 入口采样一次（长调用沿用开场时的 maxConcurrent）。
 - **其它代价**：一条阻塞的 `superagent_run` 调用没有工具超时（`dsh-tool-call-timeout-policy` 不给未声明 timeoutMs 的工具设超时，DSH 没有 turn 总超时）——等待靠队列请求硬超时；队列积压会让等待更久。`waiting-review` 是同一模式的延伸：Host 在**同一次 `superagent_run start` 的同一个 turn** 里把评审提示 steer 给仍在运行的编排者（`superagent_review` status → record / auxiliary），`waiting-review` 仍是持久状态；`SUPERAGENT_REVIEW_REQUIRED` 只在编排者结束 turn 后 run 仍停在 `waiting-review` 时作为 post-turn fallback 补发一次。
 - **测试**：`test/host/async-integration-wakeup.test.mjs`（阻塞等待、无 wake、同 grant 续跑）；`test/host/waiting-integration-blocking.test.mjs`（abort 回可恢复挂起并经终态 wake 续跑、soft / hard stop 打断等待、Host 重启仍有 pending 时续等、无 pending 时补发 wake）。
+
+
+### 验证进度可见（verify-efficiency/01）
+
+- **流式输出**：`runVerificationCommand` 的 `onOutput` 在子进程仍运行时按 250ms 节流回调当前累计的 stdout / stderr，并在退出前回调最终快照；`verifyRequirementWorktree` 把它接到 `verifyTaskInternal` 与集成内联验证的 `onProgress`。队列请求的 `outputTail` 随命令推进更新（仍由 `run.outputTailLines` 限制尾部行数、单行 500 字符上限），不再是退出后只写一次。
+- **等待投影**：`run-activity.ts` 的 `waitingOf()` 把 `startedAt`、`phase`、`detail`、`heartbeatAt`、`outputTail` 带给 Client；请求终态时还带 `outcome`、`durationMs`、`logPath` / `logPaths`、`summary`。`RunActivityRun.verification` 保留该 feature 最新的 verify 请求（closeout / 验证重跑），等待结束后仍可显示。
+- **wait dock**：验证期间显示请求 `startedAt` 的开始时间与 `m:ss` 已运行时长（dock 时钟从请求 `startedAt` 起算，不用整个 run 的 `startedAt`）、阶段 / 命令和受控输出尾；无输出时显示「暂无输出」。完成后显示通过 / 失败、耗时和完整日志路径 `.scratch/<feature>/verifications/<task>-<timestamp>.log`。输出尾最多 20 行、每行 500 字符（Host 已按 `outputTailLines` 先截断），完整日志不进 UI 或模型上下文。
+- **成功也写日志**：verify 请求（closeout / 验证重跑）通过时 `recordVerificationLog` 也写完整日志并把 `logPath` 写到每个 repo 结果；`verificationEvidence` 的 pass 行追加 `; full output: <path>`。`recordVerificationFailureLog` 的「只写失败」语义不变；inline `each` 集成后验证成功仍不写日志（仅失败写）。
+- 测试：`test/client-run-activity.test.ts`、`test/host/run-activity-route.test.mjs`（等待投影字段与日志路径）、`test/workspace-run-lifecycle.test.ts`（`onOutput` 运行中回填、成功日志）。

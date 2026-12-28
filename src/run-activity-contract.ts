@@ -88,6 +88,27 @@ export interface RunActivityWaitingRequest {
    * request only. The panel shows it as "第 N 位".
    */
   position?: number
+  /**
+   * Bounded trailing lines of the verification command output as persisted on
+   * the queue request (`outputTail`, at most `run.outputTailLines` lines). The
+   * full command output is never sent to the Client.
+   */
+  outputTail?: string
+  /** RFC 3339 time the request reached a terminal state, when it has one. */
+  finishedAt?: string
+  /**
+   * Operation outcome of a terminal request (`passed` / `failed` / `skipped`
+   * / `not-configured` / `superseded` for a verify request), once recorded.
+   */
+  outcome?: string
+  /** Wall-clock duration of the verification command(s) in milliseconds, once recorded. */
+  durationMs?: number
+  /** Workspace-relative path of the complete verification output log, once written. */
+  logPath?: string
+  /** Every workspace-relative verification log path of a multi-repository request. */
+  logPaths?: string[]
+  /** One bounded line summarizing the terminal result, when the request recorded one. */
+  summary?: string
 }
 
 /** Why a run is suspended and which queue requests it waits for. */
@@ -161,6 +182,14 @@ export interface RunActivityRun {
    * this plugin may call. Absent when the run recorded no activity.
    */
   activity?: RunActivityProgressEntry[]
+  /**
+   * Latest `verify` request of this feature in the Workspace queue, with its
+   * bounded output tail and terminal result. It stays after the wait ends (for
+   * example while the run is `waiting-review`) so the wait dock can still show
+   * the verification outcome, duration and log path; absent when no verify
+   * request exists for the feature.
+   */
+  verification?: RunActivityWaitingRequest
   tickets: RunActivityTicket[]
 }
 
@@ -296,10 +325,12 @@ function isRunActivityWaitingRequest(value: unknown): value is RunActivityWaitin
   if (typeof value.requestId !== 'string' || typeof value.kind !== 'string' || typeof value.task !== 'string') return false
   if (value.status !== undefined && typeof value.status !== 'string') return false
   if (value.startedAt !== undefined && typeof value.startedAt !== 'string') return false
-  for (const key of ['phase', 'detail', 'heartbeatAt'] as const) {
+  for (const key of ['phase', 'detail', 'heartbeatAt', 'outputTail', 'finishedAt', 'outcome', 'logPath', 'summary'] as const) {
     if (value[key] !== undefined && typeof value[key] !== 'string') return false
   }
   if (value.position !== undefined && (typeof value.position !== 'number' || !Number.isFinite(value.position))) return false
+  if (value.durationMs !== undefined && (typeof value.durationMs !== 'number' || !Number.isFinite(value.durationMs))) return false
+  if (value.logPaths !== undefined && !isStringArray(value.logPaths)) return false
   return true
 }
 
@@ -334,6 +365,7 @@ function isRunActivityRun(value: unknown): value is RunActivityRun {
     if (value[key] !== undefined && typeof value[key] !== 'string') return false
   }
   if (value.waiting !== undefined && !isRunActivityWaiting(value.waiting)) return false
+  if (value.verification !== undefined && !isRunActivityWaitingRequest(value.verification)) return false
   if (
     value.activity !== undefined
     && (!Array.isArray(value.activity) || !value.activity.every(isRunActivityProgressEntry))
