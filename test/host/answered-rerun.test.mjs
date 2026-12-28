@@ -120,7 +120,7 @@ function registerAdapter(provider, director) {
         return
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
-      if (toolNames.includes('structured_output')) {
+      if (/# Task Packet \S+ — /u.test(allText(options))) {
         yield* director.worker(options)
         return
       }

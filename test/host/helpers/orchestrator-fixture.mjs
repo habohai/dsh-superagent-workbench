@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before } from 'node:test'
 import { openRealHost } from './host.mjs'
 import { callTool, createWorkbenchWorkspace } from './workspace-fixture.mjs'
-import { emitText, emitToolCall, scriptedWorker, ticketBody } from './workspace-run-script.mjs'
+import { emitText, emitToolCall, isWorkerRequest, scriptedWorker, ticketBody } from './workspace-run-script.mjs'
 
 export const WORKSPACE_TOOL = 'superagent_workspace'
 export const TASK_TOOL = 'superagent_task'
@@ -175,16 +175,15 @@ export function registerAdapter(provider, director) {
         yield* emitText('title')
         return
       }
-      const toolNames = (options.tools ?? []).map(tool => tool.name)
-      if (toolNames.includes('structured_output')) {
-        if (messageText(options).includes('# Read-only auxiliary review') && typeof director.reviewer === 'function') {
-          yield* director.reviewer(options)
-          return
-        }
+      const text = messageText(options)
+      if (text.includes('# Read-only auxiliary review') && typeof director.reviewer === 'function') {
+        yield* director.reviewer(options)
+        return
+      }
+      if (isWorkerRequest(options)) {
         yield* director.worker(options)
         return
       }
-      const text = messageText(options)
       if (text.includes('Superagent Run Orchestrator')) {
         orchestratorCalls.push(options)
         yield* director.orchestrator(options)

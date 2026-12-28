@@ -132,7 +132,7 @@ function registerAdapter(provider, director) {
         return
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
-      if (toolNames.includes('structured_output')) {
+      if (/# Task Packet \S+ — /u.test(allText(options))) {
         yield* director.worker(options)
         return
       }
@@ -469,7 +469,7 @@ process.exit(0)
     class FirstScript extends FirstAdapter {
       async *stream(options) {
         if (options.purpose === 'session-title') { yield* emitText('title'); return }
-        if ((options.tools ?? []).some(tool => tool.name === 'structured_output')) {
+        if (/# Task Packet \S+ — /u.test(allText(options))) {
           yield* scriptedWorker({})(options)
           return
         }
@@ -568,7 +568,7 @@ process.exit(0)
     class SecondScript extends SecondAdapter {
       async *stream(options) {
         if (options.purpose === 'session-title') { yield* emitText('title'); return }
-        if ((options.tools ?? []).some(tool => tool.name === 'structured_output')) {
+        if (/# Task Packet \S+ — /u.test(allText(options))) {
           yield* scriptedWorker({})(options)
           return
         }
@@ -716,7 +716,7 @@ process.exit(0)
     class FirstScript extends FirstAdapter {
       async *stream(options) {
         if (options.purpose === 'session-title') { yield* emitText('title'); return }
-        if ((options.tools ?? []).some(tool => tool.name === 'structured_output')) {
+        if (/# Task Packet \S+ — /u.test(allText(options))) {
           yield* scriptedWorker({})(options)
           return
         }
@@ -822,7 +822,7 @@ process.exit(0)
     class SecondScript extends SecondAdapter {
       async *stream(options) {
         if (options.purpose === 'session-title') { yield* emitText('title'); return }
-        if ((options.tools ?? []).some(tool => tool.name === 'structured_output')) {
+        if (/# Task Packet \S+ — /u.test(allText(options))) {
           yield* scriptedWorker({})(options)
           return
         }

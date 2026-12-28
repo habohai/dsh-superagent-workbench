@@ -12,7 +12,6 @@ import {
 } from './helpers/workspace-fixture.mjs'
 import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
-  emitStructured,
   emitText,
   emitToolCall,
   runPlan,
@@ -177,7 +176,7 @@ before(async () => {
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
       const text = messageText(options)
-      if (toolNames.includes('structured_output')) {
+      if (/# Task Packet \S+ — /u.test(messageText(options))) {
         yield* worker(options)
         return
       }

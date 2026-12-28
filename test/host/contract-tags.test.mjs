@@ -203,17 +203,8 @@ async function* emitText(text) {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
 }
 
 function registerAdapter(provider, handler) {
@@ -265,7 +256,7 @@ function scriptedWorker() {
     const info = parseWorkerPrompt(options)
     assert.ok(info.taskId, 'the Worker received a parseable Task Packet')
     await commitWorkerWorktrees(info, info.taskId)
-    yield* emitStructured({
+    yield* emitReport({
       ...report(),
       commits: info.worktrees.map(worktree => runGit(['rev-parse', 'HEAD'], worktree).trim()),
     })
@@ -276,7 +267,7 @@ function scriptedWorker() {
 function workerAdapter() {
   const worker = scriptedWorker()
   return async function* adapter(options) {
-    const isWorker = (options.tools ?? []).some(tool => tool.name === 'structured_output')
+    const isWorker = /# Task Packet \S+ — /u.test(promptText(options))
     if (isWorker) {
       yield* worker(options)
       return
@@ -614,7 +605,7 @@ test('a recorded contract tag that does not exist locally refuses the run and na
   const provider = nextProvider('deleted-tag')
   registerAdapter(provider, async function* (options) {
     assert.equal(
-      (options.tools ?? []).some(tool => tool.name === 'structured_output'),
+      /# Task Packet \S+ — /u.test(promptText(options)),
       false,
       'no Worker may start when the recorded tag does not exist',
     )

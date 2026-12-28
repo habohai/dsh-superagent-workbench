@@ -6,7 +6,7 @@ import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   deferred,
-  emitStructured,
+  emitReport,
   emitText,
   emitToolCall,
   report,
@@ -203,7 +203,7 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
         'the auxiliary reviewer prompt rejects all-skipped verification evidence',
       )
       assert.match(messageText(options), /not a verification pass/)
-      yield* emitStructured({
+      yield* emitReport({
         verdict: 'pass',
         summary: 'The read-only auxiliary review found no issues.',
         findings: [],

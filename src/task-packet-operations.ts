@@ -62,12 +62,6 @@ export const TASK_PACKET_REPORT_FIELDS = [
 export const TASK_PACKET_REPORT_CHANNEL = 'final-assistant-message'
 
 /**
- * @deprecated Kept as an alias of the delivery channel; the Report is no
- * longer submitted through a tool. Use {@link TASK_PACKET_REPORT_CHANNEL}.
- */
-export const TASK_PACKET_REPORT_TOOL = TASK_PACKET_REPORT_CHANNEL
-
-/**
  * Prefixes a bug fix Task must use in its done Report verification so the
  * regression evidence is machine-checkable. A Worker records the observed
  * pre-fix failure with the reproduction prefix and the result of the same

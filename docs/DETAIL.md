@@ -91,7 +91,7 @@
 
 - 领域主责绑定是所有权变更：进入已绑定 Workspace 需要人类在面板显式接管，Agent 工具只能返回 `user-action-required`。
 - Worker 继承领域主责的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
-- Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
+- Worker 工具/skill 由 Task Packet 限制；Report 以最终 assistant 消息中的一个 JSON 对象提交；Worker 不能写票或 Context。
 - 编排者权限是角色白名单（run/task/task_packet/worker/review + 只读；不含发消息工具）：可用 `superagent_review` 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary` 做该 feature 的整体 review；不能建票、改验收、写 Context 权威、关闭外部 issue 或改权限边界；越权调用有稳定错误码；编排者的 Workspace 校验走 grant 的根路径而不是它自己的绑定。
 - 总控权限是更窄的角色白名单（`superagent_portfolio` + 只读）：可跨 Workspace 读 `need_you` / run 状态，读持久 run 权限（`authority_status`），并以显式 `workspace` root 为 `(workspace, feature)` delegate。开工依据是**持久 run 权限范围 ∪ 已授权批次仍 `pending` 的条目**：范围内无需批次，范围外仍须批次，两者都不命中以 `batch-item-not-authorized` 拒绝；run 权限不过期、可撤销，撤销只挡新开工、在跑的 run 继续。它不能授予 / 扩大 / 撤销 run 权限，不能建票、改验收/权限边界、写 Context 权威，越权调用返回 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED` / `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`；它不绑定任何 Workspace，显式 root 查插件自己的 Workspace 记录，不读 cwd。
 - 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。

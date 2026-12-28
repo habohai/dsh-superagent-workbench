@@ -10,6 +10,7 @@ import {
   createWorkbenchWorkspace,
   runGit,
 } from './helpers/workspace-fixture.mjs'
+import { isWorkerRequest } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
@@ -195,24 +196,14 @@ async function* emitText(text, id = 'text-1') {
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
-async function* emitStructured(value, id = 'report-call') {
-  const args = JSON.stringify(value)
-  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index: 0, id, name: 'structured_output', argumentsDelta: args }
-  yield {
-    type: 'block-end',
-    index: 0,
-    block: { type: 'tool-call', id, name: 'structured_output', arguments: args },
-  }
-  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+async function* emitReport(value) {
+  yield* emitText(JSON.stringify(value))
 }
 
 async function reportOnce(value) {
   return async function* (options) {
-    const hasStructured = options.tools?.some(tool => tool.name === 'structured_output')
-    if (hasStructured && options.messages.at(-1)?.role !== 'tool') {
-      yield* emitStructured(value)
+    if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+      yield* emitReport(value)
       return
     }
     yield* emitText('final answer')
