@@ -126,6 +126,12 @@ export function renderDigestNotification(
     }
     lines.push('')
   }
+  const actionable = list.filter(event => event.kind !== 'run.completed' && event.kind !== 'batch.advanced')
+  if (actionable.length > 0) {
+    lines.push(zh
+      ? `需要你做什么：${groupAction(actionable, language)}`
+      : `What you need to do: ${groupAction(actionable, language)}`)
+  }
   lines.push(zh
     ? `入口：${entryHint(list[0], language)}`
     : `Entry: ${entryHint(list[0], language)}`)
@@ -196,14 +202,13 @@ function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
 /** What a human should do with a group of events. */
 function groupAction(events: readonly NotifyEvent[], language: HostLanguage): string {
   const zh = language === 'zh'
-  const urgent = events.some(event => event.kind === 'run.needs-human'
-    || event.kind === 'run.failed'
-    || event.kind === 'run.orchestrator-failed')
-  if (urgent) {
-    return zh
-      ? '请按上面需要处理的事项在这个对话里回复。'
-      : 'review the items above and reply in this chat.'
+  const actions: string[] = []
+  for (const event of events) {
+    if (event.kind === 'run.completed' || event.kind === 'batch.advanced') continue
+    const action = whatToDo(event, language).trim()
+    if (action !== '' && !actions.includes(action)) actions.push(action)
   }
+  if (actions.length > 0) return actions.join(zh ? ' ' : ' ')
   return zh ? '以上事件均无需处理。' : 'nothing to do for these events.'
 }
 
@@ -231,9 +236,12 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
   if (event.kind === 'run.needs-human') {
     const parts: string[] = []
-    for (const ticket of event.tickets) {
-      const label = executionLabel(ticket.execution, language)
-      parts.push(zh ? `票 ${ticketLabel(ticket)} 的执行状态为 ${label}` : `ticket ${ticketLabel(ticket)} is ${label}`)
+    for (const ticket of event.tickets) parts.push(ticketWhatHappened(ticket, language))
+    if (event.review?.verdict === 'findings') {
+      const cycle = event.review.cycle
+      parts.push(zh
+        ? `整体评审记录了 findings${cycle === undefined ? '' : `（第 ${cycle} 轮）`}`
+        : `the overall review recorded findings${cycle === undefined ? '' : ` (cycle ${cycle})`}`)
     }
     if (event.run?.stopReason === 'dispatch-failed') {
       const detail = event.run.detail === undefined ? '' : `：${event.run.detail}`
@@ -279,14 +287,24 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
 function whatToDo(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
   if (event.kind === 'run.needs-human') {
-    if (event.tickets.length === 0 && event.run?.stopReason === 'dispatch-failed') {
-      return zh
-        ? '请按上面的失败原因处理后，在这个对话里回一句继续；不需要改动任何票。'
-        : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.'
+    const steps: string[] = []
+    for (const ticket of event.tickets) {
+      steps.push(zh
+        ? `票 ${ticketLabel(ticket)}：${ticketNextStep(ticket, language)}`
+        : `ticket ${ticketLabel(ticket)}: ${ticketNextStep(ticket, language)}`)
     }
-    return zh
-      ? '请在这个对话里回一句你的处置意见；问题解决后把票放回可调度状态（领域主责会把处置记录写进票里）。'
-      : 'reply in this chat with what you want done; once it is resolved the ticket can go back to a schedulable state (the Domain Lead records the resolution in the ticket).'
+    if (event.run?.stopReason === 'dispatch-failed') {
+      steps.push(zh
+        ? '请按上面的失败原因处理后，在这个对话里回一句继续；不需要改动任何票。'
+        : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.')
+    }
+    if (event.review?.verdict === 'findings') {
+      steps.push(zh
+        ? '按整体评审的 findings 改票或补票（新 draft 定稿才算数），然后由领域主责用 superagent_review 重新记录评审'
+        : 'act on the overall review findings: edit or add tickets (finalise new drafts first), then have the Domain Lead record the review again with superagent_review')
+    }
+    if (steps.length > 0) return steps.join(zh ? '；' : '; ')
+    return zh ? '请查看上面的详情并在对话里回复。' : 'review the detail above and reply in this chat.'
   }
   if (event.kind === 'run.completed') {
     return zh
@@ -306,6 +324,118 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
   return zh
     ? '请查看失败证据，决定是修代码还是只重跑验证；在这个对话里回一句你的决定即可。'
     : 'review the failure evidence and decide whether to fix the code or only re-run verification; reply in this chat with your decision.'
+}
+
+/**
+ * One ticket's "what happened" sentence for a needs-human event.
+ *
+ * Besides the execution state it carries the two facts a person needs to act:
+ * the structured blocked cause (when the ticket has one) and the latest
+ * execution entry's summary, unresolved items and continuation. Those come
+ * from the ticket observation, so the message never invents a reason.
+ */
+function ticketWhatHappened(ticket: NotifyEvent['tickets'][number], language: HostLanguage): string {
+  const zh = language === 'zh'
+  const parts: string[] = []
+  parts.push(zh
+    ? `票 ${ticketLabel(ticket)} 的执行状态为 ${executionLabel(ticket.execution, language)}`
+    : `ticket ${ticketLabel(ticket)} is ${executionLabel(ticket.execution, language)}`)
+  if (ticket.blockedCause !== undefined && ticket.blockedCause.trim() !== '') {
+    parts.push(zh
+      ? `blocked 原因：${blockedCauseLabel(ticket.blockedCause.trim(), language)}`
+      : `blocked cause: ${blockedCauseLabel(ticket.blockedCause.trim(), language)}`)
+  } else if (ticket.execution === 'blocked' && compactText(ticket.lastExecutionSummary) !== '') {
+    parts.push(zh ? 'blocked 原因：见最新执行摘要' : 'blocked cause: see the latest execution summary')
+  }
+  const summary = compactText(ticket.lastExecutionSummary)
+  const status = ticket.lastExecutionStatus === undefined ? '' : ticket.lastExecutionStatus.trim()
+  if (summary !== '') {
+    parts.push(zh
+      ? `最新执行摘要 #${ticket.lastExecution ?? '?'}${status === '' ? '' : `（${status}）`}：${summary}`
+      : `latest execution summary #${ticket.lastExecution ?? '?'}${status === '' ? '' : ` (${status})`}: ${summary}`)
+  } else if (ticket.lastExecution !== undefined) {
+    parts.push(zh
+      ? `最新执行 #${ticket.lastExecution}${status === '' ? '' : `（${status}）`}`
+      : `latest execution #${ticket.lastExecution}${status === '' ? '' : ` (${status})`}`)
+  }
+  const unresolved = (ticket.lastExecutionUnresolved ?? [])
+    .map(compactText)
+    .filter(item => item !== '')
+  if (unresolved.length > 0) {
+    parts.push(zh ? `未决：${unresolved.join('；')}` : `unresolved: ${unresolved.join('; ')}`)
+  }
+  const continuation = compactText(ticket.lastExecutionContinuation)
+  if (continuation !== '') {
+    parts.push(zh ? `后续建议：${continuation}` : `suggested continuation: ${continuation}`)
+  }
+  return parts.join(zh ? '；' : '; ')
+}
+
+/** Localized blocked-cause wording; the raw cause token stays visible. */
+function blockedCauseLabel(cause: string, language: HostLanguage): string {
+  if (language === 'zh') {
+    switch (cause) {
+      case 'integration-conflict': return '合并冲突（integration-conflict）'
+      case 'prerequisite-dropped': return '前置票已取消（prerequisite-dropped）'
+      case 'verification-failed': return '集成后验证失败（verification-failed）'
+      default: return cause
+    }
+  }
+  switch (cause) {
+    case 'integration-conflict': return 'merge conflict (integration-conflict)'
+    case 'prerequisite-dropped': return 'cancelled prerequisite (prerequisite-dropped)'
+    case 'verification-failed': return 'post-integration verification failed (verification-failed)'
+    default: return cause
+  }
+}
+
+/**
+ * The concrete next step for one affected ticket, chosen from its execution
+ * state and blocked cause. Kept free of the generic "reply with what you want"
+ * wording: every branch names the tool / action a person or the Domain Lead
+ * should take.
+ */
+function ticketNextStep(ticket: NotifyEvent['tickets'][number], language: HostLanguage): string {
+  const zh = language === 'zh'
+  if (ticket.execution === 'draft') {
+    return zh
+      ? '审阅后由领域主责用 superagent_task 的 set_execution 把它定稿为 pending（不同意就退回修改或 cancel）'
+      : 'review it, then have the Domain Lead finalise it to pending with superagent_task set_execution (or send it back / cancel it)'
+  }
+  if (ticket.execution === 'blocked') {
+    switch (ticket.blockedCause) {
+      case 'integration-conflict':
+        return zh
+          ? '先解决合并冲突（留下 merge commit 或验证证据），再由领域主责用 superagent_task 的 requeue_integration 把票推回待集成'
+          : 'resolve the merge conflict first (leave a merge commit or verification evidence), then have the Domain Lead requeue the integration with superagent_task requeue_integration'
+      case 'prerequisite-dropped':
+        return zh
+          ? '前置票已取消，这张票永远不会就绪：请由领域主责重新定义它，或一并 cancel'
+          : 'its prerequisite was cancelled, so this ticket can never run: have the Domain Lead redefine it, or cancel it too'
+      case 'verification-failed':
+        return zh
+          ? '由领域主责用 requeue_integration 重跑集成后验证；连续两次失败会另外上报 run.failed'
+          : 'have the Domain Lead re-run the post-integration verification with requeue_integration; a second consecutive failure is reported as run.failed'
+      default:
+        return zh
+          ? '按最新执行摘要里的阻塞原因处置：需要扩大写范围或改验收时，由领域主责改票后重跑；否则在对话里说明处置，领域主责用 superagent_task 的 resolve 记录并把票放回可调度状态'
+          : 'act on the blocking cause in the latest execution summary: when the write scope or acceptance must change, the Domain Lead edits the ticket and re-runs it; otherwise say what you decided in this chat and the Domain Lead records it with superagent_task resolve and returns the ticket to a schedulable state'
+    }
+  }
+  if (ticket.execution === 'needs-decision') {
+    return zh
+      ? '在对话里回答最新执行摘要里的待决问题；领域主责用 superagent_task 的 answer 把答复写进票，票回到 pending 重跑（例如扩大写范围并 requeue）'
+      : 'answer the open question in the latest execution summary in this chat; the Domain Lead records the answer with superagent_task answer and returns the ticket to pending to run again (for example after widening the write scope and requeueing)'
+  }
+  return zh
+    ? '在对话里写明下一步，由领域主责按处置更新票的状态'
+    : 'say the next step in this chat; the Domain Lead records it and moves the ticket on'
+}
+
+/** Collapse a possibly multi-line fact to one trimmed line. */
+function compactText(value: string | undefined): string {
+  if (value === undefined) return ''
+  return value.replace(/\s+/gu, ' ').trim()
 }
 
 function executionLabel(execution: string, language: HostLanguage): string {

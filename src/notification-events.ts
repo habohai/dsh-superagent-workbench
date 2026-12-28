@@ -33,9 +33,12 @@
  * whose run sits in `needs-decision`, and a `draft` ticket awaiting
  * finalisation. They set `deferred: true`, which tells the policy to keep
  * them on the coalescing-window / quiet-hours-pending path rather than the
- * immediate needs-human path. Their facts join the same needs-human state
- * version, so they never open a second dedupe slot next to an existing
- * needs-human event.
+ * immediate needs-human path. Their facts ride on the same needs-human event,
+ * so they never open a second dedupe slot next to an existing needs-human
+ * event. The state version is anchored on the person state (blocked /
+ * needs-decision tickets, a dispatch failure, review findings); draft facts
+ * only version a draft-only state, so adding, retitling or finalising a draft
+ * never reopens the same person reminder.
  */
 
 import type { NotifyEventKind } from './notification-store.js'
@@ -75,6 +78,16 @@ export interface NotificationTicketState {
   verificationFailureSince?: number
   /** Latest execution entry number; versions a person-stage ticket state. */
   lastExecution?: number
+  /** Status of the latest execution entry (`blocked`, `needs-decision`, …). */
+  lastExecutionStatus?: string
+  /** The latest execution entry's `Summary` line, the latest Worker report gist. */
+  lastExecutionSummary?: string
+  /** The latest execution entry's `Continuation` guidance, when it wrote one. */
+  lastExecutionContinuation?: string
+  /** The latest execution entry's `Unresolved` list, when it left any. */
+  lastExecutionUnresolved?: readonly string[]
+  /** The latest execution entry's structured human needs (`answer` / `review` / `blocked`). */
+  lastExecutionNeeds?: readonly string[]
 }
 
 /** The run record facts detection reads. */
@@ -166,6 +179,20 @@ export interface NotifyEventTicket {
   title?: string
   execution: string
   file?: string
+  /** Why a `blocked` ticket is blocked (`integration-conflict`, …), when known. */
+  blockedCause?: string
+  /** Latest execution entry number, when the ticket has execution history. */
+  lastExecution?: number
+  /** Status of the latest execution entry. */
+  lastExecutionStatus?: string
+  /** The latest execution entry's summary — the reason a person must act on. */
+  lastExecutionSummary?: string
+  /** The latest execution entry's continuation guidance. */
+  lastExecutionContinuation?: string
+  /** Items the latest execution entry left unresolved. */
+  lastExecutionUnresolved?: readonly string[]
+  /** The latest execution entry's structured human needs. */
+  lastExecutionNeeds?: readonly string[]
 }
 
 /** The run facts carried by a `run.needs-human` event. */
@@ -243,6 +270,8 @@ export interface NotificationExecutionEntryLike {
   summary?: string
   verification?: readonly string[]
   continuation?: string
+  unresolved?: readonly string[]
+  needs?: readonly string[]
 }
 
 /** The subset of `TaskView` the ticket adapter reads. */
@@ -334,7 +363,13 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
     if (candidate.outcome === 'passed') break
     if (candidate.outcome === 'failed') firstFailure = candidate.entry.execution
   }
-  const lastExecution = entries.length === 0 ? undefined : entries[entries.length - 1].execution
+  const latest = entries.length === 0 ? undefined : entries[entries.length - 1]
+  const lastExecution = latest?.execution
+  const summary = latest?.summary?.trim()
+  const continuation = latest?.continuation?.trim()
+  const unresolved = latest?.unresolved?.map(item => item.trim()).filter(item => item !== '')
+  const needs = latest?.needs?.map(need => need.trim()).filter(need => need !== '')
+  const status = latest?.status?.trim()
   return {
     id,
     ...(view.title === undefined ? {} : { title: view.title }),
@@ -344,6 +379,11 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
     ...(failures === 0 ? {} : { verificationFailures: failures }),
     ...(firstFailure === undefined ? {} : { verificationFailureSince: firstFailure }),
     ...(lastExecution === undefined ? {} : { lastExecution }),
+    ...(status === undefined || status === '' ? {} : { lastExecutionStatus: status }),
+    ...(summary === undefined || summary === '' ? {} : { lastExecutionSummary: summary }),
+    ...(continuation === undefined || continuation === '' ? {} : { lastExecutionContinuation: continuation }),
+    ...(unresolved === undefined || unresolved.length === 0 ? {} : { lastExecutionUnresolved: unresolved }),
+    ...(needs === undefined || needs.length === 0 ? {} : { lastExecutionNeeds: needs }),
   }
 }
 
@@ -415,9 +455,12 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
     .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`)
     .sort()
     .join(',')
-  // Draft ids are part of the version (a new or changed draft notifies again);
-  // the title snapshot makes a changed draft distinct, and finalising the
-  // ticket (execution leaving `draft`) removes this part entirely.
+  // Draft ids only version a draft-only state. Once a blocked / needs-decision
+  // ticket, a dispatch failure or review findings gives the reminder a person
+  // anchor, the draft set is context on that reminder, not a new state: adding,
+  // retitling or finalising a draft must not reopen the same reminder. The
+  // draft-only version still reflects the draft set (new / retitled drafts
+  // notify again), which is the one prompt a draft-only feature still gets.
   const draftVersion = draftTickets
     .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`
       + (ticket.title === undefined ? '' : `~${ticket.title}`))
@@ -431,8 +474,9 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
   const runVersion = dispatchFailed
     ? `run@dispatch-failed@${observation.run?.updatedAt ?? 'unknown'}`
     : ''
-  const stateVersion = `needs-human:${[runVersion, reviewVersion, ticketVersion, draftVersion]
-    .filter(part => part !== '').join(';')}`
+  const personVersion = [runVersion, reviewVersion, ticketVersion]
+    .filter(part => part !== '').join(';')
+  const stateVersion = `needs-human:${personVersion === '' ? draftVersion : personVersion}`
   // Only the review-findings / draft states are deferred. A blocked ticket or
   // dispatch failure is still the immediate needs-human path, even when the
   // same observation also lists drafts.
@@ -617,6 +661,17 @@ function normalizeTicket(ticket: NotificationTicketState): NotificationTicketSta
     ...(failures === undefined ? {} : { verificationFailures: failures }),
     ...(since === undefined ? {} : { verificationFailureSince: since }),
     ...(ticket.lastExecution === undefined ? {} : { lastExecution: ticket.lastExecution }),
+    ...(ticket.lastExecutionStatus === undefined ? {} : { lastExecutionStatus: ticket.lastExecutionStatus }),
+    ...(ticket.lastExecutionSummary === undefined ? {} : { lastExecutionSummary: ticket.lastExecutionSummary }),
+    ...(ticket.lastExecutionContinuation === undefined
+      ? {}
+      : { lastExecutionContinuation: ticket.lastExecutionContinuation }),
+    ...(ticket.lastExecutionUnresolved === undefined
+      ? {}
+      : { lastExecutionUnresolved: [...ticket.lastExecutionUnresolved] }),
+    ...(ticket.lastExecutionNeeds === undefined
+      ? {}
+      : { lastExecutionNeeds: [...ticket.lastExecutionNeeds] }),
   }
 }
 
@@ -626,6 +681,19 @@ function toEventTicket(ticket: NotificationTicketState): NotifyEventTicket {
     ...(ticket.title === undefined ? {} : { title: ticket.title }),
     execution: ticket.execution,
     ...(ticket.file === undefined ? {} : { file: ticket.file }),
+    ...(ticket.blockedCause === undefined ? {} : { blockedCause: ticket.blockedCause }),
+    ...(ticket.lastExecution === undefined ? {} : { lastExecution: ticket.lastExecution }),
+    ...(ticket.lastExecutionStatus === undefined ? {} : { lastExecutionStatus: ticket.lastExecutionStatus }),
+    ...(ticket.lastExecutionSummary === undefined ? {} : { lastExecutionSummary: ticket.lastExecutionSummary }),
+    ...(ticket.lastExecutionContinuation === undefined
+      ? {}
+      : { lastExecutionContinuation: ticket.lastExecutionContinuation }),
+    ...(ticket.lastExecutionUnresolved === undefined
+      ? {}
+      : { lastExecutionUnresolved: [...ticket.lastExecutionUnresolved] }),
+    ...(ticket.lastExecutionNeeds === undefined
+      ? {}
+      : { lastExecutionNeeds: [...ticket.lastExecutionNeeds] }),
   }
 }
 
