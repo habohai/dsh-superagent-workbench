@@ -19,7 +19,7 @@ import type { WorkspaceVerificationConfig, WorkspaceVerifyConfigAuditEntry } fro
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。get-verify-config 只读返回本 Workspace 的验证配置与留痕（旧 → 新、理由、谁、什么时候）；set-verify-config 在人类确认候选后才写入 / 部分修改该配置的 timing、逐 slot 的 command / timeoutMs 与可选 setup（环境搭建约定，命令文本），并把非空 reason 连同谁、什么时候记入留痕；只有绑定该 Workspace 的领域主责可调用（非法输入或未知仓库槽位会给出可读拒绝）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。get-verify-config 只读返回本 Workspace 的验证配置与留痕（旧 → 新、理由、谁、什么时候）；set-verify-config 在人类确认候选后才写入 / 部分修改该配置的 timing、逐 slot 的 command / timeoutMs 与可选 setup（环境搭建约定，命令文本）以及可选 affected（按 changed paths 选测的 command / timeoutMs / map），并把非空 reason 连同谁、什么时候记入留痕；只有绑定该 Workspace 的领域主责可调用（非法输入或未知仓库槽位会给出可读拒绝）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -86,6 +86,16 @@ const REPOSITORY_ADD_REQUEST_SCHEMA = {
   },
 } as const
 
+const VERIFY_CONFIG_AFFECTED_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    command: { type: 'string', required: true },
+    timeoutMs: { type: 'number' },
+    map: { type: 'object', additionalProperties: true },
+  },
+} as const
+
 const VERIFY_CONFIG_REPO_UPDATE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -94,6 +104,7 @@ const VERIFY_CONFIG_REPO_UPDATE_SCHEMA = {
     command: { type: 'string' },
     timeoutMs: { type: 'number' },
     setup: { type: 'string' },
+    affected: VERIFY_CONFIG_AFFECTED_SCHEMA,
   },
 } as const
 
@@ -239,6 +250,13 @@ function plainVerifyConfig(config: WorkspaceVerificationConfig) {
         ...(entry.command === undefined ? {} : { command: entry.command }),
         timeoutMs: entry.timeoutMs,
         ...(entry.setup === undefined ? {} : { setup: entry.setup }),
+        ...(entry.affected === undefined ? {} : {
+          affected: {
+            command: entry.affected.command,
+            timeoutMs: entry.affected.timeoutMs,
+            map: entry.affected.map,
+          },
+        }),
       },
     ])),
   }
@@ -295,7 +313,7 @@ export function registerWorkspaceTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. get-verify-config reads this Workspace\'s verification config (including the optional per-slot setup environment convention) and its audit trail (old -> new, reason, who, when); set-verify-config writes or partially updates the config\'s timing and per-slot command / timeoutMs / optional setup only after the human confirmed the candidate, records the non-empty reason with who and when, and only the bound Domain Lead may call it (invalid input or an unknown repository slot is refused readably). This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. get-verify-config reads this Workspace\'s verification config (including the optional per-slot setup environment convention and optional affected selection) and its audit trail (old -> new, reason, who, when); set-verify-config writes or partially updates the config\'s timing and per-slot command / timeoutMs / optional setup / optional affected (changed-path -> test selection: command, timeoutMs, map) only after the human confirmed the candidate, records the non-empty reason with who and when, and only the bound Domain Lead may call it (invalid input or an unknown repository slot is refused readably). This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -360,7 +378,7 @@ export function registerWorkspaceTools(
       repos: {
         type: 'array',
         items: VERIFY_CONFIG_REPO_UPDATE_SCHEMA,
-        description: localizeHostText(ctx, 'Per-slot verification updates for set-verify-config: rows of { slot, command, timeoutMs, setup }. Only the listed slots change; every other slot stays as it is. A row is a partial update of its slot: fields supplied replace the current value and omitted fields keep the existing value (a new slot needs a non-empty command or setup; an omitted timeoutMs on a new slot takes the read-path default). setup is the optional human-confirmed environment setup command text for that slot. A slot must be listed in the Workspace WORKSPACE.md repository table.', 'set-verify-config 的逐 slot 验证更新：每行 { slot, command, timeoutMs, setup }。只改列出的 slot，其它 slot 保持不变。每行是对该 slot 的部分更新：传入的字段替换当前值，省略的字段保持已有值（新 slot 需要非空的 command 或 setup；新 slot 省略 timeoutMs 时取读路径的默认值）。setup 是该 slot 可选的人类确认过的环境搭建命令文本。slot 必须是该 Workspace 的 WORKSPACE.md 仓库表里列出的槽位。'),
+        description: localizeHostText(ctx, 'Per-slot verification updates for set-verify-config: rows of { slot, command, timeoutMs, setup, affected }. Only the listed slots change; every other slot stays as it is. A row is a partial update of its slot: fields supplied replace the current value and omitted fields keep the existing value (a new slot needs a non-empty command or setup; an omitted timeoutMs on a new slot takes the read-path default). setup is the optional human-confirmed environment setup command text for that slot. affected is the optional changed-path -> test selection for that slot: { command, timeoutMs?, map }, where map maps a changed-path pattern to a non-empty test-path array; omitting affected on a row keeps the existing affected selection of that slot. A slot must be listed in the Workspace WORKSPACE.md repository table.', 'set-verify-config 的逐 slot 验证更新：每行 { slot, command, timeoutMs, setup, affected }。只改列出的 slot，其它 slot 保持不变。每行是对该 slot 的部分更新：传入的字段替换当前值，省略的字段保持已有值（新 slot 需要非空的 command 或 setup；新 slot 省略 timeoutMs 时取读路径的默认值）。setup 是该 slot 可选的人类确认过的环境搭建命令文本。affected 是该 slot 可选的按 changed paths 选测配置：{ command, timeoutMs?, map }，map 把 changed-path pattern 映射到非空 test path 数组；一行省略 affected 时保持该 slot 已有的 affected 选择。slot 必须是该 Workspace 的 WORKSPACE.md 仓库表里列出的槽位。'),
       },
       reason: {
         type: 'string',
