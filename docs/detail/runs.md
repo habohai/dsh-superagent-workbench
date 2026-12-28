@@ -324,6 +324,10 @@
 - `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息（进程内阻塞等待时抑制；abort 后 / Host 重启后保留）、Host 重启的 `recoverWaitingIntegrationRuns` 扫描与编排者终态 report 处理。
 - `operations.ts`：解析 store 与心跳等默认配置、创建共享 runtime，并组装上述域。
 
+### 验证选择边界（verify-efficiency/04）
+
+- `changedPathsSince` 的 `git diff --name-only` 加 `--no-renames`，纯 rename 报成旧路径删除 + 新路径新增，`src/a.ts → docs/a.md` 不会因为只看新路径而误判 docs-only 复用（旧路径未映射 → `fallback: true` 全量；已映射 → affected 选测）。ledger 的 `fullCommand` 在写入（`recordVerificationLedgerPass`）、读取（`readVerificationLedger`，兼容旧记录）与比较（`planVerificationSelection`）都 trim，带前后空白的配置 `command` 仍能命中 same-head / docs-only 复用。验证期间 HEAD 移动时 requeue 循环先对 `after.head` 重新 `planVerificationSelection`，按新 HEAD 的 changed paths 重新选 impacted tests（无法判定 → 全量 fallback），用新选择（command / timeout / env）运行；`verifiedCommit` / `verifiedHead`、`selection.verifiedHead` 与 ledger 记的是最后判定那次运行的 HEAD（新 HEAD），旧选择不判 passed；新 HEAD 只能 ledger 复用也走全量重验，HEAD 继续移动仍 `superseded`。测试：`test/task-verification.test.ts` 的 rename（fake git + 真实 `git mv`）、whitespace command、HEAD move 重选 / fallback 回归。
+
 ### 队列项与编排者的「当前活动」（agent-robustness/38）
 
 队列请求新增 `phase`（`preparing` / `waiting` / `merging` / `verifying` / `cleanup` / `done`）、`phaseAt`、`detail`（例如验证命令）、`heartbeatAt` 与 `outputTail`。`waiting` 是 merge 在等验证释放共享读锁时的阶段，`detail` 为 `waiting: verify-in-progress`，该等待原因也进入「运行」活动分栏的编排者摘要行（`waiting: verify-in-progress · <elapsed>`）。认领请求即进入 `preparing`，runner 在阶段推进时通过进度回调写回；验证命令执行中（`onOutput` 流式回填，250ms 节流）就更新 `outputTail` 并刷新 `heartbeatAt`，`outputTail` 只保留末尾 `run.outputTailLines` 行（默认 20，可配，行内长度也有上限），所以队列文件不会随命令输出无限增长。请求终结时写 `done`，`detail` 清空，尾部保留供人查阅。

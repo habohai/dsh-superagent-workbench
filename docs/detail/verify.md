@@ -75,6 +75,14 @@
 - **成功也写日志**：verify 请求（closeout / 验证重跑）通过时 `recordVerificationLog` 也写完整日志并把 `logPath` 写到每个 repo 结果；`verificationEvidence` 的 pass 行追加 `; full output: <path>`。`recordVerificationFailureLog` 的「只写失败」语义不变；inline `each` 集成后验证成功仍不写日志（仅失败写）。
 - 测试：`test/client-run-activity.test.ts`、`test/host/run-activity-route.test.mjs`（等待投影字段与日志路径）、`test/workspace-run-lifecycle.test.ts`（`onOutput` 运行中回填、成功日志）。
 
+
+### 验证选择边界（verify-efficiency/04）
+
+- **rename 不再误判 docs-only**：`changedPathsSince` 用 `git diff --name-only --no-renames <from> <to>`。git 默认的 rename 检测对纯 rename 只报新路径（`src/a.ts` → `docs/a.md` 只报 `docs/a.md`，会被当成 docs-only 复用）；`--no-renames` 把一次 rename 报成旧路径删除 + 新路径新增，两条都进入 changed paths。旧源码路径必须命中 `affected.map`（走 affected 测试），否则按未知路径 `fallback: true` 跑全量；改名进 `docs/` 永远不会被 docs-only 复用。`lastPassed` 与 `lastFullVerifiedHead` 两处 diff 共用同一个 `changedPathsSince`。
+- **fullCommand 的空白归一化**：ledger 写入（`recordVerificationLedgerPass`）与读取（`readVerificationLedger`，兼容旧记录）都把 `fullCommand` trim 后保存 / 返回，`planVerificationSelection` 比较时也 trim。配置里的 `command` 带前后空白（如 `"  pnpm check  "`）仍能命中同 HEAD / docs-only 复用；trim 后不同的命令照旧让旧通过失效。
+- **HEAD 移动后的 requeue 重新选择**：验证期间 `after.head` 变了，requeue 先对 `after.head` 重新调用 `planVerificationSelection`，按新 HEAD 的 changed paths 重新选 impacted tests（新 HEAD 无法判定 / 未知路径 → 全量 `fallback: true`），再按新选择运行（command / timeout / env 都是新选择的）；旧 HEAD 的选择不参与判定。最终 `verifiedCommit` / `verifiedHead` 与 `selection.verifiedHead` 都是最后被判定那次运行开始时的 HEAD（即移动后的 `after.head`），ledger 也记这个 HEAD。新 HEAD 若在 ledger 里本来可复用，requeue 仍用全量命令重新验证（不会报 “reused; no command ran”）；HEAD 继续移动仍是 `superseded`，不是通过。
+- **测试**：`test/task-verification.test.ts` 新增 rename（fake git 断言 `--no-renames`，真实 git 的 `git mv` 断言已映射旧路径走 affected、未映射旧路径走 full fallback）、whitespace command（写 / 读 / 比较归一化，same-head 与 docs-only 命中，真实 `verifyRequirementWorktree` 流程）、HEAD move（affected 后新 HEAD 未知路径 → 全量 fallback；新 HEAD 重新选到两份测试；`verifiedHead` 与 ledger 记新 HEAD）。
+
 ### 验证成本：按 verified HEAD 复用 + docs-only skip + changed paths 选测（verify-efficiency/02）
 
 - **每 repo 的 ledger**：每个 feature 一份 `.scratch/<feature>/verification-ledger.json`（`{ "version": 1, "repos": { "<slot>": { lastFullVerifiedHead, lastFullVerified, lastPassed } } }`）。一条 `VerificationLedgerPass` 记 `head`、`kind`（`full` | `affected`）、`fullCommand`、`command`、`selectedTests?`、`at`、`taskId`、`logPath?`。只有真正跑过并通过的验证写 ledger：full 通过同时写 `lastFullVerifiedHead` + `lastFullVerified` + `lastPassed`；affected（只跑受影响测试）通过只写 `lastPassed`，不改 `lastFullVerifiedHead`（changed paths 的 baseline 仍是上次全量通过）；复用（reused）不写任何东西。写用 `recordVerificationLedgerPass`（读改写 + 临时文件 rename，进程内按路径串行），读用 `readVerificationLedger`：文件缺失是空 ledger；坏 JSON / 不认识的 shape 是空 ledger + 可读 `warning` → 必须跑全量，绝不静默跳过。该策略用于 verify 请求（closeout 与 verification retry，`verifyTaskInternal`）；inline `each` 集成后验证仍按配置逐票跑，语义不变。

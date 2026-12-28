@@ -408,8 +408,8 @@ function fakeGit(input: {
         return { stdout: '', stderr: '' }
       }
       if (args[0] === 'diff' && args[1] === '--name-only') {
-        const from = args[2] ?? ''
-        const to = args[3] ?? ''
+        assert.ok(args.includes('--no-renames'), 'the changed-path diff disables rename detection')
+        const [from = '', to = ''] = args.filter(arg => arg !== '--no-renames').slice(2)
         return { stdout: (input.diffs?.[`${from}..${to}`] ?? []).join('\n'), stderr: '' }
       }
       throw new Error(`unexpected git command: ${args.join(' ')}`)
@@ -457,6 +457,98 @@ describe('verified-HEAD reuse, docs-only skip and affected selection policy', ()
     assert.equal(plan.evidence.reusedVerifiedHead, HEAD_OLD)
     assert.deepEqual(plan.evidence.changedPaths, ['docs/guide.md', 'README.md', 'docs/notes/verify.md'])
     assert.match(plan.evidence.reason, /documentation\/non-code/)
+  })
+
+  test('a rename is diffed as the old path plus the new one, so moving source into docs/ cannot be a docs-only reuse', async () => {
+    // git diff --name-only --no-renames reports a pure rename as the deleted
+    // old path plus the added new path; the old source path is still seen.
+    const git = fakeGit({
+      diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['docs/a.md', 'src/a.ts'] },
+    })
+    const mapped = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: {
+          command: 'pnpm run test:affected -- {tests}',
+          timeoutMs: 4_000,
+          map: { 'src/a.ts': ['test/a.test.ts'] },
+        },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(mapped.evidence.mode, 'affected')
+    assert.deepEqual(mapped.evidence.changedPaths, ['docs/a.md', 'src/a.ts'])
+    assert.deepEqual(mapped.evidence.selectedTests, ['test/a.test.ts'])
+    assert.ok(git.calls.some(call => call[0] === 'diff' && call.includes('--no-renames')),
+      'the changed-path diff turns rename detection off')
+
+    // The old source path is still unmatched: undecidable -> full fallback.
+    const unknownGit = fakeGit({
+      diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['docs/b.md', 'src/b.ts'] },
+    })
+    const unknown = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: {
+          command: 'pnpm run test:affected -- {tests}',
+          timeoutMs: 4_000,
+          map: { 'src/a.ts': ['test/a.test.ts'] },
+        },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git: unknownGit,
+      pathExists: async () => true,
+    })
+    assert.equal(unknown.evidence.mode, 'full')
+    assert.equal(unknown.evidence.fallback, true)
+    assert.match(unknown.evidence.reason, /src\/b\.ts/)
+  })
+
+  test('a configured command with surrounding whitespace still matches the ledger for same-HEAD and docs-only reuse', async () => {
+    const padded = '  pnpm check  '
+    const sameHead = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_OLD,
+      config: { command: padded, timeoutMs: 10_000 },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD, { fullCommand: padded }),
+      git: fakeGit({}),
+    })
+    assert.equal(sameHead.evidence.mode, 'reused')
+    assert.equal(sameHead.evidence.reuseBasis, 'same-head')
+
+    const docsOnly = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: { command: padded, timeoutMs: 10_000 },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD, { fullCommand: 'pnpm check' }),
+      git: fakeGit({ diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['docs/guide.md'] } }),
+    })
+    assert.equal(docsOnly.evidence.mode, 'reused')
+    assert.equal(docsOnly.evidence.reuseBasis, 'docs-only')
+
+    // Trimming does not make a genuinely different command reusable.
+    const changed = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_OLD,
+      config: { command: '  pnpm check --new  ', timeoutMs: 10_000 },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD, { fullCommand: padded }),
+      git: fakeGit({}),
+    })
+    assert.equal(changed.evidence.mode, 'full')
+    assert.match(changed.evidence.reason, /changed since the last full verification/)
   })
 
   test('code changes select only the impacted tests from the changed paths', async () => {
@@ -878,6 +970,51 @@ describe('verification ledger', () => {
     assert.equal(afterAffected.ledger.repos['repo-a']?.lastPassed?.logPath, '.scratch/demo/verifications/02.log')
   })
 
+  test('the full command is normalized (trimmed) on write and when an older ledger is read', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'verify-ledger-command-trim-'))
+    const recorded = await recordVerificationLedgerPass({
+      workspace,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '01-padded',
+      result: passedResult(),
+      fullCommand: '  pnpm check\t',
+      now: new Date('2026-12-28T03:00:00.000Z'),
+    })
+    assert.equal(recorded?.fullCommand, 'pnpm check')
+    assert.equal(recorded?.command, 'pnpm check')
+    const written = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.equal(written.ledger.repos['repo-a']?.lastPassed?.fullCommand, 'pnpm check')
+    assert.equal(written.ledger.repos['repo-a']?.lastFullVerified?.fullCommand, 'pnpm check')
+
+    // Simulate a ledger written before trimming: reading normalizes it too, so
+    // the same-HEAD reuse comparison still hits.
+    const path = join(workspace, '.scratch', 'demo', 'verification-ledger.json')
+    await writeFile(path, JSON.stringify({
+      version: 1,
+      repos: {
+        'repo-a': {
+          lastFullVerifiedHead: HEAD_OLD,
+          lastFullVerified: ledgerPassAt(HEAD_OLD, { fullCommand: '  pnpm check  ' }),
+          lastPassed: ledgerPassAt(HEAD_OLD, { fullCommand: '  pnpm check  ' }),
+        },
+      },
+    }), 'utf8')
+    const legacy = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.equal(legacy.ledger.repos['repo-a']?.lastPassed?.fullCommand, 'pnpm check')
+    assert.equal(legacy.ledger.repos['repo-a']?.lastFullVerified?.fullCommand, 'pnpm check')
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_OLD,
+      config: { command: '  pnpm check  ', timeoutMs: 10_000 },
+      ledgerEntry: legacy.ledger.repos['repo-a'],
+      git: fakeGit({}),
+    })
+    assert.equal(plan.evidence.mode, 'reused')
+    assert.equal(plan.evidence.reuseBasis, 'same-head')
+  })
+
   test('a reused result writes nothing and an invalid ledger falls back to the full command', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'verify-ledger-invalid-'))
     const written = await recordVerificationLedgerPass({
@@ -995,6 +1132,27 @@ async function setupVerificationRepo(): Promise<{
 function recordingCommand(marker: string, tag: string, extra = ''): string {
   const script = `require('fs').appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify(tag)})`
   return `${shellQuote(process.execPath)} -e ${shellQuote(script)}${extra === '' ? '' : ` ${extra}`}`
+}
+
+/**
+ * A verification command that appends its tag and, the first time it runs,
+ * commits one file while it is running — a concurrent HEAD move.
+ */
+function bumpingCommand(marker: string, tag: string, flag: string, relative: string, content: string): string {
+  const script = [
+    "const fs = require('fs')",
+    "const cp = require('child_process')",
+    "const path = require('path')",
+    `fs.appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify(tag)})`,
+    `if (!fs.existsSync(${JSON.stringify(flag)})) {`,
+    `  fs.writeFileSync(${JSON.stringify(flag)}, 'bumped')`,
+    `  fs.mkdirSync(path.dirname(${JSON.stringify(relative)}), { recursive: true })`,
+    `  fs.writeFileSync(${JSON.stringify(relative)}, ${JSON.stringify(content)})`,
+    `  cp.execFileSync('git', ['add', '--', ${JSON.stringify(relative)}])`,
+    "  cp.execFileSync('git', ['commit', '-m', 'concurrent change during verification'])",
+    '}',
+  ].join('\n')
+  return `${shellQuote(process.execPath)} -e ${shellQuote(script)}`
 }
 
 describe('verifyRequirementWorktree verified-HEAD reuse and affected runs', () => {
@@ -1153,5 +1311,218 @@ describe('verifyRequirementWorktree verified-HEAD reuse and affected runs', () =
       },
     })
     assert.equal(dirty.status, 'dirty')
+  })
+
+  test('a HEAD move during an affected run re-plans for after.head and an unknown new path falls back to the full command', async () => {
+    const { root, repo, marker, count } = await setupVerificationRepo()
+    const flag = join(root, 'bump.flag')
+    const fullCommand = recordingCommand(marker, 'F')
+    const affectedCommand = bumpingCommand(marker, 'A', flag, 'src/unmapped.ts', 'export const unmapped = 1\n')
+    const config = {
+      command: fullCommand,
+      timeoutMs: 20_000,
+      affected: {
+        command: affectedCommand,
+        timeoutMs: 20_000,
+        map: { 'src/a.ts': ['test/a.test.ts'] },
+      },
+    }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed', first.summary)
+    const workspaceRoot = join(repo, '..')
+    await recordVerificationLedgerPass({
+      workspace: workspaceRoot, feature: 'demo', repo: 'repo-a', taskId: '01-first', result: first, fullCommand,
+    })
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+
+    const changed = commitRepoFile(repo, 'src/a.ts', 'export const a = 2\n', 'change mapped source')
+    const moved = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    const movedHead = runGit(repo, 'rev-parse', 'HEAD').trim()
+    assert.notEqual(movedHead, changed, 'the verification command committed the concurrent change')
+    assert.equal(moved.status, 'passed', moved.summary)
+    assert.equal(moved.attempts, 2)
+    assert.deepEqual(moved.headMoves, [{ from: changed, to: movedHead }])
+    assert.equal(moved.headBefore, movedHead)
+    assert.equal(moved.headAfter, movedHead)
+    assert.equal(moved.verifiedHead, movedHead, 'the verdict records the HEAD that was actually judged')
+    assert.equal(moved.verifiedCommit, movedHead)
+    assert.equal(moved.selection?.verifiedHead, movedHead)
+    assert.equal(moved.selection?.mode, 'full')
+    assert.equal(moved.selection?.fallback, true)
+    assert.match(moved.selection?.reason ?? '', /src\/unmapped\.ts/)
+    assert.equal(moved.command, fullCommand)
+    assert.equal(readFileSync(marker, 'utf8'), 'FAF',
+      'the old affected run is discarded and the full command judges the new HEAD')
+    assert.equal(count(), 3)
+
+    const recorded = await recordVerificationLedgerPass({
+      workspace: workspaceRoot,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '02-moved',
+      result: moved,
+      fullCommand,
+    })
+    assert.equal(recorded?.head, movedHead)
+    const after = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+    assert.equal(after.ledger.repos['repo-a']?.lastFullVerifiedHead, movedHead)
+    assert.equal(after.ledger.repos['repo-a']?.lastPassed?.head, movedHead)
+  })
+
+  test('a HEAD move re-selects the affected tests for the new HEAD instead of judging the old selection', async () => {
+    const { root, repo, marker } = await setupVerificationRepo()
+    const flag = join(root, 'bump.flag')
+    writeRepoFile(repo, 'test/b.test.ts', '// test b\n')
+    runGit(repo, 'add', '--', 'test/b.test.ts')
+    runGit(repo, 'commit', '-m', 'add test b')
+    const fullCommand = recordingCommand(marker, 'F')
+    const affectedCommand = bumpingCommand(marker, 'A', flag, 'src/b.ts', 'export const b = 1\n')
+    const config = {
+      command: fullCommand,
+      timeoutMs: 20_000,
+      affected: {
+        command: affectedCommand,
+        timeoutMs: 20_000,
+        map: { 'src/a.ts': ['test/a.test.ts'], 'src/b.ts': ['test/b.test.ts'] },
+      },
+    }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed', first.summary)
+    const workspaceRoot = join(repo, '..')
+    await recordVerificationLedgerPass({
+      workspace: workspaceRoot, feature: 'demo', repo: 'repo-a', taskId: '01-first', result: first, fullCommand,
+    })
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+
+    const changed = commitRepoFile(repo, 'src/a.ts', 'export const a = 2\n', 'change mapped source')
+    const moved = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    const movedHead = runGit(repo, 'rev-parse', 'HEAD').trim()
+    assert.notEqual(movedHead, changed)
+    assert.equal(moved.status, 'passed', moved.summary)
+    assert.equal(moved.attempts, 2)
+    assert.equal(moved.verifiedHead, movedHead)
+    assert.equal(moved.selection?.mode, 'affected')
+    assert.deepEqual(moved.selection?.selectedTests, ['test/a.test.ts', 'test/b.test.ts'])
+    assert.deepEqual(moved.selectedTests, ['test/a.test.ts', 'test/b.test.ts'])
+    assert.match(moved.command ?? '', /'test\/a\.test\.ts'/)
+    assert.match(moved.command ?? '', /'test\/b\.test\.ts'/)
+    assert.deepEqual(moved.selection?.changedPaths, ['src/a.ts', 'src/b.ts'])
+    assert.equal(readFileSync(marker, 'utf8'), 'FAA',
+      'the requeued affected command runs the tests selected for the new HEAD')
+  })
+
+  test('a command with surrounding whitespace is trimmed in the ledger and still reuses the same-HEAD and docs-only pass', async () => {
+    const { repo, marker, count } = await setupVerificationRepo()
+    const raw = recordingCommand(marker, 'F')
+    const config = { command: `  ${raw}  `, timeoutMs: 20_000 }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed', first.summary)
+    assert.equal(first.command, raw)
+    const workspaceRoot = join(repo, '..')
+    const recorded = await recordVerificationLedgerPass({
+      workspace: workspaceRoot,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '01-first',
+      result: first,
+      fullCommand: config.command,
+    })
+    assert.equal(recorded?.fullCommand, raw)
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+    assert.equal(ledger.ledger.repos['repo-a']?.lastPassed?.fullCommand, raw)
+
+    const same = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(same.status, 'passed', same.summary)
+    assert.equal(same.selection?.mode, 'reused')
+    assert.equal(same.selection?.reuseBasis, 'same-head')
+    assert.equal(count(), 1, 'the padded command was reused without running again')
+
+    commitRepoFile(repo, 'docs/guide.md', '# Guide\nmore docs\n', 'docs update')
+    const docs = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(docs.status, 'passed', docs.summary)
+    assert.equal(docs.selection?.mode, 'reused')
+    assert.equal(docs.selection?.reuseBasis, 'docs-only')
+    assert.equal(count(), 1)
+  })
+
+  test('renaming a source file into docs/ cannot reuse the docs-only pass; an unmapped old path runs the full command', async () => {
+    const { repo, marker, count } = await setupVerificationRepo()
+    const fullCommand = recordingCommand(marker, 'F')
+    const config = {
+      command: fullCommand,
+      timeoutMs: 20_000,
+      affected: {
+        command: recordingCommand(marker, 'A', '{tests}'),
+        timeoutMs: 20_000,
+        map: { 'src/a.ts': ['test/a.test.ts'] },
+      },
+    }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed', first.summary)
+    const workspaceRoot = join(repo, '..')
+    await recordVerificationLedgerPass({
+      workspace: workspaceRoot, feature: 'demo', repo: 'repo-a', taskId: '01-first', result: first, fullCommand,
+    })
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+
+    // A pure rename: git reports it with rename detection as docs/a.md only,
+    // but the diff must also list the deleted src/a.ts so it cannot be reused
+    // as a docs-only change. The old source path is mapped -> affected tests.
+    runGit(repo, 'mv', 'src/a.ts', 'docs/a.md')
+    runGit(repo, 'commit', '-m', 'rename source into docs')
+    const renamed = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(renamed.status, 'passed', renamed.summary)
+    assert.notEqual(renamed.selection?.reuseBasis, 'docs-only')
+    assert.equal(renamed.selection?.mode, 'affected')
+    assert.deepEqual(renamed.selection?.changedPaths, ['docs/a.md', 'src/a.ts'])
+    assert.deepEqual(renamed.selectedTests, ['test/a.test.ts'])
+    assert.equal(count(), 2, 'the mapped affected command ran instead of a docs-only reuse')
+
+    // The old source path is not in the mapping -> undecidable -> full command.
+    runGit(repo, 'mv', 'src/other.ts', 'docs/other.md')
+    runGit(repo, 'commit', '-m', 'rename unmapped source into docs')
+    const unknown = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(unknown.status, 'passed', unknown.summary)
+    assert.notEqual(unknown.selection?.reuseBasis, 'docs-only')
+    assert.equal(unknown.selection?.mode, 'full')
+    assert.equal(unknown.selection?.fallback, true)
+    assert.ok(unknown.selection?.changedPaths?.includes('src/other.ts'))
+    assert.equal(count(), 3, 'the full command ran for the unmapped renamed source')
   })
 })
