@@ -86,6 +86,16 @@ const REPOSITORY_ADD_REQUEST_SCHEMA = {
   },
 } as const
 
+const VERIFY_CONFIG_AFFECTED_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    command: { type: 'string', required: true },
+    timeoutMs: { type: 'number' },
+    map: { type: 'object', additionalProperties: true },
+  },
+} as const
+
 const VERIFY_CONFIG_REPO_UPDATE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -94,6 +104,7 @@ const VERIFY_CONFIG_REPO_UPDATE_SCHEMA = {
     command: { type: 'string' },
     timeoutMs: { type: 'number' },
     setup: { type: 'string' },
+    affected: VERIFY_CONFIG_AFFECTED_SCHEMA,
   },
 } as const
 
@@ -239,6 +250,16 @@ function plainVerifyConfig(config: WorkspaceVerificationConfig) {
         ...(entry.command === undefined ? {} : { command: entry.command }),
         timeoutMs: entry.timeoutMs,
         ...(entry.setup === undefined ? {} : { setup: entry.setup }),
+        ...(entry.affected === undefined ? {} : {
+          affected: {
+            command: entry.affected.command,
+            timeoutMs: entry.affected.timeoutMs,
+            map: Object.fromEntries(Object.entries(entry.affected.map).map(([pattern, tests]) => [
+              pattern,
+              [...tests],
+            ])),
+          },
+        }),
       },
     ])),
   }
@@ -360,7 +381,7 @@ export function registerWorkspaceTools(
       repos: {
         type: 'array',
         items: VERIFY_CONFIG_REPO_UPDATE_SCHEMA,
-        description: localizeHostText(ctx, 'Per-slot verification updates for set-verify-config: rows of { slot, command, timeoutMs, setup }. Only the listed slots change; every other slot stays as it is. A row is a partial update of its slot: fields supplied replace the current value and omitted fields keep the existing value (a new slot needs a non-empty command or setup; an omitted timeoutMs on a new slot takes the read-path default). setup is the optional human-confirmed environment setup command text for that slot. A slot must be listed in the Workspace WORKSPACE.md repository table.', 'set-verify-config 的逐 slot 验证更新：每行 { slot, command, timeoutMs, setup }。只改列出的 slot，其它 slot 保持不变。每行是对该 slot 的部分更新：传入的字段替换当前值，省略的字段保持已有值（新 slot 需要非空的 command 或 setup；新 slot 省略 timeoutMs 时取读路径的默认值）。setup 是该 slot 可选的人类确认过的环境搭建命令文本。slot 必须是该 Workspace 的 WORKSPACE.md 仓库表里列出的槽位。'),
+        description: localizeHostText(ctx, 'Per-slot verification updates for set-verify-config: rows of { slot, command, timeoutMs, setup }. Only the listed slots change; every other slot stays as it is. A row is a partial update of its slot: fields supplied replace the current value and omitted fields keep the existing value (a new slot needs a non-empty command or setup; an omitted timeoutMs on a new slot takes the read-path default). setup is the optional human-confirmed environment setup command text for that slot. A slot must be listed in the Workspace WORKSPACE.md repository table. A row may also carry the optional affected selection config (verify-efficiency/02): { command, timeoutMs?, map }, where map maps a repository-relative changed-path glob to the impacted test paths and affected.command may use the {tests} placeholder; an unmapped changed path or any undecidable selection safely falls back to the full command.', 'set-verify-config 的逐 slot 验证更新：每行 { slot, command, timeoutMs, setup }。只改列出的 slot，其它 slot 保持不变。每行是对该 slot 的部分更新：传入的字段替换当前值，省略的字段保持已有值（新 slot 需要非空的 command 或 setup；新 slot 省略 timeoutMs 时取读路径的默认值）。setup 是该 slot 可选的人类确认过的环境搭建命令文本。slot 必须是该 Workspace 的 WORKSPACE.md 仓库表里列出的槽位。该行还可带可选的 affected 选测配置（verify-efficiency/02）：{ command, timeoutMs?, map }，map 是仓库相对 changed-path glob 到受影响测试路径数组的映射，affected.command 可用 {tests} 占位符；changed path 没有映射或无法判定时安全回退到全量 command。'),
       },
       reason: {
         type: 'string',

@@ -72,16 +72,20 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
+  affectedConfigSignature,
   invalidVerificationConfigResults,
   isVerificationReference,
   previousDirtyWorktreeVerdict,
+  readVerificationLedger,
   recordVerificationFailureLog,
+  recordVerificationLedgerPass,
   recordVerificationLog,
   verificationGateResult,
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
 } from './task-verification.js'
 import { resolveWorkspaceVerifyConfig } from './workspace-verify-config.js'
+import type { WorkspaceVerificationAffectedConfig } from './workspace-verify-config.js'
 import {
   startVerifyLockHeartbeat,
   WorkspaceVerifyLock,
@@ -215,8 +219,10 @@ export interface TaskIntegrationResult {
   verification?: VerificationGateResult
   /** Execution number of the integration execution entry recorded on the ticket. */
   recordExecution?: number
-  /** The requirement HEAD the verification started from, when every repo agreed. */
+  /** The requirement HEAD the verification was decided for, when every repo agreed. */
   verifiedCommit?: string
+  /** Same as verifiedCommit: the verified requirement HEAD when every repo agreed. */
+  verifiedHead?: string
   /** The verified target commit per repository slot, whenever one was recorded. */
   verifiedCommits?: Record<string, string>
   message: string
@@ -251,8 +257,10 @@ export interface TaskVerificationResult {
   verification: string[]
   unresolved: string[]
   recordExecution?: number
-  /** The requirement HEAD the verification started from, when every repo agreed. */
+  /** The requirement HEAD the verification was decided for, when every repo agreed. */
   verifiedCommit?: string
+  /** Same as verifiedCommit: the verified requirement HEAD when every repo agreed. */
+  verifiedHead?: string
   /** The verified target commit per repository slot, whenever one was recorded. */
   verifiedCommits?: Record<string, string>
   message: string
@@ -405,6 +413,7 @@ function sharedVerificationGate(result: IntegrationQueueResult): VerificationGat
     unresolved: [...payload.unresolved],
     message: typeof payload.message === 'string' ? payload.message : '',
     ...(typeof payload.verifiedCommit === 'string' ? { verifiedCommit: payload.verifiedCommit } : {}),
+    ...(typeof payload.verifiedHead === 'string' ? { verifiedHead: payload.verifiedHead } : {}),
     ...(verifiedCommits === undefined ? {} : { verifiedCommits: { ...verifiedCommits } }),
   }
 }
@@ -803,6 +812,9 @@ export function createTaskIntegrationOperations(
         }, async () => {
           const results: VerificationRepoResult[] = []
           const outputs = new Map<string, VerificationOutput>()
+          // The durable per-repository verified-HEAD ledger: same-HEAD reuse,
+          // docs-only skip and the changed-path affected selection read it.
+          const ledgerRead = await readVerificationLedger({ workspace: root, feature })
           // The one dirty-worktree re-run budget is per Task and lives in the
           // ticket's own Execution entries, so a retry never has to keep a second
           // counter: a previous dirty-worktree verdict spends it.
@@ -818,6 +830,13 @@ export function createTaskIntegrationOperations(
               requirementPath: resource.requirementWorktree,
               config: repoConfig,
               git,
+              // The previous passes for this repository decide reuse / docs-only
+              // skip / affected selection; an unreadable ledger is no reason to
+              // skip (the full command runs).
+              ...(ledgerRead.ledger.repos[resource.repo] === undefined
+                ? {}
+                : { ledgerEntry: ledgerRead.ledger.repos[resource.repo] }),
+              ...(ledgerRead.warning === undefined ? {} : { ledgerWarning: ledgerRead.warning }),
               ...(signal === undefined ? {} : { signal }),
               ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
               onOutput: output => {
@@ -848,6 +867,27 @@ export function createTaskIntegrationOperations(
             results,
             outputs,
           })
+          // Only a real pass updates the ledger (the log path is attached by
+          // recordVerificationLog above). A reused verdict writes nothing.
+          for (const result of results) {
+            if (result.status !== 'passed' || result.selection?.mode === 'reused') continue
+            const passedRepoConfig = resolved.config.repos[result.repo]
+            await recordVerificationLedgerPass({
+              workspace: root,
+              feature,
+              repo: result.repo,
+              taskId: task.id,
+              result,
+              fullCommand: passedRepoConfig?.command ?? result.command ?? '',
+              ...(passedRepoConfig === undefined
+                ? {}
+                : {
+                    affectedSignature: affectedConfigSignature(
+                      (passedRepoConfig as { affected?: WorkspaceVerificationAffectedConfig }).affected,
+                    ),
+                  }),
+            })
+          }
           return verificationGateResult(results)
         })
       }
@@ -868,6 +908,7 @@ export function createTaskIntegrationOperations(
         verification: gate.verification,
         unresolved: [],
         ...(gate.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+        ...(gate.verifiedHead === undefined ? {} : { verifiedHead: gate.verifiedHead }),
         ...(gate.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
         message: gate.message,
         task: current.task,
@@ -1017,6 +1058,7 @@ export function createTaskIntegrationOperations(
       verification: gate.verification,
       unresolved: gate.unresolved,
       ...(gate.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+      ...(gate.verifiedHead === undefined ? {} : { verifiedHead: gate.verifiedHead }),
       ...(gate.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
       ...(recordExecution === undefined ? {} : { recordExecution }),
       message: failed
@@ -1105,9 +1147,13 @@ export function createTaskIntegrationOperations(
             verification: verified.verification,
             unresolved: verified.unresolved,
             message: verified.message,
+            ...(verified.verifiedCommit === undefined ? {} : { verifiedCommit: verified.verifiedCommit }),
+            ...(verified.verifiedHead === undefined ? {} : { verifiedHead: verified.verifiedHead }),
+            ...(verified.verifiedCommits === undefined ? {} : { verifiedCommits: verified.verifiedCommits }),
           },
           ...(verified.recordExecution === undefined ? {} : { recordExecution: verified.recordExecution }),
           ...(verified.verifiedCommit === undefined ? {} : { verifiedCommit: verified.verifiedCommit }),
+          ...(verified.verifiedHead === undefined ? {} : { verifiedHead: verified.verifiedHead }),
           ...(verified.verifiedCommits === undefined ? {} : { verifiedCommits: verified.verifiedCommits }),
           message: verified.message,
           task: verified.task,
@@ -1258,6 +1304,7 @@ export function createTaskIntegrationOperations(
         repos: repoResults,
         ...(extras.gate === undefined ? {} : { verification: extras.gate }),
         ...(extras.gate?.verifiedCommit === undefined ? {} : { verifiedCommit: extras.gate.verifiedCommit }),
+        ...(extras.gate?.verifiedHead === undefined ? {} : { verifiedHead: extras.gate.verifiedHead }),
         ...(extras.gate?.verifiedCommits === undefined ? {} : { verifiedCommits: extras.gate.verifiedCommits }),
         ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
         message: `Task ${task.id} integration stopped and the Task is blocked: ${reason}. `
@@ -1330,6 +1377,7 @@ export function createTaskIntegrationOperations(
         cleanup,
         ...(gate === undefined ? {} : { verification: gate }),
         ...(gate?.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+        ...(gate?.verifiedHead === undefined ? {} : { verifiedHead: gate.verifiedHead }),
         ...(gate?.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
         ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
         message: `Task ${task.id} integrated and verified (execution ${recorded.task.execution}). ${cleanupText}`,

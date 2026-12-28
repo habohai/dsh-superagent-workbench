@@ -1,24 +1,40 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import {
   DIRTY_WORKTREE_AFTER_VERIFICATION,
   VERIFICATION_COMMAND_FIX_HINT_EN,
+  affectedConfigSignature,
   VERIFICATION_COMMAND_FIX_HINT_ZH,
   extractVerificationFailures,
   failureSummaryText,
   invalidVerificationConfigResults,
+  isDocumentationPath,
+  pathMatchesAffectedPattern,
+  planVerificationSelection,
   previousDirtyWorktreeVerdict,
+  readVerificationLedger,
   recordVerificationFailureLog,
+  recordVerificationLedgerPass,
+  renderAffectedCommand,
+  selectAffectedTests,
   summarizeCommandOutput,
   verificationCommandFixHint,
+  verificationEvidence,
   verificationFailureFacts,
   verificationGateResult,
+  verifyRequirementWorktree,
 } from '../src/task-verification.js'
-import type { VerificationRepoResult } from '../src/task-verification.js'
+import type {
+  VerificationLedgerPass,
+  VerificationLedgerRepoEntry,
+  VerificationRepoResult,
+} from '../src/task-verification.js'
+import type { GitRunner } from '../src/git-runner.js'
 
 const NODE_TEST_OUTPUT = [
   '▶ demo suite',
@@ -345,5 +361,797 @@ describe('invalid workspace verification config evidence', () => {
 
   test('an empty repository list keeps the invalid config from silently passing', () => {
     assert.deepEqual(invalidVerificationConfigResults([], 'bad config'), [])
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// verify-efficiency/02: verified-HEAD reuse, docs-only skip, affected tests
+// ---------------------------------------------------------------------------
+
+const HEAD_OLD = 'a'.repeat(40)
+const HEAD_NEW = 'b'.repeat(40)
+const BASE_CONFIG = { command: 'pnpm check', timeoutMs: 10_000 }
+
+function ledgerPassAt(head: string, overrides: Partial<VerificationLedgerPass> = {}): VerificationLedgerPass {
+  return {
+    head,
+    kind: 'full',
+    fullCommand: 'pnpm check',
+    command: 'pnpm check',
+    at: '2026-12-28T00:00:00.000Z',
+    taskId: '01-old',
+    ...overrides,
+  }
+}
+
+function ledgerEntryAt(head: string, overrides: Partial<VerificationLedgerPass> = {}): VerificationLedgerRepoEntry {
+  const pass = ledgerPassAt(head, overrides)
+  return { lastFullVerifiedHead: head, lastFullVerified: pass, lastPassed: pass }
+}
+
+function fakeGit(input: {
+  diffs?: Record<string, string[]>
+  ancestry?: Record<string, boolean>
+}): GitRunner & { calls: string[][] } {
+  const calls: string[][] = []
+  return {
+    calls,
+    async run(args) {
+      calls.push([...args])
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+        const from = args[2] ?? ''
+        const to = args[3] ?? ''
+        if (input.ancestry?.[`${from}..${to}`] === false) {
+          throw new Error(`fatal: ${from} is not an ancestor of ${to}`)
+        }
+        return { stdout: '', stderr: '' }
+      }
+      if (args[0] === 'diff' && args[1] === '--name-only') {
+        const from = args[2] ?? ''
+        const to = args[3] ?? ''
+        return { stdout: (input.diffs?.[`${from}..${to}`] ?? []).join('\n'), stderr: '' }
+      }
+      throw new Error(`unexpected git command: ${args.join(' ')}`)
+    },
+  }
+}
+
+describe('verified-HEAD reuse, docs-only skip and affected selection policy', () => {
+  test('the same requirement HEAD reuses the last passing result and runs no command', async () => {
+    const git = fakeGit({})
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_OLD,
+      config: BASE_CONFIG,
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+    })
+    assert.equal(plan.evidence.mode, 'reused')
+    assert.equal(plan.evidence.reuseBasis, 'same-head')
+    assert.equal(plan.evidence.verifiedHead, HEAD_OLD)
+    assert.equal(plan.evidence.reusedVerifiedHead, HEAD_OLD)
+    assert.equal(plan.evidence.reusedKind, 'full')
+    assert.equal(plan.evidence.reusedFromTask, '01-old')
+    assert.equal(plan.affected, undefined)
+    assert.equal(git.calls.length, 0, 'same-HEAD reuse needs no git diff')
+    assert.match(plan.evidence.reason, /same HEAD/)
+  })
+
+  test('a docs-only change since the last passing result is reused without running a command', async () => {
+    const git = fakeGit({
+      diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['docs/guide.md', 'README.md', 'docs/notes/verify.md'] },
+    })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: BASE_CONFIG,
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+    })
+    assert.equal(plan.evidence.mode, 'reused')
+    assert.equal(plan.evidence.reuseBasis, 'docs-only')
+    assert.equal(plan.evidence.verifiedHead, HEAD_NEW)
+    assert.equal(plan.evidence.reusedVerifiedHead, HEAD_OLD)
+    assert.deepEqual(plan.evidence.changedPaths, ['docs/guide.md', 'README.md', 'docs/notes/verify.md'])
+    assert.match(plan.evidence.reason, /documentation\/non-code/)
+  })
+
+  test('code changes select only the impacted tests from the changed paths', async () => {
+    const git = fakeGit({
+      diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['src/task-verification.ts', 'docs/guide.md'] },
+    })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: {
+          command: 'pnpm run test:affected -- {tests}',
+          timeoutMs: 4_000,
+          map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+        },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(plan.evidence.mode, 'affected')
+    assert.deepEqual(plan.evidence.selectedTests, ['test/task-verification.test.ts'])
+    assert.deepEqual(plan.evidence.changedPaths, ['src/task-verification.ts', 'docs/guide.md'])
+    assert.equal(plan.affected?.timeoutMs, 4_000)
+    assert.match(plan.affected?.command ?? '', /test:affected -- 'test\/task-verification\.test\.ts'$/)
+    assert.equal(plan.affected?.env?.SUPERAGENT_VERIFY_CHANGED_PATHS, 'src/task-verification.ts\ndocs/guide.md')
+    assert.equal(plan.affected?.env?.SUPERAGENT_VERIFY_BASE_HEAD, HEAD_OLD)
+    assert.equal(plan.affected?.env?.SUPERAGENT_VERIFY_HEAD, HEAD_NEW)
+    assert.equal(plan.affected?.env?.SUPERAGENT_VERIFY_SELECTED_TESTS, 'test/task-verification.test.ts')
+  })
+
+  test('an unknown changed path falls back to the full verification instead of passing', async () => {
+    const git = fakeGit({ diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['src/task-verification.ts', 'src/unknown.ts'] } })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: {
+          command: 'pnpm run test:affected -- {tests}',
+          timeoutMs: 4_000,
+          map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+        },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.equal(plan.evidence.fallback, true)
+    assert.equal(plan.affected, undefined)
+    assert.match(plan.evidence.reason, /src\/unknown\.ts/)
+    assert.match(plan.evidence.reason, /safe fallback to the full verification/)
+  })
+
+  test('a code change with no affected selection configured still runs the full command', async () => {
+    const git = fakeGit({ diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['src/task-verification.ts'] } })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: BASE_CONFIG,
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.equal(plan.evidence.fallback, true)
+    assert.match(plan.evidence.reason, /no affected-test selection is configured/)
+  })
+
+  test('a new HEAD with no valid previous pass must run the full verification', async () => {
+    const git = fakeGit({})
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: BASE_CONFIG,
+      git,
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.equal(plan.evidence.fallback, undefined)
+    assert.match(plan.evidence.reason, /no passing full verification is recorded/)
+    assert.equal(git.calls.length, 0, 'without a baseline there is no diff to inspect')
+
+    // A ledger whose last pass is for another command is not a valid previous pass either.
+    const changed = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: { command: 'pnpm check --new', timeoutMs: 10_000 },
+      ledgerEntry: ledgerEntryAt(HEAD_NEW),
+      git,
+    })
+    assert.equal(changed.evidence.mode, 'full')
+    assert.match(changed.evidence.reason, /changed since the last full verification/)
+  })
+
+  test('a last verified head that is not an ancestor makes the gate fall back to the full command', async () => {
+    const git = fakeGit({ ancestry: { [`${HEAD_OLD}..${HEAD_NEW}`]: false } })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: { command: 'x {tests}', timeoutMs: 1_000, map: { '**': ['test/a.test.ts'] } },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.equal(plan.evidence.fallback, true)
+    assert.match(plan.evidence.reason, /cannot prove|not an ancestor/)
+  })
+
+  test('a mapped test that does not exist falls back to the full verification', async () => {
+    const git = fakeGit({ diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['src/task-verification.ts'] } })
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: {
+        command: 'pnpm check',
+        timeoutMs: 10_000,
+        affected: {
+          command: 'pnpm run test:affected -- {tests}',
+          timeoutMs: 4_000,
+          map: { 'src/task-verification.ts': ['test/does-not-exist.test.ts'] },
+        },
+      },
+      ledgerEntry: ledgerEntryAt(HEAD_OLD),
+      git,
+      pathExists: async () => false,
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.equal(plan.evidence.fallback, true)
+    assert.match(plan.evidence.reason, /do not exist/)
+  })
+
+  test('an affected pass is reused only while the affected selection config is unchanged', async () => {
+    const affected = {
+      command: 'pnpm run test:affected -- {tests}',
+      timeoutMs: 1_000,
+      map: { 'src/a.ts': ['test/a.test.ts'] },
+    }
+    const pass = ledgerPassAt(HEAD_NEW, {
+      kind: 'affected',
+      command: "pnpm run test:affected -- 'test/a.test.ts'",
+      selectedTests: ['test/a.test.ts'],
+      affectedSignature: affectedConfigSignature(affected),
+    })
+    const entry: VerificationLedgerRepoEntry = {
+      ...ledgerEntryAt(HEAD_OLD),
+      lastPassed: pass,
+    }
+    const git = fakeGit({ diffs: { [`${HEAD_OLD}..${HEAD_NEW}`]: ['src/a.ts'] } })
+    const reused = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: { command: 'pnpm check', timeoutMs: 10_000, affected },
+      ledgerEntry: entry,
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(reused.evidence.mode, 'reused')
+    assert.equal(reused.evidence.reuseBasis, 'same-head')
+    assert.equal(reused.evidence.reusedKind, 'affected')
+
+    // The mapping changed after the affected pass: the old selection no longer
+    // proves anything, so the gate selects again with the current mapping.
+    const changedMap = { command: affected.command, timeoutMs: affected.timeoutMs, map: { 'src/a.ts': ['test/other.test.ts'] } }
+    const reselected = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: { command: 'pnpm check', timeoutMs: 10_000, affected: changedMap },
+      ledgerEntry: entry,
+      git,
+      pathExists: async () => true,
+    })
+    assert.equal(reselected.evidence.mode, 'affected')
+    assert.deepEqual(reselected.evidence.selectedTests, ['test/other.test.ts'])
+
+    // A full pass is not invalidated by an affected-config change.
+    const fullEntry = ledgerEntryAt(HEAD_NEW)
+    const fullReused = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_NEW,
+      config: { command: 'pnpm check', timeoutMs: 10_000, affected: changedMap },
+      ledgerEntry: fullEntry,
+      git,
+    })
+    assert.equal(fullReused.evidence.mode, 'reused')
+    assert.equal(fullReused.evidence.reusedKind, 'full')
+  })
+
+  test('documentation paths are classified and globs match path segments', () => {
+    for (const path of ['README.md', 'docs/guide.md', 'docs/images/arch.png', 'docs/LICENSE', 'a/b/guide.rst', 'notes.txt']) {
+      assert.equal(isDocumentationPath(path), true, path)
+    }
+    for (const path of ['src/task-verification.ts', 'package.json', 'pnpm-lock.yaml', 'test/foo.test.ts', 'docs-build.ts']) {
+      assert.equal(isDocumentationPath(path), false, path)
+    }
+    assert.equal(pathMatchesAffectedPattern('src/task-verification.ts', 'src/**'), true)
+    assert.equal(pathMatchesAffectedPattern('src/deep/nested/file.ts', 'src/**'), true)
+    assert.equal(pathMatchesAffectedPattern('test/a.test.ts', '**/*.test.ts'), true)
+    assert.equal(pathMatchesAffectedPattern('a.test.ts', '**/*.test.ts'), true)
+    assert.equal(pathMatchesAffectedPattern('README.md', '*.md'), true)
+    assert.equal(pathMatchesAffectedPattern('docs/guide.md', '*.md'), false)
+    assert.equal(pathMatchesAffectedPattern('src/a.ts', '*.ts'), false)
+    assert.equal(pathMatchesAffectedPattern('src/a.ts', 'test/**'), false)
+  })
+
+  test('selectAffectedTests rejects any unmatched path and never returns an empty pass', () => {
+    const map = { 'src/a.ts': ['test/a.test.ts'], 'src/b.ts': ['test/b.test.ts'] }
+    assert.deepEqual(selectAffectedTests(['src/a.ts'], { map }), { ok: true, tests: ['test/a.test.ts'] })
+    assert.deepEqual(
+      selectAffectedTests(['src/a.ts', 'src/b.ts'], { map }),
+      { ok: true, tests: ['test/a.test.ts', 'test/b.test.ts'] },
+    )
+    const unmatched = selectAffectedTests(['src/a.ts', 'src/c.ts'], { map })
+    assert.equal(unmatched.ok, false)
+    assert.deepEqual(unmatched.ok ? [] : unmatched.unmatched, ['src/c.ts'])
+    assert.equal(selectAffectedTests(['src/a.ts'], undefined).ok, false)
+    assert.equal(selectAffectedTests(['src/a.ts'], { map: {} }).ok, false)
+    assert.match(renderAffectedCommand('run {tests} now', ['test/a.test.ts']), /^run 'test\/a\.test\.ts' now$/)
+    assert.match(renderAffectedCommand('run', ["test/it's.test.ts"]), /^run 'test\/it'\\''s\.test\.ts'$/)
+  })
+
+  test('the evidence and the gate message name the verified head, selected tests, reuse and fallback', () => {
+    const head = HEAD_NEW
+    const affected = verificationGateResult([failedRepo({
+      status: 'passed',
+      exitCode: 0,
+      verifiedCommit: head,
+      verifiedHead: head,
+      command: "pnpm run test:affected -- 'test/a.test.ts'",
+      durationMs: 10,
+      selection: {
+        mode: 'affected',
+        verifiedHead: head,
+        reason: 'changed code paths map to the selected impacted tests: test/a.test.ts',
+        changedPaths: ['src/a.ts'],
+        selectedTests: ['test/a.test.ts'],
+      },
+      selectedTests: ['test/a.test.ts'],
+      summary: 'exit 0 in 10ms; all good',
+    })])
+    assert.equal(affected.outcome, 'passed')
+    assert.equal(affected.verifiedHead, head)
+    const evidence = affected.verification.join('\n')
+    assert.match(evidence, new RegExp(`verified head ${head}`))
+    assert.match(evidence, /selected tests: test\/a\.test\.ts/)
+    assert.match(evidence, /verification selection: affected tests/)
+    assert.match(affected.message, /selected tests: test\/a\.test\.ts/)
+    assert.match(evidence, /verified commit/)
+
+    const reused = verificationGateResult([failedRepo({
+      status: 'passed',
+      exitCode: 0,
+      verifiedCommit: head,
+      verifiedHead: head,
+      selection: {
+        mode: 'reused',
+        verifiedHead: head,
+        reason: 'only documentation/non-code paths changed',
+        reuseBasis: 'docs-only',
+        reusedKind: 'full',
+        reusedVerifiedHead: HEAD_OLD,
+        reusedFromTask: '01-old',
+        reusedAt: '2026-12-28T00:00:00.000Z',
+        changedPaths: ['docs/guide.md'],
+      },
+      summary: 'reused',
+    })])
+    assert.equal(reused.outcome, 'passed')
+    const reusedEvidence = reused.verification.join('\n')
+    assert.match(reusedEvidence, /passed \(reused; no command ran\)/)
+    assert.match(reusedEvidence, new RegExp(`verified head ${head}`))
+    assert.match(reusedEvidence, new RegExp(`reused the passing full verification recorded for verified head ${HEAD_OLD}`))
+    assert.match(reusedEvidence, /basis: docs-only/)
+    assert.match(reusedEvidence, /verification reused for verified head/)
+    assert.match(reused.message, /verification reused for verified head/)
+
+    const fallback = verificationGateResult([failedRepo({
+      status: 'passed',
+      exitCode: 0,
+      verifiedCommit: head,
+      verifiedHead: head,
+      selection: {
+        mode: 'full',
+        verifiedHead: head,
+        reason: 'changed path src/unknown.ts has no affected-test mapping; safe fallback to the full verification',
+        changedPaths: ['src/unknown.ts'],
+        fallback: true,
+      },
+      summary: 'exit 0',
+    })])
+    assert.match(fallback.verification.join('\n'), /verification selection: full \(fallback\)/)
+    assert.match(fallback.verification.join('\n'), /src\/unknown\.ts/)
+    assert.match(fallback.message, /safe fallback to the full verification/)
+  })
+
+  test('a reused repo result keeps the verified head and its passing evidence line', () => {
+    const lines = verificationEvidence({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      status: 'passed',
+      durationMs: 0,
+      attempts: 0,
+      verifiedCommit: HEAD_NEW,
+      verifiedHead: HEAD_NEW,
+      selection: {
+        mode: 'reused',
+        verifiedHead: HEAD_NEW,
+        reason: 'requirement HEAD is the same HEAD as the last passing full verification',
+        reuseBasis: 'same-head',
+        reusedKind: 'full',
+        reusedVerifiedHead: HEAD_NEW,
+        reusedFromTask: '01-old',
+        reusedAt: '2026-12-28T00:00:00.000Z',
+      },
+      summary: 'reused pass',
+    })
+    assert.equal(lines.length, 1)
+    assert.match(lines[0] ?? '', /passed \(reused; no command ran\)/)
+    assert.match(lines[0] ?? '', /same-head/)
+    assert.doesNotMatch(lines[0] ?? '', /exit 0/)
+  })
+})
+
+describe('verification ledger', () => {
+  function passedResult(overrides: Partial<VerificationRepoResult> = {}): VerificationRepoResult {
+    return {
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      status: 'passed',
+      command: 'pnpm check',
+      timeoutMs: 10_000,
+      durationMs: 1,
+      verifiedCommit: HEAD_OLD,
+      verifiedHead: HEAD_OLD,
+      summary: 'exit 0 in 1ms',
+      ...overrides,
+    }
+  }
+
+  test('records a full pass then an affected pass without moving lastFullVerifiedHead', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'verify-ledger-'))
+    const initial = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.deepEqual(initial.ledger, { version: 1, repos: {} })
+    assert.equal(initial.warning, undefined)
+
+    const full = await recordVerificationLedgerPass({
+      workspace,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '01-full',
+      result: passedResult({
+        selection: {
+          mode: 'full',
+          verifiedHead: HEAD_OLD,
+          reason: 'no previous pass',
+        },
+      }),
+      fullCommand: 'pnpm check',
+      now: new Date('2026-12-28T01:00:00.000Z'),
+    })
+    assert.equal(full?.kind, 'full')
+    assert.equal(full?.head, HEAD_OLD)
+
+    const afterFull = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.equal(afterFull.ledger.repos['repo-a']?.lastFullVerifiedHead, HEAD_OLD)
+    assert.equal(afterFull.ledger.repos['repo-a']?.lastFullVerified?.taskId, '01-full')
+    assert.equal(afterFull.ledger.repos['repo-a']?.lastPassed?.kind, 'full')
+    assert.equal(afterFull.warning, undefined)
+    assert.equal(existsSync(join(workspace, '.scratch', 'demo', 'verification-ledger.json')), true)
+
+    const affected = await recordVerificationLedgerPass({
+      workspace,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '02-affected',
+      result: passedResult({
+        verifiedCommit: HEAD_NEW,
+        verifiedHead: HEAD_NEW,
+        command: "pnpm run test:affected -- 'test/a.test.ts'",
+        logPath: '.scratch/demo/verifications/02.log',
+        selection: {
+          mode: 'affected',
+          verifiedHead: HEAD_NEW,
+          reason: 'changed code paths map to the selected impacted tests',
+          changedPaths: ['src/a.ts'],
+          selectedTests: ['test/a.test.ts'],
+        },
+        selectedTests: ['test/a.test.ts'],
+      }),
+      fullCommand: 'pnpm check',
+      now: new Date('2026-12-28T02:00:00.000Z'),
+    })
+    assert.equal(affected?.kind, 'affected')
+    assert.deepEqual(affected?.selectedTests, ['test/a.test.ts'])
+
+    const afterAffected = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.equal(afterAffected.ledger.repos['repo-a']?.lastFullVerifiedHead, HEAD_OLD,
+      'an affected pass never moves the full-verification baseline')
+    assert.equal(afterAffected.ledger.repos['repo-a']?.lastFullVerified?.taskId, '01-full')
+    assert.equal(afterAffected.ledger.repos['repo-a']?.lastPassed?.kind, 'affected')
+    assert.equal(afterAffected.ledger.repos['repo-a']?.lastPassed?.head, HEAD_NEW)
+    assert.equal(afterAffected.ledger.repos['repo-a']?.lastPassed?.logPath, '.scratch/demo/verifications/02.log')
+  })
+
+  test('a reused result writes nothing and an invalid ledger falls back to the full command', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'verify-ledger-invalid-'))
+    const written = await recordVerificationLedgerPass({
+      workspace,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '01',
+      result: passedResult({
+        selection: { mode: 'reused', verifiedHead: HEAD_OLD, reason: 'x', reuseBasis: 'same-head' },
+        durationMs: 0,
+        attempts: 0,
+      }),
+      fullCommand: 'pnpm check',
+    })
+    assert.equal(written, undefined)
+    assert.equal(existsSync(join(workspace, '.scratch', 'demo', 'verification-ledger.json')), false)
+
+    const path = join(workspace, '.scratch', 'demo', 'verification-ledger.json')
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, 'not json', 'utf8')
+    const invalid = await readVerificationLedger({ workspace, feature: 'demo' })
+    assert.deepEqual(invalid.ledger, { version: 1, repos: {} })
+    assert.match(invalid.warning ?? '', /not valid JSON/)
+
+    const plan = await planVerificationSelection({
+      repo: 'repo-a',
+      requirementPath: '/workspace/repo-a',
+      head: HEAD_OLD,
+      config: BASE_CONFIG,
+      ledgerEntry: undefined,
+      ledgerWarning: invalid.warning,
+      git: fakeGit({}),
+    })
+    assert.equal(plan.evidence.mode, 'full')
+    assert.match(plan.evidence.reason, /not valid JSON/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// verifyRequirementWorktree end-to-end: real git repo, real command runs
+// ---------------------------------------------------------------------------
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+const realGit: GitRunner = {
+  async run(args, options) {
+    const stdout = execFileSync('git', [...args], {
+      cwd: options.cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return { stdout, stderr: '' }
+  },
+}
+
+function runGit(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+function writeRepoFile(repo: string, relative: string, content: string): void {
+  const target = join(repo, relative)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, content, 'utf8')
+}
+
+function commitRepoFile(repo: string, relative: string, content: string, message: string): string {
+  writeRepoFile(repo, relative, content)
+  runGit(repo, 'add', '--', relative)
+  runGit(repo, 'commit', '-m', message)
+  return runGit(repo, 'rev-parse', 'HEAD').trim()
+}
+
+async function setupVerificationRepo(): Promise<{
+  root: string
+  repo: string
+  marker: string
+  count: () => number
+}> {
+  const root = await mkdtemp(join(tmpdir(), 'verify-reuse-repo-'))
+  const repo = join(root, 'repo')
+  mkdirSync(join(repo, 'src'), { recursive: true })
+  mkdirSync(join(repo, 'test'), { recursive: true })
+  mkdirSync(join(repo, 'docs'), { recursive: true })
+  runGit(repo, 'init', '-q')
+  runGit(repo, 'config', 'user.name', 'Verify Test')
+  runGit(repo, 'config', 'user.email', 'verify-test@example.invalid')
+  writeRepoFile(repo, 'src/a.ts', 'export const a = 1\n')
+  writeRepoFile(repo, 'src/other.ts', 'export const other = 1\n')
+  writeRepoFile(repo, 'test/a.test.ts', '// test a\n')
+  writeRepoFile(repo, 'docs/guide.md', '# Guide\n')
+  writeRepoFile(repo, 'README.md', '# Demo\n')
+  runGit(repo, 'add', '--', '.')
+  runGit(repo, 'commit', '-m', 'initial')
+  const marker = join(root, 'runs.txt')
+  return {
+    root,
+    repo,
+    marker,
+    count: () => {
+      try {
+        return (readFileSync(marker, 'utf8').match(/[FA]/gu) ?? []).length
+      } catch {
+        return 0
+      }
+    },
+  }
+}
+
+function recordingCommand(marker: string, tag: string, extra = ''): string {
+  const script = `require('fs').appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify(tag)})`
+  return `${shellQuote(process.execPath)} -e ${shellQuote(script)}${extra === '' ? '' : ` ${extra}`}`
+}
+
+describe('verifyRequirementWorktree verified-HEAD reuse and affected runs', () => {
+  test('same HEAD and docs-only changes reuse a passing result; a code change runs only the impacted tests', async () => {
+    const { repo, marker, count } = await setupVerificationRepo()
+    const fullCommand = recordingCommand(marker, 'F')
+    const affectedCommand = recordingCommand(marker, 'A', '{tests}')
+    const config = {
+      command: fullCommand,
+      timeoutMs: 20_000,
+      affected: {
+        command: affectedCommand,
+        timeoutMs: 20_000,
+        map: { 'src/a.ts': ['test/a.test.ts'] },
+      },
+    }
+
+    // No ledger → the full command runs and records the fully verified head.
+    const first = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+    })
+    assert.equal(first.status, 'passed', first.summary)
+    assert.equal(first.selection?.mode, 'full')
+    assert.equal(first.verifiedHead, first.verifiedCommit)
+    assert.equal(count(), 1)
+    // Read the ledger through its real read path (under the same temp root).
+    const workspaceRoot = join(repo, '..')
+    await recordVerificationLedgerPass({
+      workspace: workspaceRoot,
+      feature: 'demo',
+      repo: 'repo-a',
+      taskId: '01-first',
+      result: first,
+      fullCommand,
+    })
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+    assert.equal(ledger.ledger.repos['repo-a']?.lastFullVerifiedHead, first.verifiedHead)
+
+    // Same HEAD → reused, no command run.
+    const same = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(same.status, 'passed', same.summary)
+    assert.equal(same.selection?.mode, 'reused')
+    assert.equal(same.selection?.reuseBasis, 'same-head')
+    assert.equal(same.verifiedHead, first.verifiedHead)
+    assert.equal(same.durationMs, 0)
+    assert.equal(count(), 1, 'same-HEAD reuse runs no command')
+
+    // Docs-only change → reused without running a command.
+    commitRepoFile(repo, 'docs/guide.md', '# Guide\nmore docs\n', 'docs update')
+    const afterDocs = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(afterDocs.status, 'passed', afterDocs.summary)
+    assert.equal(afterDocs.selection?.mode, 'reused')
+    assert.equal(afterDocs.selection?.reuseBasis, 'docs-only')
+    assert.deepEqual(afterDocs.selection?.changedPaths, ['docs/guide.md'])
+    assert.equal(count(), 1, 'a docs-only change runs no command')
+
+    // Code change → runs only the mapped impacted test path.
+    const codeHead = commitRepoFile(repo, 'src/a.ts', 'export const a = 2\n', 'change src/a.ts')
+    const affected = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(affected.status, 'passed', affected.summary)
+    assert.equal(affected.selection?.mode, 'affected')
+    assert.deepEqual(affected.selectedTests, ['test/a.test.ts'])
+    assert.equal(affected.verifiedHead, codeHead)
+    assert.match(affected.command ?? '', /test\/a\.test\.ts/)
+    assert.equal(count(), 2, 'the affected command ran once')
+    assert.equal(readFileSync(marker, 'utf8'), 'FA')
+  })
+
+  test('an unknown changed path falls back to the full command; a new HEAD without a pass runs full', async () => {
+    const { repo, marker, count } = await setupVerificationRepo()
+    const fullCommand = recordingCommand(marker, 'F')
+    const config = {
+      command: fullCommand,
+      timeoutMs: 20_000,
+      affected: {
+        command: recordingCommand(marker, 'A', '{tests}'),
+        timeoutMs: 20_000,
+        map: { 'src/a.ts': ['test/a.test.ts'] },
+      },
+    }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed')
+    const workspaceRoot = join(repo, '..')
+    await recordVerificationLedgerPass({
+      workspace: workspaceRoot, feature: 'demo', repo: 'repo-a', taskId: '01-first', result: first, fullCommand,
+    })
+    const ledger = await readVerificationLedger({ workspace: workspaceRoot, feature: 'demo' })
+
+    // Unknown changed path (src/other.ts has no mapping) → safe full fallback.
+    commitRepoFile(repo, 'src/other.ts', 'export const other = 2\n', 'change unmapped file')
+    const fallback = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: ledger.ledger.repos['repo-a'],
+    })
+    assert.equal(fallback.status, 'passed', fallback.summary)
+    assert.equal(fallback.selection?.mode, 'full')
+    assert.equal(fallback.selection?.fallback, true)
+    assert.match(fallback.selection?.reason ?? '', /src\/other\.ts/)
+    assert.equal(count(), 2, 'the full command ran as the safe fallback')
+    assert.equal(readFileSync(marker, 'utf8'), 'FF')
+
+    // A new HEAD with no ledger pass at all → the full command, not a reuse.
+    const fresh = await setupVerificationRepo()
+    const freshFull = recordingCommand(fresh.marker, 'F')
+    const freshResult = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: fresh.repo,
+      config: { command: freshFull, timeoutMs: 20_000 },
+      git: realGit,
+    })
+    assert.equal(freshResult.status, 'passed')
+    assert.equal(freshResult.selection?.mode, 'full')
+    assert.equal(freshResult.selection?.fallback, undefined)
+    assert.equal(fresh.count(), 1)
+  })
+
+  test('a dirty worktree is still refused before any reuse is claimed', async () => {
+    const { repo } = await setupVerificationRepo()
+    const config = { command: recordingCommand(join(repo, '..', 'runs.txt'), 'F'), timeoutMs: 20_000 }
+    const first = await verifyRequirementWorktree({ repo: 'repo-a', requirementPath: repo, config, git: realGit })
+    assert.equal(first.status, 'passed')
+    writeRepoFile(repo, 'dirty.txt', 'uncommitted\n')
+    const dirty = await verifyRequirementWorktree({
+      repo: 'repo-a',
+      requirementPath: repo,
+      config,
+      git: realGit,
+      ledgerEntry: {
+        lastFullVerifiedHead: first.verifiedHead ?? '',
+        lastFullVerified: ledgerPassAt(first.verifiedHead ?? '', { fullCommand: config.command }),
+        lastPassed: ledgerPassAt(first.verifiedHead ?? '', { fullCommand: config.command }),
+      },
+    })
+    assert.equal(dirty.status, 'dirty')
   })
 })
