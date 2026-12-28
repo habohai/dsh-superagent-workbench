@@ -74,3 +74,32 @@
 - **wait dock**：验证期间显示请求 `startedAt` 的开始时间与 `m:ss` 已运行时长（dock 时钟从请求 `startedAt` 起算，不用整个 run 的 `startedAt`）、阶段 / 命令和受控输出尾；无输出时显示「暂无输出」。完成后显示通过 / 失败、耗时和完整日志路径 `.scratch/<feature>/verifications/<task>-<timestamp>.log`。输出尾最多 20 行、每行 500 字符（Host 已按 `outputTailLines` 先截断），完整日志不进 UI 或模型上下文。
 - **成功也写日志**：verify 请求（closeout / 验证重跑）通过时 `recordVerificationLog` 也写完整日志并把 `logPath` 写到每个 repo 结果；`verificationEvidence` 的 pass 行追加 `; full output: <path>`。`recordVerificationFailureLog` 的「只写失败」语义不变；inline `each` 集成后验证成功仍不写日志（仅失败写）。
 - 测试：`test/client-run-activity.test.ts`、`test/host/run-activity-route.test.mjs`（等待投影字段与日志路径）、`test/workspace-run-lifecycle.test.ts`（`onOutput` 运行中回填、成功日志）。
+
+### 验证成本：按 verified HEAD 复用 + docs-only skip + changed paths 选测（verify-efficiency/02）
+
+- **每 repo 的 ledger**：每个 feature 一份 `.scratch/<feature>/verification-ledger.json`（`{ "version": 1, "repos": { "<slot>": { lastFullVerifiedHead, lastFullVerified, lastPassed } } }`）。一条 `VerificationLedgerPass` 记 `head`、`kind`（`full` | `affected`）、`fullCommand`、`command`、`selectedTests?`、`at`、`taskId`、`logPath?`。只有真正跑过并通过的验证写 ledger：full 通过同时写 `lastFullVerifiedHead` + `lastFullVerified` + `lastPassed`；affected（只跑受影响测试）通过只写 `lastPassed`，不改 `lastFullVerifiedHead`（changed paths 的 baseline 仍是上次全量通过）；复用（reused）不写任何东西。写用 `recordVerificationLedgerPass`（读改写 + 临时文件 rename，进程内按路径串行），读用 `readVerificationLedger`：文件缺失是空 ledger；坏 JSON / 不认识的 shape 是空 ledger + 可读 `warning` → 必须跑全量，绝不静默跳过。该策略用于 verify 请求（closeout 与 verification retry，`verifyTaskInternal`）；inline `each` 集成后验证仍按配置逐票跑，语义不变。
+- **决定顺序（`planVerificationSelection`）**：
+  1. `lastPassed.head === 当前 requirement HEAD` 且 `lastPassed.fullCommand` 等于当前配置的全量 command → 复用上次通过结果（`selection.mode: 'reused'`，`reuseBasis: 'same-head'`），不跑命令。
+  2. 否则 `git merge-base --is-ancestor <lastPassed.head> <HEAD>` 为真，且 `git diff --name-only <lastPassed.head>..<HEAD>` 全是文档/非代码路径 → 复用（`docs-only`）。
+  3. 否则代码变了：以 `lastFullVerifiedHead` 为 baseline 算 `git diff --name-only <lastFullVerifiedHead>..<HEAD>`；文档路径忽略，剩下的代码路径必须**全部**命中 `affected.map` 的 glob（`*` 一段内、`**` 跨段、`?` 单字符）。命中的 test path 去重即 impacted tests，用 `affected.command` 模板运行：`{tests}` 替换为 shell-quoted 测试路径列表（没有占位符则把列表附在末尾），并设环境变量 `SUPERAGENT_VERIFY_CHANGED_PATHS`（换行分隔的全部 changed paths）、`SUPERAGENT_VERIFY_SELECTED_TESTS`、`SUPERAGENT_VERIFY_BASE_HEAD`、`SUPERAGENT_VERIFY_HEAD`；timeout 用 `affected.timeoutMs`（缺省取该 repo 的 `timeoutMs`）。
+  4. **安全回退**：没有 ledger / 没有 full 通过、配置的全量 command 变了（`fullCommand` 不等）、`lastFullVerifiedHead` 不是当前 HEAD 的祖先、diff 读不出来、没有 `affected` 配置、有代码路径没命中 map、命中的 test path 在 requirement worktree 不存在、mapping 选不出测试 → 一律 `selection.mode: 'full'`、`fallback: true` 并跑全量 `command`；绝不因选不到测试而通过。无有效前次通过时必跑全量。affected 通过还在 ledger 里记当时的 affected 配置签名（`affectedSignature`：command + timeoutMs + map）；map / affected command / timeout 变了就不再复用旧 affected 通过，按当前配置重新选择或回退。
+- **文档/非代码路径**（`isDocumentationPath`）：`.md` / `.mdx` / `.markdown` / `.rst` / `.txt` / `.adoc` / `.asciidoc`，basename `README` / `LICENSE` / `NOTICE` / `CHANGELOG` / `CONTRIBUTING` / `AUTHORS`，或位于 `docs` / `doc` / `documentation` 目录下的任何文件。其余（源码、测试、配置、lockfile、build 脚本）都算代码。
+- **配置（Workspace `.scratch/verify-config.json` 的 repo slot 可选 `affected`）**：
+
+  ```json
+  "repos": {
+    "my-repo": {
+      "command": "pnpm check",
+      "timeoutMs": 1800000,
+      "affected": {
+        "command": "pnpm exec vitest run {tests}",
+        "timeoutMs": 600000,
+        "map": { "src/task-verification.ts": ["test/task-verification.test.ts"] }
+      }
+    }
+  }
+  ```
+
+  `affected.timeoutMs` 可省略（= 该 repo 的 `timeoutMs`）；`map` 的值是非空 test path 数组（repo 相对）。同一个 parser 校验：空 command / 非正 timeoutMs / 空 pattern / 空 test path 数组都是 invalid-config（和全量配置同一错误通道）；gate 视图（`resolveWorkspaceVerifyConfig`）保留 `affected`。`applyWorkspaceVerifyConfigUpdate`（同一 parser）接受并保留 `affected`：只改 command / timeoutMs / setup 的 partial update 不会丢已有 `affected`。注意：`superagent_workspace set-verify-config` 的工具输入 schema 与 `get-verify-config` 的投影（都在 `src/tools.ts`，本票写范围外）目前只声明/带 command、timeoutMs、setup，尚未暴露 `affected`；本票的 `affected` 是 `.scratch/verify-config.json` 的配置字段，经同一 parser 读取和校验，要经工具写入 / 读回需后续票扩 `src/tools.ts` 的 schema。
+- **可见证据**：`VerificationRepoResult` 多了 `verifiedHead`（与 `verifiedCommit` 同值）、`selection`（`mode`：`full` | `affected` | `reused`，`verifiedHead`，`changedPaths`，`selectedTests`，`reusedVerifiedHead` / `reuseBasis` / `reusedKind` / `reusedFromTask` / `reusedAt` / `reusedLogPath`，`fallback`，`reason`）与 `selectedTests`；gate 结果顶层带 `verifiedHead`（各 repo 同 HEAD 时）。`verificationEvidence` 的 passed 行（reused 时是 `passed (reused; no command ran)` 行）与 failed / superseded 行追加 `verificationSelectionText(...)`：`verified head <sha>`、`selected tests: …`、`verification selection: affected tests` / `full (fallback)` / `verification reused … basis: same-head|docs-only` 及其 `reason`；gate.message 末尾也带 `Selection: …`。`superagent_task integrate` 的工具输出 schema（`src/task-tools.ts`，`additionalProperties: false`，本票写范围外）不新增字段：`integrate()` 返回前用 `toolVisibleIntegrationResult` 剥掉这三个结构化字段，同样的信息保留在 `verification` 证据行与 `message` 字符串里（工具可见）。因此票 `## Executions` 记录、run 结果与 stopMessage 都能直接看出 verifiedHead、选中的测试、复用或回退及原因。
+- **测试**：`test/task-verification.test.ts` 覆盖同 HEAD 复用、docs-only skip、按 changedPaths 选 impacted tests（模板替换、env）、未知路径回退全量、无 affected 配置 / 无前次通过 / 改命令 / 非祖先 / 映射测试不存在 → 全量、ledger 读写（full / affected / reused）、真实 git + 真实命令的 `verifyRequirementWorktree` 流程（full → same-head → docs-only → affected → unknown fallback）；`test/workspace-verify-config.test.ts` 覆盖 `affected` parser / gate view / partial update + audit（`applyWorkspaceVerifyConfigUpdate` 接受并保留 affected）；`test/host/workspace-run.test.mjs` 用真实 Host 覆盖 closeout 第一次跑全量、docs-only 票的 closeout 复用不再跑命令；既有的 `test/host/workspace-verify-config.test.mjs` 与其他 verify-config Host 测试仍全通过。

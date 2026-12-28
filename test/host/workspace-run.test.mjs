@@ -1877,3 +1877,98 @@ test('worker.timeoutMs stops the run with worker-timeout, blocks the Ticket and 
     await otherHost.close()
   }
 })
+
+test('closeout verification reuses a passing verified HEAD for a docs-only change and runs no command again', async () => {
+  const provider = nextProvider('verify-reuse')
+  const worker = scriptedWorker({
+    'demo/02': {
+      commit: async (info) => {
+        for (const worktree of info.worktrees) {
+          await mkdir(join(worktree, 'docs'), { recursive: true })
+          await writeFile(join(worktree, 'docs', 'note.md'), '# Note\n\ndocs only\n', 'utf8')
+          runGit(['add', 'docs/note.md'], worktree)
+          runGit(['commit', '-q', '-m', 'docs: note'], worktree)
+        }
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-verify-reuse', ['repo-a'], provider)
+  const requirement = join(workspace, 'repo-a')
+  const ticket01 = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const runsFile = join(workspace, '.verify-reuse-runs')
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`
+  const verifyCommand = `${quote(process.execPath)} -e ${quote(
+    `require('fs').appendFileSync(${JSON.stringify(runsFile)}, 'run\\n')`,
+  )}`
+  await writeFile(join(workspace, '.scratch', 'verify-config.json'), JSON.stringify({
+    timing: 'closeout',
+    repos: { 'repo-a': { command: verifyCommand, timeoutMs: 15_000 } },
+  }), 'utf8')
+
+  const readRuns = async () => {
+    try {
+      return (await readFile(runsFile, 'utf8')).split('\n').filter(line => line !== '')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+      throw error
+    }
+  }
+
+  // First run: one closeout verification runs the configured full command on
+  // the merged requirement HEAD and records the passing head in the ledger.
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: firstGrant,
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'completed')
+  assert.deepEqual(await readRuns(), ['run'], 'the first closeout ran the full command once')
+  const firstHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const ledgerPath = join(workspace, '.scratch', 'demo', 'verification-ledger.json')
+  const ledgerAfterFirst = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.equal(ledgerAfterFirst.repos['repo-a'].lastFullVerifiedHead, firstHead)
+  assert.equal(ledgerAfterFirst.repos['repo-a'].lastPassed.kind, 'full')
+  assert.match(await readFile(ticket01, 'utf8'), /Post-integration verification passed for repository "repo-a"/)
+
+  // Docs-only ticket: integration advances the requirement HEAD by docs only,
+  // so the closeout reuses the passing verified HEAD and runs no command.
+  const ticket02 = await writeTicket(workspace, 'demo', '02-docs-note.md', ticketBody('02', 'Document the widget'))
+  await followupUser(agent, 'run this feature again')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const docsPlan = runPlan('demo', '02', ['repo-a'], {
+    goal: 'Document the widget.',
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['docs/note.md'],
+      writableModules: ['widget'],
+      testEnvironment: 'pnpm test',
+      testEvidence: 'pnpm test passes',
+    }],
+  })
+  const second = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: secondGrant,
+    plan: [docsPlan],
+  })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.deepEqual(await readRuns(), ['run'], 'the docs-only closeout reused the pass and ran no command')
+  assert.notEqual(runGit(['rev-parse', 'HEAD'], requirement).trim(), firstHead,
+    'the docs-only change did advance the requirement HEAD')
+
+  const ticket02Text = await readFile(ticket02, 'utf8')
+  assert.match(ticket02Text, /Post-integration verification passed \(reused; no command ran\) for repository "repo-a"/)
+  assert.match(ticket02Text, /verification reused for verified head/)
+  assert.match(ticket02Text, /basis: docs-only/)
+  assert.match(ticket02Text, /reused the passing full verification recorded for verified head/)
+  assert.match(ticket02Text, new RegExp(firstHead))
+  const ledgerAfterSecond = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.equal(ledgerAfterSecond.repos['repo-a'].lastFullVerifiedHead, firstHead,
+    'a reused docs-only closeout does not move the fully verified head')
+})

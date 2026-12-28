@@ -63,6 +63,33 @@ export type WorkspaceVerifyConfigParse =
   | { ok: false; error: string }
 
 /**
+ * Optional affected-test selection for one repository slot (verify-efficiency/02).
+ *
+ * When the requirement HEAD moved since the last fully verified HEAD and every
+ * changed path is covered by `map`, the gate runs only the mapped impacted
+ * tests instead of the full `command`. A changed path without a mapping (or a
+ * selected test that does not exist) is never a pass: the gate falls back to
+ * the full command.
+ */
+export interface WorkspaceVerificationAffectedConfig {
+  /**
+   * Shell command that runs the selected tests. Every `{tests}` occurrence is
+   * replaced by the shell-quoted selected test paths; when the placeholder is
+   * absent the quoted selected paths are appended.
+   */
+  command: string
+  /** Per-command timeout; defaults to the repository's `timeoutMs`. */
+  timeoutMs: number
+  /**
+   * Changed-path pattern (repository-relative POSIX glob: `*` within one
+   * segment, `**` across segments, `?`) to the test paths it impacts. A changed
+   * path matching no pattern makes the selection undecidable, so the gate
+   * falls back to the full command.
+   */
+  map: Record<string, string[]>
+}
+
+/**
  * One repository slot's verification record plus the optional environment
  * setup convention confirmed during workspace initialization.
  *
@@ -76,6 +103,8 @@ export interface WorkspaceVerificationRepoConfig {
   timeoutMs: number
   /** Human-confirmed environment setup command text for this repository slot. */
   setup?: string
+  /** Optional changed-path → impacted-tests selection (see the interface above). */
+  affected?: WorkspaceVerificationAffectedConfig
 }
 
 /** A Workspace verification config as read from (or written to) the file. */
@@ -94,6 +123,8 @@ export interface WorkspaceVerificationConfig {
 export interface WorkspaceVerificationGateRepoConfig extends VerificationRepoConfig {
   /** Human-confirmed environment setup convention carried for Task Packets. */
   setup?: string
+  /** Optional changed-path → impacted-tests selection (verify-efficiency/02). */
+  affected?: WorkspaceVerificationAffectedConfig
 }
 
 /** Gate-ready Workspace verification config (only entries with a command). */
@@ -103,6 +134,61 @@ export interface WorkspaceVerificationGateConfig extends Omit<VerificationConfig
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Validate the optional `repos[slot].affected` object of a Workspace config.
+ * The full-command `timeoutMs` is the default timeout of the affected command.
+ * @param slot - repository slot, used in the readable error.
+ * @param value - raw JSON value.
+ * @param timeoutMs - the repository's full-command timeout (default for affected).
+ * @returns the normalized affected config, or a readable reason it is invalid.
+ */
+function parseAffectedConfig(
+  slot: string,
+  value: unknown,
+  timeoutMs: number,
+): { ok: true; config: WorkspaceVerificationAffectedConfig } | { ok: false; error: string } {
+  const where = `"repos" entry for slot ${JSON.stringify(slot)} "affected"`
+  if (!isPlainObject(value)) {
+    return { ok: false, error: `${where} must be an object with command, timeoutMs and map` }
+  }
+  if (typeof value.command !== 'string' || value.command.trim() === '') {
+    return { ok: false, error: `${where} needs a non-empty string command` }
+  }
+  let affectedTimeoutMs = timeoutMs
+  if (value.timeoutMs !== undefined) {
+    if (typeof value.timeoutMs !== 'number' || !Number.isFinite(value.timeoutMs) || value.timeoutMs <= 0) {
+      return {
+        ok: false,
+        error: `${where} needs a positive number timeoutMs, got ${JSON.stringify(value.timeoutMs)}`,
+      }
+    }
+    affectedTimeoutMs = value.timeoutMs
+  }
+  const map: Record<string, string[]> = {}
+  if (value.map !== undefined) {
+    if (!isPlainObject(value.map)) {
+      return { ok: false, error: `${where}.map must be an object mapping changed-path patterns to test paths` }
+    }
+    for (const [pattern, targets] of Object.entries(value.map)) {
+      if (pattern.trim() === '') {
+        return { ok: false, error: `${where}.map must not contain an empty path pattern` }
+      }
+      if (!Array.isArray(targets) || targets.length === 0
+        || targets.some(target => typeof target !== 'string' || target.trim() === '')) {
+        return {
+          ok: false,
+          error: `${where}.map entry for pattern ${JSON.stringify(pattern)} must be a non-empty array of non-empty test paths`,
+        }
+      }
+      map[pattern] = targets.map(target => (target as string).trim())
+    }
+  }
+  return {
+    ok: true,
+    config: { command: value.command, timeoutMs: affectedTimeoutMs, map },
+  }
 }
 
 /**
@@ -186,10 +272,17 @@ export function parseWorkspaceVerifyConfig(text: string): WorkspaceVerifyConfigP
         }
         timeoutMs = entry.timeoutMs
       }
+      let affected: WorkspaceVerificationAffectedConfig | undefined
+      if (entry.affected !== undefined) {
+        const parsedAffected = parseAffectedConfig(slot, entry.affected, timeoutMs)
+        if (!parsedAffected.ok) return { ok: false, error: parsedAffected.error }
+        affected = parsedAffected.config
+      }
       repos[slot] = {
         ...(command === undefined ? {} : { command }),
         timeoutMs,
         ...(setup === undefined ? {} : { setup }),
+        ...(affected === undefined ? {} : { affected }),
       }
     }
   }
@@ -267,6 +360,7 @@ export function gateVerificationConfigOf(config: WorkspaceVerificationConfig): W
       command: entry.command,
       timeoutMs: entry.timeoutMs,
       ...(entry.setup === undefined ? {} : { setup: entry.setup }),
+      ...(entry.affected === undefined ? {} : { affected: entry.affected }),
     }
   }
   return { timing: config.timing, repos }
@@ -508,6 +602,13 @@ export function workspaceVerifyConfigAuditPath(workspace: string): string {
 }
 
 /** One per-slot verification-config update passed to the Host write action. */
+/** Loosely typed affected selection supplied in a verify-config update row (validated by the parser). */
+export interface WorkspaceVerifyConfigAffectedUpdate {
+  command?: string
+  timeoutMs?: number
+  map?: Record<string, unknown>
+}
+
 export interface WorkspaceVerifyConfigRepoUpdate {
   /** Repository slot named by the Workspace `WORKSPACE.md` repository table. */
   slot: string
@@ -517,6 +618,8 @@ export interface WorkspaceVerifyConfigRepoUpdate {
   timeoutMs?: number
   /** Human-confirmed environment setup command text for that slot. */
   setup?: string
+  /** Optional affected-test selection config for that slot; omitted keeps the slot's value. */
+  affected?: WorkspaceVerifyConfigAffectedUpdate
 }
 
 /** A partial verification-config update: timing, slots, or both. */
@@ -751,7 +854,7 @@ export function applyWorkspaceVerifyConfigUpdate(
     }
     const allowed = new Set(input.allowedSlots)
     const seen = new Set<string>()
-    const updates: Array<{ slot: string; command: unknown; timeoutMs: unknown; setup: unknown }> = []
+    const updates: Array<{ slot: string; command: unknown; timeoutMs: unknown; setup: unknown; affected: unknown }> = []
     for (let index = 0; index < rows.length; index += 1) {
       const row: unknown = rows[index]
       if (!isPlainObject(row)) {
@@ -773,14 +876,21 @@ export function applyWorkspaceVerifyConfigUpdate(
         return { ok: false, error: `duplicate repository slot ${JSON.stringify(slot)} in the verify-config update` }
       }
       seen.add(slot)
-      if (row.command === undefined && row.timeoutMs === undefined && row.setup === undefined) {
+      if (row.command === undefined && row.timeoutMs === undefined && row.setup === undefined
+        && row.affected === undefined) {
         return {
           ok: false,
           error: `"repos"[${index}] for slot ${JSON.stringify(slot)} changes nothing: `
-            + 'pass at least one of command, timeoutMs, or setup',
+            + 'pass at least one of command, timeoutMs, setup, or affected',
         }
       }
-      updates.push({ slot, command: row.command, timeoutMs: row.timeoutMs, setup: row.setup })
+      updates.push({
+        slot,
+        command: row.command,
+        timeoutMs: row.timeoutMs,
+        setup: row.setup,
+        affected: row.affected,
+      })
     }
 
     const previous = await readWorkspaceVerifyConfig(input.workspace)
@@ -804,6 +914,8 @@ export function applyWorkspaceVerifyConfigUpdate(
       else if (existing !== undefined) entry.timeoutMs = existing.timeoutMs
       if (update.setup !== undefined) entry.setup = update.setup
       else if (existing?.setup !== undefined) entry.setup = existing.setup
+      if (update.affected !== undefined) entry.affected = update.affected
+      else if (existing?.affected !== undefined) entry.affected = existing.affected
       candidateRepos[update.slot] = entry
     }
     const candidate = {

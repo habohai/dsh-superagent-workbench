@@ -168,6 +168,65 @@ describe('Workspace verification config parser', () => {
       assert.match(parsed.ok ? '' : parsed.error, expected, text)
     }
   })
+
+  test('keeps the optional affected selection config and defaults its timeout to the repo timeout', () => {
+    const parsed = parseWorkspaceVerifyConfig(JSON.stringify({
+      timing: 'closeout',
+      repos: {
+        'repo-a': {
+          command: 'pnpm check',
+          timeoutMs: 1_800_000,
+          affected: {
+            command: 'pnpm run test:affected -- {tests}',
+            map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+          },
+        },
+      },
+    }))
+    assert.equal(parsed.ok, true)
+    assert.deepEqual(parsed.ok ? parsed.config.repos['repo-a'] : undefined, {
+      command: 'pnpm check',
+      timeoutMs: 1_800_000,
+      affected: {
+        command: 'pnpm run test:affected -- {tests}',
+        timeoutMs: 1_800_000,
+        map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+      },
+    })
+    const explicit = parseWorkspaceVerifyConfig(JSON.stringify({
+      repos: {
+        'repo-a': {
+          command: 'pnpm check',
+          timeoutMs: 1_800_000,
+          affected: { command: 'x {tests}', timeoutMs: 5, map: {} },
+        },
+      },
+    }))
+    assert.equal(explicit.ok, true)
+    assert.equal(explicit.ok ? explicit.config.repos['repo-a']?.affected?.timeoutMs : undefined, 5)
+    assert.deepEqual(explicit.ok ? explicit.config.repos['repo-a']?.affected?.map : undefined, {})
+  })
+
+  test('invalid affected config shapes are rejected readably', () => {
+    const cases: Array<[unknown, RegExp]> = [
+      ['nope', /"affected" must be an object/],
+      [{ command: '  ' }, /"affected" needs a non-empty string command/],
+      [{ command: 'x', timeoutMs: 0 }, /"affected" needs a positive number timeoutMs/],
+      [{ command: 'x', timeoutMs: '5' }, /"affected" needs a positive number timeoutMs/],
+      [{ command: 'x', map: [] }, /"affected"\.map must be an object/],
+      [{ command: 'x', map: { '': ['test/a.test.ts'] } }, /must not contain an empty path pattern/],
+      [{ command: 'x', map: { 'src/**': [] } }, /non-empty array of non-empty test paths/],
+      [{ command: 'x', map: { 'src/**': [' '] } }, /non-empty array of non-empty test paths/],
+      [{ command: 'x', map: { 'src/**': 'test/a.test.ts' } }, /non-empty array of non-empty test paths/],
+    ]
+    for (const [affected, expected] of cases) {
+      const parsed = parseWorkspaceVerifyConfig(JSON.stringify({
+        repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 10, affected } },
+      }))
+      assert.equal(parsed.ok, false, JSON.stringify(affected))
+      assert.match(parsed.ok ? '' : parsed.error, expected, JSON.stringify(affected))
+    }
+  })
 })
 
 describe('Workspace verification config read path', () => {
@@ -358,6 +417,22 @@ describe('Workspace verification config read path', () => {
     const legacyVisibility = await readWorkspaceVerifyVisibility({ workspace: timingOnly })
     assert.equal(legacyVisibility.status, 'configured')
     assert.equal(legacyVisibility.source, 'workspace')
+  })
+
+  test('a command-bearing Workspace file carries its affected selection into the gate view', async () => {
+    const affected = {
+      command: 'pnpm run test:affected -- {tests}',
+      timeoutMs: 300_000,
+      map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+    }
+    const root = await makeWorkspace(JSON.stringify({
+      timing: 'closeout',
+      repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 1_800_000, affected } },
+    }))
+    const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile })
+    assert.equal(resolved.source, 'workspace')
+    assert.deepEqual(resolved.source === 'workspace' ? resolved.config.repos['repo-a']?.affected : undefined, affected)
+    assert.equal(resolved.source === 'workspace' ? resolved.config.repos['repo-a']?.command : undefined, 'pnpm check')
   })
 
   test('an unreadable path is invalid, not absent', async () => {
@@ -859,6 +934,44 @@ describe('Workspace verification config writer and audit trail', () => {
         'the previously effective profile command and timeoutMs stay effective')
       assert.equal(resolved.config.repos['repo-b']?.command, 'human-b')
     })
+  })
+
+  test('a partial update keeps the existing affected selection and accepts a new one, audited', async () => {
+    const root = await makeWorkspace()
+    const affected = {
+      command: 'pnpm run test:affected -- {tests}',
+      timeoutMs: 300_000,
+      map: { 'src/task-verification.ts': ['test/task-verification.test.ts'] },
+    }
+    const first = await applyWorkspaceVerifyConfigUpdate({
+      workspace: root,
+      allowedSlots: ['repo-a'],
+      by: 'main-session',
+      reason: 'human confirmed the affected mapping',
+      repos: [{ slot: 'repo-a', command: 'pnpm check', timeoutMs: 1_800_000, affected }],
+    })
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    assert.deepEqual(first.after.repos['repo-a']?.affected, affected)
+
+    const second = await applyWorkspaceVerifyConfigUpdate({
+      workspace: root,
+      allowedSlots: ['repo-a'],
+      by: 'main-session',
+      reason: 'only the command changed',
+      repos: [{ slot: 'repo-a', command: 'pnpm check --new' }],
+    })
+    assert.equal(second.ok, true)
+    if (!second.ok) return
+    assert.equal(second.after.repos['repo-a']?.command, 'pnpm check --new')
+    assert.deepEqual(second.after.repos['repo-a']?.affected, affected,
+      'a command-only partial update keeps the affected selection')
+
+    const audit = await readWorkspaceVerifyConfigAudit(root)
+    assert.equal(audit.status, 'valid')
+    assert.equal(audit.entries.length, 2)
+    assert.deepEqual(audit.entries[0]?.after.repos['repo-a']?.affected, affected)
+    assert.deepEqual(audit.entries[1]?.after.repos['repo-a']?.affected, affected)
   })
 })
 
