@@ -41,6 +41,22 @@ import {
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
 
+/** Host-delivered orchestrator report messages in one Session log. */
+function hostReportsOf(agent) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'superagent-orchestrator-report')
+    .map(event => {
+      const content = event.data?.content
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.filter(block => block?.type === 'text').map(block => block.text).join('')
+          : ''
+      return { source: event.data.source, text }
+    })
+}
+
 test('delegate returns immediately with the orchestrator and grant identity; the Domain Lead keeps chatting while the orchestrator runs the same loop and integrates', async () => {
   const provider = nextProvider('lifecycle')
   // The Worker's gate keeps the run in flight while the Domain Lead chats.
@@ -391,8 +407,141 @@ test('the first finalised draft creates the named fixed orchestrator Session and
   assert.equal(orchestrators[0].id, firstValue.orchestrator)
   assert.equal(orchestrators[0].name, firstValue.orchestratorName)
   await waitUntil(() => ctx.agents.get(secondValue.orchestrator) === undefined, 'the reused orchestrator to settle')
+
+  // Both reused delegate runs end with a valid SUPERAGENT_REPORT. DSH's
+  // sendMessage cold resume restores the orchestrator with parent delivery, so
+  // before the fix its automatic subagent-settled notice (carrying the whole
+  // closing report) was queued just ahead of the Host's report. The controller
+  // must see exactly one report wake per grant and no settlement notice.
+  await waitUntil(() => {
+    const messages = controller.session.snapshotEvents()
+      .filter(event => event.type === 'user/message')
+      .filter(event => event.data?.source?.kind === 'superagent-orchestrator-report')
+    return [firstValue.grantId, secondValue.grantId].every(grantId => (
+      messages.some(event => event.data.source.grantId === grantId)
+    ))
+  }, 'both Host reports to reach the controller')
+  await waitUntil(() => !orchestratorModule.orchestratorScopes.has(secondValue.orchestrator),
+    'the reused orchestrator scope to be released after the terminal report is handled')
+  const controllerUserMessages = controller.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => {
+      const content = event.data?.content
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.filter(block => block?.type === 'text').map(block => block.text).join('')
+          : ''
+      return { source: event.data?.source, text }
+    })
+  for (const grantId of [firstValue.grantId, secondValue.grantId]) {
+    assert.equal(
+      controllerUserMessages.filter(message => message.source?.kind === 'superagent-orchestrator-report'
+        && message.source.grantId === grantId).length,
+      1,
+      `the Host delivered exactly one report for grant ${grantId}`,
+    )
+  }
+  assert.equal(
+    controllerUserMessages.filter(message => message.source?.kind === 'subagent-settled').length,
+    0,
+    'a reused orchestrator no longer adds a DSH subagent-settled notice to the controller transcript',
+  )
+  assert.equal(
+    controllerUserMessages.filter(message => message.text.includes('SUPERAGENT_REPORT')).length,
+    2,
+    'the controller model context carries one SUPERAGENT_REPORT per grant, not the duplicate settlement notice',
+  )
 })
 
+
+test('a reused orchestrator delivers one report wake for every report state', async () => {
+  const provider = nextProvider('reused-report-states')
+  const states = ['completed', 'need-human', 'waiting', 'failed']
+  let reportsEmitted = 0
+  registerAdapter(provider, {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      // Every delegate appends its prompt to the same fixed Session; the last
+      // orchestrator prompt names the grant of this run.
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      assert.ok(grantId, 'the reused orchestrator sees its new grant prompt')
+      const state = states[reportsEmitted]
+      assert.ok(state, `unexpected extra orchestrator activation ${reportsEmitted}`)
+      reportsEmitted += 1
+      yield* emitText(`SUPERAGENT_REPORT ${state}\n${state} detail for grant ${grantId}.`)
+    },
+  })
+  // The ticket is already pending, so the first delegate materialises the fixed
+  // orchestrator on demand with the caller-delivered spawn path. Every later
+  // delegate cold-resumes that same Session with a new grant.
+  const { workspace } = await createBoundWorkspaceWithRepos('orch-reused-report-states', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const grants = []
+  let orchestratorId
+  for (const [index, state] of states.entries()) {
+    const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+      action: 'delegate',
+      workspace,
+      feature: 'demo',
+      plan: [runPlan('demo', '01')],
+    })
+    assert.equal(delegated.isError, false, delegated.text)
+    const value = delegated.result.value
+    if (index === 0) orchestratorId = value.orchestrator
+    else assert.equal(value.orchestrator, orchestratorId, 'the same fixed orchestrator Session is reused')
+    grants.push(value.grantId)
+
+    await waitUntil(
+      () => hostReportsOf(controller).some(report => report.source.grantId === value.grantId
+        && report.source.state === state),
+      `the Host ${state} report for reuse run ${index + 1}`,
+    )
+    await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, `the orchestrator to settle after reuse run ${index + 1}`)
+    await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[value.grantId]?.status === 'revoked',
+      `the never-started grant of reuse run ${index + 1} to be revoked`)
+  }
+  assert.equal(reportsEmitted, states.length, 'each delegate woke the same orchestrator exactly once')
+
+  const userMessages = controller.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => {
+      const content = event.data?.content
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.filter(block => block?.type === 'text').map(block => block.text).join('')
+          : ''
+      return { source: event.data?.source, text }
+    })
+  for (const [index, state] of states.entries()) {
+    const grantId = grants[index]
+    const reports = userMessages.filter(message => message.source?.kind === 'superagent-orchestrator-report'
+      && message.source.grantId === grantId)
+    assert.equal(reports.length, 1, `grant ${grantId} (${state}) received exactly one Host report`)
+    assert.equal(reports[0].source.state, state)
+    assert.match(reports[0].text, new RegExp(`^SUPERAGENT_REPORT ${state}\\n`, 'u'))
+  }
+  assert.equal(
+    userMessages.filter(message => message.source?.kind === 'subagent-settled').length,
+    0,
+    'the reused path keeps the DSH settlement notice out of the controller transcript for every state',
+  )
+  assert.equal(
+    userMessages.filter(message => message.text.includes('SUPERAGENT_REPORT')).length,
+    states.length,
+    'the controller model context carries exactly one report per grant',
+  )
+})
 
 test('a multi-orchestrator feature adopts its most recent orchestrator as fixed and archives the older orchestrator tree', async (t) => {
   const provider = nextProvider('legacy-orchestrator-migration')
