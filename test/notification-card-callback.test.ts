@@ -7,6 +7,8 @@ import { PassThrough } from 'node:stream'
 import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
 import type { FeishuCardJson } from '../src/notification-card.js'
 import {
+  HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
+  HUMAN_DECISION_CARD_LABELS,
   NEEDS_HUMAN_CARD_ACTION_KIND,
   renderNeedsHumanCard,
 } from '../src/notification-card.js'
@@ -14,13 +16,17 @@ import {
   buildNeedsHumanCardChoiceMessage,
   createNeedsHumanCardCallbackConsumer,
   createNeedsHumanCardCallbackHandler,
+  humanDecisionDetailIdempotencyKey,
   parseNeedsHumanCardCallback,
   renderNeedsHumanCardSelected,
 } from '../src/notification-card-callback.js'
 import type {
+  NeedsHumanCardDetailMessage,
   NeedsHumanCardPromptRequest,
   NeedsHumanCardUpdateResult,
 } from '../src/notification-card-callback.js'
+import type { HumanDecisionRequest } from '../src/human-decisions.js'
+import type { NotifyTransportResult } from '../src/notification-transport.js'
 import {
   NEEDS_HUMAN_CARD_ACTION_TTL_MS,
 } from '../src/notification-card.js'
@@ -74,7 +80,62 @@ interface Harness {
   actions: NotificationCardActionRecord[]
   handle: (raw: unknown) => Promise<Awaited<ReturnType<ReturnType<typeof createNeedsHumanCardCallbackHandler>['handleEvent']>>>
   callback: (actionId: string, choice?: NotificationCardChoice, overrides?: Record<string, unknown>) => Record<string, unknown>
+  detailCallback: (actionId: string, overrides?: Record<string, unknown>) => Record<string, unknown>
+  /** Every detail message the handler asked the transport to send. */
+  details: NeedsHumanCardDetailMessage[]
   close: () => Promise<void>
+}
+
+/** One escalated human decision request, as the card event carries it. */
+function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'needs-human:hd-aaa@v1',
+    itemKey: 'decision:hd-aaa',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-aaa',
+      version: 1,
+      task: '03-decide',
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+    ...overrides,
+  }
+}
+
+/** The stored ledger record the detail view reads at click time. */
+function decisionRequest(overrides: Partial<HumanDecisionRequest> = {}): HumanDecisionRequest {
+  return {
+    id: 'hd-aaa',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    task: '03-decide',
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    source: { kind: 'needs-decision', task: '03-decide', title: 'Choose the write scope' },
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 3,
+      lastExecutionStatus: 'failed',
+      summary: 'The acceptance run failed on the stale fixture.',
+      continuation: 'Re-run the live acceptance after fixing the fixture.',
+      unresolved: ['Confirm the stale fixture before closing.'],
+      needs: ['answer'],
+    },
+    version: 1,
+    createdAt: new Date(NOW).toISOString(),
+    updatedAt: new Date(NOW).toISOString(),
+    ...overrides,
+  }
 }
 
 async function createHarness(options: {
@@ -85,6 +146,12 @@ async function createHarness(options: {
   update?: (input: UpdateCall) => Promise<NeedsHumanCardUpdateResult> | NeedsHumanCardUpdateResult
   promptError?: Error
   controllerSessionId?: string | undefined
+  /** What the decision ledger holds at click time; absent means "cannot read". */
+  latestDecision?: HumanDecisionRequest
+  readDecisionError?: Error
+  /** False leaves the Host without a detail transport. */
+  detailTransport?: boolean
+  sendDetail?: (message: NeedsHumanCardDetailMessage) => NotifyTransportResult
 } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-card-callback-'))
   const store = new NotificationStore(join(root, 'notifications.json'))
@@ -105,6 +172,7 @@ async function createHarness(options: {
   const warnings: string[] = []
   const prompts: NeedsHumanCardPromptRequest[] = []
   const updates: UpdateCall[] = []
+  const details: NeedsHumanCardDetailMessage[] = []
   const update = options.update ?? (async () => ({ updated: true }))
   const handler = createNeedsHumanCardCallbackHandler({
     store,
@@ -122,6 +190,23 @@ async function createHarness(options: {
       updates.push(input)
       return await update(input)
     },
+    ...(options.detailTransport === false
+      ? {}
+      : {
+          sendDetail: async (message: NeedsHumanCardDetailMessage): Promise<NotifyTransportResult> => {
+            details.push(message)
+            return options.sendDetail === undefined ? { delivered: true } : options.sendDetail(message)
+          },
+        }),
+    ...(options.readDecisionError !== undefined
+      ? {
+          readDecision: async () => {
+            throw options.readDecisionError
+          },
+        }
+      : options.latestDecision === undefined
+        ? {}
+        : { readDecision: async () => options.latestDecision }),
     now: () => NOW,
     warn: (message) => {
       warnings.push(message)
@@ -147,15 +232,31 @@ async function createHarness(options: {
     }),
     ...overrides,
   })
+  const detailCallback = (
+    actionId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    type: 'card.action.trigger',
+    event_id: 'evt-detail-1',
+    operator_id: OPERATOR,
+    chat_id: CHAT,
+    message_id: 'om_card_1',
+    token: 'callback-token-1',
+    action_tag: 'button',
+    action_value: JSON.stringify({ kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId }),
+    ...overrides,
+  })
   return {
     root,
     store,
     warnings,
     prompts,
     updates,
+    details,
     actions: records,
     handle: handler.handleEvent,
     callback,
+    detailCallback,
     close: async () => {
       await rm(root, { recursive: true, force: true })
     },
@@ -554,6 +655,273 @@ test('the injected message and selected card expose the full choice semantics', 
   assert.equal(buttons.every(button => button.disabled === true), true)
 })
 
+
+/* -------------------------------------------------------------------------- */
+/* human decision card: detail button and 2×2 answered card (ticket 03)       */
+/* -------------------------------------------------------------------------- */
+
+test('the parser accepts the new detail action kind without a choice', () => {
+  const actionId = 'nh_0123456789abcdef0123456789abcdef'
+  const parsed = parseNeedsHumanCardCallback({
+    type: 'card.action.trigger',
+    event_id: 'evt-detail',
+    operator_id: OPERATOR,
+    chat_id: CHAT,
+    action_tag: 'button',
+    action_value: JSON.stringify({ kind: 'superagent-human-decision-detail', actionId }),
+  })
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) {
+    assert.equal(parsed.event.action, 'detail')
+    assert.equal(parsed.event.choice, undefined)
+    assert.equal(parsed.event.actionId, actionId)
+  }
+  const choice = parseNeedsHumanCardCallback({
+    type: 'card.action.trigger',
+    event_id: 'evt-choice',
+    operator_id: OPERATOR,
+    chat_id: CHAT,
+    action_tag: 'button',
+    action_value: JSON.stringify({ kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId, choice: 'hold' }),
+  })
+  assert.equal(choice.ok, true)
+  if (choice.ok) assert.equal(choice.event.action, 'choice')
+  assert.equal(parseNeedsHumanCardCallback({
+    type: 'card.action.trigger',
+    event_id: 'evt-wrong',
+    operator_id: OPERATOR,
+    chat_id: CHAT,
+    action_value: JSON.stringify({ kind: 'superagent-human-decision-detail', actionId, choice: 'act' }),
+  }).ok, true, 'an extra choice on a detail value is simply ignored')
+})
+
+test('a detail click posts the detailed version into the same chat and never prompts', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest() })
+  try {
+    const action = h.actions[0]
+    assert.ok(action.detail !== undefined, 'the decision card records its detail payload')
+    const outcome = await h.handle(h.detailCallback(action.actionId))
+    assert.equal(outcome.outcome, 'detail-sent')
+    assert.equal(h.prompts.length, 0, 'a detail click is not a choice')
+    assert.equal(h.updates.length, 0, 'a detail click does not rewrite the card')
+    assert.equal(h.details.length, 1)
+    const message = h.details[0]
+    assert.equal(message.chatId, CHAT)
+    assert.equal(message.threadId, undefined)
+    assert.equal(message.idempotencyKey, humanDecisionDetailIdempotencyKey(action.actionId))
+    assert.ok(message.idempotencyKey.length <= 50, 'the idempotency key fits the provider limit')
+    assert.ok(message.text.startsWith(`## ${action.title} · `), 'the detail heading is the request title')
+    assert.ok(message.text.includes('demo/03-decide'), 'the detail names the ticket number')
+    assert.ok(message.text.includes('The ticket stopped because the write scope is too narrow.'))
+    assert.ok(message.text.includes('#3 failed'), 'the detail repeats the handling record')
+    assert.ok(message.text.includes('Confirm the stale fixture before closing.'))
+    assert.equal(message.text.includes('worker-session:'), false)
+
+    const record = (await h.store.read()).cardActions[action.actionId]
+    assert.equal(record.consumed, undefined, 'a detail click does not consume the choice buttons')
+    assert.equal(record.detail?.sends?.length, 1)
+    assert.equal(record.detail?.sends?.[0].eventId, 'evt-detail-1')
+    assert.equal(record.detail?.sends?.[0].sent, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the detail button is idempotent per action and per callback event id', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest() })
+  try {
+    const actionId = h.actions[0].actionId
+    assert.equal((await h.handle(h.detailCallback(actionId))).outcome, 'detail-sent')
+    const again = await h.handle(h.detailCallback(actionId, { event_id: 'evt-detail-2' }))
+    assert.equal(again.outcome, 'ignored')
+    if (again.outcome === 'ignored') assert.equal(again.reason, 'detail-already-sent')
+    assert.equal(h.details.length, 1, 'the same request never sends the detail twice')
+
+    // A redelivery of the same event id is ignored even before the "sent" flag.
+    const empty = await createHarness({ event: decisionEvent(), detailTransport: false })
+    try {
+      // Without a transport the click fails; the claim is released, so nothing
+      // is recorded as sent and a redelivery may still try.
+      const failed = await empty.handle(empty.detailCallback(empty.actions[0].actionId))
+      assert.equal(failed.outcome, 'failed')
+    } finally {
+      await empty.close()
+    }
+  } finally {
+    await h.close()
+  }
+})
+
+test('a repeated detail callback event id is ignored without sending again', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest() })
+  try {
+    const actionId = h.actions[0].actionId
+    assert.equal((await h.handle(h.detailCallback(actionId))).outcome, 'detail-sent')
+    const replay = await h.handle(h.detailCallback(actionId))
+    assert.equal(replay.outcome, 'ignored')
+    if (replay.outcome === 'ignored') assert.equal(replay.reason, 'event-already-consumed')
+    assert.equal(h.details.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed detail send warns and releases the claim for a retry', async () => {
+  let attempts = 0
+  const h = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest(),
+    sendDetail: () => {
+      attempts += 1
+      return attempts === 1
+        ? { delivered: false, code: 'command-failed', detail: 'lark-cli exited 1' }
+        : { delivered: true }
+    },
+  })
+  try {
+    const actionId = h.actions[0].actionId
+    const failed = await h.handle(h.detailCallback(actionId))
+    assert.equal(failed.outcome, 'failed')
+    if (failed.outcome === 'failed') assert.match(failed.reason, /lark-cli exited 1/u)
+    assert.ok(h.warnings.some(message => /sending the detail of card action/u.test(message)))
+    assert.deepEqual((await h.store.read()).cardActions[actionId].detail?.sends, [],
+      'a failed attempt leaves no consumed send')
+
+    const retried = await h.handle(h.detailCallback(actionId, { event_id: 'evt-detail-retry' }))
+    assert.equal(retried.outcome, 'detail-sent')
+    assert.equal(h.details.length, 2, 'the retry really called the transport again')
+    assert.equal((await h.store.read()).cardActions[actionId].detail?.sends?.[0].sent, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision card without a detail transport fails that click and sends nothing', async () => {
+  const h = await createHarness({ event: decisionEvent(), detailTransport: false })
+  try {
+    const outcome = await h.handle(h.detailCallback(h.actions[0].actionId))
+    assert.equal(outcome.outcome, 'failed')
+    if (outcome.outcome === 'failed') assert.equal(outcome.reason, 'detail-transport-unavailable')
+    assert.equal(h.details.length, 0)
+    assert.ok(h.warnings.some(message => /no detail transport/u.test(message)))
+    assert.deepEqual((await h.store.read()).cardActions[h.actions[0].actionId].detail?.sends, undefined)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an expired, foreign-chat or forged detail click is ignored', async () => {
+  const expired = await createHarness({ event: decisionEvent(), expired: true, latestDecision: decisionRequest() })
+  try {
+    const outcome = await expired.handle(expired.detailCallback(expired.actions[0].actionId))
+    assert.equal(outcome.outcome, 'ignored')
+    if (outcome.outcome === 'ignored') assert.equal(outcome.reason, 'expired-action')
+    assert.equal(expired.details.length, 0)
+  } finally {
+    await expired.close()
+  }
+
+  const forged = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest() })
+  try {
+    const outcome = await forged.handle(forged.detailCallback('nh_forged_action_id'))
+    assert.equal(outcome.outcome, 'ignored')
+    if (outcome.outcome === 'ignored') assert.equal(outcome.reason, 'unknown-action')
+    assert.equal(forged.details.length, 0)
+  } finally {
+    await forged.close()
+  }
+
+  const foreign = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest(),
+    allowlist: [CHAT, OTHER_CHAT],
+  })
+  try {
+    const outcome = await foreign.handle(foreign.detailCallback(foreign.actions[0].actionId, {
+      chat_id: OTHER_CHAT,
+    }))
+    assert.equal(outcome.outcome, 'ignored')
+    if (outcome.outcome === 'ignored') assert.equal(outcome.reason, 'chat-does-not-match-action')
+    assert.equal(foreign.details.length, 0)
+  } finally {
+    await foreign.close()
+  }
+})
+
+test('a stale card cannot answer or describe a newer version of the request', async () => {
+  const stale = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest({ version: 2 }),
+  })
+  try {
+    const actionId = stale.actions[0].actionId
+    const choice = await stale.handle(stale.callback(actionId, 'act'))
+    assert.equal(choice.outcome, 'ignored')
+    if (choice.outcome === 'ignored') assert.equal(choice.reason, 'action-superseded')
+    assert.equal(stale.prompts.length, 0, 'an old card never answers the newer text')
+    assert.equal(stale.updates.length, 0)
+
+    const detail = await stale.handle(stale.detailCallback(actionId))
+    assert.equal(detail.outcome, 'ignored')
+    if (detail.outcome === 'ignored') assert.equal(detail.reason, 'action-superseded')
+    assert.equal(stale.details.length, 0, 'the old card never describes the newer request')
+  } finally {
+    await stale.close()
+  }
+
+  // A readable-but-unchanged version and an unreadable ledger both accept.
+  for (const options of [
+    { latestDecision: decisionRequest() },
+    { readDecisionError: new Error('human-decisions.json is unreadable') },
+  ]) {
+    const current = await createHarness({ event: decisionEvent(), ...options })
+    try {
+      const outcome = await current.handle(current.detailCallback(current.actions[0].actionId))
+      assert.equal(outcome.outcome, 'detail-sent')
+      assert.equal(current.details.length, 1)
+      assert.equal(current.prompts.length, 0)
+    } finally {
+      await current.close()
+    }
+  }
+})
+
+test('a decision choice injects the answer and updates the card in the same 2×2 layout', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'zh' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    assert.equal(h.prompts.length, 1, 'the three choice buttons still inject a conversation reply')
+    const text = h.prompts[0].content[0].text
+    assert.match(text, /^\[Superagent 飞书卡片选择\]/u)
+    assert.match(text, /按建议办/u)
+    assert.match(text, /choice=act/u)
+    assert.match(text, /决定「Choose the write scope」/u)
+    assert.match(text, /票号 demo\/03-decide/u)
+    assert.ok(text.includes(action.choiceSemantics.act))
+    assert.match(text, /operator_id=ou_operator_1/u)
+
+    assert.equal(h.updates.length, 1)
+    const updated = h.updates[0].card as {
+      config: Record<string, unknown>
+      elements: Array<{ tag: string; layout?: string; content?: string; actions?: Array<Record<string, unknown>> }>
+    }
+    assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
+    assert.equal(updated.elements[0].tag, 'markdown')
+    assert.match(updated.elements[0].content ?? '', /已选择/u)
+    assert.ok((updated.elements[0].content ?? '').includes(action.choiceSemantics.act))
+    assert.deepEqual(updated.elements.slice(1).map(element => element.layout), ['bisected', 'bisected'])
+    const cardButtons = updated.elements.slice(1).flatMap(element => element.actions ?? [])
+    assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
+    assert.equal(cardButtons.every(button => button.disabled === true), true)
+    assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
+    assert.match(JSON.stringify(cardButtons), /✓ 按建议办/u)
+    assert.equal((updated as { open_ids?: string[] }).open_ids?.[0], OPERATOR)
+  } finally {
+    await h.close()
+  }
+})
 
 /* -------------------------------------------------------------------------- */
 /* persistent event consume subprocess (fake streams)                         */

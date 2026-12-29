@@ -375,6 +375,16 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
     for (const technical of ['01-first', 'First ticket', 'needs-decision', 'superagent', '.scratch/', '/Users/']) {
       assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the human body`)
     }
+    // human-friendly-notifications/03: without a ready card consumer the
+    // message stays clean text; it must not advertise buttons or a detail view
+    // that cannot be clicked.
+    for (const deadButton of [
+      '按建议办', '看详情', '我有其他想法', '先放着',
+      'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    ]) {
+      assert.equal(calls[0].markdown.includes(deadButton), false, `${deadButton} is not offered without a card`)
+    }
+    assert.equal(calls[0].markdown.includes('superagent-human-decision-detail'), false)
 
     const state = await runtime.store.read()
     assert.equal(Object.keys(state.lastSent).length, 1, 'the sent state version is recorded')

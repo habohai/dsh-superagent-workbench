@@ -10,6 +10,7 @@ import {
   HumanDecisionStore,
   emptyHumanDecisionState,
   findHumanDecision,
+  humanDecisionDetailFacts,
   humanDecisionId,
   humanDecisionStatePath,
   humanDecisionsForFeature,
@@ -265,6 +266,36 @@ test('feature queries filter by workspace and feature, and lookups use the ticke
     findHumanDecision(state, { workspace: WORKSPACE, feature: FEATURE, task: 'demo/99-missing' }),
     undefined,
   )
+})
+
+test('the detail facts name the feature-qualified ticket and repeat the handling record', () => {
+  const request = upsertHumanDecision(emptyHumanDecisionState(), input({
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 3,
+      lastExecutionStatus: 'failed',
+      summary: 'The acceptance run failed on the stale fixture.',
+      continuation: 'Re-run the live acceptance after fixing the fixture.',
+      unresolved: ['Confirm the stale fixture before closing.'],
+      needs: ['answer'],
+      file: `.scratch/${FEATURE}/issues/03-decide.md`,
+    },
+  })).request
+  const facts = humanDecisionDetailFacts(request)
+  assert.equal(facts.title, request.title)
+  assert.equal(facts.task, `${FEATURE}/${TASK}`, 'the detail names the feature-qualified ticket')
+  assert.equal(facts.whyNow, request.whyNow)
+  assert.equal(facts.recommendation, request.recommendation)
+  assert.equal(facts.howToReply, request.howToReply)
+  assert.equal(facts.sourceTitle, 'Choose the write scope')
+  assert.equal(facts.details?.lastExecution, 3)
+  assert.equal(facts.details?.lastExecutionStatus, 'failed')
+  assert.deepEqual(facts.details?.unresolved, ['Confirm the stale fixture before closing.'])
+  assert.deepEqual(facts.details?.needs, ['answer'])
+  // The main card never renders these facts; only the detail view does.
+  for (const technical of ['.scratch/', 'worker-session:', 'stack']) {
+    assert.equal(facts.task.includes(technical), false)
+  }
 })
 
 test('the stored ledger keeps only the written text, source and detail data', async () => {

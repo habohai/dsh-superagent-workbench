@@ -34,6 +34,7 @@ import type {
 import {
   createLarkCliNotifyTransport,
   LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+  larkCliIdempotencyKey,
   splitPostMarkdown,
 } from '../src/notification-lark.js'
 import type {
@@ -1650,6 +1651,182 @@ test('each escalated request is its own message and keeps its own dedupe slot', 
     assert.equal((await notify.publish(updated)).results[0]?.outcome, 'sent')
     assert.equal(recording.sent.length, 3)
     assert.match(recording.sent[2]?.text ?? '', /## Choose the write scope/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision card keeps the four-line text, the 2×2 buttons and its detail payload', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'a ready consumer turns a decision request into a card')
+    const card = message.card as {
+      config: Record<string, unknown>
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; layout?: string; actions?: Array<{ type?: string; text: { content: string }; value: Record<string, unknown> }> }>
+    }
+    assert.equal(card.header.title.content, 'Choose the write scope')
+    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+    const rows = card.elements.filter(element => element.tag === 'action')
+    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'])
+    const buttons = rows.flatMap(row => row.actions ?? [])
+    assert.deepEqual(buttons.map(button => button.text.content), [
+      'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    ])
+    assert.equal(buttons[0].type, 'primary')
+    assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
+    assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
+
+    assert.equal(message.text, renderNotification(event, 'en'), 'the four-line text stays the fallback')
+    assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
+    for (const deadButton of ['按建议办', '看详情', '我有其他想法', '先放着', 'See details']) {
+      assert.equal(message.text.includes(deadButton), false, 'the text fallback carries no button label')
+    }
+    const serializedCard = JSON.stringify(card)
+    for (const technical of ['03-decide', 'needs-decision', '.scratch/', 'demo']) {
+      assert.equal(serializedCard.includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'decision:hd-aaa')
+    assert.equal(records[0].detail?.task, 'demo/03-decide')
+    assert.equal(records[0].detail?.version, 1)
+    assert.equal(records[0].detail?.label, 'See details')
+    assert.equal(records[0].consumed, undefined)
+    assert.equal(records[0].detail?.sends, undefined)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed decision card send degrades to clean four-line text in the same delivery', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'card-then-text',
+      async send(message) {
+        sent.push(message)
+        return message.card === undefined
+          ? { delivered: true }
+          : { delivered: false, code: 'command-failed', detail: 'the interactive card was rejected' }
+      },
+    }
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(sent.length, 2, 'the card attempt and then the text fallback')
+    assert.ok(sent[0].card !== undefined)
+    assert.equal(sent[1].card, undefined, 'no buttons on the fallback message')
+    assert.equal(sent[1].text, renderNotification(event, 'en'))
+    assert.equal(sent[1].text.trimEnd().split('\n').length, 6)
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(sent[1].text.includes(deadButton), false, 'no dead button hint in the text')
+    }
+    assert.match(sent[1].idempotencyKey ?? '', /:text$/u, 'the fallback derives its own stable key')
+    assert.notEqual(sent[1].idempotencyKey, sent[0].idempotencyKey, 'the fallback is its own message')
+    assert.ok(
+      larkCliIdempotencyKey(sent[1]).length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+      'the transport still emits a key within the provider limit',
+    )
+    assert.ok(warnings.some(message => /could not be delivered/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines as text/u.test(message)))
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'a card that never went out records no clickable buttons')
+    assert.equal(
+      await h.operations.needsSend(
+        key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }),
+        event.stateVersion,
+      ),
+      false,
+      'the delivered text still records the state version',
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision request without a ready consumer is clean four-line text with no dead buttons', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => false },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined)
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    assert.equal(transport.sent[0].text.trimEnd().split('\n').length, 6)
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(transport.sent[0].text.includes(deadButton), false)
+    }
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no fake detail entry is recorded')
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines/u.test(message)))
+  } finally {
+    await h.close()
+  }
+})
+
+test('two decision requests never share one card, even on a coalesced send', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const first = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, 'hd-bbb', 1, 'Pick the release branch')
+    const result = await notifications.sendMany([first, second], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined, 'one message per decision; the grouped text is used')
+    assert.equal(transport.sent[0].text, renderCoalescedNotification([first, second], 'en'))
+    assert.ok(transport.sent[0].text.includes('Choose the write scope'))
+    assert.ok(transport.sent[0].text.includes('Pick the release branch'))
+    assert.deepEqual((await h.store.read()).cardActions, {})
   } finally {
     await h.close()
   }

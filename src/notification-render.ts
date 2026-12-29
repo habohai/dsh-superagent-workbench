@@ -40,6 +40,7 @@
  */
 
 import type { HostLanguage } from './host-language.js'
+import type { HumanDecisionDetailFacts } from './human-decisions.js'
 import type {
   NotificationHumanDecisionState,
   NotifyEvent,
@@ -51,6 +52,32 @@ const NEEDS_HUMAN_REASON_LIMIT = 88
 const NEEDS_HUMAN_STEP_LIMIT = 100
 /** Longest dispatch-failed detail shown inline in a needs-human message. */
 const NEEDS_HUMAN_DETAIL_LIMIT = 160
+
+/** The four fixed labels of a human decision request, in one language. */
+export interface HumanDecisionLineLabels {
+  decide: string
+  whyNow: string
+  recommendation: string
+  howToReply: string
+}
+
+/**
+ * The fixed four-line labels of a human decision request.
+ *
+ * The Markdown message, the grouped digest and the interactive card all read
+ * this one source, so the four lines read identically everywhere.
+ * @param language - Host output language.
+ * @returns the four labels, each already ending in its colon.
+ */
+export function humanDecisionLineLabels(language: HostLanguage): HumanDecisionLineLabels {
+  const zh = language === 'zh'
+  return {
+    decide: zh ? '要你决定什么：' : 'What you need to decide:',
+    whyNow: zh ? '为什么现在需要你：' : 'Why this needs you now:',
+    recommendation: zh ? '我的建议：' : 'My recommendation:',
+    howToReply: zh ? '你可以怎么回：' : 'How you can reply:',
+  }
+}
 
 /** One selectable outcome of an actionable needs-human card item. */
 export type NeedsHumanCardChoiceKey = 'act' | 'decline' | 'hold'
@@ -105,13 +132,85 @@ export function renderHumanDecisionNotification(
   decision: NotificationHumanDecisionState,
   language: HostLanguage,
 ): string {
-  const zh = language === 'zh'
+  const labels = humanDecisionLineLabels(language)
   const lines: string[] = [`## ${decision.title}`, '']
-  lines.push(`**${zh ? '要你决定什么：' : 'What you need to decide:'}** ${decision.decide}`)
-  lines.push(`**${zh ? '为什么现在需要你：' : 'Why this needs you now:'}** ${decision.whyNow}`)
-  lines.push(`**${zh ? '我的建议：' : 'My recommendation:'}** ${decision.recommendation}`)
-  lines.push(`**${zh ? '你可以怎么回：' : 'How you can reply:'}** ${decision.howToReply}`)
+  lines.push(`**${labels.decide}** ${decision.decide}`)
+  lines.push(`**${labels.whyNow}** ${decision.whyNow}`)
+  lines.push(`**${labels.recommendation}** ${decision.recommendation}`)
+  lines.push(`**${labels.howToReply}** ${decision.howToReply}`)
   return `${lines.join('\n')}\n`
+}
+
+/**
+ * Render the detailed version a "see details" card button sends
+ * (human-friendly-notifications/03).
+ *
+ * The main card only carries the four written lines; the detail message is the
+ * one place that names the ticket number and repeats the escalation's handling
+ * record (the latest execution entry, its unresolved items and needs). The
+ * facts come from `human-decisions.json`; the stored card payload is the
+ * fallback when the ledger cannot be read at click time, so the detail still
+ * names the ticket and the reason.
+ * @param facts - the written request plus whatever detail data is readable.
+ * @param language - Host output language.
+ * @returns a Feishu Markdown message whose first heading is the post title.
+ */
+export function renderHumanDecisionDetail(
+  facts: HumanDecisionDetailFacts,
+  language: HostLanguage,
+): string {
+  const zh = language === 'zh'
+  const lines: string[] = [`## ${facts.title}${zh ? ' · 详情' : ' · details'}`, '']
+  const ticket = facts.sourceTitle === undefined
+    ? `\`${facts.task}\``
+    : `\`${facts.task}\` — ${facts.sourceTitle}`
+  lines.push(`- **${zh ? '票号：' : 'Ticket:'}** ${ticket}`)
+  lines.push(`- **${zh ? '原因：' : 'Why:'}** ${facts.whyNow}`)
+  lines.push(`- **${zh ? '我的建议：' : 'My recommendation:'}** ${facts.recommendation}`)
+  const record = humanDecisionRecordRows(facts, language)
+  if (record.length === 0) {
+    lines.push(zh
+      ? '- **处理记录：** 这条请求还没有执行记录。'
+      : '- **Handling record:** this request has no execution record yet.')
+  } else {
+    lines.push(`- **${zh ? '处理记录：' : 'Handling record:'}**`)
+    for (const row of record) lines.push(`  - ${row}`)
+  }
+  lines.push(`- **${zh ? '你可以怎么回：' : 'How you can reply:'}** ${facts.howToReply}`)
+  return `${lines.join('\n')}\n`
+}
+
+/** The handling-record bullets of one detail message, when any are known. */
+function humanDecisionRecordRows(
+  facts: HumanDecisionDetailFacts,
+  language: HostLanguage,
+): string[] {
+  const details = facts.details
+  if (details === undefined) return []
+  const zh = language === 'zh'
+  const rows: string[] = []
+  if (details.lastExecution !== undefined) {
+    const entry = `#${details.lastExecution}${details.lastExecutionStatus === undefined ? '' : ` ${details.lastExecutionStatus}`}`
+    rows.push(zh
+      ? `最近一次执行：${entry}${details.summary === undefined ? '' : ` — ${details.summary}`}`
+      : `latest execution: ${entry}${details.summary === undefined ? '' : ` — ${details.summary}`}`)
+  } else if (details.summary !== undefined) {
+    rows.push(zh ? `摘要：${details.summary}` : `summary: ${details.summary}`)
+  }
+  if (details.unresolved !== undefined && details.unresolved.length > 0) {
+    rows.push(zh
+      ? `未解决：${details.unresolved.join('；')}`
+      : `unresolved: ${details.unresolved.join('; ')}`)
+  }
+  if (details.needs !== undefined && details.needs.length > 0) {
+    rows.push(zh
+      ? `需要你：${details.needs.join('；')}`
+      : `needs you: ${details.needs.join('; ')}`)
+  }
+  if (details.continuation !== undefined) {
+    rows.push(zh ? `后续建议：${details.continuation}` : `continuation: ${details.continuation}`)
+  }
+  return rows
 }
 
 /**
@@ -595,14 +694,14 @@ function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[]
 function decisionGroupedLines(event: NotifyEvent, language: HostLanguage): string[] {
   const decision = event.humanDecision
   if (decision === undefined) return []
-  const zh = language === 'zh'
+  const labels = humanDecisionLineLabels(language)
   const label = kindLabel(event.kind, language)
   return [
     `- [**${label}**] ${decision.title}`,
-    `  - **${zh ? '要你决定什么：' : 'What you need to decide:'}** ${decision.decide}`,
-    `  - **${zh ? '为什么现在需要你：' : 'Why this needs you now:'}** ${decision.whyNow}`,
-    `  - **${zh ? '我的建议：' : 'My recommendation:'}** ${decision.recommendation}`,
-    `  - **${zh ? '你可以怎么回：' : 'How you can reply:'}** ${decision.howToReply}`,
+    `  - **${labels.decide}** ${decision.decide}`,
+    `  - **${labels.whyNow}** ${decision.whyNow}`,
+    `  - **${labels.recommendation}** ${decision.recommendation}`,
+    `  - **${labels.howToReply}** ${decision.howToReply}`,
   ]
 }
 

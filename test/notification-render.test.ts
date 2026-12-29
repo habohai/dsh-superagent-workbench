@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  humanDecisionLineLabels,
   renderCoalescedNotification,
   renderDigestNotification,
+  renderHumanDecisionDetail,
   renderNotification,
 } from '../src/notification-render.js'
 import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
@@ -541,4 +543,88 @@ test('a legacy needs-human event without a written request keeps the 04 template
   const text = renderNotification(needsHumanEvent(), 'en')
   assert.match(text, /## \[Superagent needs a human\]/u)
   assert.match(text, /\*\*Next step:\*\*/u)
+})
+
+test('the four decision labels are one shared source for the message and the card', () => {
+  const zh = humanDecisionLineLabels('zh')
+  assert.deepEqual(zh, {
+    decide: '要你决定什么：',
+    whyNow: '为什么现在需要你：',
+    recommendation: '我的建议：',
+    howToReply: '你可以怎么回：',
+  })
+  const en = humanDecisionLineLabels('en')
+  const event = decisionEvent()
+  const message = renderNotification(event, 'en')
+  for (const label of [en.decide, en.whyNow, en.recommendation, en.howToReply]) {
+    assert.ok(message.includes(`**${label}**`), `${label} is the same label in the message`)
+  }
+  const grouped = renderDigestNotification([event], 'en')
+  for (const label of [en.decide, en.whyNow, en.recommendation, en.howToReply]) {
+    assert.ok(grouped.includes(`**${label}**`), `${label} survives the digest`)
+  }
+})
+
+test('the detail message names the ticket, the reason and the handling record', () => {
+  const facts = {
+    title: '选择这次验收的范围',
+    task: `${FEATURE}/44`,
+    whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    recommendation: '把写范围扩大到 src/outside-scope.ts 后重跑这张票。',
+    howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    sourceTitle: '44: 现场验收',
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 3,
+      lastExecutionStatus: 'failed',
+      summary: 'The worker could not finish the acceptance checks.',
+      continuation: 'Re-run the live acceptance after fixing the fixture.',
+      unresolved: [UNRESOLVED],
+      needs: ['answer'],
+    },
+  }
+  const zh = renderHumanDecisionDetail(facts, 'zh')
+  const lines = zh.trimEnd().split('\n')
+  assert.equal(lines[0], '## 选择这次验收的范围 · 详情', 'the detail heading is the post title')
+  assert.equal(lines[1], '')
+  assert.ok(zh.includes(`\`${FEATURE}/44\``), 'the ticket number is named')
+  assert.ok(zh.includes('44: 现场验收'), 'the ticket title from escalation time is named')
+  assert.match(zh, /^- \*\*票号：\*\*/mu)
+  assert.match(zh, /^- \*\*原因：\*\* 这张票已经因为写范围不足停下/mu)
+  assert.match(zh, /^- \*\*我的建议：\*\*/mu)
+  assert.match(zh, /^- \*\*处理记录：\*\*$/mu)
+  assert.match(zh, /#3 failed — The worker could not finish/u)
+  assert.ok(zh.includes(UNRESOLVED), 'the unresolved item is part of the record')
+  assert.match(zh, /需要你：answer/u)
+  assert.match(zh, /后续建议：Re-run the live acceptance/u)
+  assert.match(zh, /^- \*\*你可以怎么回：\*\*/mu)
+  assert.equal(hasMarkdownTable(zh), false)
+
+  const en = renderHumanDecisionDetail(facts, 'en')
+  assert.equal(en.trimEnd().split('\n')[0], '## 选择这次验收的范围 · details')
+  assert.match(en, /^- \*\*Ticket:\*\* `/mu)
+  assert.match(en, /^- \*\*Handling record:\*\*$/mu)
+  assert.match(en, /^  - latest execution: #3 failed/mu)
+  assert.match(en, /^  - unresolved: /mu)
+})
+
+test('a detail message without readable detail data still names the ticket and the reason', () => {
+  // The card records the four written lines, so a missing ledger cannot make
+  // the detail message empty or claim a handling record it does not have.
+  const facts = {
+    title: 'Choose the write scope',
+    task: 'demo/03-decide',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderHumanDecisionDetail(facts, language)
+    assert.ok(text.includes('demo/03-decide'), `${language}: the ticket number is still named`)
+    assert.ok(text.includes(facts.whyNow), `${language}: the reason is still named`)
+    assert.equal(text.includes('latest execution'), false, `${language}: no invented record`)
+    assert.equal(hasMarkdownTable(text), false)
+  }
+  assert.match(renderHumanDecisionDetail(facts, 'zh'), /这条请求还没有执行记录/u)
+  assert.match(renderHumanDecisionDetail(facts, 'en'), /has no execution record yet/u)
 })

@@ -205,8 +205,54 @@ export type NotificationCardChoice = 'act' | 'decline' | 'hold'
 /** Every card choice, in the order the three buttons are rendered. */
 export const NOTIFICATION_CARD_CHOICES: readonly NotificationCardChoice[] = ['act', 'decline', 'hold']
 
-/** What one actionable needs-human card button row refers to. */
-export type NotificationCardItemKind = 'ticket' | 'review-findings' | 'dispatch-failed'
+/**
+ * What one actionable needs-human card button row refers to.
+ *
+ * `human-decision` is the human-friendly-notifications/03 decision card: one
+ * row per escalated request, with three choice buttons and a detail button.
+ */
+export type NotificationCardItemKind = 'ticket' | 'review-findings' | 'dispatch-failed' | 'human-decision'
+
+/** One delivery attempt of the "see details" message of a decision card. */
+export interface NotificationCardDetailSend {
+  /** Callback event id that triggered the attempt; the other half of its dedupe. */
+  eventId: string
+  /** ISO time the attempt was claimed. */
+  at: string
+  /** True after the detail transport reported success. */
+  sent: boolean
+  /** Detail message id, when the transport reported one. */
+  messageId?: string
+}
+
+/**
+ * The "see details" button of one human decision card
+ * (human-friendly-notifications/03).
+ *
+ * The main card never renders these facts; they exist so a click can send the
+ * detailed version (ticket number, reason, handling record) in the same chat,
+ * and so a stale card can be refused once the request's text moved on.
+ */
+export interface NotificationCardDetailAction {
+  /** The visible button label. */
+  label: string
+  /** Stable id (`hd-…`) of the request the card was rendered from. */
+  requestId: string
+  /** The request version the card was rendered from; a newer one supersedes it. */
+  version: number
+  /** Feature-qualified ticket number, named only in the detail message. */
+  task: string
+  /** The written title, repeated in the detail heading. */
+  title: string
+  /** Line 2 of the request; the detail reason. */
+  whyNow: string
+  /** Line 3, the fallback when the ledger is unreadable at click time. */
+  recommendation: string
+  /** Line 4. */
+  howToReply: string
+  /** Detail-message attempts, oldest first; the handler bounds the list. */
+  sends?: NotificationCardDetailSend[]
+}
 
 /**
  * The persisted facts of one consumed card button.
@@ -260,6 +306,8 @@ export interface NotificationCardActionRecord {
   choiceLabels: Record<NotificationCardChoice, string>
   /** The complete sentence each choice means; injected as a user message. */
   choiceSemantics: Record<NotificationCardChoice, string>
+  /** Present on a human decision card: the "see details" button of this request. */
+  detail?: NotificationCardDetailAction
   createdAt: string
   expiresAt: string
   consumed?: NotificationCardConsumption
@@ -301,7 +349,11 @@ export function recordNotificationCardActions(
   let written = 0
   for (const record of records) {
     const existing = state.cardActions[record.actionId]
+    // A click and a detail send are both durable facts: a later re-send of the
+    // same mapping must never erase them (that would allow a second injection
+    // or a second detail message for the same card).
     if (existing?.consumed !== undefined) continue
+    if ((existing?.detail?.sends?.length ?? 0) > 0) continue
     state.cardActions[record.actionId] = record
     written += 1
   }
@@ -1149,7 +1201,10 @@ function parseCardActions(value: unknown, file: string): Record<string, Notifica
     if (record.eventKind !== 'run.needs-human') {
       throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].eventKind must be "run.needs-human"`)
     }
-    if (record.itemKind !== 'ticket' && record.itemKind !== 'review-findings' && record.itemKind !== 'dispatch-failed') {
+    if (record.itemKind !== 'ticket'
+      && record.itemKind !== 'review-findings'
+      && record.itemKind !== 'dispatch-failed'
+      && record.itemKind !== 'human-decision') {
       throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].itemKind is not a card item kind`)
     }
     if (record.language !== 'zh' && record.language !== 'en') {
@@ -1163,6 +1218,9 @@ function parseCardActions(value: unknown, file: string): Record<string, Notifica
     }
     if (record.threadId !== undefined && typeof record.threadId !== 'string') {
       throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].threadId must be a string when present`)
+    }
+    if (record.detail !== undefined) {
+      parseCardDetail(record.detail, file, actionId)
     }
     if (record.consumed !== undefined) {
       if (record.consumed === null || typeof record.consumed !== 'object' || Array.isArray(record.consumed)) {
@@ -1181,6 +1239,48 @@ function parseCardActions(value: unknown, file: string): Record<string, Notifica
     records[actionId] = record as unknown as NotificationCardActionRecord
   }
   return records
+}
+
+/**
+ * Validate the optional "see details" payload of one card action record.
+ *
+ * A malformed payload is a readable state error (it would otherwise make a
+ * detail click render an empty message), never a silent drop.
+ */
+function parseCardDetail(value: unknown, file: string, actionId: string): void {
+  const label = `cardActions[${JSON.stringify(actionId)}].detail`
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidState(file, `${label} must be an object when present`)
+  }
+  const detail = value as Record<string, unknown>
+  for (const field of ['label', 'requestId', 'task', 'title', 'whyNow', 'recommendation', 'howToReply'] as const) {
+    if (typeof detail[field] !== 'string' || (detail[field] as string).trim() === '') {
+      throw invalidState(file, `${label}.${field} must be a non-empty string`)
+    }
+  }
+  if (typeof detail.version !== 'number' || !Number.isInteger(detail.version) || detail.version < 1) {
+    throw invalidState(file, `${label}.version must be a positive integer`)
+  }
+  if (detail.sends === undefined) return
+  if (!Array.isArray(detail.sends)) throw invalidState(file, `${label}.sends must be an array when present`)
+  for (const [index, entry] of detail.sends.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `${label}.sends[${index}] must be an object`)
+    }
+    const send = entry as Record<string, unknown>
+    if (typeof send.eventId !== 'string' || send.eventId.trim() === '') {
+      throw invalidState(file, `${label}.sends[${index}].eventId must be a non-empty string`)
+    }
+    if (typeof send.at !== 'string' || send.at.trim() === '') {
+      throw invalidState(file, `${label}.sends[${index}].at must be a non-empty string`)
+    }
+    if (typeof send.sent !== 'boolean') {
+      throw invalidState(file, `${label}.sends[${index}].sent must be a boolean`)
+    }
+    if (send.messageId !== undefined && typeof send.messageId !== 'string') {
+      throw invalidState(file, `${label}.sends[${index}].messageId must be a string when present`)
+    }
+  }
 }
 
 function isChoiceMap(value: unknown): value is Record<NotificationCardChoice, string> {
