@@ -295,7 +295,10 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           // A fixed orchestrator Session keeps its whole history across runs
           // and Host restarts. The latest user card is this turn's trigger and
           // the latest card naming a grant is the grant this turn works under.
-          const trigger = lastUserNotificationCard(options)
+          // DSH may append instruction/reminder user messages after the
+          // activation prompt; the turn's trigger is the latest notification
+          // card anywhere in the user messages, not necessarily the last one.
+          const trigger = notificationCardsOf(options).at(-1)
           const grantId = latestNotificationGrantId(options)
             ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
           if (grantId === undefined) {
