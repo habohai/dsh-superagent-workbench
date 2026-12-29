@@ -348,6 +348,10 @@ function scriptedWorker(behaviors = {}) {
       }
     }
     behavior.onEnd?.({ ...info, attempt })
+    if (typeof behavior.reportText === 'function') {
+      yield* emitText(behavior.reportText(value, info))
+      return
+    }
     yield* emitReport(value)
   }
 }
@@ -585,6 +589,32 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
     .filter(event => event.type === 'user/message' && event.data.source?.kind === 'user')
   assert.equal(humanMessages.length, 1, 'no per-Worker human confirmation was requested')
   assert.equal(humanMessages[0].data.content.map(block => block.text ?? '').join(''), 'run this feature')
+})
+
+test('a Worker Report wrapped in natural-language prose is still integrated (07 regression)', async () => {
+  const provider = nextProvider('prose-report')
+  registerAdapter(provider, scriptedMain({
+    mainRunArgs: { action: 'start', plan: [runPlan('demo', '01')] },
+    worker: scriptedWorker({
+      'demo/01': {
+        reportText: value => 'All checks passed.\n\n' + JSON.stringify(value),
+      },
+    }),
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-prose-report', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+
+  await followupUser(agent, 'run this feature')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:done; 2:done; 3:done$/m)
+  assert.match(ticket, /^- \*\*Reference:\*\* integration:demo\/01$/m)
+  assert.equal(
+    await readFile(join(workspace, 'repo-a', 'src', 'task-01.ts'), 'utf8'),
+    'task demo/01 repo-a\n',
+    'the prose-wrapped Report still merges the Worker task branch',
+  )
 })
 
 test('schedules the ready frontier by number with default concurrency 3 and one Worker per Task', async () => {
