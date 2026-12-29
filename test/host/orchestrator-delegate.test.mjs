@@ -57,6 +57,31 @@ function hostReportsOf(agent) {
     })
 }
 
+/** The compact Host notification card one model-facing message carries, if any. */
+function notificationCardOf(options) {
+  const text = messageText(options)
+  const start = text.lastIndexOf('{"v":1')
+  if (start < 0) return undefined
+  try {
+    return JSON.parse(text.slice(start).trim())
+  } catch {
+    return undefined
+  }
+}
+
+/** Every compact Host notification card sent to one Session, oldest first. */
+function notificationCardsOf(options) {
+  return (options.messages ?? [])
+    .filter(message => message.role === 'user')
+    .map(message => notificationCardOf({ messages: [message] }))
+    .filter(card => card !== undefined)
+}
+
+/** The last start card of one request, which names the grant the Host woke. */
+function startCardOf(options) {
+  return notificationCardsOf(options).filter(card => card.k === 'orchestrator-start').at(-1)
+}
+
 test('delegate returns immediately with the orchestrator and grant identity; the Domain Lead keeps chatting while the orchestrator runs the same loop and integrates', async () => {
   const provider = nextProvider('lifecycle')
   // The Worker's gate keeps the run in flight while the Domain Lead chats.
@@ -65,6 +90,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   let orchestratorStep = 0
   let handledWakes = 0
   let reviewRecorded = false
+  let runGrantId = ''
   const director = {
     worker: gatedWorker,
     main: async function* () {
@@ -78,9 +104,17 @@ test('delegate returns immediately with the orchestrator and grant identity; the
         && messageText({ messages: [message] }).includes('integration queue request'))
       if (wakeMessages.length > handledWakes) {
         handledWakes = wakeMessages.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakeMessages.at(-1)] }))?.[1]
-        assert.ok(grantId, 'the Host wake message names the same run grant')
-        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        const card = notificationCardOf({ messages: [wakeMessages.at(-1)] })
+        assert.ok(card, 'the Host wake is one compact notification card')
+        assert.equal(card.k, 'orchestrator-integration-wake')
+        assert.equal(card.v, 1)
+        assert.equal(card.a.g, runGrantId, 'the card carries the same run grant')
+        assert.equal(card.a.ws, card.r.w)
+        assert.deepEqual(card.r, { t: 'superagent_run', a: 'status', w: card.a.ws, f: 'demo' })
+        assert.ok(card.p.includes('waiting-integration'), 'the card says the run is still suspended')
+        assert.ok(card.n.includes('superagent_run'), 'the card names the tool to call next')
+        assert.ok(card.n.includes('Do not issue a new grant'), 'the card names the next step')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: card.a.g })
         return
       }
       if (orchestratorStep === 0) {
@@ -136,6 +170,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.notEqual(value.orchestrator, String(controller.id), 'the orchestrator is a separate Session')
   assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.orchestrator))
   assert.ok(value.grantId, 'the delegate result names the grant')
+  runGrantId = value.grantId
   assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
 
   // This ticket was already pending (no draft -> pending finalisation ran), so
@@ -256,14 +291,20 @@ test('the first finalised draft creates the named fixed orchestrator Session and
     },
     orchestrator: async function* (options) {
       // The restored fixed Session keeps its whole history, so a later delegate
-      // appends its prompt: the LAST orchestrator prompt names the new grant.
-      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
-      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const promptGrantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
-      if (promptGrantId === undefined && promptText.includes('draft to pending')) {
+      // appends its start card: the LAST card names the new grant.
+      const cards = notificationCardsOf(options)
+      const startCard = startCardOf(options)
+      const standbyCard = cards.filter(card => card.k === 'orchestrator-standby').at(-1)
+      const promptText = messageText(options)
+      const promptGrantId = startCard?.a?.g ?? /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (promptGrantId === undefined && standbyCard !== undefined) {
         // The Session was created at the feature's first finalisation, before
-        // any run grant existed; it must stand by without calling a tool.
+        // any run grant existed; it must stand by without calling a tool. The
+        // standby prompt itself is one compact Host notification card.
+        assert.equal(standbyCard.a.ws !== undefined, true)
+        assert.equal(standbyCard.a.f, 'demo')
+        assert.ok(standbyCard.n.includes('Do not call any tool'))
+        assert.ok(standbyCard.p.includes('Superagent Run Orchestrator'))
         await standbyGate.promise
         yield* emitText('standing by for a run grant')
         return
@@ -465,13 +506,18 @@ test('a reused orchestrator delivers one report wake for every report state', as
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
-      // Every delegate appends its prompt to the same fixed Session; the last
-      // orchestrator prompt names the grant of this run.
-      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
-      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
-      assert.ok(grantId, 'the reused orchestrator sees its new grant prompt')
+      // Every delegate appends to the same fixed Session; the last start card
+      // (or the first-activation prompt) names the grant of this run.
+      const startCard = startCardOf(options)
+      const grantId = startCard?.a?.g
+        ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+      assert.ok(grantId, 'the reused orchestrator sees its new grant card')
+      if (startCard !== undefined) {
+        assert.equal(startCard.k, 'orchestrator-start')
+        assert.equal(startCard.v, 1)
+        assert.deepEqual(startCard.r, { t: 'superagent_run', a: 'status', w: startCard.a.ws, f: 'demo' })
+        assert.ok(startCard.n.includes('superagent_run'), 'the start card names the loop action')
+      }
       const state = states[reportsEmitted]
       assert.ok(state, `unexpected extra orchestrator activation ${reportsEmitted}`)
       reportsEmitted += 1
@@ -529,7 +575,15 @@ test('a reused orchestrator delivers one report wake for every report state', as
       && message.source.grantId === grantId)
     assert.equal(reports.length, 1, `grant ${grantId} (${state}) received exactly one Host report`)
     assert.equal(reports[0].source.state, state)
-    assert.match(reports[0].text, new RegExp(`^SUPERAGENT_REPORT ${state}\\n`, 'u'))
+    assert.equal(reports[0].source.form, 'notice', 'the report row is a Host notification card')
+    assert.equal(typeof reports[0].source.summary, 'string')
+    const card = JSON.parse(reports[0].text)
+    assert.equal(card.v, 1)
+    assert.equal(card.k, 'orchestrator-report')
+    assert.equal(card.a.st, state)
+    assert.equal(card.a.g, grantId)
+    assert.match(card.p, new RegExp(`^SUPERAGENT_REPORT ${state}`, 'u'))
+    assert.deepEqual(card.r, { t: 'superagent_run', a: 'status', w: card.a.ws, f: 'demo' })
   }
   assert.equal(
     userMessages.filter(message => message.source?.kind === 'subagent-settled').length,
@@ -864,10 +918,9 @@ test('a reused fixed orchestrator follows the controller current model, its Work
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
-      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
-      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      const startCard = startCardOf(options)
+      const grantId = startCard?.a?.g
+        ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
       if (grantId !== undefined && !startedGrants.has(grantId)) {
         startedGrants.add(grantId)
         activeGrantId = grantId
