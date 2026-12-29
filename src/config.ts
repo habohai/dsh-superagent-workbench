@@ -82,6 +82,16 @@ export const DEFAULT_NOTIFY_LARK_CLI_COMMAND = 'lark-cli'
 /** Default lark-cli profile: empty adds no `--profile` flag. */
 export const DEFAULT_NOTIFY_LARK_CLI_PROFILE = ''
 
+/**
+ * Default interactive-card callback switch (needs-human-notifications/06).
+ *
+ * Off by default: the persistent `lark-cli event consume card.action.trigger`
+ * consumer only runs when the sending Feishu app has subscribed and published
+ * the callback. While off, every needs-human notification keeps the 04
+ * Markdown text with its 1/2/3 reply options.
+ */
+export const DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS = false
+
 /** Accepted spellings of `notify.quietHours.allow`: short labels and event kinds. */
 export const QUIET_HOURS_ALLOW_VALUES = [
   'needs-human',
@@ -182,6 +192,15 @@ export interface NotificationLarkCliConfig {
   profile: string
   /** Chat ids the bot may post to; empty means fail closed. */
   chatAllowlist: string[]
+  /**
+   * Run the persistent `lark-cli event consume card.action.trigger --as bot`
+   * consumer and send `run.needs-human` as an interactive card with buttons.
+   * Default false: the 04 Markdown text with 1/2/3 options is sent instead.
+   * Requires the Feishu app to have subscribed and published
+   * `card.action.trigger`; without that the consumer reports its error and the
+   * sender automatically falls back to Markdown.
+   */
+  cardCallbacks: boolean
 }
 
 /**
@@ -209,6 +228,7 @@ export const DEFAULT_NOTIFY_LARK_CLI_CONFIG: NotificationLarkCliConfig = {
   command: DEFAULT_NOTIFY_LARK_CLI_COMMAND,
   profile: DEFAULT_NOTIFY_LARK_CLI_PROFILE,
   chatAllowlist: [],
+  cardCallbacks: DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS,
 }
 
 /** Spec defaults for the notification policy (coalescing, bucket, quiet hours). */
@@ -350,6 +370,7 @@ const larkCliSchema = z.object({
   command: z.string().default(DEFAULT_NOTIFY_LARK_CLI_COMMAND),
   profile: z.string().default(DEFAULT_NOTIFY_LARK_CLI_PROFILE),
   chatAllowlist: z.array(z.string()).default([]),
+  cardCallbacks: z.boolean().default(DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS),
 }).default(DEFAULT_NOTIFY_LARK_CLI_CONFIG)
 
 /**

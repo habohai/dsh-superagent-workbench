@@ -46,6 +46,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { ConversationRef } from './conversation-directory.js'
+import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
   QuietHoursSettingsError,
@@ -181,6 +182,72 @@ export interface PendingNotification extends ConversationRef {
   reason?: PendingNotificationReason
 }
 
+/** The three choices a needs-human card button can send back. */
+export type NotificationCardChoice = 'act' | 'decline' | 'hold'
+
+/** Every card choice, in the order the three buttons are rendered. */
+export const NOTIFICATION_CARD_CHOICES: readonly NotificationCardChoice[] = ['act', 'decline', 'hold']
+
+/** What one actionable needs-human card button row refers to. */
+export type NotificationCardItemKind = 'ticket' | 'review-findings' | 'dispatch-failed'
+
+/**
+ * The persisted facts of one consumed card button.
+ *
+ * `eventId` is the other half of the idempotency key: a repeated callback (same
+ * event id or the same actionId) is ignored without touching the session.
+ */
+export interface NotificationCardConsumption {
+  /** Globally unique callback event id. */
+  eventId: string
+  /** The choice the operator clicked. */
+  choice: NotificationCardChoice
+  /** Clicking user's open_id, kept for the audit line of the injected message. */
+  operatorId: string
+  /** ISO time the callback was claimed. */
+  at: string
+  /** Feishu message id of the card, when the callback carried one. */
+  messageId?: string
+  /** True after the choice semantics were accepted by sessionController.prompt. */
+  injected: boolean
+  /** True after the delayed card update call succeeded. */
+  cardUpdated: boolean
+}
+
+/**
+ * One button item of a sent needs-human card, keyed by its opaque actionId.
+ *
+ * It keeps everything a later callback needs: the feature, the event state
+ * version, the target chatId and the complete semantics of all three choices.
+ * The entry is written only after the card transport reported success.
+ */
+export interface NotificationCardActionRecord {
+  actionId: string
+  workspace: string
+  feature: string
+  eventKind: NotifyEventKind
+  stateVersion: string
+  chatId: string
+  threadId?: string
+  /** Stable per-event key: `ticket:<id>`, `review:findings`, `run:dispatch-failed`. */
+  itemKey: string
+  itemKind: NotificationCardItemKind
+  ticketId?: string
+  /** Short label used to tell items apart in a multi-item card. */
+  itemLabel: string
+  /** The 04 heading, shown again on the selected card. */
+  title: string
+  /** Host language the card was rendered in (selected card copy). */
+  language: HostLanguage
+  /** The actual button labels of this item (they may carry the ticket id). */
+  choiceLabels: Record<NotificationCardChoice, string>
+  /** The complete sentence each choice means; injected as a user message. */
+  choiceSemantics: Record<NotificationCardChoice, string>
+  createdAt: string
+  expiresAt: string
+  consumed?: NotificationCardConsumption
+}
+
 /** The whole notification state file. */
 export interface NotificationState {
   version: 1
@@ -196,6 +263,40 @@ export interface NotificationState {
   bucket: Record<string, NotificationBucket>
   /** Buffered events waiting for a coalescing window, rate-limit digest or quiet hours. */
   pending: PendingNotification[]
+  /** Sent needs-human card buttons, keyed by opaque actionId. */
+  cardActions: Record<string, NotificationCardActionRecord>
+}
+
+/**
+ * Record the button mappings of one just-delivered needs-human card.
+ *
+ * A re-send of the same mapping (same opaque actionId) is idempotent. An
+ * already-consumed mapping is never overwritten: the durable click and its
+ * audit facts are the source of truth for duplicate suppression.
+ * @param state - loaded state, mutated in place.
+ * @param records - one record per actionable item of the delivered card.
+ * @returns how many new / refreshed records were written.
+ */
+export function recordNotificationCardActions(
+  state: NotificationState,
+  records: readonly NotificationCardActionRecord[],
+): number {
+  let written = 0
+  for (const record of records) {
+    const existing = state.cardActions[record.actionId]
+    if (existing?.consumed !== undefined) continue
+    state.cardActions[record.actionId] = record
+    written += 1
+  }
+  return written
+}
+
+/** Find one recorded card button action by its opaque actionId. */
+export function findNotificationCardAction(
+  state: NotificationState,
+  actionId: string,
+): NotificationCardActionRecord | undefined {
+  return state.cardActions[actionId]
 }
 
 /** Stable machine codes for notification data-layer refusals. */
@@ -237,6 +338,7 @@ export function emptyNotificationState(): NotificationState {
     lastSent: {},
     bucket: {},
     pending: [],
+    cardActions: {},
   }
 }
 
@@ -877,7 +979,8 @@ function parseState(parsed: unknown, file: string): NotificationState {
   const lastSent = parseLastSent(record.lastSent, file)
   const bucket = parseBucket(record.bucket, file)
   const pending = parsePending(record.pending, file)
-  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending }
+  const cardActions = parseCardActions(record.cardActions, file)
+  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending, cardActions }
 }
 
 function parseWorkspaceSwitches(value: unknown, file: string): NotificationWorkspaceSwitch[] {
@@ -980,6 +1083,74 @@ function parsePending(value: unknown, file: string): PendingNotification[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw invalidState(file, 'pending must be an array')
   return value as PendingNotification[]
+}
+
+/**
+ * Parse the durable card-action map. Older state files have no `cardActions`
+ * key and simply read as empty; a malformed record is a readable error rather
+ * than a silent reset (which would drop click idempotency).
+ */
+function parseCardActions(value: unknown, file: string): Record<string, NotificationCardActionRecord> {
+  if (value === undefined) return {}
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidState(file, 'cardActions must be an object keyed by actionId')
+  }
+  const records: Record<string, NotificationCardActionRecord> = {}
+  for (const [actionId, entry] of Object.entries(value)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}] must be an object`)
+    }
+    const record = entry as Record<string, unknown>
+    if (actionId.trim() === '') throw invalidState(file, 'cardActions keys must be non-empty actionIds')
+    if (record.actionId !== actionId) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].actionId must match its key`)
+    }
+    for (const field of ['workspace', 'feature', 'stateVersion', 'chatId', 'itemKey', 'itemLabel', 'title', 'createdAt', 'expiresAt'] as const) {
+      if (typeof record[field] !== 'string' || (record[field] as string).trim() === '') {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].${field} must be a non-empty string`)
+      }
+    }
+    if (record.eventKind !== 'run.needs-human') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].eventKind must be "run.needs-human"`)
+    }
+    if (record.itemKind !== 'ticket' && record.itemKind !== 'review-findings' && record.itemKind !== 'dispatch-failed') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].itemKind is not a card item kind`)
+    }
+    if (record.language !== 'zh' && record.language !== 'en') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].language must be "zh" or "en"`)
+    }
+    if (!isChoiceMap(record.choiceLabels) || !isChoiceMap(record.choiceSemantics)) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}] must keep labels and semantics for all three choices`)
+    }
+    if (record.ticketId !== undefined && typeof record.ticketId !== 'string') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].ticketId must be a string when present`)
+    }
+    if (record.threadId !== undefined && typeof record.threadId !== 'string') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].threadId must be a string when present`)
+    }
+    if (record.consumed !== undefined) {
+      if (record.consumed === null || typeof record.consumed !== 'object' || Array.isArray(record.consumed)) {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].consumed must be an object when present`)
+      }
+      const consumed = record.consumed as Record<string, unknown>
+      if (typeof consumed.eventId !== 'string' || consumed.eventId.trim() === ''
+        || typeof consumed.operatorId !== 'string' || consumed.operatorId.trim() === ''
+        || typeof consumed.at !== 'string' || consumed.at.trim() === ''
+        || !NOTIFICATION_CARD_CHOICES.includes(consumed.choice as NotificationCardChoice)
+        || typeof consumed.injected !== 'boolean'
+        || typeof consumed.cardUpdated !== 'boolean') {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].consumed has an unsupported shape`)
+      }
+    }
+    records[actionId] = record as unknown as NotificationCardActionRecord
+  }
+  return records
+}
+
+function isChoiceMap(value: unknown): value is Record<NotificationCardChoice, string> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const map = value as Record<string, unknown>
+  return NOTIFICATION_CARD_CHOICES.every(choice => typeof map[choice] === 'string' && (map[choice] as string).trim() !== '')
 }
 
 function invalidState(file: string, reason: string): NotificationError {

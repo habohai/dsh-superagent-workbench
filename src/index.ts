@@ -66,6 +66,19 @@ import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
 import { createLarkCliNotifyTransport } from './notification-lark.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
+import {
+  createCardRoutingNotifyTransport,
+  createLarkCliInteractiveCardTransport,
+} from './notification-card.js'
+import {
+  createLarkCliCardUpdater,
+  createNeedsHumanCardCallbackConsumer,
+  createNeedsHumanCardCallbackHandler,
+  NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME,
+} from './notification-card-callback.js'
+import type { NeedsHumanCardCallbackConsumer } from './notification-card-callback.js'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { createNotificationPolicy, createNotificationPolicyTickThrottle, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 import {
   createNotificationObserver,
@@ -90,6 +103,8 @@ export * from './notification-render.js'
 export * from './notification-send.js'
 export * from './notification-transport.js'
 export * from './notification-lark.js'
+export * from './notification-card.js'
+export * from './notification-card-callback.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -285,18 +300,72 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             : ctx.agents.get(SessionId(controllerSessionId))
         },
       })
-    : createLarkCliNotifyTransport({
+    : createCardRoutingNotifyTransport(
+        createLarkCliNotifyTransport({
+          subprocess: ctx.get('subprocess'),
+          command: larkCliConfig.command,
+          profile: larkCliConfig.profile,
+          chatAllowlist: larkCliConfig.chatAllowlist,
+        }),
+        createLarkCliInteractiveCardTransport({
+          subprocess: ctx.get('subprocess'),
+          command: larkCliConfig.command,
+          profile: larkCliConfig.profile,
+          chatAllowlist: larkCliConfig.chatAllowlist,
+        }),
+      )
+
+  // needs-human-notifications/06: the opt-in interactive-card callback
+  // runtime. `notify.larkCli.cardCallbacks` defaults to false. When it is on,
+  // one persistent `lark-cli event consume card.action.trigger --as bot`
+  // subprocess is owned by this plugin fiber: the sender marks card sending
+  // available only after that child printed its ready marker, and while it is
+  // not ready (startup, reconnect, fatal "not subscribed" / "app has no
+  // published version") every needs-human notification keeps the 04 Markdown
+  // text with its 1/2/3 options and logs one warning.
+  let cardCallbackConsumer: NeedsHumanCardCallbackConsumer | undefined
+  if (larkCliConfig.transport === 'lark-cli' && larkCliConfig.cardCallbacks) {
+    const cardWarn = (message: string, detail?: unknown): void => ctx.logger.warn(message, detail)
+    const cardHandler = createNeedsHumanCardCallbackHandler({
+      store: notificationStore,
+      chatAllowlist: larkCliConfig.chatAllowlist,
+      sessionController: {
+        prompt: (request, signal) => ctx.sessionController.prompt({
+          requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
+          mode: 'queue',
+          content: request.content,
+        }, signal),
+      },
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      updateCard: createLarkCliCardUpdater({
         subprocess: ctx.get('subprocess'),
         command: larkCliConfig.command,
         profile: larkCliConfig.profile,
-        chatAllowlist: larkCliConfig.chatAllowlist,
-      })
+      }),
+      warn: cardWarn,
+    })
+    const consumer = createNeedsHumanCardCallbackConsumer({
+      subprocess: ctx.get('subprocess'),
+      handler: cardHandler,
+      command: larkCliConfig.command,
+      profile: larkCliConfig.profile,
+      warn: cardWarn,
+    })
+    cardCallbackConsumer = consumer
+    ctx.provide(NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME, consumer)
+    ctx.effect(() => () => consumer.stop(), 'superagent: notification card callback consumer')
+    consumer.start()
+  }
   const notificationSender = createNotificationSender({
     store: notificationStore,
     operations: notificationOperations,
     transport: notificationTransport,
     language,
     warn: (message, detail) => ctx.logger.warn(message, detail),
+    ...(cardCallbackConsumer === undefined
+      ? {}
+      : { cards: { isReady: () => cardCallbackConsumer?.isReady() === true } }),
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 

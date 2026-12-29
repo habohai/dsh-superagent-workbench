@@ -44,6 +44,43 @@ const NEEDS_HUMAN_STEP_LIMIT = 100
 /** Longest dispatch-failed detail shown inline in a needs-human message. */
 const NEEDS_HUMAN_DETAIL_LIMIT = 160
 
+/** One selectable outcome of an actionable needs-human card item. */
+export type NeedsHumanCardChoiceKey = 'act' | 'decline' | 'hold'
+
+/**
+ * One actionable needs-human item with the complete meaning of every choice.
+ *
+ * The card renderer (needs-human-notifications/06) turns each item into one
+ * row of three buttons; the identical `texts` are also the semantics injected
+ * into the controller session when a button is clicked.
+ */
+export interface NeedsHumanActionItem {
+  /** Stable per-event item key: `ticket:<id>`, `review:findings` or `run:dispatch-failed`. */
+  key: string
+  /** What the item refers to. */
+  kind: 'ticket' | 'review-findings' | 'dispatch-failed'
+  /** Ticket id for a ticket item; absent for review findings and dispatch failures. */
+  ticketId?: string
+  /** Short label used to tell items apart when there is more than one. */
+  shortLabel: string
+  /** The full sentence each choice means, in Host language. */
+  texts: Record<NeedsHumanCardChoiceKey, string>
+}
+
+/** The 04 wording a needs-human card reuses, plus one action item per button row. */
+export interface NeedsHumanCardContent {
+  /** The 04 heading, without its Markdown `##` marker. */
+  title: string
+  /** The 04 one-line-per-ticket reason rows (without their `- ` prefixes). */
+  rows: string[]
+  /** The raw 04 next-step sentence (before punctuation / bold label). */
+  nextStep: string
+  /** The complete 04 `**Next step:** …` Markdown line. */
+  nextStepLine: string
+  /** Every actionable item of this event; empty means no button should be drawn. */
+  items: NeedsHumanActionItem[]
+}
+
 /**
  * Render one event as a self-contained plain-text message.
  *
@@ -91,11 +128,95 @@ function renderNeedsHumanNotification(event: NotifyEvent, language: HostLanguage
     for (const row of rows) lines.push(`- ${row}`)
   }
   lines.push('')
-  lines.push(zh
-    ? `**下一步：** ${sentenceEnd(needsHumanNextStep(event, language), language)}`
-    : `**Next step:** ${sentenceEnd(needsHumanNextStep(event, language), language)}`)
+  lines.push(needsHumanNextStepLine(event, language))
   lines.push(...markdownReplyOptions([event], language))
   return `${lines.join('\n')}\n`
+}
+
+/** The 04 `**Next step:** …` line (used by both the Markdown and the card). */
+function needsHumanNextStepLine(event: NotifyEvent, language: HostLanguage): string {
+  return language === 'zh'
+    ? `**下一步：** ${sentenceEnd(needsHumanNextStep(event, language), language)}`
+    : `**Next step:** ${sentenceEnd(needsHumanNextStep(event, language), language)}`
+}
+
+/**
+ * The structured content a `run.needs-human` card reuses from ticket 04.
+ *
+ * It deliberately returns the same title, ticket/review/dispatch rows and next
+ * step as the Markdown renderer. `items` adds the actionable rows the card
+ * renders as three buttons each: blocked / needs-decision / failed / draft
+ * tickets, review findings and a dispatch-failed run each count as one item.
+ * The Chinese and English choice sentences below are the FULL semantics the
+ * callback injects into the controller session (never just the button label).
+ */
+export function needsHumanCardContent(event: NotifyEvent, language: HostLanguage): NeedsHumanCardContent {
+  const items: NeedsHumanActionItem[] = []
+  for (const ticket of event.tickets) {
+    const texts = ticketCardChoiceTexts(ticket, language)
+    if (texts === undefined) continue
+    items.push({
+      key: `ticket:${ticket.id}`,
+      kind: 'ticket',
+      ticketId: ticket.id,
+      shortLabel: ticket.id,
+      texts,
+    })
+  }
+  if (event.review?.verdict === 'findings') {
+    items.push({
+      key: 'review:findings',
+      kind: 'review-findings',
+      shortLabel: language === 'zh' ? '整体评审 findings' : 'overall review findings',
+      texts: { ...reviewReplyDetails(event.review.cycle, language), hold: holdChoiceText(language) },
+    })
+  }
+  if (event.run?.stopReason === 'dispatch-failed') {
+    items.push({
+      key: 'run:dispatch-failed',
+      kind: 'dispatch-failed',
+      shortLabel: 'dispatch-failed',
+      texts: { ...dispatchReplyDetails(language), hold: holdChoiceText(language) },
+    })
+  }
+  return {
+    title: language === 'zh' ? zhTitle(event) : enTitle(event),
+    rows: needsHumanRows(event, language),
+    nextStep: needsHumanNextStep(event, language),
+    nextStepLine: needsHumanNextStepLine(event, language),
+    items,
+  }
+}
+
+/** The generic option-3 meaning, identical in the Markdown block and every card item. */
+function holdChoiceText(language: HostLanguage): string {
+  return language === 'zh'
+    ? '保持现状，不改票、不重跑、不重新评审；同一状态不会重复提醒。'
+    : 'keep the current state — no ticket change, no rerun, no new review; the same state will not remind again.'
+}
+
+/** One ticket's act / decline semantics, or undefined when the ticket is not actionable. */
+function ticketCardChoiceTexts(
+  ticket: NotifyEvent['tickets'][number],
+  language: HostLanguage,
+): Record<NeedsHumanCardChoiceKey, string> | undefined {
+  const details = ticketReplyDetails(ticket, language)
+    ?? (ticket.execution === 'failed' ? failedTicketReplyDetails(language) : undefined)
+  if (details === undefined) return undefined
+  return { ...details, hold: holdChoiceText(language) }
+}
+
+/** A failed ticket's retry / decline semantics, which ticket 04's reply block does not list. */
+function failedTicketReplyDetails(language: HostLanguage): { act: string; decline: string } {
+  const zh = language === 'zh'
+  return {
+    act: zh
+      ? '确认失败原因已修后，由领域主责用 `superagent_task` 的 `retry` 写入 reason 与 evidence，票回到 `pending` 重新调度'
+      : 'after confirming the failure cause is fixed, have the Domain Lead `retry` with `superagent_task` (`reason` + `evidence`); the ticket returns to `pending` to be scheduled again',
+    decline: zh
+      ? '不重试，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
+      : 'do not retry; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again',
+  }
 }
 
 /** Whether the event kind is the one rendered as Feishu Markdown. */
@@ -165,56 +286,91 @@ function needsHumanReplyDetails(
   event: NotifyEvent,
   language: HostLanguage,
 ): { act: string[]; decline: string[] } {
-  const zh = language === 'zh'
   const act: string[] = []
   const decline: string[] = []
   for (const ticket of event.tickets) {
-    if (ticket.execution === 'draft') {
-      act.push(zh
-        ? '审阅后用 `superagent_task` 的 `set_execution` 把它定稿为 `pending`，随后进入可调度队列'
-        : 'after review, finalise it to `pending` with `superagent_task` `set_execution`; it then becomes schedulable')
-      decline.push(zh
-        ? '不定稿，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
-        : 'do not finalise it; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again')
-      continue
-    }
-    if (ticket.execution === 'needs-decision') {
-      act.push(zh
-        ? '回答待决问题后由领域主责用 `superagent_task` 的 `answer` 写进票，票回到 `pending` 重跑'
-        : 'answer the open question; the Domain Lead records `answer` and the ticket returns to `pending` to rerun')
-      decline.push(zh
-        ? '不回答，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
-        : 'do not answer; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again')
-      continue
-    }
-    if (ticket.execution === 'blocked') {
-      act.push(blockedOptionConsequence(ticket, language))
-      decline.push(zh
-        ? '不按建议处理，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
-        : 'do not act on the suggestion; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again')
-    }
+    const details = ticketReplyDetails(ticket, language)
+    if (details === undefined) continue
+    act.push(details.act)
+    decline.push(details.decline)
   }
   if (event.review?.verdict === 'findings') {
-    const cycle = event.review.cycle
-    const scope = zh
-      ? (cycle === undefined ? '整体评审 findings' : `整体评审 findings（第 ${cycle} 轮）`)
-      : (cycle === undefined ? 'the overall review findings' : `the overall review findings (cycle ${cycle})`)
-    act.push(zh
-      ? `${scope}：改票或补票（新 draft 先定稿），再由领域主责用 \`superagent_review\` 重新记录评审`
-      : `${scope}: edit or add tickets (finalise new drafts first), then re-record the review with \`superagent_review\``)
-    decline.push(zh
-      ? `${scope}：不采纳，run 停在 \`needs-decision\``
-      : `${scope}: do not adopt them; the run stays \`needs-decision\``)
+    const details = reviewReplyDetails(event.review.cycle, language)
+    act.push(details.act)
+    decline.push(details.decline)
   }
   if (event.run?.stopReason === 'dispatch-failed') {
-    act.push(zh
-      ? '按失败原因修好后回复继续；领域主责重新授权或重试这次 run'
-      : 'fix the failure, then reply to continue; the Domain Lead re-authorizes or retries the run')
-    decline.push(zh
-      ? '不重试，run 保持停止，不派发 Worker'
-      : 'do not retry; the run stays stopped and no Worker is dispatched')
+    const details = dispatchReplyDetails(language)
+    act.push(details.act)
+    decline.push(details.decline)
   }
   return { act, decline }
+}
+
+/** Option 1 / option 2 semantics for one draft, needs-decision or blocked ticket. */
+function ticketReplyDetails(
+  ticket: NotifyEvent['tickets'][number],
+  language: HostLanguage,
+): { act: string; decline: string } | undefined {
+  const zh = language === 'zh'
+  if (ticket.execution === 'draft') {
+    return {
+      act: zh
+        ? '审阅后用 `superagent_task` 的 `set_execution` 把它定稿为 `pending`，随后进入可调度队列'
+        : 'after review, finalise it to `pending` with `superagent_task` `set_execution`; it then becomes schedulable',
+      decline: zh
+        ? '不定稿，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
+        : 'do not finalise it; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again',
+    }
+  }
+  if (ticket.execution === 'needs-decision') {
+    return {
+      act: zh
+        ? '回答待决问题后由领域主责用 `superagent_task` 的 `answer` 写进票，票回到 `pending` 重跑'
+        : 'answer the open question; the Domain Lead records `answer` and the ticket returns to `pending` to rerun',
+      decline: zh
+        ? '不回答，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
+        : 'do not answer; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again',
+    }
+  }
+  if (ticket.execution === 'blocked') {
+    return {
+      act: blockedOptionConsequence(ticket, language),
+      decline: zh
+        ? '不按建议处理，由领域主责用 `superagent_task` 的 `cancel` 取消（进入 `dropped`，不再派发）'
+        : 'do not act on the suggestion; have the Domain Lead `cancel` it (`dropped`); it is not dispatched again',
+    }
+  }
+  return undefined
+}
+
+/** Option 1 / option 2 semantics for overall review findings. */
+function reviewReplyDetails(cycle: number | undefined, language: HostLanguage): { act: string; decline: string } {
+  const zh = language === 'zh'
+  const scope = zh
+    ? (cycle === undefined ? '整体评审 findings' : `整体评审 findings（第 ${cycle} 轮）`)
+    : (cycle === undefined ? 'the overall review findings' : `the overall review findings (cycle ${cycle})`)
+  return {
+    act: zh
+      ? `${scope}：改票或补票（新 draft 先定稿），再由领域主责用 \`superagent_review\` 重新记录评审`
+      : `${scope}: edit or add tickets (finalise new drafts first), then re-record the review with \`superagent_review\``,
+    decline: zh
+      ? `${scope}：不采纳，run 停在 \`needs-decision\``
+      : `${scope}: do not adopt them; the run stays \`needs-decision\``,
+  }
+}
+
+/** Option 1 / option 2 semantics for a run that stopped with dispatch-failed. */
+function dispatchReplyDetails(language: HostLanguage): { act: string; decline: string } {
+  const zh = language === 'zh'
+  return {
+    act: zh
+      ? '按失败原因修好后回复继续；领域主责重新授权或重试这次 run'
+      : 'fix the failure, then reply to continue; the Domain Lead re-authorizes or retries the run',
+    decline: zh
+      ? '不重试，run 保持停止，不派发 Worker'
+      : 'do not retry; the run stays stopped and no Worker is dispatched',
+  }
 }
 
 /** What picking option 1 means for a blocked ticket of one cause. */

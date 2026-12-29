@@ -1,0 +1,489 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
+import {
+  needsHumanCardContent,
+  renderNotification,
+} from '../src/notification-render.js'
+import {
+  NEEDS_HUMAN_CARD_ACTION_KIND,
+  createCardRoutingNotifyTransport,
+  createLarkCliInteractiveCardTransport,
+  needsHumanCardActionId,
+  needsHumanCardActions,
+  renderNeedsHumanCard,
+  renderNeedsHumanCardGroup,
+} from '../src/notification-card.js'
+import type { FeishuCardJson } from '../src/notification-card.js'
+import type {
+  NotifyTransport,
+  NotifyTransportMessage,
+  NotifyTransportResult,
+} from '../src/notification-transport.js'
+import type {
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from '../src/notification-lark.js'
+
+const FEATURE = 'demo'
+const CHAT = 'oc_demo_chat'
+const OTHER_CHAT = 'oc_other_chat'
+const THREAD = 'omt_demo_thread'
+
+function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
+  return {
+    id: '01-first',
+    title: 'First ticket',
+    execution: 'blocked',
+    file: `.scratch/${FEATURE}/issues/01-first.md`,
+    ...overrides,
+  }
+}
+
+function event(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'needs-human:01-first@blocked#2',
+    tickets: [ticket()],
+    ...overrides,
+  }
+}
+
+interface CardButton {
+  tag: string
+  text: { tag: string; content: string }
+  type?: string
+  disabled?: boolean
+  value: { kind: string; actionId: string; choice: string }
+}
+
+interface CardElement {
+  tag: string
+  content?: string
+  actions?: CardButton[]
+}
+
+function elements(card: FeishuCardJson): CardElement[] {
+  return card.elements as CardElement[]
+}
+
+function actionElements(card: FeishuCardJson): CardElement[] {
+  return elements(card).filter(element => element.tag === 'action')
+}
+
+function buttons(card: FeishuCardJson): CardButton[] {
+  return actionElements(card).flatMap(element => element.actions ?? [])
+}
+
+function headerTitle(card: FeishuCardJson): string {
+  const header = card.header as { title: { content: string } }
+  return header.title.content
+}
+
+function markdownText(card: FeishuCardJson): string {
+  return elements(card)
+    .filter(element => element.tag === 'markdown')
+    .map(element => element.content ?? '')
+    .join('\n')
+}
+
+/** A header row plus a delimiter row is a Markdown table. */
+function hasMarkdownTable(text: string): boolean {
+  const lines = text.split('\n')
+  for (let index = 1; index < lines.length; index += 1) {
+    const header = lines[index - 1] ?? ''
+    const delimiter = lines[index] ?? ''
+    if ((header.match(/\|/g) ?? []).length < 2) continue
+    if (!/^\s*\|?[\s:-]*-[\s|:-]*\|?\s*$/.test(delimiter)) continue
+    if (!/[-]{2,}/.test(delimiter)) continue
+    return true
+  }
+  return false
+}
+
+test('the needs-human card is pure JSON reusing the 04 title, rows and next step', () => {
+  const source = event({
+    tickets: [ticket({
+      blockedCause: 'integration-conflict',
+      lastExecutionSummary: 'The merge passed but the worktree still conflicts.',
+      lastExecutionContinuation: 'Resolve the conflict, then requeue integration.',
+    })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    const content = needsHumanCardContent(source, language)
+    const card = rendered.card
+    assert.equal(headerTitle(card), content.title)
+    assert.equal(headerTitle(card), language === 'zh'
+      ? '[Superagent 需要人处理] demo'
+      : '[Superagent needs a human] demo')
+
+    const markdown = markdownText(card)
+    assert.ok(markdown.includes(content.rows[0]), `${language}: the 04 ticket reason row is reused`)
+    assert.ok(markdown.includes(content.nextStepLine), `${language}: the 04 next-step line is reused`)
+    const text = renderNotification(source, language)
+    assert.ok(text.includes(content.rows[0]), 'the 04 Markdown uses the same reason row')
+    assert.ok(text.includes(content.nextStepLine), 'the 04 Markdown uses the same next step')
+
+    assert.equal(elements(card)[0]?.tag, 'markdown')
+    assert.equal(actionElements(card).length, 1, 'one actionable item has one action row')
+    const row = buttons(card)
+    assert.equal(row.length, 3, 'each item has exactly three buttons')
+    assert.deepEqual(row.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.deepEqual(row.map(button => button.text.content), language === 'zh'
+      ? ['按建议处理', '拒绝', '挂起']
+      : ['Act on the suggestion', 'Decline', 'Hold'])
+    for (const button of row) {
+      assert.equal(button.tag, 'button')
+      assert.equal(button.text.tag, 'plain_text')
+      assert.equal(button.value.kind, NEEDS_HUMAN_CARD_ACTION_KIND)
+      assert.equal(button.value.kind, 'superagent-needs-human')
+      assert.equal(button.value.actionId, rendered.actions[0].actionId)
+      assert.equal(Object.keys(button.value).sort().join(','), 'actionId,choice,kind')
+    }
+    assert.equal(rendered.actions.length, 1)
+    assert.equal(rendered.actions[0].workspace, '/workspace/demo')
+    assert.equal(rendered.actions[0].feature, FEATURE)
+    assert.equal(rendered.actions[0].stateVersion, source.stateVersion)
+    assert.equal(rendered.actions[0].chatId, CHAT)
+    assert.equal(rendered.actions[0].choiceSemantics.act, content.items[0].texts.act)
+  }
+})
+
+test('the card contains no local path, no table and no repeated ticket title', () => {
+  const source = event({
+    tickets: [ticket({
+      blockedCause: 'verification-failed',
+      lastExecutionSummary: 'The post-integration test failed in src/a.test.ts.',
+      lastExecutionContinuation: 'Re-run verification from the ticket.',
+    })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    const serialized = JSON.stringify(rendered.card)
+    assert.doesNotMatch(serialized, /\/Users\/|\.scratch\/|worker-session:/u, 'no local or internal path')
+    assert.equal(hasMarkdownTable(markdownText(rendered.card)), false, 'no Markdown table')
+    assert.equal(serialized.includes('"tag":"table"'), false, 'no table element')
+    assert.equal(serialized.split('First ticket').length - 1, 1, 'the ticket title appears exactly once')
+  }
+})
+
+test('every actionable item counts once and has three buttons with its own semantics', () => {
+  const cases: ReadonlyArray<{ name: string; source: NotifyEvent; expect: string }> = [
+    {
+      name: 'blocked ticket',
+      source: event({ stateVersion: 'nh:blocked', tickets: [ticket({ execution: 'blocked' })] }),
+      expect: 'blocked',
+    },
+    {
+      name: 'needs-decision ticket',
+      source: event({
+        stateVersion: 'nh:needs-decision',
+        tickets: [ticket({ execution: 'needs-decision', title: 'Decision ticket' })],
+      }),
+      expect: 'answer',
+    },
+    {
+      name: 'failed ticket',
+      source: event({
+        stateVersion: 'nh:failed',
+        tickets: [ticket({ execution: 'failed', title: 'Failed ticket' })],
+      }),
+      expect: 'retry',
+    },
+    {
+      name: 'draft ticket',
+      source: event({
+        stateVersion: 'nh:draft',
+        tickets: [ticket({ execution: 'draft', title: 'Draft ticket' })],
+        deferred: true,
+      }),
+      expect: 'set_execution',
+    },
+    {
+      name: 'review findings',
+      source: event({
+        stateVersion: 'nh:review',
+        tickets: [],
+        review: { verdict: 'findings', cycle: 3 },
+      }),
+      expect: 'superagent_review',
+    },
+    {
+      name: 'dispatch-failed run',
+      source: event({
+        stateVersion: 'nh:dispatch',
+        tickets: [],
+        run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the worktree is dirty' },
+      }),
+      expect: '重试|retry|dispatch',
+    },
+  ]
+  for (const sample of cases) {
+    for (const language of ['zh', 'en'] as const) {
+      const rendered = renderNeedsHumanCard(sample.source, language, CHAT)
+      assert.equal(rendered.actions.length, 1, `${sample.name}/${language}: one actionable item`)
+      assert.equal(actionElements(rendered.card).length, 1, `${sample.name}/${language}: one action row`)
+      assert.equal(buttons(rendered.card).length, 3, `${sample.name}/${language}: three buttons`)
+      const semantics = rendered.actions[0].choiceSemantics
+      assert.ok(semantics.act.length > 10, `${sample.name}/${language}: act semantics is complete`)
+      assert.ok(semantics.decline.length > 10, `${sample.name}/${language}: decline semantics is complete`)
+      assert.match(semantics.hold, /不改票|no ticket change/u)
+      assert.match(
+        `${semantics.act} ${semantics.decline}`.toLowerCase(),
+        new RegExp(sample.expect.toLowerCase(), 'u'),
+        `${sample.name}/${language}: its own act / decline semantics`,
+      )
+    }
+  }
+})
+
+test('a combined event renders one action row per actionable ticket, review findings and dispatch failure', () => {
+  const source = event({
+    stateVersion: 'nh:combined',
+    tickets: [
+      ticket({ id: '01-first', title: 'First ticket', execution: 'blocked' }),
+      ticket({ id: '02-decision', title: 'Second ticket', execution: 'needs-decision' }),
+      ticket({ id: '03-draft', title: 'Third ticket', execution: 'draft' }),
+      ticket({ id: '04-failed', title: 'Fourth ticket', execution: 'failed' }),
+    ],
+    review: { verdict: 'findings', cycle: 2 },
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the worktree is dirty' },
+  })
+  const rendered = renderNeedsHumanCard(source, 'en', CHAT)
+  assert.equal(rendered.actions.length, 6, 'four tickets + review findings + dispatch-failed')
+  assert.equal(actionElements(rendered.card).length, 6)
+  assert.equal(buttons(rendered.card).length, 18)
+  const kinds = rendered.actions.map(action => action.itemKind)
+  assert.deepEqual(kinds, [
+    'ticket', 'ticket', 'ticket', 'ticket', 'review-findings', 'dispatch-failed',
+  ])
+  for (const action of rendered.actions) {
+    const labels = elements(rendered.card)
+      .filter(element => element.tag === 'action')
+      .flatMap(element => (element.actions ?? []).filter(button => button.value.actionId === action.actionId))
+      .map(button => button.text.content)
+    assert.equal(labels.length, 3)
+    for (const label of labels) {
+      assert.ok(label.includes(action.itemLabel), `the item label prefixes the button: ${label}`)
+    }
+  }
+  const ticketLabels = rendered.actions
+    .filter(action => action.itemKind === 'ticket')
+    .map(action => action.choiceLabels.act)
+  assert.deepEqual(ticketLabels, [
+    '01-first · Act on the suggestion',
+    '02-decision · Act on the suggestion',
+    '03-draft · Act on the suggestion',
+    '04-failed · Act on the suggestion',
+  ])
+  assert.match(rendered.actions[4].choiceLabels.act, /overall review findings · Act on the suggestion/u)
+  assert.match(rendered.actions[5].choiceLabels.act, /dispatch-failed · Act on the suggestion/u)
+})
+
+test('multi-ticket labels carry the ticket id, titles stay only in their reason rows and actionIds are stable', () => {
+  const source = event({
+    tickets: [
+      ticket({ id: '01-first', title: 'First ticket', execution: 'blocked' }),
+      ticket({ id: '02-second', title: 'Second ticket', execution: 'blocked' }),
+    ],
+  })
+  const zh = renderNeedsHumanCard(source, 'zh', CHAT)
+  const en = renderNeedsHumanCard(source, 'en', CHAT)
+  assert.equal(actionElements(zh.card).length, 2)
+  assert.equal(buttons(zh.card).length, 6)
+  assert.deepEqual(
+    zh.actions.map(action => action.choiceLabels.act),
+    ['01-first · 按建议处理', '02-second · 按建议处理'],
+  )
+  assert.deepEqual(
+    en.actions.map(action => action.choiceLabels.act),
+    ['01-first · Act on the suggestion', '02-second · Act on the suggestion'],
+  )
+  assert.equal(JSON.stringify(zh.card).split('First ticket').length - 1, 1)
+  assert.equal(JSON.stringify(zh.card).split('Second ticket').length - 1, 1)
+  assert.deepEqual(
+    zh.actions.map(action => action.actionId),
+    en.actions.map(action => action.actionId),
+    'language does not change an actionId',
+  )
+  assert.deepEqual(zh.actions.map(action => action.actionId), needsHumanCardActions(source, 'zh', CHAT).map(action => action.actionId))
+
+  const firstId = zh.actions[0].actionId
+  assert.match(firstId, /^nh_[0-9a-f]{32}$/u)
+  assert.equal(needsHumanCardActionId({
+    workspace: source.workspace,
+    feature: source.feature,
+    stateVersion: source.stateVersion,
+    chatId: CHAT,
+    itemKey: 'ticket:01-first',
+  }), firstId)
+  assert.notEqual(needsHumanCardActionId({
+    workspace: source.workspace,
+    feature: source.feature,
+    stateVersion: source.stateVersion,
+    chatId: OTHER_CHAT,
+    itemKey: 'ticket:01-first',
+  }), firstId, 'another chat gets another opaque id')
+  assert.notEqual(needsHumanCardActionId({
+    workspace: source.workspace,
+    feature: source.feature,
+    stateVersion: 'needs-human:next',
+    chatId: CHAT,
+    itemKey: 'ticket:01-first',
+  }), firstId, 'a new state version gets a new opaque id')
+  assert.equal(firstId.includes('01-first'), false, 'the actionId is opaque, not the ticket id')
+})
+
+test('a grouped needs-human delivery renders one card with every event and prefixed labels', () => {
+  const first = event({ stateVersion: 'nh:a', tickets: [ticket({ id: '01-first', title: 'First ticket' })] })
+  const second = event({
+    stateVersion: 'nh:b',
+    tickets: [ticket({ id: '02-second', title: 'Second ticket', execution: 'failed' })],
+  })
+  const rendered = renderNeedsHumanCardGroup([first, second], 'en', CHAT)
+  assert.equal(rendered.actions.length, 2)
+  assert.equal(actionElements(rendered.card).length, 2)
+  const serialized = JSON.stringify(rendered.card)
+  assert.ok(serialized.includes('First ticket'))
+  assert.ok(serialized.includes('Second ticket'))
+  assert.ok(headerTitle(rendered.card).includes(FEATURE))
+  assert.deepEqual(rendered.actions.map(action => action.choiceLabels.act), [
+    '01-first · Act on the suggestion',
+    '02-second · Act on the suggestion',
+  ])
+  assert.equal(hasMarkdownTable(markdownText(rendered.card)), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* lark-cli interactive card transport                                         */
+/* -------------------------------------------------------------------------- */
+
+class RecordingSubprocess implements NotifySubprocessRuntime {
+  calls: NotifySubprocessSpawnSpec[] = []
+  threadLookup = ''
+  exitCode = 0
+
+  spawn(spec: NotifySubprocessSpawnSpec): NotifySubprocessHandle {
+    this.calls.push(spec)
+    let stdout = ''
+    if (spec.argv.includes('+threads-messages-list')) stdout = this.threadLookup
+    const reader = { readFrom: () => ({ text: stdout, nextOffset: stdout.length, lossy: false }) }
+    return {
+      collected: { stdout: reader, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } },
+      done: Promise.resolve({ exitCode: this.exitCode, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
+
+function flag(argv: readonly string[], name: string): string | undefined {
+  const index = argv.indexOf(name)
+  return index === -1 ? undefined : argv[index + 1]
+}
+
+function stdinText(spec: NotifySubprocessSpawnSpec): string {
+  const stdin = spec.stdio.stdin
+  return typeof stdin === 'object' && stdin !== null && 'data' in stdin ? stdin.data : ''
+}
+
+test('the interactive transport sends the card JSON via lark-cli --msg-type interactive --content -', async () => {
+  const fake = new RecordingSubprocess()
+  const transport = createLarkCliInteractiveCardTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: 'superagent',
+    chatAllowlist: [CHAT],
+    timeoutMs: 2_000,
+  })
+  fake.threadLookup = JSON.stringify({ items: [{ message_id: 'om_latest' }] })
+  const rendered = renderNeedsHumanCard(event(), 'en', CHAT, THREAD)
+  const result = await transport.send({
+    chatId: CHAT,
+    threadId: THREAD,
+    text: '04 Markdown fallback',
+    card: rendered.card,
+    idempotencyKey: 'sa-card-test-key',
+  })
+  assert.deepEqual(result, { delivered: true })
+  assert.equal(fake.calls.length, 2, 'thread lookup then threaded reply')
+  const lookup = fake.calls[0]
+  assert.equal(lookup.argv.includes('+threads-messages-list'), true)
+  const send = fake.calls[1]
+  assert.equal(send.argv.includes('+messages-reply'), true)
+  assert.equal(flag(send.argv, '--as'), 'bot')
+  assert.equal(flag(send.argv, '--msg-type'), 'interactive')
+  assert.equal(flag(send.argv, '--content'), '-')
+  assert.equal(send.argv.includes('--reply-in-thread'), true)
+  assert.equal(flag(send.argv, '--message-id'), 'om_latest')
+  assert.equal(flag(send.argv, '--profile'), 'superagent')
+  assert.equal(flag(send.argv, '--idempotency-key'), 'sa-card-test-key')
+  assert.equal(flag(send.argv, '--markdown'), undefined)
+  assert.deepEqual(JSON.parse(stdinText(send)), rendered.card)
+})
+
+test('the interactive transport posts to the chat and fails closed on a non-allowlisted chat', async () => {
+  const fake = new RecordingSubprocess()
+  const transport = createLarkCliInteractiveCardTransport({ subprocess: fake, chatAllowlist: [CHAT] })
+  const rendered = renderNeedsHumanCard(event(), 'zh', CHAT)
+  const sent = await transport.send({
+    chatId: CHAT,
+    text: 'fallback',
+    card: rendered.card,
+    idempotencyKey: 'sa-card-chat',
+  })
+  assert.deepEqual(sent, { delivered: true })
+  assert.equal(fake.calls.length, 1)
+  const spec = fake.calls[0]
+  assert.equal(spec.argv.includes('+messages-send'), true)
+  assert.equal(flag(spec.argv, '--chat-id'), CHAT)
+  assert.equal(flag(spec.argv, '--msg-type'), 'interactive')
+  assert.equal(flag(spec.argv, '--content'), '-')
+  assert.deepEqual(JSON.parse(stdinText(spec)), rendered.card)
+
+  const blocked = createLarkCliInteractiveCardTransport({ subprocess: fake, chatAllowlist: [] })
+  const denied = await blocked.send({ chatId: CHAT, text: 'fallback', card: rendered.card })
+  assert.equal(denied.delivered, false)
+  assert.equal(denied.code, 'chat-not-allowed')
+  assert.equal(fake.calls.length, 1, 'a refused chat never spawns lark-cli')
+})
+
+test('a plain text message still routes to the 05 transport and a card message routes to the interactive one', async () => {
+  const textSeen: NotifyTransportMessage[] = []
+  const cardSeen: NotifyTransportMessage[] = []
+  const asTransport = (seen: NotifyTransportMessage[], name: string): NotifyTransport => ({
+    name,
+    async send(message): Promise<NotifyTransportResult> {
+      seen.push(message)
+      return { delivered: true }
+    },
+  })
+  const routing = createCardRoutingNotifyTransport(
+    asTransport(textSeen, 'text'),
+    asTransport(cardSeen, 'card'),
+  )
+  const rendered = renderNeedsHumanCard(event(), 'en', CHAT)
+  await routing.send({ chatId: CHAT, text: 'plain text' })
+  await routing.send({ chatId: CHAT, text: 'fallback', card: rendered.card })
+  assert.equal(textSeen.length, 1)
+  assert.equal(textSeen[0].card, undefined)
+  assert.equal(cardSeen.length, 1)
+  assert.equal(cardSeen[0].card, rendered.card)
+})
+
+
+test('the interactive-card modules use only lark-cli / ctx.subprocess and never the habo-assistant gateway', async () => {
+  for (const file of ['notification-card.ts', 'notification-card-callback.ts']) {
+    const source = await readFile(new URL(`../../src/${file}`, import.meta.url), 'utf8')
+    assert.doesNotMatch(source, /feishu_send_to_chat/u, `${file} never calls the gateway send tool`)
+    assert.doesNotMatch(source, /feishuBot/u, `${file} never resolves the gateway feishuBot service`)
+    assert.doesNotMatch(source, /habo-assistant/u, `${file} has no habo-assistant dependency`)
+  }
+  const indexSource = await readFile(new URL('../../src/index.ts', import.meta.url), 'utf8')
+  assert.match(indexSource, /createLarkCliInteractiveCardTransport\(\{\s*subprocess: ctx\.get\('subprocess'\)/u,
+    'the default card transport is built over ctx.subprocess')
+})

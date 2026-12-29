@@ -33,6 +33,16 @@ export interface NotifyTransportMessage {
   /** Plain-text body, already rendered in the Host language. */
   text: string
   /**
+   * Optional Feishu interactive card JSON (needs-human-notifications/06).
+   *
+   * When present, a card-capable transport (the `CardRoutingNotifyTransport`
+   * around the 05 lark-cli transport) sends this JSON as an `interactive`
+   * message and ignores `text`. Transports that predate cards keep treating
+   * the message as text, which is why the sender always fills `text` with the
+   * 04 Markdown fallback too.
+   */
+  card?: unknown
+  /**
    * Stable delivery idempotency key for this notification version.
    *
    * The sender derives it from the notification dedupe key plus the
