@@ -66,8 +66,13 @@
  * deliver while it was down.
  */
 
+import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import {
   RUN_DISPATCH_FAILED_ROW_PREFIX,
@@ -75,9 +80,14 @@ import {
 } from './task-stage.js'
 import type { NeedYouOwner, TaskStage } from './task-stage.js'
 import type { RepairRequestState } from './repair-requests.js'
+import { findDeliverySummary } from './delivery-notes.js'
+import type { DeliverySummaryStore } from './delivery-notes.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import {
   SessionNotificationQueue,
   sessionNotificationKey,
@@ -916,4 +926,10 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
       pending.clear()
     },
   }
+}
+
+// Legacy repair-settle notifications were removed; settlement state stays in the repair-request ledger.
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
