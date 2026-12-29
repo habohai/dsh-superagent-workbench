@@ -34,8 +34,10 @@ import type {
 import {
   createLarkCliNotifyTransport,
   LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+  splitPostMarkdown,
 } from '../src/notification-lark.js'
 import type {
+  LarkPostPayload,
   NotifySubprocessHandle,
   NotifySubprocessRuntime,
   NotifySubprocessSpawnSpec,
@@ -1166,6 +1168,10 @@ function larkBody(spec: NotifySubprocessSpawnSpec): string {
   return typeof spec.stdio.stdin === 'object' ? spec.stdio.stdin.data : ''
 }
 
+function larkPost(spec: NotifySubprocessSpawnSpec): LarkPostPayload {
+  return JSON.parse(larkBody(spec)) as LarkPostPayload
+}
+
 function larkFlag(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag)
   return index === -1 ? undefined : argv[index + 1]
@@ -1277,9 +1283,10 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   assert.equal(gatewayCalls, 0, 'the default path never calls feishu_send_to_chat')
   assert.equal(fake.calls.length, 1)
   assert.equal(fake.calls[0].argv.includes('+messages-send'), true)
+  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post')
 })
 
-test('all five event kinds are delivered as Markdown through the lark-cli transport', async () => {
+test('all five event kinds are delivered as post JSON through the lark-cli transport', async () => {
   const fake = new RecordingLarkSubprocess()
   const transport = createLarkCliNotifyTransport({
     subprocess: fake,
@@ -1318,20 +1325,36 @@ test('all five event kinds are delivered as Markdown through the lark-cli transp
     assert.equal(result.outcome, 'sent', event.kind)
   }
   assert.equal(fake.calls.length, events.length)
+  const expectedTitles = [
+    '[Superagent needs a human] demo',
+    '[Superagent delivery complete] demo',
+    '[Superagent batch advanced] demo',
+    '[Superagent verification failed twice] demo',
+    '[Superagent orchestrator failed] demo',
+  ]
   for (const [index, event] of events.entries()) {
     const spec = fake.calls[index]
     assert.equal(spec.argv.includes('+messages-send'), true)
     assert.equal(larkFlag(spec.argv, '--as'), 'bot')
     assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
-    assert.equal(larkFlag(spec.argv, '--markdown'), '-')
+    assert.equal(larkFlag(spec.argv, '--msg-type'), 'post')
+    assert.equal(larkFlag(spec.argv, '--content'), '-')
+    assert.equal(spec.argv.includes('--markdown'), false)
     const key = larkFlag(spec.argv, '--idempotency-key')
     assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-    const body = larkBody(spec)
-    assert.equal(body, renderNotification(event, 'en'), `${event.kind}: rendered text is passed unchanged`)
-    assert.ok(body.trim().length > 0)
+    const expected = splitPostMarkdown(renderNotification(event, 'en'))
+    const payload = larkPost(spec)
+    assert.equal(payload.zh_cn.title, expectedTitles[index], `${event.kind}: the heading is the post title`)
+    assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]],
+      `${event.kind}: the remaining Markdown is the md content`)
+    assert.ok(expected.body.trim().length > 0)
+    assert.equal(expected.body.includes(expectedTitles[index]), false,
+      `${event.kind}: the title is not repeated in the body`)
   }
-  const needsHumanBody = larkBody(fake.calls[0])
-  assert.match(needsHumanBody, /^## \[Superagent needs a human\] demo$/mu)
+  const needsHumanPost = larkPost(fake.calls[0])
+  assert.equal(needsHumanPost.zh_cn.title, '[Superagent needs a human] demo')
+  const needsHumanBody = needsHumanPost.zh_cn.content[0][0].text
+  assert.doesNotMatch(needsHumanBody, /^## /mu, 'the title heading is not repeated in the body')
   assert.match(needsHumanBody, /^\*\*Next step:\*\*/mu)
   assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
   assert.match(needsHumanBody, /`superagent_task`/u)
@@ -1360,15 +1383,19 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.equal(coalescedResult.outcome, 'sent')
   assert.equal(coalescedFake.calls.length, 1)
   const coalescedSpec = coalescedFake.calls[0]
-  assert.equal(larkFlag(coalescedSpec.argv, '--markdown'), '-')
+  assert.equal(larkFlag(coalescedSpec.argv, '--msg-type'), 'post')
+  assert.equal(larkFlag(coalescedSpec.argv, '--content'), '-')
+  assert.equal(coalescedSpec.argv.includes('--markdown'), false)
   const coalescedKey = larkFlag(coalescedSpec.argv, '--idempotency-key')
   assert.ok(coalescedKey !== undefined && coalescedKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-  const coalescedBody = larkBody(coalescedSpec)
-  assert.equal(
-    coalescedBody,
-    renderCoalescedNotification([first, second], 'en'),
-    'the exact coalesced text is on stdin',
-  )
+  const coalescedExpected = splitPostMarkdown(renderCoalescedNotification([first, second], 'en'))
+  const coalescedPayload = larkPost(coalescedSpec)
+  assert.equal(coalescedPayload.zh_cn.title, '[Superagent progress summary] demo has 2 event(s)')
+  assert.equal(coalescedPayload.zh_cn.title, coalescedExpected.title)
+  assert.deepEqual(coalescedPayload.zh_cn.content, [[{ tag: 'md', text: coalescedExpected.body }]],
+    'the exact coalesced Markdown body is on stdin')
+  const coalescedBody = coalescedPayload.zh_cn.content[0][0].text
+  assert.equal(coalescedBody.includes(coalescedPayload.zh_cn.title), false, 'the title is not in the body')
   assert.match(coalescedBody, /has 2 event\(s\)|2 event/u)
   assert.match(coalescedBody, /`superagent_task`/u, 'the needs-human Markdown options survive')
   assert.match(coalescedBody, /^\*\*Reply options\*\*/mu)
@@ -1383,10 +1410,17 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.equal(digestResult.outcome, 'sent')
   assert.equal(digestFake.calls.length, 1)
   const digestSpec = digestFake.calls[0]
+  assert.equal(larkFlag(digestSpec.argv, '--msg-type'), 'post')
+  assert.equal(larkFlag(digestSpec.argv, '--content'), '-')
+  assert.equal(digestSpec.argv.includes('--markdown'), false)
   const digestKey = larkFlag(digestSpec.argv, '--idempotency-key')
   assert.ok(digestKey !== undefined && digestKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-  const digestBody = larkBody(digestSpec)
-  assert.equal(digestBody, renderDigestNotification([second, first], 'en'))
+  const digestExpected = splitPostMarkdown(renderDigestNotification([second, first], 'en'))
+  const digestPayload = larkPost(digestSpec)
+  assert.equal(digestPayload.zh_cn.title, '[Superagent event digest] demo · 2 event(s)')
+  assert.equal(digestPayload.zh_cn.title, digestExpected.title)
+  assert.deepEqual(digestPayload.zh_cn.content, [[{ tag: 'md', text: digestExpected.body }]])
+  const digestBody = digestPayload.zh_cn.content[0][0].text
   assert.match(digestBody, /folded into this single digest/u)
   assert.match(digestBody, /`superagent_task`/u)
 })

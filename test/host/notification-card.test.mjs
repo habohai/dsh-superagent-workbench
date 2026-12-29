@@ -282,6 +282,7 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   assert.equal(hostFlagValue(send.args, '--content'), '-')
   assert.equal(send.args.includes('--markdown'), false, 'a card is not sent as Markdown text')
   const card = JSON.parse(send.stdin)
+  assert.equal('zh_cn' in card, false, 'a card payload is not the post JSON envelope')
   assert.equal(card.header.title.content, '[Superagent needs a human] demo')
   const buttons = card.elements
     .filter(element => element.tag === 'action')

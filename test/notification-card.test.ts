@@ -21,6 +21,7 @@ import type {
   NotifyTransportMessage,
   NotifyTransportResult,
 } from '../src/notification-transport.js'
+import { createLarkCliNotifyTransport } from '../src/notification-lark.js'
 import type {
   NotifySubprocessHandle,
   NotifySubprocessRuntime,
@@ -452,6 +453,41 @@ test('the interactive transport posts to the chat and fails closed on a non-allo
   assert.equal(fake.calls.length, 1, 'a refused chat never spawns lark-cli')
 })
 
+test('routing keeps post text on the post transport while card messages stay interactive', async () => {
+  const fake = new RecordingSubprocess()
+  const routing = createCardRoutingNotifyTransport(
+    createLarkCliNotifyTransport({ subprocess: fake, chatAllowlist: [CHAT], timeoutMs: 2_000 }),
+    createLarkCliInteractiveCardTransport({ subprocess: fake, chatAllowlist: [CHAT], timeoutMs: 2_000 }),
+  )
+  const rendered = renderNeedsHumanCard(event(), 'en', CHAT)
+  assert.deepEqual(await routing.send({
+    chatId: CHAT,
+    text: '## [Superagent needs a human] demo\n\n**Body**\n- one',
+    idempotencyKey: 'sa-routing-text',
+  }), { delivered: true })
+  assert.deepEqual(await routing.send({
+    chatId: CHAT,
+    text: 'fallback text',
+    card: rendered.card,
+    idempotencyKey: 'sa-routing-card',
+  }), { delivered: true })
+  assert.equal(fake.calls.length, 2)
+  const textCall = fake.calls[0]
+  assert.equal(flag(textCall.argv, '--msg-type'), 'post')
+  assert.equal(flag(textCall.argv, '--content'), '-')
+  assert.equal(textCall.argv.includes('--markdown'), false)
+  assert.deepEqual(JSON.parse(stdinText(textCall)), {
+    zh_cn: {
+      title: '[Superagent needs a human] demo',
+      content: [[{ tag: 'md', text: '**Body**\n- one' }]],
+    },
+  })
+  const cardCall = fake.calls[1]
+  assert.equal(flag(cardCall.argv, '--msg-type'), 'interactive')
+  assert.equal(flag(cardCall.argv, '--content'), '-')
+  assert.equal(cardCall.argv.includes('--markdown'), false)
+  assert.deepEqual(JSON.parse(stdinText(cardCall)), rendered.card)
+})
 test('a plain text message still routes to the 05 transport and a card message routes to the interactive one', async () => {
   const textSeen: NotifyTransportMessage[] = []
   const cardSeen: NotifyTransportMessage[] = []

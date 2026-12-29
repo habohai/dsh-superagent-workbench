@@ -92,7 +92,7 @@ class FakeLarkCliProcess {
     } else if (shortcut === '+messages-send' || shortcut === '+messages-reply') {
       const stdin = spec.stdio.stdin
       const text = typeof stdin === 'object' ? stdin.data : ''
-      this.messages.push({
+      const message = {
         argv: [...argv],
         shortcut,
         text,
@@ -103,7 +103,15 @@ class FakeLarkCliProcess {
         replyInThread: argv.includes('--reply-in-thread'),
         as: hostFlagValue(argv, '--as'),
         profile: hostFlagValue(argv, '--profile'),
-      })
+      }
+      if (hostFlagValue(argv, '--msg-type') === 'post') {
+        const payload = JSON.parse(text)
+        const md = payload.zh_cn.content[0][0]
+        message.title = payload.zh_cn.title
+        message.markdown = md.text
+        message.mdTag = md.tag
+      }
+      this.messages.push(message)
       if (this.sendFailure !== undefined) {
         exitCode = this.sendFailure.exitCode ?? 1
         stderr = this.sendFailure.stderr ?? ''
@@ -338,19 +346,23 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
     assert.equal(calls[0].replyInThread, true)
     assert.equal(calls[0].as, 'bot')
     assert.equal(calls[0].profile, undefined, 'an empty profile adds no flag')
-    assert.equal(hostFlagValue(calls[0].argv, '--markdown'), '-')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post')
+    assert.equal(hostFlagValue(calls[0].argv, '--content'), '-')
+    assert.equal(calls[0].argv.includes('--markdown'), false)
     assert.ok(calls[0].idempotencyKey !== undefined && calls[0].idempotencyKey.length <= 50)
-    assert.match(calls[0].text, /^## \[Superagent needs a human\] demo$/mu, 'the needs-human message is Feishu Markdown')
-    assert.match(calls[0].text, /^- `01-first` · First ticket — blocked: waiting for a human$/mu, 'one concise ticket line')
-    assert.match(calls[0].text, /^\*\*Next step:\*\* /mu)
-    assert.match(calls[0].text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
-    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.match(calls[0].text, /^2\. \*\*Decline\*\*/mu)
-    assert.match(calls[0].text, /^3\. \*\*Hold\*\*/mu)
-    assert.match(calls[0].text, /`superagent_task`/u, 'the options use inline code and a concrete tool name')
-    assert.match(calls[0].text, /01-first/u)
-    assert.equal((calls[0].text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once')
-    assert.doesNotMatch(calls[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+    assert.equal(calls[0].title, '[Superagent needs a human] demo', 'the needs-human heading is the real post title')
+    assert.equal(calls[0].mdTag, 'md')
+    assert.doesNotMatch(calls[0].markdown, /^## /mu, 'the heading is not repeated in the body')
+    assert.match(calls[0].markdown, /^- `01-first` · First ticket — blocked: waiting for a human$/mu, 'one concise ticket line')
+    assert.match(calls[0].markdown, /^\*\*Next step:\*\* /mu)
+    assert.match(calls[0].markdown, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
+    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(calls[0].markdown, /^2\. \*\*Decline\*\*/mu)
+    assert.match(calls[0].markdown, /^3\. \*\*Hold\*\*/mu)
+    assert.match(calls[0].markdown, /`superagent_task`/u, 'the options use inline code and a concrete tool name')
+    assert.match(calls[0].markdown, /01-first/u)
+    assert.equal((calls[0].markdown.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once')
+    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
 
     const state = await runtime.store.read()
     assert.equal(Object.keys(state.lastSent).length, 1, 'the sent state version is recorded')
@@ -436,7 +448,7 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
     `const logPath = ${JSON.stringify(logPath)}`,
     'const args = process.argv.slice(2)',
     "let stdin = ''",
-    "if (args.includes('--markdown')) stdin = readFileSync(0, 'utf8')",
+    "if (args.includes('--content')) stdin = readFileSync(0, 'utf8')",
     'appendFileSync(logPath, JSON.stringify({ args, stdin }) + "\\n")',
     "if (args.includes('+threads-messages-list')) { process.stdout.write(JSON.stringify({ items: [{ message_id: 'om_host_e2e_latest' }] })); process.exit(0) }",
     "process.stdout.write(JSON.stringify({ ok: true }))",
@@ -484,12 +496,18 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
     assert.equal(log[0].args.includes('+messages-send'), true)
     assert.equal(hostFlagValue(log[0].args, '--as'), 'bot')
     assert.equal(hostFlagValue(log[0].args, '--chat-id'), CHAT)
-    assert.equal(hostFlagValue(log[0].args, '--markdown'), '-')
+    assert.equal(hostFlagValue(log[0].args, '--msg-type'), 'post')
+    assert.equal(hostFlagValue(log[0].args, '--content'), '-')
+    assert.equal(log[0].args.includes('--markdown'), false)
     const key = hostFlagValue(log[0].args, '--idempotency-key')
     assert.ok(key !== undefined && key.length <= 50)
-    assert.match(log[0].stdin, /\[Superagent needs a human\] demo/u)
-    assert.match(log[0].stdin, /^\*\*Next step:\*\*/mu)
-    assert.match(log[0].stdin, /^\*\*Reply options\*\*: reply `1`/mu)
+    const payload = JSON.parse(log[0].stdin)
+    assert.equal(payload.zh_cn.title, '[Superagent needs a human] demo')
+    assert.equal(payload.zh_cn.content[0][0].tag, 'md')
+    const md = payload.zh_cn.content[0][0].text
+    assert.match(md, /^\*\*Next step:\*\*/mu)
+    assert.match(md, /^\*\*Reply options\*\*: reply `1`/mu)
+    assert.doesNotMatch(md, /^## /mu, 'the heading is not repeated in the body')
 
     const saved = JSON.parse(await readFile(notificationFile, 'utf8'))
     assert.equal(Object.values(saved.lastSent)[0], event.stateVersion, 'the delivered version is recorded')
@@ -508,11 +526,14 @@ test('a completed message is delivered as the fixed template with no model step'
     const result = await runtime.sender.publish(event)
     assert.equal(result.results[0].outcome, 'sent')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'), 'the message is exactly the fixed template')
-    assert.match(calls[0].text, /^## \[Superagent delivery complete\] demo$/mu, 'the completed message is Feishu Markdown')
-    assert.match(calls[0].text, /^- \*\*feature:\*\* `demo`$/mu)
-    assert.match(calls[0].text, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 1 passed\.$/mu)
-    assert.match(calls[0].text, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
+    const rendered = modules.send.renderNotification(event, 'en')
+    const expectedPost = modules.lark.splitPostMarkdown(rendered)
+    assert.equal(calls[0].title, expectedPost.title)
+    assert.equal(calls[0].title, '[Superagent delivery complete] demo', 'the completed heading is the real post title')
+    assert.equal(calls[0].markdown, expectedPost.body, 'the message body is the fixed template without its heading')
+    assert.match(calls[0].markdown, /^- \*\*feature:\*\* `demo`$/mu)
+    assert.match(calls[0].markdown, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 1 passed\.$/mu)
+    assert.match(calls[0].markdown, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -574,11 +595,11 @@ test('a detected orchestrator failure reaches lark-cli urgently as a plain templ
     }
     assert.equal(calls.length, kinds.length)
     for (const [index, kind] of kinds.entries()) {
-      assert.match(calls[index].text, /^## \[Superagent orchestrator failed\] demo$/mu)
-      assert.match(calls[index].text, new RegExp(`orchestrator failed \\(\`${kind}\`\\)`))
-      assert.match(calls[index].text, new RegExp(`the orchestrator failed with ${kind}`))
-      assert.match(calls[index].text, /^- \*\*What happened:\*\* /mu)
-      assert.match(calls[index].text, /re-authorize or retry the run/u)
+      assert.equal(calls[index].title, '[Superagent orchestrator failed] demo')
+      assert.match(calls[index].markdown, new RegExp(`orchestrator failed \\(\`${kind}\`\\)`))
+      assert.match(calls[index].markdown, new RegExp(`the orchestrator failed with ${kind}`))
+      assert.match(calls[index].markdown, /^- \*\*What happened:\*\* /mu)
+      assert.match(calls[index].markdown, /re-authorize or retry the run/u)
     }
     const replay = modules.events.detectNotificationEvents({
       workspace,
@@ -615,12 +636,12 @@ test('the coalescing window sends one message containing every event of one feat
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
     assert.equal(calls.length, 1)
-    assert.match(calls[0].text, /^## \[Superagent progress summary\] demo has 2 event\(s\)$/mu, 'the coalesced message is Feishu Markdown')
-    assert.match(calls[0].text, /^- \[\*\*delivery complete\*\*\] /mu, 'the event kind is a bold label')
-    assert.match(calls[0].text, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[0].text, /has 2 event\(s\)/u)
-    assert.match(calls[0].text, /01-first/u)
-    assert.match(calls[0].text, /02-second/u)
+    assert.equal(calls[0].title, '[Superagent progress summary] demo has 2 event(s)', 'the coalesced heading is the real post title')
+    assert.match(calls[0].markdown, /^- \[\*\*delivery complete\*\*\] /mu, 'the event kind is a bold label')
+    assert.match(calls[0].markdown, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(calls[0].markdown, /produced 2 event\(s\) inside the coalescing window/u)
+    assert.match(calls[0].markdown, /01-first/u)
+    assert.match(calls[0].markdown, /02-second/u)
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
@@ -660,8 +681,8 @@ test('the token bucket folds the seventh message into one digest delivered on th
     const tick = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(tick.digests.length, 1)
     assert.equal(calls.length, 7)
-    assert.match(calls[6].text, /folded into this single digest/u)
-    assert.match(calls[6].text, /bucket-6-ticket/u)
+    assert.match(calls[6].markdown, /folded into this single digest/u)
+    assert.match(calls[6].markdown, /bucket-6-ticket/u)
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -709,12 +730,12 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
     const tick = await runtime.policy.tick({ now: morning })
     assert.equal(tick.digests.length, 1, 'one digest covers both night events')
     assert.equal(calls.length, 2)
-    assert.match(calls[1].text, /^## \[Superagent event digest\] /mu, 'the digest message is Feishu Markdown')
-    assert.match(calls[1].text, /^- \[\*\*delivery complete\*\*\] /mu)
-    assert.match(calls[1].text, /^- \[\*\*batch advanced\*\*\] /mu)
-    assert.match(calls[1].text, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[1].text, /folded into this single digest/u)
-    assert.match(calls[1].text, /feature demo/u)
+    assert.match(calls[1].title, /^\[Superagent event digest\] /u, 'the digest heading is the real post title')
+    assert.match(calls[1].markdown, /^- \[\*\*delivery complete\*\*\] /mu)
+    assert.match(calls[1].markdown, /^- \[\*\*batch advanced\*\*\] /mu)
+    assert.match(calls[1].markdown, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(calls[1].markdown, /folded into this single digest/u)
+    assert.match(calls[1].markdown, /feature demo/u)
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -1347,13 +1368,14 @@ test('review findings and draft tickets are observed as one deferred needs-human
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(due.sent.length, 1)
     assert.equal(calls.length, 1)
-    assert.match(calls[0].text, /demo\/02/u)
-    assert.match(calls[0].text, /draft follow-up/u)
-    assert.match(calls[0].text, /^- overall review findings \(cycle 3\)$/mu)
-    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu)
-    assert.match(calls[0].text, /The overall review findings \(cycle 3\)/u, 'the options name this review cycle')
-    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.doesNotMatch(calls[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+    assert.equal(calls[0].title, '[Superagent needs a human] demo')
+    assert.match(calls[0].markdown, /demo\/02/u)
+    assert.match(calls[0].markdown, /draft follow-up/u)
+    assert.match(calls[0].markdown, /^- overall review findings \(cycle 3\)$/mu)
+    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
+    assert.match(calls[0].markdown, /The overall review findings \(cycle 3\)/u, 'the options name this review cycle')
+    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
     assert.equal((await runtime.store.read()).pending.length, 0)
 
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
@@ -1402,13 +1424,14 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
     const first = await runtime.policy.submit(events[0])
     assert.equal(first.outcome, 'sent')
     assert.equal(calls.length, 1)
-    assert.match(calls[0].text, /merge conflict \(integration-conflict\)/u)
-    assert.match(calls[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
-    assert.match(calls[0].text, /requeue_integration/u)
-    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu)
-    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*: Resolve the conflict and `requeue_integration`; the ticket returns to `review`/mu)
-    assert.match(calls[0].text, /^2\. \*\*Decline\*\*: Do not act on the suggestion;.*`cancel`/mu)
-    assert.doesNotMatch(calls[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+    assert.equal(calls[0].title, '[Superagent needs a human] demo')
+    assert.match(calls[0].markdown, /merge conflict \(integration-conflict\)/u)
+    assert.match(calls[0].markdown, /the merge of task\/01 conflicted in src\/a\.ts/u)
+    assert.match(calls[0].markdown, /requeue_integration/u)
+    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
+    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*: Resolve the conflict and `requeue_integration`; the ticket returns to `review`/mu)
+    assert.match(calls[0].markdown, /^2\. \*\*Decline\*\*: Do not act on the suggestion;.*`cancel`/mu)
+    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
 
     // Finalising the draft keeps the same blocked state version: no second send.
     await writeFile(
@@ -1455,7 +1478,7 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
     assert.notEqual(changed[0].stateVersion, events[0].stateVersion)
     assert.equal((await runtime.policy.submit(changed[0])).outcome, 'sent')
     assert.equal(calls.length, 2)
-    assert.match(calls[1].text, /still unresolved/u)
+    assert.match(calls[1].markdown, /still unresolved/u)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -1487,10 +1510,11 @@ test('review findings and draft tickets wait for the morning digest in quiet hou
     const due = await runtime.policy.tick({ now: morning })
     assert.equal(due.digests.length, 1, 'exactly one morning digest covers the waiting state')
     assert.equal(calls.length, 1)
-    assert.match(calls[0].text, /folded into this single digest/u)
-    assert.match(calls[0].text, /demo\/02/u)
-    assert.match(calls[0].text, /^\*\*Reply options\*\*/mu, 'the quiet-hours digest still ends with reply options')
-    assert.match(calls[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(calls[0].title, /^\[Superagent event digest\] /u)
+    assert.match(calls[0].markdown, /folded into this single digest/u)
+    assert.match(calls[0].markdown, /demo\/02/u)
+    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu, 'the quiet-hours digest still ends with reply options')
+    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.equal((await runtime.store.read()).pending.length, 0)
 
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
