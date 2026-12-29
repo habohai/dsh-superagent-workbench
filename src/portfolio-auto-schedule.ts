@@ -14,10 +14,30 @@
  * `superagent_portfolio` `delegate` action, building the same Task Packet plan
  * it would build for a manually authorized run.
  *
- * Each wake message also carries `SUPERAGENT_AUTO_SCHEDULE_STATE `, the
- * content version of the exact candidate snapshot the message names plus the
- * time those state values were read, so a recipient can recompute the version
- * and tell whether the message is stale.
+ * The wake is not a plain chat message: it goes through the shared Host
+ * notification layer (`session-notifications.ts`) as a non-user source
+ * message, so DSH renders the existing Host notification card, and the text
+ * that enters the model context is one compact JSON card instead of the old
+ * prose protocol message. The card keeps only what the controller needs to
+ * act: `a.ws` names each scanned pair with its `ready` /
+ * `awaitingIntegration` / `verificationRetry` Task ids, `a.un` names the
+ * in-scope features that cannot start with the shared schedulability reason,
+ * `a.auth` carries the authority id, `n` is the next step, `p` / `c` are
+ * the bounded preview and its full character count, and `r` points at
+ * `superagent_portfolio` `status` for every detail (the current
+ * `planRequired` frontier, the run triggers, the schedulability next step).
+ * The card's `ver` is the content version of exactly that candidate snapshot
+ * and `at` is the time those state values were read, so a recipient can
+ * recompute the version and tell whether the card is stale.
+ *
+ * Delivery keeps the existing queue semantics: the shared
+ * `SessionNotificationQueue` hands the card to the controller Agent through
+ * the notification deliverer (`resolveAgent` + `Agent.followup`: a cold
+ * controller is resolved and resumed and a live turn is never steered) and
+ * coalesces queued versions per `(lane, feature, action)`, so only the newest
+ * wake for one controller is ever delivered and a different action is never
+ * merged into it. The scheduler never builds an informational notification:
+ * every card names work the controller must start.
  *
  * The Host never starts a run itself and never invents a plan: authorization is
  * the run authority, the plan stays the controller's read-only-derived work,
@@ -45,12 +65,9 @@
  * portfolio-control readiness semantics rather than deciding a new predicate.
  */
 
-import { randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { brandString } from '@deepseek-ai/dsh-brand'
-import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import {
@@ -77,21 +94,54 @@ import type { WorkspaceRunState, WorkspaceRunStore } from './workspace-run.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
 import { RepairRequestStore, repairRequestKey, requestRepair } from './repair-requests.js'
 import type { RepairRequest } from './repair-requests.js'
+import {
+  SessionNotificationQueue,
+  buildSessionNotificationCard,
+  sessionNotificationText,
+} from './session-notifications.js'
+import type {
+  SessionNotificationDeliverer,
+  SessionNotificationInput,
+  SessionNotificationValue,
+} from './session-notifications.js'
 
-/** First line marker of the Host wake message that asks the controller to schedule. */
+/**
+ * Short notification kind of the Host schedule card (the card's `k`).
+ *
+ * It is the name the Portfolio Controller prime and the `workspace-dispatch`
+ * skill already use for this wake, now carried inside the compact card instead
+ * of on a protocol line of its own.
+ */
 export const PORTFOLIO_AUTO_SCHEDULE_MARKER = 'SUPERAGENT_AUTO_SCHEDULE'
 
-/** Prefix of the machine-readable candidate line in the wake message. */
+/** Action the controller must take after this card (part of the coalescing key). */
+export const PORTFOLIO_AUTO_SCHEDULE_ACTION = 'schedule'
+
+/**
+ * Feature key of the wake card (the card's `f`).
+ *
+ * One sweep produces one card for the whole authorized scope, so a newer
+ * candidate snapshot for the same controller replaces the queued older one
+ * exactly like the Domain Lead repair wake merges on its workspace lane.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_FEATURE = '*'
+
+/** Prefix of the per-controller lane the shared notification queue merges on. */
+export const PORTFOLIO_AUTO_SCHEDULE_LANE_PREFIX = 'controller-schedule:'
+
+/**
+ * @deprecated The wake is a Host notification card built by
+ * {@link buildPortfolioAutoScheduleNotification}; the candidate list is the
+ * card's `a.ws` field. Kept because the portfolio registration barrel still
+ * re-exports this name.
+ */
 export const PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
 
 /**
- * Prefix of the machine-readable state line in the wake message.
- *
- * The line carries the content version of the live candidate snapshot the
- * message was generated from plus the time those state values were read. A
- * recipient can re-read the current authorized-scope candidates and compare
- * their version with the one in the message: a different version means this
- * message is stale.
+ * @deprecated The wake is a Host notification card built by
+ * {@link buildPortfolioAutoScheduleNotification}; the state version and read
+ * time are the card's `ver` and `at` fields. Kept because the portfolio
+ * registration barrel still re-exports this name.
  */
 export const PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
 
@@ -161,11 +211,17 @@ export interface PortfolioAutoScheduleCandidate {
   verificationRetry?: string[]
 }
 
-/** The machine-readable state line an auto-schedule wake message carries. */
+/**
+ * The state version and read time an auto-schedule wake carries.
+ *
+ * The values moved into the Host notification card's `ver` and `at` fields;
+ * the type stays exported because the portfolio registration barrel still
+ * re-exports it and callers read the same two facts from the card.
+ */
 export interface PortfolioAutoScheduleWakeState {
-  /** Content version of the live candidate snapshot the message carries. */
+  /** Content version of the live candidate snapshot the card carries (card `ver`). */
   version: string
-  /** ISO 8601 time the state values were read from the current candidate scan. */
+  /** ISO 8601 time the state values were read from the current candidate scan (card `at`). */
   capturedAt?: string
 }
 
@@ -942,105 +998,166 @@ export function portfolioAutoScheduleStateVersion(
 }
 
 /**
- * Build the deterministic Host wake message for one sweep.
+ * Readable "why this pair needs a run" phrase for the card preview.
+ * @param candidate - one scanned auto-schedule candidate.
+ * @returns the trigger list of that candidate.
+ */
+function autoScheduleCandidateReason(candidate: PortfolioAutoScheduleCandidate): string {
+  const parts: string[] = []
+  if (candidate.ready.length > 0) parts.push(`ready Tasks: ${candidate.ready.join(', ')}`)
+  if (candidate.awaitingIntegration !== undefined && candidate.awaitingIntegration.length > 0) {
+    parts.push(`awaiting integration (review): ${candidate.awaitingIntegration.join(', ')}`)
+  }
+  if (candidate.verificationRetry !== undefined && candidate.verificationRetry.length > 0) {
+    parts.push(`awaiting verification retry: ${candidate.verificationRetry.join(', ')}`)
+  }
+  return parts.join('; ')
+}
+
+/**
+ * Build the actionable Host notification card for one sweep.
  *
- * The message names only the scanned in-scope candidates, tells the controller
- * to start them through `delegate` with the ordinary Task Packet plan rules,
- * and restates the constraints it must not cross. The machine-readable pairs
- * line lets a scripted Session (and the tests) read the same list without
- * parsing prose; the state line carries the content version of exactly that
- * candidate snapshot plus the time those state values were read, so the
- * recipient can tell whether this message is stale.
- * @param input - the active authority, the scanned candidates and the optional
- *   time those state values were read.
- * @returns the complete wake message text.
+ * The card names only the scanned in-scope candidates and the in-scope
+ * features that cannot start, and tells the controller to start the named pairs
+ * through `delegate` with the ordinary Task Packet plan rules. Only the
+ * necessary action fields are copied: the workspace / feature / Task-id lists,
+ * the authority id and the shared schedulability reason. The long prose (the
+ * plan rules, the constraint restatement, the readable schedulability next
+ * step) stays in the Host tools behind the card's read pointer; the preview is
+ * the readable summary, truncated by the shared layer and never model-written.
+ * The state version is the content version of exactly this candidate snapshot,
+ * so the recipient can tell whether the card is stale.
+ * @param input - the active authority, the controller Session that receives the
+ *   card, the scanned candidates, the optional unschedulable rows, their
+ *   language and the optional time those state values were read.
+ * @returns the notification facts for the shared Host notification card layer.
+ */
+export function buildPortfolioAutoScheduleNotification(input: {
+  authority: PortfolioRunAuthorityRecord
+  /** Portfolio Controller Session that receives the card; the lane merges per controller. */
+  controllerSessionId: string
+  candidates: readonly PortfolioAutoScheduleCandidate[]
+  /** In-scope pairs the same sweep found unschedulable, with their one reason. */
+  unschedulable?: readonly PortfolioAutoScheduleUnschedulable[]
+  /** Language of the readable unschedulable preview lines; defaults to English. */
+  language?: SchedulabilityLanguage
+  capturedAt?: string
+}): SessionNotificationInput {
+  const { authority, candidates } = input
+  if (candidates.length === 0) {
+    throw new Error('superagent-workbench: refusing to build an auto-schedule wake with no candidate pair')
+  }
+  const language: SchedulabilityLanguage = input.language ?? 'en'
+  const unschedulable = input.unschedulable ?? []
+  const pairs: SessionNotificationValue[] = candidates.map((candidate) => {
+    const row: { [key: string]: SessionNotificationValue } = {
+      w: candidate.workspace,
+      f: candidate.feature,
+      r: [...candidate.ready],
+    }
+    if (candidate.awaitingIntegration !== undefined && candidate.awaitingIntegration.length > 0) {
+      row.i = [...candidate.awaitingIntegration]
+    }
+    if (candidate.verificationRetry !== undefined && candidate.verificationRetry.length > 0) {
+      row.y = [...candidate.verificationRetry]
+    }
+    return row
+  })
+  const preview: string[] = [
+    // The preview is capped at 160 characters, so the feature and its trigger
+    // come before any long Workspace path: the reason survives truncation and
+    // the paths stay in the card's `a.ws`.
+    `Schedule wake: ${candidates.length} feature(s) need a run: `
+      + `${candidates.map(candidate => (
+        `${candidate.feature} [${autoScheduleCandidateReason(candidate)}]`
+      )).join('; ')}.`,
+  ]
+  if (unschedulable.length > 0) {
+    preview.push(
+      `${unschedulable.length} in-scope feature(s) cannot start a run right now: `
+        + `${unschedulable.map(row => (
+          row.feature === '*'
+            ? `${row.workspace} [${schedulabilityTranslator(language)('schedulability.workspace.empty')}]`
+            : `${row.workspace} ${renderSchedulabilityLine(row.schedulability, language)}`
+        )).join('; ')}.`,
+    )
+  }
+  const actions: Record<string, SessionNotificationValue> = {
+    auth: authority.id,
+    authScope: describePortfolioRunAuthorityScope(authority.scope),
+    ws: pairs,
+    un: unschedulable.map(row => ({
+      w: row.workspace,
+      f: row.feature,
+      why: row.schedulability.reason,
+    })),
+  }
+  return {
+    kind: PORTFOLIO_AUTO_SCHEDULE_MARKER,
+    lane: `${PORTFOLIO_AUTO_SCHEDULE_LANE_PREFIX}${input.controllerSessionId}`,
+    feature: PORTFOLIO_AUTO_SCHEDULE_FEATURE,
+    action: PORTFOLIO_AUTO_SCHEDULE_ACTION,
+    disposition: 'actionable',
+    version: portfolioAutoScheduleStateVersion(candidates),
+    preview: preview.join(' '),
+    next: 'Start every pair in a.ws now: re-read it with superagent_portfolio {"action":"status"} and build the Task '
+      + 'Packet plan from that row\'s planRequired list, then call delegate with it. A pair whose ready list is empty '
+      + 'still needs this run (a Task in review awaiting integration, or a verification retry): planRequired is empty '
+      + 'too, so delegate it with an empty plan and do not reset its ticket, expect a Worker re-dispatch or a second '
+      + 'merge. plan-stale issued no grant and changed no batch item: re-read status and delegate again with the '
+      + 'missing Task Packet inputs. Never name a pair outside a.ws, never work around a reason in a.un, and never '
+      + 'bypass worker.globalMaxConcurrent, worker.maxConcurrent, the feature lease or the integration queue; report '
+      + 'a refusal instead of retrying it.',
+    actions,
+    read: { t: 'superagent_portfolio', a: 'status' },
+    ...(input.capturedAt === undefined ? {} : { at: input.capturedAt }),
+  }
+}
+
+/**
+ * The compact Host notification card text the controller receives for one
+ * sweep.
+ *
+ * @deprecated The wake is delivered as the Host notification card built by
+ * {@link buildPortfolioAutoScheduleNotification}; use that function (or the
+ * delivered card itself) instead. This wrapper stays because the portfolio
+ * registration barrel still re-exports the name, and it returns exactly the
+ * text the recipient reads for these inputs.
+ * @param input - the same facts as {@link buildPortfolioAutoScheduleNotification},
+ *   plus the optional receiving controller Session (only the coalescing lane
+ *   uses it, so the text itself does not depend on it).
+ * @returns the compact JSON card text.
  */
 export function buildPortfolioAutoSchedulePrompt(input: {
   authority: PortfolioRunAuthorityRecord
   candidates: readonly PortfolioAutoScheduleCandidate[]
-  /** In-scope pairs the same sweep found unschedulable, with their one reason. */
   unschedulable?: readonly PortfolioAutoScheduleUnschedulable[]
-  /** Language of the readable unschedulable lines; defaults to English. */
   language?: SchedulabilityLanguage
   capturedAt?: string
+  controllerSessionId?: string
 }): string {
-  const { authority, candidates } = input
-  const language: SchedulabilityLanguage = input.language ?? 'en'
-  const unschedulable = input.unschedulable ?? []
-  const pairs = candidates.map(candidate => ({
-    workspace: candidate.workspace,
-    feature: candidate.feature,
-    ready: [...candidate.ready],
-  }))
-  const state: PortfolioAutoScheduleWakeState = {
-    version: portfolioAutoScheduleStateVersion(candidates),
+  return sessionNotificationText(buildSessionNotificationCard(buildPortfolioAutoScheduleNotification({
+    authority: input.authority,
+    controllerSessionId: input.controllerSessionId ?? '*',
+    candidates: input.candidates,
+    ...(input.unschedulable === undefined ? {} : { unschedulable: input.unschedulable }),
+    ...(input.language === undefined ? {} : { language: input.language }),
     ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
-  }
-  const reasonOf = (candidate: PortfolioAutoScheduleCandidate): string => {
-    const parts: string[] = []
-    if (candidate.ready.length > 0) parts.push(`ready Tasks: ${candidate.ready.join(', ')}`)
-    if (candidate.awaitingIntegration !== undefined && candidate.awaitingIntegration.length > 0) {
-      parts.push(`awaiting integration (review): ${candidate.awaitingIntegration.join(', ')}`)
-    }
-    if (candidate.verificationRetry !== undefined && candidate.verificationRetry.length > 0) {
-      parts.push(`awaiting verification retry: ${candidate.verificationRetry.join(', ')}`)
-    }
-    return parts.join('; ')
-  }
-  return [
-    PORTFOLIO_AUTO_SCHEDULE_MARKER,
-    `The Portfolio Controller run authority ${authority.id} is active, covering `
-      + `${describePortfolioRunAuthorityScope(authority.scope)}. You may start runs inside that scope `
-      + 'without a per-run human command.',
-    'The Host scanned the authorized scope and found these features that need a run and have no active run:',
-    ...candidates.map(candidate => (
-      `- ${candidate.workspace} ${candidate.feature} (${reasonOf(candidate)})`
-    )),
-    'Start them now: for each pair, re-read its CURRENT readiness with '
-      + 'superagent_portfolio {"action":"status","workspace":"<root>","feature":"<feature>"} and use its '
-      + 'planRequired list (every pending Task that needs a Task Packet input), read its Task tickets and Workspace '
-      + 'documents, then call superagent_portfolio with '
-      + '{"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
-      + 'A pair can name no ready Task and still need this run: its Task is either in review waiting for this run '
-      + 'to integrate it, or blocked by a failed post-integration verification waiting for a verification-only '
-      + 're-run. Such a pair has an empty planRequired list; delegate it with an empty plan. Do not reset a blocked '
-      + 'ticket to pending for this, do not expect a Worker re-dispatch, and never expect a second merge. '
-      + 'The ready list and the SUPERAGENT_AUTO_SCHEDULE_STATE version describe only the snapshot this message was '
-      + 'built from; a Task can turn pending after that scan. Build the same Task Packet plan the Host run loop uses '
-      + 'for every Task in the current planRequired list and never invent repositories, acceptance criteria, '
-      + 'permissions or write boundaries. If delegate refuses the plan with plan-stale it issued no grant and changed '
-      + 'no batch item: re-read status and delegate again with Task Packet inputs for the missing Tasks.',
-    ...(unschedulable.length === 0
-      ? []
-      : [
-          'The same sweep found these in-scope features that cannot start a run right now, each with the one '
-            + 'reason and the next step:',
-          ...unschedulable.map(row => (
-            row.feature === '*'
-              ? `- ${row.workspace}: ${schedulabilityTranslator(language)('schedulability.workspace.empty')}`
-              : `- ${row.workspace} ${renderSchedulabilityLine(row.schedulability, language)}`
-          )),
-          'Do not delegate an unschedulable pair and do not work around its reason by editing a ticket, adding a '
-            + 'spec or widening a scope. When the next step needs the human (a missing spec or non-compliant '
-            + 'tickets), say so in your short report.',
-        ]),
-    'Never name a pair outside this list. The Host refuses an out-of-scope pair, and it never starts a second '
-      + 'run for a feature that already has an active grant or run.',
-    'worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease and the serial '
-      + 'integration queue still apply. Do not bypass, raise, reorder or wait around them; if the Host refuses '
-      + 'a start, report the refusal and do not retry it.',
-    'After scheduling, reply with one short report naming what started and what was refused.',
-    `${PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX}${JSON.stringify(pairs)}`,
-    `${PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX}${JSON.stringify(state)}`,
-  ].join('\n')
+  })))
 }
 
 /** Minimal live-Session runtime the scheduler needs. */
 export interface PortfolioAutoScheduleRuntime {
   /** The live Agent for one Session id, when it is currently loaded. */
   agent(sessionId: string): Agent | undefined
-  /** Wake the controller with ordinary queued prompt input. */
-  prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<unknown>
+  /**
+   * Deliver one Host notification card to the controller Session.
+   *
+   * The Host wiring uses `createAgentSessionNotificationDeliverer`
+   * (`resolveAgent` + `Agent.followup`), so the card keeps queue semantics,
+   * never steers a live turn and resumes a cold controller.
+   */
+  deliver: SessionNotificationDeliverer
   /** Log a failed sweep or wake without failing the Host. */
   warn(message: string, detail?: unknown): void
 }
@@ -1266,6 +1383,13 @@ export function createPortfolioAutoScheduler(
   /** Fingerprint of the last logged unschedulable set, so the log line is not repeated every tick. */
   let lastUnschedulableSignature: string | undefined
   let idleBackoffMs = initialIdleBackoffMs
+  /**
+   * One coalescing queue per scheduler: the controller is the only recipient,
+   * and the shared layer keeps at most one card per
+   * `(lane, feature, action)` key and re-checks the version right before
+   * delivery.
+   */
+  const notifications = new SessionNotificationQueue(deps.runtime.deliver, () => new Date(now()))
 
   function publish(
     status: PortfolioAutoScheduleTickStatus,
@@ -1457,34 +1581,58 @@ export function createPortfolioAutoScheduler(
         scan.unschedulable,
       )
     }
-    // The state line describes exactly the live candidate snapshot the scan in
-    // this tick read, captured when the message is generated (never a value
-    // remembered from an earlier tick or event). The scheduler's clock is
-    // Date.now by default.
+    // The card's version and read time describe exactly the live candidate
+    // snapshot the scan in this tick read, captured when the card is generated
+    // (never a value remembered from an earlier tick or event). The scheduler's
+    // clock is Date.now by default.
     const capturedAt = new Date(now()).toISOString()
-    const text = buildPortfolioAutoSchedulePrompt({
-      authority,
-      candidates: scan.candidates,
-      unschedulable: scan.unschedulable,
-      language: deps.language ?? 'en',
-      capturedAt,
+    const notification: SessionNotificationInput = {
+      ...buildPortfolioAutoScheduleNotification({
+        authority,
+        controllerSessionId: controller.sessionId,
+        candidates: scan.candidates,
+        unschedulable: scan.unschedulable,
+        language: deps.language ?? 'en',
+        capturedAt,
+      }),
+      // Re-check the durable facts the card was built from immediately before
+      // delivery: a revoked / replaced authority or a rebound controller makes
+      // the queued card stale instead of waking the wrong Session.
+      validate: async () => {
+        const current = (await deps.authorities.read()).authority
+        if (current === undefined || current.status !== 'active') return false
+        if (current.id !== authority.id || current.updatedAt !== authority.updatedAt) return false
+        const recorded = (await deps.controller.read()).controller
+        return recorded?.sessionId === controller.sessionId
+      },
+    }
+    const enqueued = notifications.enqueue({
+      target: { sessionId: controller.sessionId, kind: 'agent' },
+      notification,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    try {
-      await deps.runtime.prompt({
-        requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
-        sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
-        mode: 'queue',
-        content: [{ type: 'text', text }],
-      }, input.signal ?? new AbortController().signal)
-    } catch (error) {
+    const flushed = enqueued.queued
+      ? await notifications.flush()
+      : { delivered: [], skipped: [] }
+    const delivered = flushed.delivered.find(entry => (
+      entry.target.sessionId === controller.sessionId && entry.card.ver === notification.version
+    ))
+    if (delivered === undefined) {
+      const failure = enqueued.queued
+        ? (flushed.skipped.find(entry => entry.key === enqueued.key) ?? { reason: 'skipped', error: undefined })
+        : { reason: enqueued.reason ?? 'not-queued', error: undefined }
+      const detail = 'error' in failure && failure.error !== undefined ? `: ${failure.error}` : ''
+      const reason = `${failure.reason}${detail}`
       failedSignature = signature
       failedAt = now()
-      deps.runtime.warn('superagent: waking the Portfolio Controller to auto-schedule failed', error)
+      deps.runtime.warn(
+        `superagent: waking the Portfolio Controller to auto-schedule failed (${reason})`,
+      )
       idleResult = undefined
       return publish(
         'failed',
         scan.candidates,
-        `Could not wake the Portfolio Controller: ${error instanceof Error ? error.message : String(error)}`,
+        `Could not wake the Portfolio Controller (${reason}).`,
         scan.unschedulable,
       )
     }
@@ -1543,6 +1691,7 @@ export function createPortfolioAutoScheduler(
       runTick()
     },
     stop() {
+      notifications.stop()
       if (timer === undefined) return
       clearInterval(timer)
       timer = undefined

@@ -34,8 +34,8 @@ const MAX_DEPTH_PATCH = `- id: subagent
 `
 
 const STATE_DIR = 'dsh-superagent-workbench'
-const AUTO_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
-const AUTO_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
+const AUTO_KIND = 'SUPERAGENT_AUTO_SCHEDULE'
+const SESSION_NOTIFICATION_SOURCE_KIND = 'superagent-session-notification'
 
 let host
 let ctx
@@ -224,14 +224,44 @@ async function waitForRun(workspace, feature, status, label = `${feature} run ${
   return last
 }
 
-function autoPairsFrom(text) {
-  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_PAIRS_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_PAIRS_PREFIX.length))
+/** One `options.messages` entry rendered as text. */
+function oneMessageText(message) {
+  if (typeof message?.content === 'string') return message.content
+  if (!Array.isArray(message?.content)) return ''
+  return message.content.filter(block => block?.type === 'text').map(block => block.text).join('')
 }
 
-function autoStateFrom(text) {
-  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_STATE_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_STATE_PREFIX.length))
+/**
+ * The compact Host schedule card from the model context, if this turn carries
+ * one. The wake is now a non-user Host notification card whose body is one
+ * JSON object, so the card is parsed from its content rather than from old
+ * protocol lines.
+ */
+function autoCardFrom(options) {
+  const messages = options.messages ?? []
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    const text = oneMessageText(message)
+    if (!text.startsWith('{') || !text.includes(AUTO_KIND)) continue
+    let card
+    try {
+      card = JSON.parse(text)
+    } catch {
+      continue
+    }
+    if (card !== null && typeof card === 'object' && card.k === AUTO_KIND) return { card, message, text }
+  }
+  return undefined
+}
+
+/** The candidate pairs a schedule card names, in the shape the tests assert. */
+function autoPairsFromCard(card) {
+  return (card.a?.ws ?? []).map(row => ({ workspace: row.w, feature: row.f, ready: [...(row.r ?? [])] }))
+}
+
+/** The state version and read time a schedule card carries. */
+function autoStateFromCard(card) {
+  return { version: card.ver, capturedAt: card.at }
 }
 
 function errorCode(result) {
@@ -314,11 +344,18 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* emitText('orchestrator finished')
           return
         }
-        const text = messageText(options)
-        const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
-        if (pairs !== undefined) {
+        const wake = autoCardFrom(options)
+        if (wake !== undefined) {
+          const { card, message, text } = wake
+          const pairs = autoPairsFromCard(card)
           state.prompts += 1
-          state.wakeStates?.push({ pairs, state: autoStateFrom(text), text })
+          state.wakeStates?.push({
+            pairs,
+            state: autoStateFromCard(card),
+            text,
+            card,
+            source: message.source,
+          })
           const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`)
             && !(state.suppressAutoDelegation?.has(`${pair.workspace}\u0000${pair.feature}`) ?? false))
           if (pending !== undefined) {
@@ -455,9 +492,20 @@ test('a review-only feature with no pending Task is auto-scheduled and its revie
     ))
     assert.ok(entry)
     assert.deepEqual(entry.pairs, [{ workspace: target.workspace, feature, ready: [] }],
-      'the machine-readable pairs snapshot keeps the pending-only ready list')
-    assert.match(entry.text, /awaiting integration \(review\)/u,
+      'the card action fields keep the pending-only ready list')
+    assert.equal(entry.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND,
+      'the wake is a non-user Host notification card, not a plain user message')
+    assert.equal(entry.source?.notification, AUTO_KIND)
+    assert.deepEqual(entry.card.a.ws, [{
+      w: target.workspace,
+      f: feature,
+      r: [],
+      i: [`${feature}/01`],
+    }], 'the card names the reviewed Task awaiting integration')
+    assert.match(entry.card.p, /awaiting integration \(review\)/u,
       'the wake explains that this run is for integration, not a new Worker')
+    assert.equal(entry.text.includes('SUPERAGENT_AUTO_SCHEDULE_PAIRS'), false,
+      'the old protocol pair line is gone')
 
     // The controller delegated it with an empty plan and the run integrated the
     // reviewed Task without dispatching another Worker.
@@ -505,7 +553,7 @@ test('the auto-schedule wake carries a comparable state version and the time the
       { workspace: target.workspace, feature, ready: [`${feature}/01`] },
     ])
     const state = entry.state
-    assert.ok(state, 'the auto-schedule wake carries a machine-readable state line')
+    assert.ok(state, 'the auto-schedule wake card carries the state version')
     const { portfolioAutoScheduleStateVersion } = await import(
       pathToFileURL(join(host.workspace, 'lib', 'portfolio-auto-schedule.js')).href
     )
@@ -513,9 +561,26 @@ test('the auto-schedule wake carries a comparable state version and the time the
     assert.equal(
       state.version,
       portfolioAutoScheduleStateVersion(entry.pairs),
-      'the version recomputes from the pairs snapshot the message names',
+      'the version recomputes from the pairs snapshot the card names',
     )
-    assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+    assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the card `at` names when the values were read')
+
+    // The delivered Host notification card: a non-user source, one compact
+    // JSON line as the model-facing body, a bounded preview/chars and a read
+    // pointer to an existing Host tool. The old prose payload is gone.
+    assert.equal(entry.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND)
+    assert.equal(entry.source?.form, 'notice')
+    assert.equal(entry.source?.notification, AUTO_KIND)
+    assert.equal(entry.source?.version, state.version)
+    assert.equal(entry.card.v, 1)
+    assert.equal(entry.card.k, AUTO_KIND)
+    assert.equal(entry.card.f, '*')
+    assert.deepEqual(entry.card.r, { t: 'superagent_portfolio', a: 'status' })
+    assert.ok(entry.card.c >= entry.card.p.length)
+    assert.ok(entry.card.n.includes('delegate'), 'the card states the next step')
+    assert.equal(entry.text.split('\n').length, 1, 'the model-facing body is one compact JSON line')
+    assert.equal(entry.text.includes('SUPERAGENT_AUTO_SCHEDULE_STATE'), false, 'the old state line is gone')
+    assert.ok(entry.text.length < 1_800, `the card stays compact (${entry.text.length} characters)`)
   } finally {
     await callAuthority(target.agent, { action: 'revoke' })
     autoState.suppressAutoDelegation.delete(key)

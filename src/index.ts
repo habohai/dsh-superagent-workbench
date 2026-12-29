@@ -38,6 +38,7 @@ import { registerTasks } from './register/tasks.js'
 import { registerRuns } from './register/runs.js'
 import { registerPortfolio } from './register/portfolio.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
+import { createAgentSessionNotificationDeliverer } from './session-notifications.js'
 import { hostLanguage } from './host-language.js'
 import {
   orchestratorScopes,
@@ -585,7 +586,12 @@ function startPortfolioAutoScheduler(
     ...(onTick === undefined ? {} : { onTick }),
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
-      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      // The wake is a non-user Host notification card delivered through the
+      // ordinary Agent inbox: resolveAgent resumes a cold controller and
+      // followup keeps queue semantics (a live turn is never steered).
+      deliver: createAgentSessionNotificationDeliverer({
+        resolveAgent: sessionId => ctx.sessionController.resolveAgent(sessionId),
+      }),
       warn: (message, detail) => ctx.logger.warn(message, detail),
     },
   })

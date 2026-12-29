@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { createTaskOperations, featureRunIntent, featureNeedsRun } from '../src/task-operations.js'
 import {
   moveFeatureContentToArchive,
@@ -15,9 +14,7 @@ import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
-  PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX,
-  PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX,
-  buildPortfolioAutoSchedulePrompt,
+  buildPortfolioAutoScheduleNotification,
   createPortfolioAutoScheduler,
   dependencyGraphRepairFacts,
   portfolioAutoScheduleStateVersion,
@@ -29,7 +26,16 @@ import type {
   PortfolioAutoSchedulerDeps,
 } from '../src/portfolio-auto-schedule.js'
 import {
+  buildSessionNotificationCard,
+  sessionNotificationText,
+} from '../src/session-notifications.js'
+import type {
+  SessionNotificationDelivery,
+  SessionNotificationValue,
+} from '../src/session-notifications.js'
+import {
   createPortfolioRunAuthority,
+  describePortfolioRunAuthorityScope,
   revokePortfolioRunAuthority,
 } from '../src/portfolio-run-authority.js'
 import type { PortfolioRunAuthorityRecord } from '../src/portfolio-run-authority.js'
@@ -92,18 +98,48 @@ function grantStore(state: RunGrantState = { version: 1, grants: {} }) {
   return { read: async () => state }
 }
 
-function promptText(request: SessionPromptRequest): string {
-  return request.content.map(part => part.type === 'text' ? part.text : '').join('')
+/** The exact text that enters the controller's model context for one wake. */
+function cardText(delivery: SessionNotificationDelivery): string {
+  return delivery.text
 }
 
-function promptState(text: string): { version: string; capturedAt?: string } | undefined {
-  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX))
-  return line === undefined
-    ? undefined
-    : JSON.parse(line.slice(PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX.length)) as {
-        version: string
-        capturedAt?: string
-      }
+/** The candidate pairs the card names in its necessary action fields. */
+function cardPairs(delivery: SessionNotificationDelivery): SessionNotificationValue[] {
+  const pairs = delivery.card.a.ws
+  return Array.isArray(pairs) ? pairs : []
+}
+
+/**
+ * Assert one wake is the shared compact card, not the old prose protocol
+ * message: one JSON object, the expected notification kind and no old payload
+ * line or protocol marker anywhere in the body.
+ */
+function assertCompactWakeCard(delivery: SessionNotificationDelivery): void {
+  const card = delivery.card
+  assert.equal(card.v, 1)
+  assert.equal(card.k, PORTFOLIO_AUTO_SCHEDULE_MARKER)
+  assert.equal(card.l, `controller-schedule:${delivery.target.sessionId}`)
+  assert.equal(card.f, '*')
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.ok(card.c >= card.p.length, 'the card carries the full character count of its preview source')
+  assert.equal(card.r.t, 'superagent_portfolio')
+  assert.equal(card.r.a, 'status')
+  const body = cardText(delivery)
+  assert.equal(body.split('\n').length, 1, 'the model-facing body is one compact JSON line')
+  assert.deepEqual(JSON.parse(body), card, 'the delivered text is exactly the card')
+  assert.equal(body.includes('SUPERAGENT_AUTO_SCHEDULE_PAIRS'), false, 'the old pairs line is gone')
+  assert.equal(body.includes('SUPERAGENT_AUTO_SCHEDULE_STATE'), false, 'the old state line is gone')
+  assert.equal(
+    body.includes('After scheduling, reply with one short report'),
+    false,
+    'the old free-text closing instruction is not carried into the card',
+  )
+  assert.equal(
+    body.includes('never expect a second merge'),
+    false,
+    'the old long plan-rule prose is replaced by the card fields and the read pointer',
+  )
+  assert.ok(body.length < 1_600, `the card stays compact (${body.length} characters)`)
 }
 
 test('automatic scheduling is inactive without an active run authority', async () => {
@@ -278,7 +314,7 @@ test('an all scope scans every known Workspace feature and skips active runs and
   )
 })
 
-test('the wake message names only the scanned candidates and restates the constraints', () => {
+test('the wake card names only the scanned candidates and keeps the necessary fields', () => {
   const record = authority({
     kind: 'selected',
     items: [{ workspace: '/ws/one', feature: 'alpha' }],
@@ -286,28 +322,38 @@ test('the wake message names only the scanned candidates and restates the constr
   const candidates: PortfolioAutoScheduleCandidate[] = [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ]
-  const text = buildPortfolioAutoSchedulePrompt({ authority: record, candidates })
-  assert.ok(text.startsWith(PORTFOLIO_AUTO_SCHEDULE_MARKER))
-  assert.match(text, /worker\.globalMaxConcurrent/u)
-  assert.match(text, /worker\.maxConcurrent/u)
-  assert.match(text, /feature-level lease/u)
-  assert.match(text, /serial integration queue/u)
-  assert.match(text, /Never name a pair outside this list/u)
-  assert.match(text, /\/ws\/one alpha/u)
-  assert.match(text, /planRequired/u, 'the wake asks the controller to re-read the current plan frontier')
-  assert.match(text, /plan-stale/u, 'the wake names the pre-grant stale-plan refusal')
-  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
-  assert.ok(line, 'the message carries a machine-readable pairs line')
-  assert.deepEqual(JSON.parse(line.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
-    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
-  ])
-  assert.equal(text.includes('gamma'), false)
+  const notification = buildPortfolioAutoScheduleNotification({
+    authority: record,
+    controllerSessionId: 'portfolio-controller',
+    candidates,
+  })
+  assert.equal(notification.kind, PORTFOLIO_AUTO_SCHEDULE_MARKER)
+  assert.equal(notification.disposition, 'actionable')
+  assert.equal(notification.lane, 'controller-schedule:portfolio-controller')
+  assert.equal(notification.feature, '*')
+  assert.equal(notification.action, 'schedule')
+  assert.equal(notification.version, portfolioAutoScheduleStateVersion(candidates))
+  assert.match(notification.version, /^[0-9a-f]{64}$/u)
+  assert.deepEqual(notification.actions, {
+    auth: record.id,
+    authScope: describePortfolioRunAuthorityScope(record.scope),
+    ws: [{ w: '/ws/one', f: 'alpha', r: ['alpha/01'] }],
+    un: [],
+  }, 'only the necessary pair fields and the authority identity are copied into the card')
+  assert.deepEqual(notification.read, { t: 'superagent_portfolio', a: 'status' })
+  // The preview is capped at 160 characters: the feature and trigger come
+  // before any long Workspace path so the reason survives truncation; the
+  // paths stay in the action fields.
+  assert.match(notification.preview, /alpha \[ready Tasks: alpha\/01\]/u)
+  assert.match(notification.next, /planRequired/u, 'the card tells the controller to re-read the current plan frontier')
+  assert.match(notification.next, /plan-stale/u, 'the card names the pre-grant stale-plan refusal')
+  assert.match(notification.next, /empty plan/u, 'the card names the empty-plan case for a review-only pair')
+  assert.equal(notification.preview.includes('gamma'), false)
 
-  const state = promptState(text)
-  assert.ok(state, 'the message carries a machine-readable state line')
-  assert.equal(state.version, portfolioAutoScheduleStateVersion(candidates))
-  assert.match(state.version, /^[0-9a-f]{64}$/u)
-  assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
+  const card = buildSessionNotificationCard(notification, new Date(NOW))
+  assert.equal(card.at, new Date(NOW).toISOString())
+  assert.ok(card.c >= card.p.length)
+  assert.equal(JSON.parse(sessionNotificationText(card)).k, PORTFOLIO_AUTO_SCHEDULE_MARKER)
 })
 
 test('the auto-schedule state version is a deterministic content fingerprint of the candidate snapshot', () => {
@@ -353,11 +399,11 @@ function schedulerDeps(overrides: {
   controllerSessionId?: string
   controllerStatus?: 'idle' | 'running'
   candidates?: PortfolioAutoScheduleCandidate[]
-  prompts?: SessionPromptRequest[]
+  deliveries?: SessionNotificationDelivery[]
   warn?: unknown[]
   now?: () => number
 } = {}): PortfolioAutoSchedulerDeps {
-  const prompts = overrides.prompts ?? []
+  const deliveries = overrides.deliveries ?? []
   const candidates = overrides.candidates ?? [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ]
@@ -421,9 +467,8 @@ function schedulerDeps(overrides: {
       agent: () => (overrides.controllerStatus === 'running'
         ? ({ id: 'portfolio-controller', status: 'running' } as unknown as Agent)
         : undefined),
-      prompt: async (request) => {
-        prompts.push(request)
-        return { accepted: true }
+      deliver: async (delivery) => {
+        deliveries.push(delivery)
       },
       warn: (...args) => {
         overrides.warn?.push(args)
@@ -447,57 +492,62 @@ test('the scheduler wakes the controller for a review-only or verification-retry
       verificationRetry: ['beta/01'],
     },
   ]) {
-    const prompts: SessionPromptRequest[] = []
+    const deliveries: SessionNotificationDelivery[] = []
     const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: candidate.feature }] })
-    const deps = schedulerDeps({ authority: active, prompts, candidates: [candidate] })
+    const deps = schedulerDeps({ authority: active, deliveries, candidates: [candidate] })
     const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
     const tick = await scheduler.tick()
     assert.equal(tick.status, 'prompted', `${candidate.feature} must wake the controller`)
     assert.deepEqual(tick.candidates, [candidate])
-    assert.equal(prompts.length, 1)
-    const text = prompts[0]!.content.map(part => part.type === 'text' ? part.text : '').join('')
-    assert.ok(text.includes(PORTFOLIO_AUTO_SCHEDULE_MARKER))
-    assert.match(text, /need a run/u)
-    const pairsLine = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
-    assert.ok(pairsLine)
-    assert.deepEqual(JSON.parse(pairsLine.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
-      { workspace: '/ws/one', feature: candidate.feature, ready: [] },
-    ], 'the machine-readable pairs snapshot carries the unchanged pending-only ready list')
+    assert.equal(deliveries.length, 1)
+    const delivery = deliveries[0]!
+    assertCompactWakeCard(delivery)
+    assert.equal(delivery.target.kind, 'agent')
+    assert.match(delivery.card.p, /need a run/u)
+    assert.deepEqual(cardPairs(delivery), [
+      {
+        w: '/ws/one',
+        f: candidate.feature,
+        r: [],
+        ...(candidate.awaitingIntegration === undefined ? {} : { i: ['alpha/01'] }),
+        ...(candidate.verificationRetry === undefined ? {} : { y: ['beta/01'] }),
+      },
+    ], 'the card action fields carry the unchanged pending-only ready list plus the run trigger ids')
     if (candidate.awaitingIntegration !== undefined) {
-      assert.match(text, /awaiting integration \(review\): alpha\/01/u)
+      assert.match(delivery.card.p, /awaiting integration \(review\): alpha\/01/u)
     } else {
-      assert.match(text, /awaiting verification retry: beta\/01/u)
-      assert.match(text, /empty plan/u, 'the wake tells the controller an empty plan is right for this pair')
+      assert.match(delivery.card.p, /awaiting verification retry: beta\/01/u)
+      assert.match(delivery.card.n, /empty plan/u, 'the card tells the controller an empty plan is right for this pair')
     }
   }
 })
 
 test('the scheduler wakes an idle or cold controller once per candidate signature', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
-  const deps = schedulerDeps({ authority: active, prompts })
+  const deps = schedulerDeps({ authority: active, deliveries })
   const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
 
   const first = await scheduler.tick()
   assert.equal(first.status, 'prompted')
-  assert.equal(prompts.length, 1)
-  const text = prompts[0]!.content.map(part => part.type === 'text' ? part.text : '').join('')
-  assert.ok(text.includes(PORTFOLIO_AUTO_SCHEDULE_MARKER))
-  assert.ok(text.includes('/ws/one alpha'))
+  assert.equal(deliveries.length, 1)
+  const delivery = deliveries[0]!
+  assertCompactWakeCard(delivery)
+  assert.match(delivery.card.p, /alpha \[ready Tasks: alpha\/01\]/u)
 
   const second = await scheduler.tick()
   assert.equal(second.status, 'already-prompted')
-  assert.equal(prompts.length, 1, 'the same ready set is not prompted twice')
+  assert.equal(deliveries.length, 1, 'the same ready set is not prompted twice')
 
   // A busy controller is never interrupted; the next idle sweep retries.
-  const busyPrompts: SessionPromptRequest[] = []
+  const busyDeliveries: SessionNotificationDelivery[] = []
   const busy = createPortfolioAutoScheduler(schedulerDeps({
     authority: active,
     controllerStatus: 'running',
-    prompts: busyPrompts,
+    deliveries: busyDeliveries,
   }), { now: () => NOW })
   assert.equal((await busy.tick()).status, 'busy')
-  assert.equal(busyPrompts.length, 0)
+  assert.equal(busyDeliveries.length, 0)
 
   // Revoking stops the sweep. A later, different grant wakes again.
   const revokedState: { version: 1; authority: PortfolioRunAuthorityRecord } = {
@@ -505,35 +555,35 @@ test('the scheduler wakes an idle or cold controller once per candidate signatur
     authority: active,
   }
   revokePortfolioRunAuthority(revokedState, { revokedBy: 'human:owner', now: NOW + 1000 })
-  const revokedDeps = schedulerDeps({ authority: revokedState.authority, prompts })
+  const revokedDeps = schedulerDeps({ authority: revokedState.authority, deliveries })
   const revokedScheduler = createPortfolioAutoScheduler(revokedDeps, { now: () => NOW + 1000 })
   assert.equal((await revokedScheduler.tick()).status, 'inactive')
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 
-  deps.authorities.read = async () => ({
-    version: 1,
-    authority: authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] }),
-  })
+  // A re-grant is one durable record (a new id and update time), not a new
+  // record per read: the scheduler must deliver it as a fresh wake.
+  const regrantedAuthority = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
+  deps.authorities.read = async () => ({ version: 1, authority: regrantedAuthority })
   const regranted = await scheduler.tick()
   assert.equal(regranted.status, 'prompted', 'a new grant/update time is a new signature')
-  assert.equal(prompts.length, 2)
+  assert.equal(deliveries.length, 2)
 })
 
 test('a wake carries the state version and capturedAt of the live candidates at message generation', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
   const candidates: PortfolioAutoScheduleCandidate[] = [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ]
-  const deps = schedulerDeps({ authority: active, prompts, candidates })
+  const deps = schedulerDeps({ authority: active, deliveries, candidates })
   let clock = NOW
   const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock, wakeRetryMs: 10_000 })
 
   assert.equal((await scheduler.tick()).status, 'prompted')
-  const first = promptState(promptText(prompts[0]!))
-  assert.ok(first, 'the first wake carries a state line')
-  assert.equal(first.version, portfolioAutoScheduleStateVersion(candidates))
-  assert.equal(first.capturedAt, new Date(NOW).toISOString())
+  const first = deliveries[0]!
+  assertCompactWakeCard(first)
+  assert.equal(first.card.ver, portfolioAutoScheduleStateVersion(candidates))
+  assert.equal(first.card.at, new Date(NOW).toISOString())
 
   // After the tick scanned the state, and before the next message is
   // generated, the live readiness moves on: alpha/02 becomes ready. The next
@@ -542,30 +592,27 @@ test('a wake carries the state version and capturedAt of the live candidates at 
   candidates[0] = { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01', 'alpha/02'] }
   clock += 10_000
   assert.equal((await scheduler.tick()).status, 'prompted')
-  const text = promptText(prompts[1]!)
-  const second = promptState(text)
-  assert.ok(second, 'the retry wake carries a state line')
-  assert.equal(second.version, portfolioAutoScheduleStateVersion(candidates))
-  assert.notEqual(second.version, first.version, 'the changed state yields a different version')
-  assert.equal(second.capturedAt, new Date(clock).toISOString())
-  assert.match(text, /alpha\/01, alpha\/02/u, 'the message names the post-change ready Tasks')
-  const pairs = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
-  assert.ok(pairs)
-  assert.deepEqual(JSON.parse(pairs.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
-    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01', 'alpha/02'] },
+  const second = deliveries[1]!
+  assertCompactWakeCard(second)
+  assert.equal(second.card.ver, portfolioAutoScheduleStateVersion(candidates))
+  assert.notEqual(second.card.ver, first.card.ver, 'the changed state yields a different version')
+  assert.equal(second.card.at, new Date(clock).toISOString())
+  assert.match(second.card.p, /alpha\/01, alpha\/02/u, 'the card names the post-change ready Tasks')
+  assert.deepEqual(cardPairs(second), [
+    { w: '/ws/one', f: 'alpha', r: ['alpha/01', 'alpha/02'] },
   ])
 })
 
-test('the scheduler never prompts when the authorized scope has no ready feature', async () => {
-  const prompts: SessionPromptRequest[] = []
+test('the scheduler never wakes anyone when the authorized scope has no ready feature', async () => {
+  const deliveries: SessionNotificationDelivery[] = []
   const scheduler = createPortfolioAutoScheduler(schedulerDeps({
     authority: authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] }),
     candidates: [],
-    prompts,
+    deliveries,
   }), { now: () => NOW })
   const result = await scheduler.tick()
   assert.equal(result.status, 'no-candidates')
-  assert.equal(prompts.length, 0)
+  assert.equal(deliveries.length, 0)
 })
 
 test('a failed wake is not retried for the same candidate set until the backoff elapses', async () => {
@@ -573,7 +620,7 @@ test('a failed wake is not retried for the same candidate set until the backoff 
   const warnings: unknown[] = []
   let attempts = 0
   const deps = schedulerDeps({ authority: active, warn: warnings })
-  deps.runtime.prompt = async () => {
+  deps.runtime.deliver = async () => {
     attempts += 1
     throw new Error('controller session is not resumable')
   }
@@ -591,10 +638,10 @@ test('a failed wake is not retried for the same candidate set until the backoff 
 })
 
 test('an unanswered wake is retried a bounded number of times and then exposed as woken-not-started', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
   let clock = NOW
-  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, prompts }), {
+  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, deliveries }), {
     now: () => clock,
     wakeRetryMs: 10_000,
     maxWakeAttempts: 3,
@@ -602,7 +649,7 @@ test('an unanswered wake is retried a bounded number of times and then exposed a
 
   const first = await scheduler.tick()
   assert.equal(first.status, 'prompted')
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
   let state = scheduler.snapshot()
   assert.equal(state?.awaitingStart, true, 'a delivered wake is readable as woken but not started')
   assert.equal(state?.wakeAttempts, 1)
@@ -614,27 +661,27 @@ test('an unanswered wake is retried a bounded number of times and then exposed a
   // Inside the retry window the same signature is not prompted again.
   clock += 9_999
   assert.equal((await scheduler.tick()).status, 'already-prompted')
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 
   // The window elapses: the Host re-wakes the controller for the same candidates.
   clock += 1
   assert.equal((await scheduler.tick()).status, 'prompted')
-  assert.equal(prompts.length, 2)
+  assert.equal(deliveries.length, 2)
   assert.equal(scheduler.snapshot()?.wakeAttempts, 2)
 
   // Third and last attempt.
   clock += 10_000
   assert.equal((await scheduler.tick()).status, 'prompted')
-  assert.equal(prompts.length, 3)
+  assert.equal(deliveries.length, 3)
 
   // The retry budget is bounded: no further prompt is sent for this signature.
   clock += 10_000
   const exhausted = await scheduler.tick()
   assert.equal(exhausted.status, 'woken-not-started')
-  assert.equal(prompts.length, 3)
+  assert.equal(deliveries.length, 3)
   clock += 10 * 60_000
   assert.equal((await scheduler.tick()).status, 'woken-not-started')
-  assert.equal(prompts.length, 3, 'the exhausted retry budget never prompts again')
+  assert.equal(deliveries.length, 3, 'the exhausted retry budget never deliveries again')
 
   state = scheduler.snapshot()
   assert.equal(state?.status, 'woken-not-started')
@@ -646,7 +693,7 @@ test('an unanswered wake is retried a bounded number of times and then exposed a
 })
 
 test('a changed candidate set clears the woken-not-started state and starts a fresh bounded retry', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const candidates: PortfolioAutoScheduleCandidate[] = [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ]
@@ -658,7 +705,7 @@ test('a changed candidate set clears the woken-not-started state and starts a fr
     ],
   })
   let clock = NOW
-  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, prompts, candidates }), {
+  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, deliveries, candidates }), {
     now: () => clock,
     wakeRetryMs: 10_000,
     maxWakeAttempts: 1,
@@ -667,7 +714,7 @@ test('a changed candidate set clears the woken-not-started state and starts a fr
   assert.equal((await scheduler.tick()).status, 'prompted')
   clock += 10_000
   assert.equal((await scheduler.tick()).status, 'woken-not-started')
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 
   // The controller delegated alpha and a newly ready beta appears: that is a
   // new candidate signature, so the wake budget resets and beta is prompted.
@@ -676,7 +723,7 @@ test('a changed candidate set clears the woken-not-started state and starts a fr
   // state holds the idle backoff window open, so step past it first.
   clock += 1000
   assert.equal((await scheduler.tick()).status, 'prompted')
-  assert.equal(prompts.length, 2)
+  assert.equal(deliveries.length, 2)
   assert.equal(scheduler.snapshot()?.wakeAttempts, 1)
   assert.equal(scheduler.snapshot()?.status, 'prompted')
 
@@ -687,7 +734,7 @@ test('a changed candidate set clears the woken-not-started state and starts a fr
   assert.equal(scheduler.snapshot()?.wakeAttempts, 0)
 
 test('the idle backoff skips duplicate scans yet still rescans when scheduling state changes', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const active = authority({
     kind: 'selected',
     items: [
@@ -698,7 +745,7 @@ test('the idle backoff skips duplicate scans yet still rescans when scheduling s
   const candidates: PortfolioAutoScheduleCandidate[] = [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ]
-  const deps = schedulerDeps({ authority: active, prompts, candidates })
+  const deps = schedulerDeps({ authority: active, deliveries, candidates })
   let specProbes = 0
   let readinessProbes = 0
   deps.hasSpec = async () => {
@@ -760,7 +807,7 @@ test('the idle backoff skips duplicate scans yet still rescans when scheduling s
   assert.equal(specProbes, idleProbes.spec + 2)
   clock += 60_000
   assert.equal((await scheduler.tick()).status, 'prompted')
-  assert.equal(prompts.length, 2, 'the newly ready in-scope feature was woken after the backoff')
+  assert.equal(deliveries.length, 2, 'the newly ready in-scope feature was woken after the backoff')
   assert.equal(specProbes, idleProbes.spec + 4, 'the post-backoff sweep probed alpha and beta')
 
   // A changed ready Task set for the same feature is a changed wake signature:
@@ -769,15 +816,14 @@ test('the idle backoff skips duplicate scans yet still rescans when scheduling s
   candidates[1] = { workspace: '/ws/one', feature: 'beta', ready: ['beta/01', 'beta/02'] }
   clock += 60_000
   assert.equal((await scheduler.tick()).status, 'prompted')
-  assert.equal(prompts.length, 3)
-  const text = prompts[2]!.content.map(part => part.type === 'text' ? part.text : '').join('')
-  assert.ok(text.includes('beta/01, beta/02'), 'the new wake names the newly ready Task')
+  assert.equal(deliveries.length, 3)
+  assert.match(deliveries[2]!.card.p, /beta\/01, beta\/02/u, 'the new wake names the newly ready Task')
 })
 
 test('an idle sweep with no ready candidate also backs off', async () => {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
-  const deps = schedulerDeps({ authority: active, prompts, candidates: [] })
+  const deps = schedulerDeps({ authority: active, deliveries, candidates: [] })
   let specProbes = 0
   deps.hasSpec = async () => {
     specProbes += 1
@@ -791,7 +837,7 @@ test('an idle sweep with no ready candidate also backs off', async () => {
     clock += 1000
     assert.equal((await scheduler.tick()).status, 'no-candidates')
   }
-  assert.equal(prompts.length, 0)
+  assert.equal(deliveries.length, 0)
   assert.ok(
     specProbes <= 5,
     `ten idle seconds probed spec.md ${specProbes} times; without a backoff it is 11`,
@@ -1263,7 +1309,7 @@ test('an empty Workspace says the missing piece is the spec, not the tickets', a
     grants: grantStore(),
     runtime: {
       agent: () => undefined,
-      prompt: async () => {
+      deliver: async () => {
         throw new Error('an empty Workspace must never be woken for a run')
       },
       warn: () => {},
@@ -1395,13 +1441,14 @@ test('a compliant pending ticket keeps scheduling unchanged and its Docs domain 
   assert.deepEqual(scan.unschedulable, [])
 })
 
-test('the wake message names the unschedulable features without making them candidates', () => {
+test('the wake card names the unschedulable features without making them candidates', () => {
   const record = authority({
     kind: 'selected',
     items: [{ workspace: '/ws/one', feature: 'alpha' }],
   })
-  const text = buildPortfolioAutoSchedulePrompt({
+  const notification = buildPortfolioAutoScheduleNotification({
     authority: record,
+    controllerSessionId: 'portfolio-controller',
     candidates: [{ workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] }],
     unschedulable: [{
       workspace: '/ws/one',
@@ -1415,18 +1462,15 @@ test('the wake message names the unschedulable features without making them cand
     }],
     language: 'zh',
   })
-  assert.match(text, /cannot start a run right now/u)
-  assert.match(text, /demo/u)
-  assert.match(text, /workspace-to-spec/u)
-  assert.doesNotMatch(
-    text,
-    /- \/ws\/one demo \(/u,
-    'the candidate block names ready pairs only; the unschedulable pair appears in its own block',
-  )
-  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
-  assert.deepEqual(JSON.parse(line!.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
-    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
-  ])
+  assert.match(notification.preview, /cannot start a run right now/u)
+  assert.match(notification.preview, /demo/u)
+  assert.match(notification.preview, /workspace-to-spec/u)
+  assert.deepEqual(notification.actions?.ws, [
+    { w: '/ws/one', f: 'alpha', r: ['alpha/01'] },
+  ], 'the candidate field names ready pairs only')
+  assert.deepEqual(notification.actions?.un, [
+    { w: '/ws/one', f: 'demo', why: 'spec-missing' },
+  ], 'the unschedulable pair appears in its own field with the shared reason')
 })
 
 async function dependencyFeature(
@@ -1863,9 +1907,12 @@ test('a dependency cycle leaves one structured repair request and recovers after
       return await mutate(ledger)
     },
   }
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const warnings: unknown[] = []
   let clock = NOW
+  // One durable record, like the real store: a fresh record per read would
+  // look like a replaced authority to the pre-delivery version check.
+  const cycleAuthority = authority({ kind: 'selected', items: [{ workspace: root, feature: 'demo' }] })
   const deps: PortfolioAutoSchedulerDeps = {
     controller: {
       read: async () => ({
@@ -1881,10 +1928,7 @@ test('a dependency cycle leaves one structured repair request and recovers after
     authorities: {
       read: async () => ({
         version: 1,
-        authority: authority({
-          kind: 'selected',
-          items: [{ workspace: root, feature: 'demo' }],
-        }),
+        authority: cycleAuthority,
       }),
     },
     workspace: { list: async () => workspaceList([root]) },
@@ -1894,14 +1938,14 @@ test('a dependency cycle leaves one structured repair request and recovers after
     repairRequests: store,
     runtime: {
       agent: () => undefined,
-      prompt: async (request) => { prompts.push(request); return {} },
+      deliver: async (delivery) => { deliveries.push(delivery) },
       warn: (...args) => { warnings.push(args) },
     },
   }
   const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
   const first = await scheduler.tick()
   assert.equal(first.status, 'no-candidates')
-  assert.equal(prompts.length, 0, 'a cycle is refused, not woken as a candidate')
+  assert.equal(deliveries.length, 0, 'a cycle is refused, not woken as a candidate')
   assert.equal(
     warnings.some(args => String((args as unknown[])[0] ?? '').includes('recording a dependency-graph repair request failed')),
     false,
@@ -1942,7 +1986,7 @@ test('a dependency cycle leaves one structured repair request and recovers after
     { workspace: root, feature: 'demo', ready: ['demo/03'] },
   ])
   assert.deepEqual(recovered.unschedulable, [])
-  assert.equal(prompts.length, 1, 'the recovered feature is woken exactly once')
+  assert.equal(deliveries.length, 1, 'the recovered feature is woken exactly once')
   scheduler.stop()
 })
 

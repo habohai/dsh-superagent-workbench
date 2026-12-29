@@ -12,6 +12,10 @@ import {
   PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
   PORTFOLIO_CONTROLLER_WORKSPACE_TITLE,
+  PORTFOLIO_HANDOFF_ACTION,
+  PORTFOLIO_HANDOFF_NOTIFICATION_KIND,
+  buildPortfolioHandoffNotification,
+  isBatchInvocationEvidence,
   missingPlanTaskIds,
   portfolioControllerDshWorkspaceServices,
   portfolioControllerPrompt,
@@ -22,6 +26,12 @@ import {
   requiredPlanTaskIds,
   syncPortfolioControllerDshWorkspace,
 } from '../src/portfolio-controller.js'
+import {
+  SESSION_NOTIFICATION_SOURCE_KIND,
+  buildSessionNotificationCard,
+  createSessionNotificationMessage,
+  sessionNotificationText,
+} from '../src/session-notifications.js'
 import { resolvePlanEntries } from '../src/workspace-run/plan.js'
 import { FEISHU_SEND_TOOL_NAME } from '../src/notification-transport.js'
 import { renderSchedulabilityLine } from '../src/feature-schedulability.js'
@@ -538,4 +548,86 @@ test('controller status names the one schedulability reason with the shared pane
     portfolioControllerScopes.set(previousController)
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('the requirement handoff is a compact non-user Host notification card, not the old relay message', () => {
+  const notification = buildPortfolioHandoffNotification({
+    workspace: '/ws/one',
+    workspaceTitle: 'workspace-one',
+    feature: 'demo',
+    controllerSessionId: 'portfolio-controller',
+    capturedAt: '2026-12-29T00:00:00.000Z',
+  })
+  assert.equal(notification.kind, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+  assert.equal(notification.action, PORTFOLIO_HANDOFF_ACTION)
+  assert.equal(notification.disposition, 'actionable')
+  assert.equal(notification.lane, 'controller-handoff:portfolio-controller')
+  assert.equal(notification.feature, 'demo')
+  assert.deepEqual(notification.actions, {
+    ws: '/ws/one',
+    wt: 'workspace-one',
+    f: 'demo',
+    by: 'domain-lead',
+  }, 'only the fields batch_authorize needs are copied into the card')
+  assert.deepEqual(notification.read, {
+    t: 'superagent_portfolio',
+    a: 'status',
+    w: '/ws/one',
+    f: 'demo',
+  })
+  assert.match(notification.next, /batch_authorize/u)
+  assert.match(notification.next, /batch_open/u)
+  assert.match(notification.preview, /workspace-one\.demo/u)
+
+  const card = buildSessionNotificationCard(notification, new Date('2026-12-29T00:00:00.000Z'))
+  assert.equal(card.k, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+  assert.equal(card.at, '2026-12-29T00:00:00.000Z')
+  assert.ok(card.c >= card.p.length)
+  const text = sessionNotificationText(card)
+  assert.equal(text.split('\n').length, 1, 'the body is one compact JSON line')
+  assert.equal(JSON.parse(text).a.ws, '/ws/one')
+
+  // The delivered message is a non-user source message, so DSH renders the
+  // Host notification card instead of a plain user bubble; the old relay line
+  // and the old protocol payload are gone.
+  const message = createSessionNotificationMessage(card, notification)
+  assert.equal(message.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND)
+  assert.equal(message.source?.notification, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+  const body = message.content.map(block => (block.type === 'text' ? block.text : '')).join('')
+  assert.equal(body.includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'), false)
+  assert.equal(body.startsWith('/workspace-dispatch '), false)
+  assert.ok(body.startsWith('{'), 'the body is the compact card')
+})
+
+test('only the human command, the skill injection or the handoff card authorizes a batch', () => {
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: 'skill-invocation', name: 'workspace-dispatch' },
+    content: [{ type: 'text', text: 'instructions' }],
+  }), true)
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '/workspace-dispatch workspace-one.demo' }],
+  }), true)
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: SESSION_NOTIFICATION_SOURCE_KIND, notification: PORTFOLIO_HANDOFF_NOTIFICATION_KIND },
+    content: [{ type: 'text', text: '{"v":1}' }],
+  }), true)
+  // Every other Host notification authorizes nothing, even with the same lane.
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: SESSION_NOTIFICATION_SOURCE_KIND, notification: 'SUPERAGENT_AUTO_SCHEDULE' },
+    content: [{ type: 'text', text: '{"v":1}' }],
+  }), false, 'the auto-schedule wake authorizes no batch')
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: SESSION_NOTIFICATION_SOURCE_KIND, notification: 'repair-wake' },
+    content: [{ type: 'text', text: '{"v":1}' }],
+  }), false)
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'please dispatch the requirement' }],
+  }), false)
+  assert.equal(isBatchInvocationEvidence({
+    source: { kind: 'model' },
+    content: [{ type: 'text', text: '/workspace-dispatch workspace-one.demo' }],
+  }), false, 'a model-authored message is never human invocation evidence')
+  assert.equal(isBatchInvocationEvidence({ source: undefined }), false)
 })

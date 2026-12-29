@@ -87,6 +87,13 @@ import type {
   WorkspaceRunTaskPlan,
 } from './workspace-run-operations.js'
 import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
+import { wakeupStateVersion } from './wakeup-state-version.js'
+import {
+  SESSION_NOTIFICATION_SOURCE_KIND,
+  SessionNotificationQueue,
+  createAgentSessionNotificationDeliverer,
+} from './session-notifications.js'
+import type { SessionNotificationInput } from './session-notifications.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStage, FeatureStateOperations } from './feature-state.js'
 
@@ -1060,33 +1067,124 @@ function messageContentText(content: readonly unknown[]): string {
   return lines.join('')
 }
 
+/** Short notification kind of the Domain Lead requirement handoff card. */
+export const PORTFOLIO_HANDOFF_NOTIFICATION_KIND = 'requirement-handoff'
+
+/** Action the controller must take after the handoff card (part of the coalescing key). */
+export const PORTFOLIO_HANDOFF_ACTION = 'authorize'
+
+/** Prefix of the per-controller handoff lane the shared notification queue merges on. */
+export const PORTFOLIO_HANDOFF_LANE_PREFIX = 'controller-handoff:'
+
 /**
- * Sequence of the latest explicit human `/workspace-dispatch` invocation in one
- * Session. The command is the authorization evidence:
- * the Host accepts it either as a real skill invocation or as a user message
- * whose first line names the skill.
+ * Build the actionable Host notification card for one requirement handoff.
+ *
+ * The Domain Lead panel click (or the Domain Lead's own
+ * `/workspace-dispatch <feature>`) reaches the Host as the `superagent_workspace`
+ * `run-requirement` action; the Host then hands exactly that one requirement to
+ * the Portfolio Controller as a non-user Host notification card instead of a
+ * plain user message with the old `SUPERAGENT_PANEL_RUN_REQUIREMENT` payload.
+ * The card keeps only what `batch_authorize` needs (`ws` / `wt` / `f`), states
+ * the next step and points at `superagent_portfolio` `status` for the current
+ * `planRequired` frontier and run triggers. The long prose (why the Domain Lead
+ * may not grant, the batch flow rules) stays in the controller prime and the
+ * `workspace-dispatch` skill instead of the context.
+ * @param input - the handed-over requirement, its Workspace and the receiving
+ *   controller Session, plus the optional time those values were read.
+ * @returns the notification facts for the shared Host notification card layer.
+ */
+export function buildPortfolioHandoffNotification(input: {
+  /** Canonical Workspace root the requirement lives in. */
+  workspace: string
+  /** Workspace title the Domain Lead and the panel use. */
+  workspaceTitle: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Portfolio Controller Session that receives the card. */
+  controllerSessionId: string
+  capturedAt?: string
+}): SessionNotificationInput {
+  const item = JSON.stringify([{ workspace: input.workspace, feature: input.feature }])
+  return {
+    kind: PORTFOLIO_HANDOFF_NOTIFICATION_KIND,
+    lane: `${PORTFOLIO_HANDOFF_LANE_PREFIX}${input.controllerSessionId}`,
+    feature: input.feature,
+    action: PORTFOLIO_HANDOFF_ACTION,
+    decision: input.workspace,
+    disposition: 'actionable',
+    version: wakeupStateVersion(['handoff', input.workspace, input.feature, input.controllerSessionId]),
+    preview: `Requirement handoff: ${input.workspaceTitle}.${input.feature} of Workspace ${input.workspace} — `
+      + 'the Domain Lead handed this one requirement to the Portfolio Controller and issued no grant.',
+    next: `Authorize exactly this pair now: superagent_portfolio {"action":"batch_authorize","items":${item}}, `
+      + 'then read its status row for the current planRequired list and open the batch with batch_open and the '
+      + 'Task Packet plan built from that list. This card is the relayed human /workspace-dispatch invocation for '
+      + 'this pair: authorize no other pair, never invent repositories, acceptance criteria, permissions or write '
+      + 'boundaries, and never issue a grant outside the ordinary batch flow.',
+    actions: { ws: input.workspace, wt: input.workspaceTitle, f: input.feature, by: 'domain-lead' },
+    read: { t: 'superagent_portfolio', a: 'status', w: input.workspace, f: input.feature },
+    ...(input.capturedAt === undefined ? {} : { at: input.capturedAt }),
+  }
+}
+
+/** The recorded `user/message` fields batch authorization reads. */
+export interface BatchInvocationMessage {
+  source?: { kind?: unknown; name?: unknown; notification?: unknown }
+  content?: readonly unknown[]
+}
+
+/**
+ * Whether one recorded message is `/workspace-dispatch` authorization
+ * evidence.
+ *
+ * Three forms count, and nothing else does:
+ * - DSH's own `skill-invocation` injection for the `workspace-dispatch` skill;
+ * - a human message whose first line names the skill (`/workspace-dispatch ...`);
+ * - the Host-authored requirement handoff card the Domain Lead panel produces
+ *   (`superagent-session-notification` with the handoff notification kind).
+ *
+ * Every other Host notification (the auto-schedule wake, a repair request) and
+ * every other message never authorizes a batch.
+ * @param message - the recorded `user/message` source and content.
+ * @returns true when this message is authorization evidence.
+ */
+export function isBatchInvocationEvidence(message: BatchInvocationMessage): boolean {
+  const source = message.source
+  if (source === undefined || source === null || typeof source !== 'object') return false
+  if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
+    return source.name === WORKSPACE_DISPATCH_SKILL_NAME
+  }
+  if (source.kind === SESSION_NOTIFICATION_SOURCE_KIND) {
+    // The Domain Lead panel handover: the Host relayed the human click as the
+    // requirement handoff card, so that card is this pair's authorization
+    // evidence. A different Host notification is never authorization.
+    return source.notification === PORTFOLIO_HANDOFF_NOTIFICATION_KIND
+  }
+  if (source.kind !== 'user') return false
+  const text = messageContentText(message.content ?? []).trim()
+  const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
+  return firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
+    || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
+}
+
+/**
+ * Sequence of the latest `/workspace-dispatch` authorization evidence in one
+ * Session.
+ *
+ * The command is the authorization evidence. The Host accepts it as a real
+ * skill invocation, as a user message whose first line names the skill (a human
+ * command), or as the Host-authored requirement handoff card the Domain Lead
+ * panel produced. Only that one notification kind counts: every other Host
+ * notification (the auto-schedule wake, a repair request) authorizes nothing.
+ * @param ctx - real DSH Host context.
+ * @param sessionId - the Portfolio Controller Session to read.
+ * @returns the sequence of the latest authorization evidence, when there is one.
  */
 async function latestBatchInvocationSeq(ctx: Context, sessionId: string): Promise<number | undefined> {
   const snapshot = await ctx.sessionQuery.readSession(SessionId(sessionId))
   let latest: number | undefined
   for (const event of snapshot.events) {
     if (event.type !== 'user/message') continue
-    const message = event.data as {
-      source?: { kind?: unknown; name?: unknown }
-      content?: readonly unknown[]
-    }
-    const source = message.source
-    if (source === undefined || source === null || typeof source !== 'object') continue
-    let matches = false
-    if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
-      matches = source.name === WORKSPACE_DISPATCH_SKILL_NAME
-    } else if (source.kind === 'user') {
-      const text = messageContentText(message.content ?? []).trim()
-      const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
-        || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
-    }
-    if (!matches) continue
+    if (!isBatchInvocationEvidence(event.data as BatchInvocationMessage)) continue
     const seq = Number(event.seq)
     if (!Number.isFinite(seq)) continue
     latest = latest === undefined ? seq : Math.max(latest, seq)
@@ -1184,6 +1282,15 @@ export function createPortfolioControllerOperations(
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
   let planningFeatureStates: FeatureStateOperations | undefined
+  // One coalescing queue for the requirement handoffs: the card is delivered
+  // through the ordinary Agent inbox (queue semantics, a live turn is never
+  // steered, a cold controller is resolved and resumed) and a newer handoff of
+  // the same workspace / feature replaces a still-queued older one.
+  const handoffNotifications = new SessionNotificationQueue(
+    createAgentSessionNotificationDeliverer({
+      resolveAgent: sessionId => ctx.sessionController.resolveAgent(sessionId),
+    }),
+  )
 
   function planningFeatureStateOperations(): FeatureStateOperations {
     if (planningFeatureStates === undefined) {
@@ -2103,36 +2210,38 @@ export function createPortfolioControllerOperations(
           `Could not prepare the Portfolio Controller Session to hand over requirement ${JSON.stringify(feature)}: ${errorText(error)}`,
         )
       }
-      // The first line is the human /workspace-dispatch command the Host is
-      // relaying on the human's click. The controller Session reads it as user
-      // input (and DSH injects the workspace-dispatch skill for it), consumes
-      // its sequence when authorizing the batch, and alone issues the grant.
-      const text = [
-        `/workspace-dispatch ${bound.title}.${feature}`,
-        '',
-        `SUPERAGENT_PANEL_RUN_REQUIREMENT ${JSON.stringify({
-          workspace: bound.root,
-          workspaceTitle: bound.title,
-          feature,
-        })}`,
-        '',
-        'The human handed this one requirement to the Portfolio Controller from the Domain Lead Session '
-          + '(the Domain Lead panel, or /workspace-dispatch with this requirement). '
-          + 'The Host relayed it as their human /workspace-dispatch instruction. '
-          + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
-          + 'the Domain Lead itself issued no grant.',
-      ].join('\n')
-      try {
-        await ctx.sessionController.prompt({
-          requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
-          sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
-          mode: 'queue',
-          content: [{ type: 'text', text }],
-        }, input.signal ?? new AbortController().signal)
-      } catch (error) {
+      // The handoff is one non-user Host notification card: the compact card
+      // names the pair and the next step, and its own event is the
+      // authorization evidence `batch_authorize` consumes (see
+      // `latestBatchInvocationSeq`). The controller alone issues the grant.
+      const notification = buildPortfolioHandoffNotification({
+        workspace: bound.root,
+        workspaceTitle: bound.title,
+        feature,
+        controllerSessionId: controller.sessionId,
+        capturedAt: new Date().toISOString(),
+      })
+      const enqueued = handoffNotifications.enqueue({
+        target: { sessionId: controller.sessionId, kind: 'agent' },
+        notification,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const flushed = enqueued.queued
+        ? await handoffNotifications.flush()
+        : { delivered: [], skipped: [] }
+      const delivered = flushed.delivered.find(entry => (
+        entry.target.sessionId === controller.sessionId && entry.card.ver === notification.version
+      ))
+      if (delivered === undefined) {
+        const failure = enqueued.queued
+          ? flushed.skipped.find(entry => entry.key === enqueued.key)
+          : undefined
+        const reason = failure?.reason ?? enqueued.reason ?? 'not-delivered'
         throw new WorkspaceOperationError(
           'requirement-handoff-failed',
-          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: ${errorText(error)}`,
+          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: `
+            + `the Host notification card was not delivered (${reason})`
+            + `${failure?.error === undefined ? '' : `: ${failure.error}`}.`,
         )
       }
       return {
