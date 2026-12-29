@@ -471,6 +471,103 @@ test('needs-human observation is submitted immediately, and the same state is su
   }
 })
 
+test('an observer-built failed ticket is an immediate needs-human reminder with its failure reason', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {
+      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
+        status: 'stopped',
+        stopReason: 'no-progressable-work',
+        stopMessage: 'ticket 51 failed with an invalid Worker Report and needs a person',
+      }),
+    }
+    const failedWorkerReport = (execution: number, summary: string): NotificationTicketViewLike => ticketView({
+      id: 'model-distillation-v2/51',
+      title: 'Distil the loop',
+      execution: 'failed',
+      executionEntries: [{ execution, status: 'failed', summary }],
+    })
+    h.tickets = [failedWorkerReport(4, 'Invalid structured Report: Worker stopped with reason aborted.')]
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].deferred, undefined, 'a failed ticket takes the immediate needs-human path')
+    assert.deepEqual(first.events[0].tickets.map(candidate => candidate.id), ['model-distillation-v2/51'])
+    assert.equal(first.events[0].stateVersion, 'needs-human:model-distillation-v2/51@failed#4')
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /model-distillation-v2\/51/u)
+    assert.match(h.sent[0].text, /Invalid structured Report: Worker stopped with reason aborted\./u)
+
+    const again = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(again.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the same failed ticket state is not re-sent')
+
+    h.tickets = [failedWorkerReport(5, 'Worker stopped again')]
+    const changed = await h.observer.observe(h.workspace, FEATURE)
+    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion)
+    assert.equal(changed.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1].text, /Worker stopped again/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an observer observation of 44 blocked plus 51 failed is one run.needs-human naming both', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {
+      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
+        status: 'stopped',
+        stopReason: 'no-progressable-work',
+        stopMessage: '44 blocked and 51 failed both need a person',
+      }),
+    }
+    h.tickets = [
+      ticketView({
+        id: 'model-distillation-v2/44',
+        title: 'Blocked worker report',
+        execution: 'blocked',
+        executionEntries: [{ execution: 1, status: 'blocked', summary: 'the Worker reported blocked' }],
+      }),
+      ticketView({
+        id: 'model-distillation-v2/51',
+        title: 'Distil the loop',
+        execution: 'failed',
+        executionEntries: [{
+          execution: 4,
+          status: 'failed',
+          summary: 'Invalid structured Report: Worker stopped with reason aborted.',
+        }],
+      }),
+    ]
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'],
+      'the blocked and the failed ticket share one event; neither adds a run.failed')
+    assert.deepEqual(observed.events[0].tickets.map(candidate => candidate.id), [
+      'model-distillation-v2/44',
+      'model-distillation-v2/51',
+    ])
+    assert.equal(observed.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /model-distillation-v2\/44/u)
+    assert.match(h.sent[0].text, /model-distillation-v2\/51/u)
+    assert.match(h.sent[0].text, /Invalid structured Report: Worker stopped with reason aborted\./u)
+
+    const again = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(again.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
 test('a blocked needs-human reminder is not re-sent when its draft set changes', async () => {
   const h = await harness()
   try {

@@ -59,6 +59,143 @@ test('a ticket that turned needs-decision is one run.needs-human event', () => {
   assert.equal(events[0].tickets[0].execution, 'needs-decision')
 })
 
+test('a ticket that turned failed is one immediate run.needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: 'model-distillation-v2/51',
+      title: 'Distil the loop',
+      execution: 'failed',
+      lastExecution: 4,
+      lastExecutionStatus: 'failed',
+      lastExecutionSummary: 'Invalid structured Report: Worker stopped with reason aborted.',
+    })],
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.deferred, undefined, 'a failed ticket is on the immediate needs-human path')
+  assert.equal(event.tickets.length, 1)
+  assert.equal(event.tickets[0].id, 'model-distillation-v2/51')
+  assert.equal(event.tickets[0].execution, 'failed')
+  assert.equal(event.stateVersion, 'needs-human:model-distillation-v2/51@failed#4')
+  assert.equal(event.verificationFailures, undefined, 'a failed Worker report is not a verification streak')
+})
+
+test('44 blocked plus 51 failed is one run.needs-human event naming both tickets', () => {
+  const events = detectNotificationEvents(observation({
+    feature: 'model-distillation-v2',
+    tickets: [
+      ticket({ id: 'model-distillation-v2/44', execution: 'blocked', lastExecution: 1 }),
+      ticket({
+        id: 'model-distillation-v2/51',
+        execution: 'failed',
+        lastExecution: 4,
+        lastExecutionSummary: 'Invalid structured Report: Worker stopped with reason aborted.',
+      }),
+    ],
+    run: { status: 'stopped', stopReason: 'no-progressable-work' },
+  }))
+  assert.equal(events.length, 1, 'the failed ticket never opens a second needs-human event or a run.failed')
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.deferred, undefined)
+  assert.deepEqual(event.tickets.map(candidate => candidate.id), [
+    'model-distillation-v2/44',
+    'model-distillation-v2/51',
+  ])
+  assert.equal(event.stateVersion,
+    'needs-human:model-distillation-v2/44@blocked#1,model-distillation-v2/51@failed#4')
+})
+
+test('a failed ticket versions needs-human by appearance and last execution, and stays stable otherwise', () => {
+  const failed = (lastExecution: number) => observation({
+    tickets: [ticket({ id: '51-failed', execution: 'failed', lastExecution })],
+  })
+  const atFour = detectNotificationEvents(failed(4))
+  const again = detectNotificationEvents(failed(4))
+  assert.equal(atFour.length, 1)
+  assert.equal(atFour[0].stateVersion, again[0].stateVersion,
+    'the same failed ticket state replays the same version')
+
+  const atFive = detectNotificationEvents(failed(5))
+  assert.notEqual(atFour[0].stateVersion, atFive[0].stateVersion,
+    'a new execution entry on the failed ticket is a different state')
+
+  const blockedOnly = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '44-blocked', execution: 'blocked', lastExecution: 1 })],
+  }))
+  const blockedAndFailed = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '44-blocked', execution: 'blocked', lastExecution: 1 }),
+      ticket({ id: '51-failed', execution: 'failed', lastExecution: 4 }),
+    ],
+  }))
+  assert.notEqual(blockedOnly[0].stateVersion, blockedAndFailed[0].stateVersion,
+    'a newly observed failed ticket changes the person state version')
+  assert.match(blockedAndFailed[0].stateVersion, /51-failed@failed#4/u)
+})
+
+test('the model-distillation-v2/51 fixture renders ticket 51 and its failure reason', () => {
+  const events = detectNotificationEvents(observation({
+    feature: 'model-distillation-v2',
+    tickets: [ticket({
+      id: 'model-distillation-v2/51',
+      title: 'Distil the loop',
+      execution: 'failed',
+      lastExecution: 4,
+      lastExecutionStatus: 'failed',
+      lastExecutionSummary: 'Invalid structured Report: Worker stopped with reason aborted.',
+    })],
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+  assert.equal(events[0].tickets[0].lastExecution, 4)
+  assert.equal(events[0].tickets[0].lastExecutionStatus, 'failed')
+  assert.equal(
+    events[0].tickets[0].lastExecutionSummary,
+    'Invalid structured Report: Worker stopped with reason aborted.',
+  )
+  for (const language of ['zh', 'en'] as const) {
+    const message = renderNotification(events[0], language)
+    assert.match(message, /model-distillation-v2\/51/u)
+    assert.match(message, /Invalid structured Report: Worker stopped with reason aborted\./u)
+  }
+})
+
+test('a failed ticket never feeds run.failed; the blocked verification streak still does', () => {
+  const failedOnly = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '51-failed',
+      execution: 'failed',
+      verificationFailures: 2,
+      verificationFailureSince: 2,
+      lastExecution: 4,
+    })],
+  }))
+  assert.deepEqual(failedOnly.map(event => event.kind), ['run.needs-human'],
+    'run.failed still only looks at blocked tickets, even when a failed ticket carries a streak-like number')
+
+  const mixed = detectNotificationEvents(observation({
+    tickets: [
+      ticket({
+        id: '44-blocked',
+        execution: 'blocked',
+        verificationFailures: 2,
+        verificationFailureSince: 1,
+        lastExecution: 2,
+      }),
+      ticket({ id: '51-failed', execution: 'failed', lastExecution: 4 }),
+    ],
+  }))
+  assert.deepEqual(mixed.map(event => event.kind), ['run.needs-human', 'run.failed'])
+  const needsHuman = mixed.find(event => event.kind === 'run.needs-human')
+  const failed = mixed.find(event => event.kind === 'run.failed')
+  assert.deepEqual(needsHuman?.tickets.map(candidate => candidate.id), ['51-failed'],
+    'the verification-blocked ticket keeps its old run.failed route, not the needs-human one')
+  assert.deepEqual(failed?.tickets.map(candidate => candidate.id), ['44-blocked'])
+  assert.equal(failed?.verificationFailures, 2)
+})
+
 test('a dispatch-failed run is one run.needs-human event carrying the stop message', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'review' })],
@@ -628,10 +765,6 @@ test('process noise never produces an event', () => {
     })],
     ['a task-worktree creation (pending ticket, no run)', observation({
       tickets: [ticket({ id: '01-first', execution: 'pending' })],
-    })],
-    ['a failed Worker report (execution failed, not a verification streak)', observation({
-      tickets: [ticket({ id: '01-first', execution: 'failed', lastExecution: 2 })],
-      run: { status: 'stopped', updatedAt: '2026-12-21T10:25:00.000Z' },
     })],
     ['a run stopped for a soft stop', observation({
       tickets: [ticket({ id: '01-first', execution: 'review' })],
