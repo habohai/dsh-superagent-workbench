@@ -13,6 +13,7 @@ import {
   dedupeKey,
   emptyNotificationState,
   featureSwitchEnabled,
+  findNotificationCardAction,
   findSubscription,
   matchingNotificationTargets,
   notificationEnabled,
@@ -21,13 +22,14 @@ import {
   notificationStatePath,
   notificationTargets,
   parseDedupeKey,
+  recordNotificationCardActions,
   setFeatureSwitch,
   setWorkspaceSwitch,
   subscribe,
   unsubscribe,
   workspaceSwitchEnabled,
 } from '../src/notification-store.js'
-import type { NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
+import type { NotificationCardActionRecord, NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
 
 const WORKSPACE = '/workspace/notify-store'
 const CHAT = 'oc_notify_store'
@@ -95,6 +97,7 @@ test('the state file lives in the plugin data directory and an empty state is de
     lastSent: {},
     bucket: {},
     pending: [],
+    cardActions: {},
   })
   await withStateFile(async (file, store) => {
     assert.deepEqual(await store.read(), emptyNotificationState(), 'a missing file reads as the default-off state')
@@ -152,6 +155,7 @@ test('notifications.json persists every state section and two consecutive writes
     assert.equal(first.version, 1)
     assert.deepEqual(Object.keys(first).sort(), [
       'bucket',
+      'cardActions',
       'featureSwitches',
       'lastSent',
       'pending',
@@ -580,5 +584,105 @@ test('clearFeatureNotifications drops the feature\'s targets, pending entries an
     const again = await store.run(state => clearFeatureNotifications(state, WORKSPACE, 'demo'))
     assert.deepEqual(again.removedSubscriptions, [])
     assert.equal(again.removedPending, 0, 'clearing an already-clear feature is a zero-count no-op')
+  })
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* needs-human card action mappings (needs-human-notifications/06)           */
+/* -------------------------------------------------------------------------- */
+
+function cardRecord(overrides: Partial<NotificationCardActionRecord> = {}): NotificationCardActionRecord {
+  return {
+    actionId: 'nh_0123456789abcdef0123456789abcdef',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.needs-human',
+    stateVersion: 'needs-human:01-first@blocked#1',
+    chatId: CHAT,
+    threadId: 'omt_topic',
+    itemKey: 'ticket:01-first',
+    itemKind: 'ticket',
+    ticketId: '01-first',
+    itemLabel: '01-first',
+    title: '[Superagent needs a human] demo',
+    language: 'en',
+    choiceLabels: { act: 'Act on the suggestion', decline: 'Decline', hold: 'Hold' },
+    choiceSemantics: {
+      act: 'the complete act semantics',
+      decline: 'the complete decline semantics',
+      hold: 'the complete hold semantics',
+    },
+    createdAt: NOW,
+    expiresAt: '2027-01-28T12:00:00.000Z',
+    ...overrides,
+  }
+}
+
+test('card action mappings persist across reads and a missing legacy section reads as empty', async () => {
+  await withStateFile(async (file, store) => {
+    assert.deepEqual((await store.read()).cardActions, {}, 'a missing file has no card mappings')
+    const record = cardRecord()
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+      assert.equal(findNotificationCardAction(state, record.actionId)?.feature, 'demo')
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+
+    // A legacy state file without the cardActions section still reads.
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+    }), 'utf8')
+    const legacy = await new NotificationStore(file).read()
+    assert.deepEqual(legacy.cardActions, {})
+  })
+})
+
+test('a consumed card action mapping is never overwritten by a later record of the same button', async () => {
+  await withStateFile(async (_file, store) => {
+    const record = cardRecord()
+    await store.run((state) => {
+      recordNotificationCardActions(state, [record])
+      state.cardActions[record.actionId].consumed = {
+        eventId: 'evt-1',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: true,
+      }
+    })
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [cardRecord({ title: 'a re-rendered title' })]), 0)
+      assert.equal(state.cardActions[record.actionId].consumed?.eventId, 'evt-1')
+      assert.equal(state.cardActions[record.actionId].title, record.title)
+    })
+  })
+})
+
+test('a malformed cardActions section is a readable state error, not a silent reset', async () => {
+  await withStateFile(async (file, store) => {
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+      cardActions: { nh_bad: { actionId: 'nh_other' } },
+    }), 'utf8')
+    await assert.rejects(async () => await store.read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /cardActions/u)
+      return true
+    })
   })
 })

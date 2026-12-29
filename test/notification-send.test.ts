@@ -20,7 +20,7 @@ import {
 import type { NotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
+import { NotificationStore, dedupeKey, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
 import type { NotificationKey, NotificationSubscription } from '../src/notification-store.js'
 import {
   createToolNotifyTransport,
@@ -1188,7 +1188,7 @@ test('a coalesced or digest send carries one stable key covering every contained
 
 test('the default notify config is lark-cli and delivers without any feishu_send_to_chat tool', async () => {
   const validate = ConfigSchema as unknown as (value: unknown) => {
-    notify: { larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[] } }
+    notify: { larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[]; cardCallbacks: boolean } }
   }
   const config = validate({})
   assert.equal(config.notify.larkCli.transport, 'lark-cli')
@@ -1197,6 +1197,7 @@ test('the default notify config is lark-cli and delivers without any feishu_send
     command: 'lark-cli',
     profile: '',
     chatAllowlist: [],
+    cardCallbacks: false,
   })
 
   let gatewayCalls = 0
@@ -1333,4 +1334,239 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.equal(digestBody, renderDigestNotification([second, first], 'en'))
   assert.match(digestBody, /folded into this single digest/u)
   assert.match(digestBody, /`superagent_task`/u)
+})
+
+/* -------------------------------------------------------------------------- */
+/* needs-human interactive cards (needs-human-notifications/06)               */
+/* -------------------------------------------------------------------------- */
+
+test('a ready card callback sends the needs-human card and records its action mapping after delivery', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const clock = Date.parse(NOW)
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => true },
+      now: () => clock,
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'the ready consumer turns the needs-human message into a card')
+
+    const card = message.card as Record<string, unknown>
+    const header = card.header as { title: { content: string } }
+    assert.equal(header.title.content, '[Superagent needs a human] demo')
+    const actions = (card.elements as Array<{ tag: string; actions?: Array<{ value: Record<string, unknown> }> }>)
+      .filter(element => element.tag === 'action')
+    assert.equal(actions.length, 1)
+    const buttons = actions[0].actions ?? []
+    assert.equal(buttons.length, 3)
+    assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.equal(buttons.every(button => button.value.kind === 'superagent-needs-human'), true)
+
+    assert.equal(message.text, renderNotification(event, 'en'), 'the 04 Markdown fallback stays in the message')
+    assert.match(message.text, /\*\*Reply options\*\*/u)
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    const record = records[0]
+    assert.equal(record.actionId, buttons[0].value.actionId)
+    assert.equal(record.feature, event.feature)
+    assert.equal(record.workspace, event.workspace)
+    assert.equal(record.stateVersion, event.stateVersion)
+    assert.equal(record.chatId, CHAT)
+    assert.equal(record.threadId, THREAD)
+    assert.equal(record.eventKind, 'run.needs-human')
+    assert.equal(record.itemKind, 'ticket')
+    assert.equal(record.ticketId, '01-first')
+    assert.equal(record.consumed, undefined)
+    assert.equal(record.createdAt, new Date(clock).toISOString())
+    assert.equal(record.expiresAt, new Date(clock + 30 * 24 * 60 * 60 * 1000).toISOString())
+    assert.match(record.choiceSemantics.act, /follow the next step|superagent_task|按上面的下一步处置/u)
+    assert.match(record.choiceSemantics.decline, /cancel|dropped/u)
+    assert.match(record.choiceSemantics.hold, /不改票|no ticket change/u)
+    assert.equal(record.choiceLabels.act, 'Act on the suggestion')
+    assert.deepEqual(Object.keys(state.lastSent), [JSON.stringify([CHAT, event.workspace, event.feature, event.kind])])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a not-ready card consumer falls back to the 04 Markdown with 1/2/3 options and one warning', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => false },
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined, 'no interactive card is sent before the consumer is ready')
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    assert.match(transport.sent[0].text, /^\*\*Reply options\*\*: reply `1`/mu)
+    assert.match(transport.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(transport.sent[0].text, /^2\. \*\*Decline\*\*/mu)
+    assert.match(transport.sent[0].text, /^3\. \*\*Hold\*\*/mu)
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /falls back to the Markdown text with 1\/2\/3 options/u.test(message)))
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no dead button mapping is recorded')
+  } finally {
+    await h.close()
+  }
+})
+
+test('with cards disabled no warning is logged and non-needs-human events never get a card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+    })
+    const human = await notifications.send(needsHumanEvent(h.workspace), { chatId: CHAT, threadId: THREAD })
+    assert.equal(human.outcome, 'sent')
+    assert.equal(transport.sent[0].card, undefined)
+    assert.match(transport.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.equal(warnings.length, 0, 'cards disabled is the normal 04 text path, not a fallback warning')
+
+    const completedTransport = recordingTransport()
+    const withCards = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: completedTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const done = completedEvent(h.workspace, { stateVersion: 'completed:review-5' })
+    const doneResult = await withCards.send(done, { chatId: CHAT, threadId: THREAD })
+    assert.equal(doneResult.outcome, 'sent')
+    assert.equal(completedTransport.sent[0].card, undefined, 'run.completed keeps the text/markdown path')
+    assert.equal(completedTransport.sent[0].text, renderNotification(done, 'en'))
+    assert.deepEqual((await h.store.read()).cardActions, {})
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed card delivery records no action mapping and leaves the state version unsent', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ delivered: false, code: 'command-failed', detail: 'interactive send failed' })
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => true },
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'failed')
+    assert.ok(transport.sent[0].card !== undefined, 'the failed attempt was a card')
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'buttons from an undelivered card are never recorded')
+    assert.equal(state.lastSent[dedupeKey({
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace: h.workspace,
+      feature: FEATURE,
+      eventKind: 'run.needs-human',
+    })], undefined)
+    assert.ok(warnings.some(message => /was not delivered/u.test(message)))
+  } finally {
+    await h.close()
+  }
+})
+
+test('an all-needs-human group uses one card; a mixed group keeps the 04 coalesced Markdown text', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const first = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#30' })
+    const second = needsHumanEvent(h.workspace, {
+      stateVersion: 'needs-human:02-second@failed#1',
+      tickets: [{ id: '02-second', title: 'Second ticket', execution: 'failed' }],
+    })
+    const cardTransport = recordingTransport()
+    const cardSender = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: cardTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const grouped = await cardSender.sendMany([first, second], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(grouped.outcome, 'sent')
+    assert.equal(cardTransport.sent.length, 1)
+    assert.ok(cardTransport.sent[0].card !== undefined, 'an all-needs-human group renders one card')
+    const groupButtons = (cardTransport.sent[0].card as {
+      elements: Array<{ tag: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }>
+    }).elements
+      .filter(element => element.tag === 'action')
+      .flatMap(element => element.actions ?? [])
+    assert.equal(groupButtons.length, 6, 'two actionable tickets give two rows of three buttons')
+    assert.equal(groupButtons.some(button => button.text.content.startsWith('01-first · ')), true)
+    assert.equal(groupButtons.some(button => button.text.content.startsWith('02-second · ')), true)
+    const groupedState = await h.store.read()
+    assert.equal(Object.keys(groupedState.cardActions).length, 2)
+    assert.deepEqual(groupedState.cardActions[groupButtons[0].value.actionId as string].stateVersion, first.stateVersion)
+
+    const mixedTransport = recordingTransport()
+    const mixedSender = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: mixedTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const third = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:03-third@blocked#1', tickets: [{ id: '03-third', title: 'Third ticket', execution: 'blocked' }] })
+    const completed = completedEvent(h.workspace, { stateVersion: 'completed:review-9' })
+    const mixed = await mixedSender.sendMany([third, completed], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(mixed.outcome, 'sent')
+    assert.equal(mixedTransport.sent.length, 1)
+    assert.equal(mixedTransport.sent[0].card, undefined, 'a mixed group is not partially turned into a card')
+    assert.equal(mixedTransport.sent[0].text, renderCoalescedNotification([third, completed], 'en'))
+    assert.match(mixedTransport.sent[0].text, /^\*\*Reply options\*\*/mu)
+    const mixedState = await h.store.read()
+    assert.equal(mixedState.cardActions[groupButtons[0].value.actionId as string].stateVersion, first.stateVersion)
+    assert.equal(Object.values(mixedState.cardActions).some(record => record.stateVersion === third.stateVersion), false)
+  } finally {
+    await h.close()
+  }
 })

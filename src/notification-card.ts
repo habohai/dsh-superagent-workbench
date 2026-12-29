@@ -1,0 +1,701 @@
+/**
+ * Feishu interactive cards for `run.needs-human` notifications
+ * (needs-human-notifications/06).
+ *
+ * A card is rendered purely from a `NotifyEvent` and its target chat id: the
+ * title, the one-line-per-ticket reasons and the next step are the exact 04
+ * wording, and every actionable item (a blocked / needs-decision / failed /
+ * draft ticket, overall review findings, a dispatch-failed run) gets one row
+ * of three buttons:
+ *
+ *   value = { kind: 'superagent-needs-human', actionId, choice }
+ *
+ * `actionId` is an opaque, stable id derived from the event identity, the
+ * target chat and the item key. The sender writes the mapping to
+ * `notifications.json` only after the card transport reported success; the
+ * callback handler resolves the clicked value back to the recorded item and
+ * its complete choice semantics.
+ *
+ * The module also carries the lark-cli `interactive` send transport (through
+ * the Host's `ctx.subprocess`, the same login and allowlist as ticket 05) and
+ * a tiny routing transport that keeps every non-card message on the 05
+ * Markdown path unchanged.
+ */
+
+import { createHash } from 'node:crypto'
+import type { HostLanguage } from './host-language.js'
+import type { NotifyEvent } from './notification-events.js'
+import { needsHumanCardContent } from './notification-render.js'
+import type { NeedsHumanActionItem } from './notification-render.js'
+import {
+  NOTIFICATION_CARD_CHOICES,
+} from './notification-store.js'
+import type {
+  NotificationCardActionRecord,
+  NotificationCardChoice,
+} from './notification-store.js'
+import {
+  DEFAULT_LARK_CLI_TIMEOUT_MS,
+  latestThreadMessageId,
+  larkCliIdempotencyKey,
+} from './notification-lark.js'
+import type {
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from './notification-lark.js'
+import { validateNotifyTransportMessage } from './notification-transport.js'
+import type {
+  NotifyTransport,
+  NotifyTransportFailureCode,
+  NotifyTransportMessage,
+  NotifyTransportResult,
+} from './notification-transport.js'
+
+/** Value kind every needs-human card button carries in its `value`. */
+export const NEEDS_HUMAN_CARD_ACTION_KIND = 'superagent-needs-human'
+
+/** How long a recorded card button action stays acceptable to the callback. */
+export const NEEDS_HUMAN_CARD_ACTION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+/** Bounded collected output for one card-related lark-cli invocation. */
+const LARK_CLI_OUTPUT_MAX_BYTES = 64 * 1024
+
+/** Grace period the subprocess service has to terminate a timed-out child. */
+const LARK_CLI_TERMINATION_GRACE_MS = 2_000
+
+/** Longest error detail kept on an invocation outcome. */
+const LARK_CLI_DETAIL_LIMIT = 2_000
+
+/** The visible button labels, one per language and choice. */
+const CHOICE_LABELS: Record<HostLanguage, Record<NotificationCardChoice, string>> = {
+  zh: { act: '按建议处理', decline: '拒绝', hold: '挂起' },
+  en: { act: 'Act on the suggestion', decline: 'Decline', hold: 'Hold' },
+}
+
+/** Feishu button type per choice (the hold choice stays neutral). */
+const CHOICE_BUTTON_TYPE: Record<NotificationCardChoice, string> = {
+  act: 'primary',
+  decline: 'danger',
+  hold: 'default',
+}
+
+/** The JSON document passed to lark-cli as an interactive message `content`. */
+export type FeishuCardJson = Record<string, unknown>
+
+/**
+ * The persistent facts of one button item, without the send-time expiry /
+ * consumption stamps the store adds. Every field is enough to rebuild the
+ * injected message and the selected card later.
+ */
+export type NeedsHumanCardAction = Omit<NotificationCardActionRecord, 'createdAt' | 'expiresAt' | 'consumed'>
+
+/** One pure card render: the Feishu JSON plus the action mappings it encodes. */
+export interface RenderedNeedsHumanCard {
+  card: FeishuCardJson
+  actions: NeedsHumanCardAction[]
+}
+
+/**
+ * Derive the opaque, stable actionId of one actionable card item.
+ *
+ * The digest covers the event identity, the target chat and the per-event
+ * item key, so the same button retried to the same chat keeps the same id,
+ * another chat's card gets a different id, and no information about the
+ * ticket / semantics is readable from the id itself.
+ * @param input - event identity, chatId and the per-event item key.
+ * @returns an opaque `nh_` prefixed id.
+ */
+export function needsHumanCardActionId(input: {
+  workspace: string
+  feature: string
+  stateVersion: string
+  chatId: string
+  itemKey: string
+}): string {
+  const material = [
+    'superagent-needs-human:card-action:v1',
+    input.workspace,
+    input.feature,
+    input.stateVersion,
+    input.chatId,
+    input.itemKey,
+  ].join('\u0000')
+  return `nh_${createHash('sha256').update(material).digest('hex').slice(0, 32)}`
+}
+
+/**
+ * The action mappings of one rendered needs-human card.
+ *
+ * This is pure: the same event, language, chat and thread always yields the
+ * same ids, labels and complete choice semantics. One item produces three
+ * choices (`act` / `decline` / `hold`) that share its actionId; when the card
+ * has more than one item every button label is prefixed with the item's short
+ * label (a ticket id for ticket items), so a multi-ticket card says which
+ * ticket a click is about.
+ */
+export function needsHumanCardActions(
+  event: NotifyEvent,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): NeedsHumanCardAction[] {
+  if (event.kind !== 'run.needs-human') return []
+  const content = needsHumanCardContent(event, language)
+  return buildCardActions(
+    event,
+    content.title,
+    content.items,
+    language,
+    chatId,
+    threadId,
+    content.items.length > 1,
+  )
+}
+
+function buildCardActions(
+  event: NotifyEvent,
+  title: string,
+  items: readonly NeedsHumanActionItem[],
+  language: HostLanguage,
+  chatId: string,
+  threadId: string | undefined,
+  prefixLabels: boolean,
+): NeedsHumanCardAction[] {
+  return items.map((item) => {
+    const labels = { ...CHOICE_LABELS[language] }
+    if (prefixLabels) {
+      for (const choice of NOTIFICATION_CARD_CHOICES) {
+        labels[choice] = `${item.shortLabel} · ${labels[choice]}`
+      }
+    }
+    return {
+      actionId: needsHumanCardActionId({
+        workspace: event.workspace,
+        feature: event.feature,
+        stateVersion: event.stateVersion,
+        chatId,
+        itemKey: item.key,
+      }),
+      workspace: event.workspace,
+      feature: event.feature,
+      eventKind: 'run.needs-human',
+      stateVersion: event.stateVersion,
+      chatId,
+      ...(threadId === undefined ? {} : { threadId }),
+      itemKey: item.key,
+      itemKind: item.kind,
+      ...(item.ticketId === undefined ? {} : { ticketId: item.ticketId }),
+      itemLabel: item.shortLabel,
+      title,
+      language,
+      choiceLabels: labels,
+      choiceSemantics: {
+        act: item.texts.act,
+        decline: item.texts.decline,
+        hold: item.texts.hold,
+      },
+    }
+  })
+}
+
+/**
+ * Render one `run.needs-human` event as a Feishu interactive card.
+ *
+ * Title, reason rows and next step are the 04 Markdown content without its
+ * `##` marker and 1/2/3 reply block. There is no local path, no table and the
+ * ticket title appears only in its reason row; button labels carry the ticket
+ * id only when several items need to be told apart.
+ * @param event - the needs-human event to render.
+ * @param language - Host output language.
+ * @param chatId - target chat (also part of every actionId).
+ * @param threadId - optional thread target, recorded for audit.
+ * @returns the card JSON and the action mappings it encodes.
+ */
+export function renderNeedsHumanCard(
+  event: NotifyEvent,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): RenderedNeedsHumanCard {
+  const content = needsHumanCardContent(event, language)
+  const actions = buildCardActions(
+    event,
+    content.title,
+    content.items,
+    language,
+    chatId,
+    threadId,
+    content.items.length > 1,
+  )
+  return {
+    card: buildNeedsHumanCardJson(content.title, content.rows, content.nextStepLine, actions, language),
+    actions,
+  }
+}
+
+/**
+ * Render several needs-human events (one coalesced / digest delivery) as one
+ * card. Only `run.needs-human` events belong here; a mixed group stays on the
+ * 04 grouped Markdown path in `notification-send.ts`.
+ */
+export function renderNeedsHumanCardGroup(
+  events: readonly NotifyEvent[],
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): RenderedNeedsHumanCard {
+  if (events.length === 1) return renderNeedsHumanCard(events[0], language, chatId, threadId)
+  const zh = language === 'zh'
+  const pairs = events.map(event => ({
+    event,
+    content: needsHumanCardContent(event, language),
+  }))
+  const itemCount = pairs.reduce((total, pair) => total + pair.content.items.length, 0)
+  const actions = pairs.flatMap(pair => buildCardActions(
+    pair.event,
+    pair.content.title,
+    pair.content.items,
+    language,
+    chatId,
+    threadId,
+    itemCount > 1,
+  ))
+  const rows: string[] = []
+  for (const pair of pairs) {
+    for (const row of pair.content.rows) {
+      if (!rows.includes(row)) rows.push(row)
+    }
+  }
+  const steps: string[] = []
+  for (const pair of pairs) {
+    const step = pair.content.nextStep.trim()
+    if (step !== '' && !steps.includes(step)) steps.push(step)
+  }
+  const nextStep = steps.join(' ')
+  const nextStepLine = zh
+    ? `**下一步：** ${endSentence(nextStep, language)}`
+    : `**Next step:** ${endSentence(nextStep, language)}`
+  const features: string[] = []
+  for (const event of events) {
+    if (!features.includes(event.feature)) features.push(event.feature)
+  }
+  const title = zh
+    ? `[Superagent 需要人处理] ${features.join('、')}`
+    : `[Superagent needs a human] ${features.join(', ')}`
+  return {
+    card: buildNeedsHumanCardJson(title, rows, nextStepLine, actions, language),
+    actions,
+  }
+}
+
+/** Build the classic Feishu interactive card JSON from the 04 content pieces. */
+function buildNeedsHumanCardJson(
+  title: string,
+  rows: readonly string[],
+  nextStepLine: string,
+  actions: readonly NeedsHumanCardAction[],
+  language: HostLanguage,
+): FeishuCardJson {
+  const elements: Record<string, unknown>[] = []
+  if (rows.length === 0) {
+    elements.push({
+      tag: 'markdown',
+      content: language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.',
+    })
+  } else {
+    elements.push({ tag: 'markdown', content: rows.map(row => `- ${row}`).join('\n') })
+  }
+  elements.push({ tag: 'markdown', content: nextStepLine })
+  for (const action of actions) {
+    elements.push({
+      tag: 'action',
+      actions: NOTIFICATION_CARD_CHOICES.map(choice => ({
+        tag: 'button',
+        text: { tag: 'plain_text', content: action.choiceLabels[choice] },
+        type: CHOICE_BUTTON_TYPE[choice],
+        value: {
+          kind: NEEDS_HUMAN_CARD_ACTION_KIND,
+          actionId: action.actionId,
+          choice,
+        },
+      })),
+    })
+  }
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: 'orange',
+      title: { tag: 'plain_text', content: title },
+    },
+    elements,
+  }
+}
+
+function endSentence(text: string, language: HostLanguage): string {
+  const trimmed = text.trim()
+  if (/[。.!?！？]$/u.test(trimmed)) return trimmed
+  return `${trimmed}${language === 'zh' ? '。' : '.'}`
+}
+
+/* -------------------------------------------------------------------------- */
+/* lark-cli interactive-card transport                                        */
+/* -------------------------------------------------------------------------- */
+
+/** Options of the lark-cli interactive-card transport. */
+export interface LarkCliInteractiveCardTransportOptions {
+  /** The Host's `ctx.subprocess` service. */
+  subprocess?: NotifySubprocessRuntime
+  /** lark-cli executable; an absolute path is useful when the Host lacks the shell PATH. */
+  command?: string
+  /** Optional lark-cli profile; empty adds no `--profile` flag. */
+  profile?: string
+  /** Chats the bot may send cards to; empty means fail closed. */
+  chatAllowlist?: readonly string[]
+  /** Per-invocation timeout in milliseconds. */
+  timeoutMs?: number
+  /** Working directory of the child; defaults to the Host process cwd. */
+  cwd?: string
+  /** Explicit environment overrides layered on the subprocess service's scrubbed base. */
+  env?: NodeJS.ProcessEnv
+}
+
+export interface LarkCliInvocation {
+  subprocess: NotifySubprocessRuntime
+  argv: readonly string[]
+  stdin?: string
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
+export interface LarkCliInvocationOutcome {
+  ok: boolean
+  stdout: string
+  stderr: string
+  code?: NotifyTransportFailureCode
+  detail?: string
+}
+
+/**
+ * Run one lark-cli command through the Host subprocess service and classify
+ * its outcome. Never throws: spawn failure, a rejected `done`, a non-zero exit
+ * and a timeout all become `ok: false` with a readable detail.
+ */
+export async function invokeLarkCli(input: LarkCliInvocation): Promise<LarkCliInvocationOutcome> {
+  const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+    ? input.timeoutMs
+    : DEFAULT_LARK_CLI_TIMEOUT_MS
+  const controller = new AbortController()
+  let handle: NotifySubprocessHandle
+  try {
+    const spec: NotifySubprocessSpawnSpec = {
+      argv: input.argv,
+      cwd: input.cwd ?? process.cwd(),
+      stdio: {
+        stdin: input.stdin === undefined ? 'ignore' : { data: input.stdin },
+        stdout: { maxBytes: LARK_CLI_OUTPUT_MAX_BYTES },
+        stderr: { maxBytes: LARK_CLI_OUTPUT_MAX_BYTES },
+      },
+      graceMs: LARK_CLI_TERMINATION_GRACE_MS,
+      signal: controller.signal,
+      ...(input.env === undefined ? {} : { env: input.env }),
+    }
+    handle = input.subprocess.spawn(spec)
+  } catch (error) {
+    const failure = spawnFailure(error)
+    return { ok: false, code: failure.code, detail: failure.detail, stdout: '', stderr: '' }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  try {
+    const timeout = new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        try {
+          handle.terminate()
+        } catch {
+          // Termination is best effort; the aborted signal also starts the
+          // provider's own termination procedure.
+        }
+        resolve({ kind: 'timeout' })
+      }, timeoutMs)
+    })
+    const settled = await Promise.race([
+      handle.done.then(
+        outcome => ({ kind: 'done' as const, outcome }),
+        (error: unknown) => ({ kind: 'error' as const, error }),
+      ),
+      timeout,
+    ])
+    if (timedOut || settled.kind === 'timeout') {
+      return { ok: false, code: 'command-timeout', detail: `lark-cli timed out after ${timeoutMs}ms`, stdout: '', stderr: '' }
+    }
+    if (settled.kind === 'error') {
+      const failure = spawnFailure(settled.error)
+      return { ok: false, code: failure.code, detail: failure.detail, stdout: '', stderr: '' }
+    }
+    const stdout = readCollectedOutput(handle, 'stdout')
+    const stderr = readCollectedOutput(handle, 'stderr')
+    if (settled.outcome.exitCode !== 0) {
+      const output = [stderr.trim(), stdout.trim()].filter(part => part !== '').join('\n')
+      const detail = output === ''
+        ? `lark-cli exited with ${settled.outcome.exitCode === null
+          ? `signal ${settled.outcome.signal ?? 'unknown'}`
+          : `code ${settled.outcome.exitCode}`}`
+        : output
+      return { ok: false, code: 'command-failed', detail: clip(detail), stdout, stderr }
+    }
+    return { ok: true, stdout, stderr }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
+ * The lark-cli `interactive` message transport.
+ *
+ * It runs `im +messages-send --as bot --chat-id <chat> --msg-type interactive
+ * --content - --idempotency-key <key>` with the card JSON on stdin, or replies
+ * in a thread the same way ticket 05 does. It shares the chat allowlist (fail
+ * closed) and the 50-character idempotency-key handling with that transport.
+ */
+export class LarkCliInteractiveCardTransport implements NotifyTransport {
+  readonly name = 'lark-cli-interactive-card'
+
+  private readonly subprocess: NotifySubprocessRuntime | undefined
+  private readonly command: string
+  private readonly profile: string
+  private readonly chatAllowlist: ReadonlySet<string>
+  private readonly timeoutMs: number
+  private readonly cwd: string | undefined
+  private readonly env: NodeJS.ProcessEnv | undefined
+
+  /**
+   * @param options - subprocess service, command/profile, allowlist and timeout.
+   */
+  constructor(options: LarkCliInteractiveCardTransportOptions = {}) {
+    this.subprocess = options.subprocess
+    this.command = typeof options.command === 'string' && options.command.trim() !== ''
+      ? options.command.trim()
+      : 'lark-cli'
+    this.profile = typeof options.profile === 'string' ? options.profile.trim() : ''
+    this.chatAllowlist = new Set(
+      (options.chatAllowlist ?? [])
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(entry => entry.trim())
+        .filter(entry => entry !== ''),
+    )
+    this.timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_LARK_CLI_TIMEOUT_MS
+    this.cwd = options.cwd
+    this.env = options.env
+  }
+
+  /**
+   * Deliver one card message. Every failure is a value, never an exception.
+   * @param message - chat/thread, fallback text and the card payload.
+   * @returns the delivery outcome.
+   */
+  async send(message: NotifyTransportMessage): Promise<NotifyTransportResult> {
+    const invalid = validateNotifyTransportMessage(message)
+    if (invalid !== undefined) return { delivered: false, code: 'invalid-message', detail: invalid }
+    if (message.card === undefined || !isRecord(message.card)) {
+      return {
+        delivered: false,
+        code: 'invalid-message',
+        detail: 'the interactive-card transport requires a card payload object',
+      }
+    }
+    const chatId = message.chatId.trim()
+    if (!this.chatAllowlist.has(chatId)) {
+      return {
+        delivered: false,
+        code: 'chat-not-allowed',
+        detail: this.chatAllowlist.size === 0
+          ? 'notify.larkCli.chatAllowlist is empty; refusing to call lark-cli (fail closed)'
+          : `chat ${chatId} is not in notify.larkCli.chatAllowlist; refusing to call lark-cli (fail closed)`,
+      }
+    }
+    if (this.subprocess === undefined) {
+      return {
+        delivered: false,
+        code: 'transport-unavailable',
+        detail: 'the Host has no subprocess service (ctx.subprocess), so lark-cli cannot be called',
+      }
+    }
+
+    const idempotencyKey = larkCliIdempotencyKey(message)
+    const cardJson = JSON.stringify(message.card)
+    const threadId = typeof message.threadId === 'string' ? message.threadId.trim() : ''
+    if (threadId !== '') {
+      const latestMessageId = await this.resolveThreadMessage(threadId)
+      if (latestMessageId !== undefined) {
+        const outcome = await invokeLarkCli({
+          subprocess: this.subprocess,
+          argv: this.commandArgs(
+            'im',
+            '+messages-reply',
+            '--as',
+            'bot',
+            '--message-id',
+            latestMessageId,
+            '--reply-in-thread',
+            '--msg-type',
+            'interactive',
+            '--content',
+            '-',
+            '--idempotency-key',
+            idempotencyKey,
+          ),
+          stdin: cardJson,
+          cwd: this.cwd,
+          env: this.env,
+          timeoutMs: this.timeoutMs,
+        })
+        return larkCliResult(outcome)
+      }
+      // No thread message could be resolved: post the card to the chat. The
+      // card body is not annotated: it is the same 04 content, and the
+      // threadId is recorded on the action mapping for audit.
+    }
+    const outcome = await invokeLarkCli({
+      subprocess: this.subprocess,
+      argv: this.commandArgs(
+        'im',
+        '+messages-send',
+        '--as',
+        'bot',
+        '--chat-id',
+        chatId,
+        '--msg-type',
+        'interactive',
+        '--content',
+        '-',
+        '--idempotency-key',
+        idempotencyKey,
+      ),
+      stdin: cardJson,
+      cwd: this.cwd,
+      env: this.env,
+      timeoutMs: this.timeoutMs,
+    })
+    return larkCliResult(outcome)
+  }
+
+  private commandArgs(...args: string[]): string[] {
+    return [this.command, ...(this.profile === '' ? [] : ['--profile', this.profile]), ...args]
+  }
+
+  private async resolveThreadMessage(threadId: string): Promise<string | undefined> {
+    if (this.subprocess === undefined) return undefined
+    const outcome = await invokeLarkCli({
+      subprocess: this.subprocess,
+      argv: this.commandArgs(
+        'im',
+        '+threads-messages-list',
+        '--as',
+        'bot',
+        '--thread',
+        threadId,
+        '--order',
+        'desc',
+        '--page-size',
+        '1',
+        '--no-reactions',
+        '--format',
+        'json',
+      ),
+      cwd: this.cwd,
+      env: this.env,
+      timeoutMs: this.timeoutMs,
+    })
+    if (!outcome.ok) return undefined
+    return latestThreadMessageId(outcome.stdout)
+  }
+}
+
+/**
+ * Build the lark-cli interactive-card transport.
+ * @param options - subprocess service, command/profile, allowlist and timeout.
+ * @returns the transport; it reports values instead of throwing.
+ */
+export function createLarkCliInteractiveCardTransport(
+  options: LarkCliInteractiveCardTransportOptions = {},
+): LarkCliInteractiveCardTransport {
+  return new LarkCliInteractiveCardTransport(options)
+}
+
+/**
+ * Route a message with `card` to the interactive transport and every other
+ * message to the unchanged 05 Markdown transport.
+ */
+export class CardRoutingNotifyTransport implements NotifyTransport {
+  readonly name: string
+
+  /**
+   * @param text - the 05 lark-cli Markdown transport.
+   * @param card - the lark-cli interactive-card transport.
+   */
+  constructor(
+    private readonly text: NotifyTransport,
+    private readonly card: NotifyTransport,
+  ) {
+    this.name = `${text.name}+interactive-card`
+  }
+
+  send(message: NotifyTransportMessage): Promise<NotifyTransportResult> {
+    return message.card === undefined ? this.text.send(message) : this.card.send(message)
+  }
+}
+
+/** Build the text/card routing transport. */
+export function createCardRoutingNotifyTransport(
+  text: NotifyTransport,
+  card: NotifyTransport,
+): CardRoutingNotifyTransport {
+  return new CardRoutingNotifyTransport(text, card)
+}
+
+function larkCliResult(outcome: LarkCliInvocationOutcome): NotifyTransportResult {
+  if (outcome.ok) return { delivered: true }
+  return {
+    delivered: false,
+    ...(outcome.code === undefined ? {} : { code: outcome.code }),
+    ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+  }
+}
+
+function readCollectedOutput(handle: NotifySubprocessHandle, stream: 'stdout' | 'stderr'): string {
+  try {
+    return handle.collected[stream]?.readFrom(0).text ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function spawnFailure(error: unknown): { code: NotifyTransportFailureCode; detail: string } {
+  const detail = clip(error instanceof Error ? error.message : String(error))
+  const code = error !== null && typeof error === 'object'
+    ? (error as { code?: unknown }).code
+    : undefined
+  if (
+    code === 'ENOENT'
+    || code === 'SUBPROCESS_EXECUTABLE_NOT_FOUND'
+    || /ENOENT|not found|no such file/iu.test(detail)
+  ) {
+    return { code: 'command-not-found', detail }
+  }
+  return { code: 'command-failed', detail }
+}
+
+function clip(text: string): string {
+  return text.length <= LARK_CLI_DETAIL_LIMIT ? text : `${text.slice(0, LARK_CLI_DETAIL_LIMIT)}…`
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}

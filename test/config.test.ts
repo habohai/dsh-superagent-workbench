@@ -21,7 +21,7 @@ const validate = Config as unknown as (value: unknown) => {
       timeZone: string
       perChat: Record<string, { enabled?: boolean; start?: string; end?: string; allow?: QuietHoursAllowValue[] }>
     }
-    larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[] }
+    larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[]; cardCallbacks: boolean }
   }
   rtk: { enabled: boolean }
 }
@@ -275,6 +275,7 @@ describe('Config', () => {
       command: 'lark-cli',
       profile: '',
       chatAllowlist: [],
+      cardCallbacks: false,
     })
     assert.deepEqual(DEFAULT_NOTIFY_SETTINGS.larkCli, larkCli)
   })
@@ -287,6 +288,7 @@ describe('Config', () => {
           command: '/opt/homebrew/bin/lark-cli',
           profile: 'superagent',
           chatAllowlist: ['oc_f6adabfa6ceb99aaffb23e6c8f4fd8b3', 'oc_second'],
+          cardCallbacks: true,
         },
       },
     }).notify.larkCli
@@ -295,6 +297,7 @@ describe('Config', () => {
       command: '/opt/homebrew/bin/lark-cli',
       profile: 'superagent',
       chatAllowlist: ['oc_f6adabfa6ceb99aaffb23e6c8f4fd8b3', 'oc_second'],
+      cardCallbacks: true,
     })
   })
 
@@ -304,6 +307,7 @@ describe('Config', () => {
       command: 'lark-cli',
       profile: '',
       chatAllowlist: [],
+      cardCallbacks: false,
     })
     assert.equal(validate({ notify: { larkCli: { command: '/usr/local/bin/lark-cli' } } }).notify.larkCli.transport, 'lark-cli')
   })
@@ -316,6 +320,15 @@ describe('Config', () => {
     assert.throws(
       () => validate({ notify: { larkCli: { chatAllowlist: [42] } } }),
       /notify\.larkCli\.chatAllowlist/u,
+    )
+  })
+
+  test('cardCallbacks is an explicit boolean, default off', () => {
+    assert.equal(validate({}).notify.larkCli.cardCallbacks, false)
+    assert.equal(validate({ notify: { larkCli: { cardCallbacks: true } } }).notify.larkCli.cardCallbacks, true)
+    assert.throws(
+      () => validate({ notify: { larkCli: { cardCallbacks: 'yes' } } }),
+      /notify\.larkCli\.cardCallbacks/u,
     )
   })
 

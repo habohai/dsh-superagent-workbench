@@ -40,8 +40,9 @@ import {
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
-import { dedupeKey, notificationTargets } from './notification-store.js'
+import { dedupeKey, notificationTargets, recordNotificationCardActions } from './notification-store.js'
 import type {
+  NotificationCardActionRecord,
   NotificationDeliveryTarget,
   NotificationKey,
   NotificationState,
@@ -50,6 +51,12 @@ import type {
 } from './notification-store.js'
 import type { NotifyOperations } from './notify-operations.js'
 import type { NotifyTransport } from './notification-transport.js'
+import {
+  NEEDS_HUMAN_CARD_ACTION_TTL_MS,
+  renderNeedsHumanCard,
+  renderNeedsHumanCardGroup,
+} from './notification-card.js'
+import type { RenderedNeedsHumanCard } from './notification-card.js'
 
 export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
 
@@ -131,6 +138,18 @@ export interface NotificationSender {
 /** Warning sink; defaults to a no-op. */
 export type NotificationWarn = (message: string, detail?: unknown) => void
 
+/**
+ * Readiness of the Host's interactive-card callback consumer
+ * (needs-human-notifications/06).
+ *
+ * `isReady()` is true only after `lark-cli event consume card.action.trigger
+ * --as bot` printed its ready marker on stderr. Absent means card callbacks are
+ * not enabled: the sender keeps the 04 Markdown text path without a warning.
+ */
+export interface NotificationCardReadiness {
+  isReady(): boolean
+}
+
 /** Dependencies of the sender. */
 export interface NotificationSenderDeps {
   /** Durable dedupe memory (ticket 01) so `publish` can find subscribers. */
@@ -143,6 +162,10 @@ export interface NotificationSenderDeps {
   language: HostLanguage
   /** Readable warning sink (the Host logger). */
   warn?: NotificationWarn
+  /** Interactive-card callback readiness; absent = cards are not enabled. */
+  cards?: NotificationCardReadiness
+  /** Clock for card-action expiry metadata; defaults to `Date.now`. */
+  now?: () => number
 }
 
 /**
@@ -152,6 +175,38 @@ export interface NotificationSenderDeps {
  */
 export function createNotificationSender(deps: NotificationSenderDeps): NotificationSender {
   const warn = deps.warn ?? (() => undefined)
+  const nowMs = (): number => (deps.now ?? Date.now)()
+
+  const cardsReady = (): boolean => {
+    if (deps.cards === undefined) return false
+    try {
+      return deps.cards.isReady()
+    } catch {
+      return false
+    }
+  }
+
+  /** Persist the actionId -> feature / stateVersion / chatId / semantics map after a card delivery. */
+  const rememberCard = async (card: RenderedNeedsHumanCard, label: string): Promise<void> => {
+    const stamp = nowMs()
+    const records: NotificationCardActionRecord[] = card.actions.map(action => ({
+      ...action,
+      createdAt: new Date(stamp).toISOString(),
+      expiresAt: new Date(stamp + NEEDS_HUMAN_CARD_ACTION_TTL_MS).toISOString(),
+    }))
+    try {
+      await deps.store.run((state) => {
+        recordNotificationCardActions(state, records)
+      })
+    } catch (error) {
+      // The card is out; without its mapping its buttons are ignored. This is
+      // a warning, not a reason to resend or to fail the whole notification.
+      warn(
+        `superagent-workbench: ${label} was delivered but recording its interactive-card button actions failed: `
+          + `${errorText(error)}. Clicks on its buttons will be ignored.`,
+      )
+    }
+  }
 
   const deliver: (
     event: NotifyEvent,
@@ -199,12 +254,32 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${event.kind} notification for feature ${event.feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
+    let card: RenderedNeedsHumanCard | undefined
+    if (event.kind === 'run.needs-human' && deps.cards !== undefined) {
+      if (cardsReady()) {
+        try {
+          const rendered = renderNeedsHumanCard(event, deps.language, key.chatId, key.threadId)
+          if (rendered.actions.length > 0) card = rendered
+        } catch (error) {
+          warn(
+            `superagent-workbench: the interactive card for the ${event.kind} notification of feature ${event.feature} `
+              + `could not be rendered, falling back to Markdown: ${errorText(error)}.`,
+          )
+        }
+      } else {
+        warn(
+          `superagent-workbench: the interactive card callback consumer is not ready, so the ${event.kind} notification `
+            + `for feature ${event.feature} falls back to the Markdown text with 1/2/3 options.`,
+        )
+      }
+    }
     let receipt
     try {
       receipt = await deps.transport.send({
         chatId: key.chatId,
         ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
         text,
+        ...(card === undefined ? {} : { card: card.card }),
         idempotencyKey: notificationIdempotencyKey(event, target),
       })
     } catch (error) {
@@ -224,6 +299,9 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
+    if (card !== undefined) {
+      await rememberCard(card, `the ${event.kind} interactive card for feature ${event.feature}`)
+    }
     try {
       await deps.operations.markSent(key, stateVersion)
     } catch (error) {
@@ -285,12 +363,35 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${needed[0].kind} notification for feature ${feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
+    let card: RenderedNeedsHumanCard | undefined
+    const hasNeedsHuman = needed.some(event => event.kind === 'run.needs-human')
+    if (hasNeedsHuman && deps.cards !== undefined) {
+      if (needed.every(event => event.kind === 'run.needs-human')) {
+        if (cardsReady()) {
+          try {
+            const rendered = renderNeedsHumanCardGroup(needed, deps.language, target.chatId, target.threadId)
+            if (rendered.actions.length > 0) card = rendered
+          } catch (error) {
+            warn(
+              `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
+                + `could not be rendered, falling back to Markdown: ${errorText(error)}.`,
+            )
+          }
+        } else {
+          warn(
+            `superagent-workbench: the interactive card callback consumer is not ready, so the ${needed.length} `
+              + `notification(s) for feature ${feature} fall back to the Markdown text with 1/2/3 options.`,
+          )
+        }
+      }
+    }
     let receipt
     try {
       receipt = await deps.transport.send({
         chatId: target.chatId,
         ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
         text,
+        ...(card === undefined ? {} : { card: card.card }),
         idempotencyKey: notificationBatchIdempotencyKey(needed, target),
       })
     } catch (error) {
@@ -311,6 +412,9 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
+    if (card !== undefined) {
+      await rememberCard(card, `the ${needed.length} notification(s) interactive card for feature ${feature}`)
+    }
     for (const event of needed) {
       try {
         await deps.operations.markSent(eventKey(event, target), event.stateVersion)
