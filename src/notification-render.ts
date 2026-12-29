@@ -11,6 +11,11 @@
  *   lines and the rest is summarized as "另有 N 条事件被折叠" (ticket 05's quiet
  *   hours reuse the same shape).
  *
+ * Every template is Feishu Markdown (needs-human-notifications/07): a single
+ * event always carries a `##` heading, bold fact labels, a list and inline
+ * code; coalesced and digest messages always carry a heading, bold event
+ * labels, a list and a bold "what you need to do" section.
+ *
  * {@link renderNotification} renders one event; a `run.needs-human` event is
  * Feishu Markdown with a one-screen summary (needs-human-notifications/04):
  *
@@ -82,11 +87,14 @@ export interface NeedsHumanCardContent {
 }
 
 /**
- * Render one event as a self-contained plain-text message.
+ * Render one event as a self-contained Feishu Markdown message.
  *
- * The template always states the feature, what happened and what a human must
- * do (or that nothing is required); `zh` and `en` have their own copy. Ticket
- * text (titles) is rendered verbatim. No template appends a local entry path.
+ * The heading, bold fact labels, list and inline code (the feature, ticket ids
+ * and state tokens) let the gateway render a `post`; a missing or blank
+ * optional summary sentence simply leaves the plain template. The template
+ * always states the feature, what happened and what a human must do (or that
+ * nothing is required); `zh` and `en` have their own copy. Ticket text
+ * (titles) is rendered verbatim. No template appends a local entry path.
  * @param event - the detected event.
  * @param language - Host output language.
  * @returns the message body.
@@ -99,14 +107,18 @@ export function renderNotification(
   if (event.kind === 'run.needs-human') return renderNeedsHumanNotification(event, language)
   const zh = language === 'zh'
   const title = zh ? zhTitle(event) : enTitle(event)
-  const lines: string[] = [title, '']
+  const lines: string[] = [`## ${title}`, '']
   // Ticket 04's optional model sentence rides above the template facts; a
   // missing or blank sentence simply leaves the plain template.
   const sentence = summary === undefined ? '' : summary.trim()
   if (sentence !== '') lines.push(sentence, '')
-  lines.push(zh ? `feature：${event.feature}` : `feature: ${event.feature}`)
-  lines.push(zh ? `发生了什么：${whatHappened(event, language)}` : `What happened: ${whatHappened(event, language)}`)
-  lines.push(zh ? `需要你做什么：${whatToDo(event, language)}` : `What you need to do: ${whatToDo(event, language)}`)
+  lines.push(zh ? `- **feature：** \`${event.feature}\`` : `- **feature:** \`${event.feature}\``)
+  lines.push(zh
+    ? `- **发生了什么：** ${whatHappened(event, language)}`
+    : `- **What happened:** ${whatHappened(event, language)}`)
+  lines.push(zh
+    ? `- **需要你做什么：** ${whatToDo(event, language)}`
+    : `- **What you need to do:** ${whatToDo(event, language)}`)
   return `${lines.join('\n')}\n`
 }
 
@@ -219,7 +231,7 @@ function failedTicketReplyDetails(language: HostLanguage): { act: string; declin
   }
 }
 
-/** Whether the event kind is the one rendered as Feishu Markdown. */
+/** Whether the event kind is the needs-human kind that carries the 04 reply options. */
 function isNeedsHuman(event: NotifyEvent): boolean {
   return event.kind === 'run.needs-human'
 }
@@ -449,7 +461,6 @@ export function renderCoalescedNotification(
 ): string {
   const list = requireEvents(events)
   const zh = language === 'zh'
-  const markdown = list.some(isNeedsHuman)
   const features = featureNames(list)
   const scope = features.join(zh ? '、' : ', ')
   const title = zh
@@ -458,22 +469,12 @@ export function renderCoalescedNotification(
   const intro = zh
     ? `这个 feature 在合并窗口内发生了 ${list.length} 件事：`
     : `This feature produced ${list.length} event(s) inside the coalescing window:`
-  const lines: string[] = [
-    markdown ? `## ${title}` : title,
-    '',
-    markdown ? `**${intro}**` : intro,
-  ]
+  const lines: string[] = [`## ${title}`, '', `**${intro}**`, '']
   for (const event of list) lines.push(...groupedEventLines(event, language))
   lines.push('')
-  if (markdown) {
-    lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
-    for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
-    lines.push(...markdownReplyOptions(list, language))
-  } else {
-    lines.push(zh
-      ? `需要你做什么：${groupAction(list, language)}`
-      : `What you need to do: ${groupAction(list, language)}`)
-  }
+  lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
+  for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
+  lines.push(...markdownReplyOptions(list, language))
   return `${lines.join('\n')}\n`
 }
 
@@ -491,14 +492,13 @@ export function renderDigestNotification(
 ): string {
   const list = requireEvents(events)
   const zh = language === 'zh'
-  const markdown = list.some(isNeedsHuman)
   const groups = groupByFeature(list)
   const scope = [...groups.values()].map(group => group[0].feature).join(zh ? '、' : ', ')
   const title = zh
     ? `[Superagent 事件摘要] ${scope} · ${list.length} 条事件`
     : `[Superagent event digest] ${scope} · ${list.length} event(s)`
   const lines: string[] = [
-    markdown ? `## ${title}` : title,
+    `## ${title}`,
     '',
     zh
       ? `另有 ${list.length} 条事件被折叠为这一条摘要，没有逐条发送。`
@@ -508,7 +508,7 @@ export function renderDigestNotification(
   for (const group of groups.values()) {
     const feature = group[0].feature
     const heading = zh ? `feature ${feature}（${group.length} 条）：` : `feature ${feature} (${group.length}):`
-    lines.push(markdown ? `**${heading}**` : heading)
+    lines.push(heading)
     const shown = group.slice(0, 2)
     for (const event of shown) lines.push(...groupedEventLines(event, language))
     const hidden = group.length - shown.length
@@ -519,18 +519,9 @@ export function renderDigestNotification(
     }
     lines.push('')
   }
-  const actionable = list.filter(event => event.kind !== 'run.completed' && event.kind !== 'batch.advanced')
-  if (actionable.length > 0) {
-    if (markdown) {
-      lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
-      for (const bullet of markdownActionBullets(actionable, language)) lines.push(`- ${bullet}`)
-    } else {
-      lines.push(zh
-        ? `需要你做什么：${groupAction(actionable, language)}`
-        : `What you need to do: ${groupAction(actionable, language)}`)
-    }
-  }
-  if (markdown) lines.push(...markdownReplyOptions(list, language))
+  lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
+  for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
+  lines.push(...markdownReplyOptions(list, language))
   return `${lines.join('\n')}\n`
 }
 
@@ -545,10 +536,10 @@ function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[]
   if (event.kind !== 'run.needs-human') return [`- ${eventSummary(event, language)}`]
   const rows = needsHumanRows(event, language)
   if (rows.length === 0) {
-    return [`- [${kindLabel(event.kind, language)}] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
+    return [`- [**${kindLabel(event.kind, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
   }
   const label = kindLabel(event.kind, language)
-  return rows.map(row => `- [${label}] ${row}`)
+  return rows.map(row => `- [**${label}**] ${row}`)
 }
 
 function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
@@ -598,7 +589,7 @@ function eventSummary(event: NotifyEvent, language: HostLanguage): string {
   const suffix = tickets === ''
     ? ''
     : (zh ? `（票：${tickets}）` : ` (tickets: ${tickets})`)
-  return `[${kind}] ${whatHappened(event, language)}${suffix}`
+  return `[**${kind}**] ${whatHappened(event, language)}${suffix}`
 }
 
 function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
@@ -610,19 +601,6 @@ function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
     case 'run.failed': return zh ? '连续验证失败' : 'verification failed twice'
     case 'run.orchestrator-failed': return zh ? '编排者失败' : 'orchestrator failed'
   }
-}
-
-/** What a human should do with a group of events. */
-function groupAction(events: readonly NotifyEvent[], language: HostLanguage): string {
-  const zh = language === 'zh'
-  const actions: string[] = []
-  for (const event of events) {
-    if (event.kind === 'run.completed' || event.kind === 'batch.advanced') continue
-    const action = whatToDo(event, language).trim()
-    if (action !== '' && !actions.includes(action)) actions.push(action)
-  }
-  if (actions.length > 0) return actions.join(zh ? ' ' : ' ')
-  return zh ? '以上事件均无需处理。' : 'nothing to do for these events.'
 }
 
 function zhTitle(event: NotifyEvent): string {
@@ -821,22 +799,23 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
   if (event.kind === 'batch.advanced') {
     const batchId = event.batch?.batchId ?? '(unknown batch)'
     return zh
-      ? `批次 ${batchId} 中的该 feature 已通过整体验收（review pass），批次继续推进。`
-      : `the feature passed its overall review (review pass) in batch ${batchId}; the batch continues.`
+      ? `批次 \`${batchId}\` 中的该 feature 已通过整体验收（review pass），批次继续推进。`
+      : `the feature passed its overall review (review pass) in batch \`${batchId}\`; the batch continues.`
   }
   if (event.kind === 'run.orchestrator-failed') {
     const failure = event.orchestratorFailure
     const failureKind = failure?.kind ?? 'unknown'
     const detail = failure?.message.trim() ?? ''
     return zh
-      ? `编排者失败（${failureKind}）${detail === '' ? '' : `：${detail}`}。`
-      : `the orchestrator failed (${failureKind})${detail === '' ? '' : `: ${detail}`}.`
+      ? `编排者失败（\`${failureKind}\`）${detail === '' ? '' : `：${detail}`}。`
+      : `the orchestrator failed (\`${failureKind}\`)${detail === '' ? '' : `: ${detail}`}.`
   }
   const ticket = event.tickets[0]
   const failures = event.verificationFailures ?? 2
+  const label = ticket === undefined ? '\`(unknown)\`' : ticketLabel(ticket)
   return zh
-    ? `票 ${ticket === undefined ? '(unknown)' : ticketLabel(ticket)} 已连续 ${failures} 次集成后验证失败。`
-    : `ticket ${ticket === undefined ? '(unknown)' : ticketLabel(ticket)} failed post-integration verification ${failures} times in a row.`
+    ? `票 ${label} 已连续 ${failures} 次集成后验证失败。`
+    : `ticket ${label} failed post-integration verification ${failures} times in a row.`
 }
 
 function whatToDo(event: NotifyEvent, language: HostLanguage): string {
@@ -896,7 +875,8 @@ function executionLabel(execution: string, language: HostLanguage): string {
 }
 
 function ticketLabel(ticket: NotifyEvent['tickets'][number]): string {
-  return ticket.title === undefined || ticket.title.trim() === ''
-    ? ticket.id
-    : `${ticket.id}（${ticket.title}）`
+  const title = ticket.title === undefined || ticket.title.trim() === ''
+    ? ''
+    : `（${ticket.title}）`
+  return `\`${ticket.id}\`${title}`
 }

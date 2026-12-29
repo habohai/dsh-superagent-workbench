@@ -304,6 +304,197 @@ test('coalesced and digest messages reuse the same compact ticket line, next ste
   }
 })
 
+const WORKSPACE = '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2'
+
+function completedEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.completed',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    stateVersion: 'completed:review-2',
+    tickets: [
+      ticket({ execution: 'done' }),
+      ticket({ id: 'model-distillation-v2/45', title: '45: Second ticket', execution: 'done' }),
+    ],
+    review: { verdict: 'pass', cycle: 2 },
+    ...overrides,
+  }
+}
+
+function batchAdvancedEvent(): NotifyEvent {
+  return {
+    kind: 'batch.advanced',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    stateVersion: 'batch-advanced:batch-9:model-distillation-v2@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
+  }
+}
+
+function failedEvent(): NotifyEvent {
+  return {
+    kind: 'run.failed',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    stateVersion: 'failed:model-distillation-v2/44:3',
+    tickets: [ticket({ execution: 'blocked' })],
+    verificationFailures: 3,
+  }
+}
+
+function orchestratorFailedEvent(): NotifyEvent {
+  return {
+    kind: 'run.orchestrator-failed',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    stateVersion: 'orchestrator-failed:contract-tag-missing:2026-12-22T10:00:00.000Z',
+    tickets: [],
+    orchestratorFailure: {
+      kind: 'contract-tag-missing',
+      message: 'repository "repo" has no contract tag',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+  }
+}
+
+test('the four non-needs-human single templates are Feishu Markdown in zh and en', () => {
+  const completedZh = renderNotification(completedEvent(), 'zh')
+  const completedEn = renderNotification(completedEvent(), 'en')
+  assert.match(completedZh, /^## \[Superagent 交付完成\] model-distillation-v2$/mu)
+  assert.match(completedZh, /^- \*\*feature：\*\* `model-distillation-v2`$/mu)
+  assert.match(completedZh, /^- \*\*发生了什么：\*\* 该 feature 的 2 张票全部为 done，第 2 轮整体评审为 pass。$/mu)
+  assert.match(completedZh, /^- \*\*需要你做什么：\*\* 无需处理；这次交付已经收尾。$/mu)
+  assert.match(completedEn, /^## \[Superagent delivery complete\] model-distillation-v2$/mu)
+  assert.match(completedEn, /^- \*\*feature:\*\* `model-distillation-v2`$/mu)
+  assert.match(completedEn, /^- \*\*What happened:\*\* all 2 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
+  assert.match(completedEn, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
+
+  const batchZh = renderNotification(batchAdvancedEvent(), 'zh')
+  const batchEn = renderNotification(batchAdvancedEvent(), 'en')
+  assert.match(batchZh, /^## \[Superagent 批次推进\] model-distillation-v2$/mu)
+  assert.match(batchZh, /^- \*\*发生了什么：\*\* 批次 `batch-9` 中的该 feature 已通过整体验收（review pass），批次继续推进。$/mu)
+  assert.match(batchEn, /^## \[Superagent batch advanced\] model-distillation-v2$/mu)
+  assert.match(batchEn, /^- \*\*What happened:\*\* the feature passed its overall review \(review pass\) in batch `batch-9`; the batch continues\.$/mu)
+
+  const failedZh = renderNotification(failedEvent(), 'zh')
+  const failedEn = renderNotification(failedEvent(), 'en')
+  assert.match(failedZh, /^## \[Superagent 连续验证失败\] model-distillation-v2$/mu)
+  assert.match(failedZh, /^- \*\*发生了什么：\*\* 票 `model-distillation-v2\/44`（44: IL0QT8 修复 ai-dx 现场验收（含 IL66CO 复测）） 已连续 3 次集成后验证失败。$/mu)
+  assert.match(failedEn, /^## \[Superagent verification failed twice\] model-distillation-v2$/mu)
+  assert.match(failedEn, /^- \*\*What happened:\*\* ticket `model-distillation-v2\/44`（44: IL0QT8 修复 ai-dx 现场验收（含 IL66CO 复测）） failed post-integration verification 3 times in a row\.$/mu)
+
+  const orchestratorZh = renderNotification(orchestratorFailedEvent(), 'zh')
+  const orchestratorEn = renderNotification(orchestratorFailedEvent(), 'en')
+  assert.match(orchestratorZh, /^## \[Superagent 编排者失败\] model-distillation-v2$/mu)
+  assert.match(orchestratorZh, /^- \*\*发生了什么：\*\* 编排者失败（`contract-tag-missing`）：repository "repo" has no contract tag。$/mu)
+  assert.match(orchestratorEn, /^## \[Superagent orchestrator failed\] model-distillation-v2$/mu)
+  assert.match(orchestratorEn, /^- \*\*What happened:\*\* the orchestrator failed \(`contract-tag-missing`\): repository "repo" has no contract tag\.$/mu)
+
+  for (const [label, text] of [
+    ['completed/zh', completedZh],
+    ['completed/en', completedEn],
+    ['batch.advanced/zh', batchZh],
+    ['batch.advanced/en', batchEn],
+    ['run.failed/zh', failedZh],
+    ['run.failed/en', failedEn],
+    ['run.orchestrator-failed/zh', orchestratorZh],
+    ['run.orchestrator-failed/en', orchestratorEn],
+  ] as const) {
+    const zhLabel = label.endsWith('/zh')
+    assertSupportedMarkdown(text, label)
+    assertNoLocalPathsOrEntry(text, label)
+    assert.match(text, /^## \[Superagent /mu, `${label}: a level-2 heading`)
+    assert.match(
+      text,
+      zhLabel
+        ? /^- \*\*(?:feature：|发生了什么：|需要你做什么：)\*\*/mu
+        : /^- \*\*(?:feature:|What happened:|What you need to do:)\*\*/mu,
+      `${label}: bold fact label`,
+    )
+    assert.doesNotMatch(text, /回复选项|Reply options|^1\. \*\*/mu, `${label}: non-needs-human carry no reply options`)
+  }
+})
+
+test('coalesced and digest messages without needs-human are Feishu Markdown with bold event labels', () => {
+  const events = [completedEvent(), batchAdvancedEvent()]
+  for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
+    for (const [name, text] of [
+      ['coalesced', renderCoalescedNotification(events, language)],
+      ['digest', renderDigestNotification(events, language)],
+    ] as const) {
+      const label = `${name}/${language}`
+      assertSupportedMarkdown(text, label)
+      assertNoLocalPathsOrEntry(text, label)
+      assert.match(text, /^## \[Superagent /mu, `${label}: heading`)
+      if (name === 'coalesced') {
+        assert.match(
+          text,
+          zh
+            ? /^\*\*这个 feature 在合并窗口内发生了 2 件事：\*\*$/mu
+            : /^\*\*This feature produced 2 event\(s\) inside the coalescing window:\*\*$/mu,
+          `${label}: bold coalesced intro`,
+        )
+      }
+      assert.match(
+        text,
+        zh ? /^- \[\*\*交付完成\*\*\] /mu : /^- \[\*\*delivery complete\*\*\] /mu,
+        `${label}: bold delivery-complete event label`,
+      )
+      assert.match(
+        text,
+        zh ? /^- \[\*\*批次推进\*\*\] /mu : /^- \[\*\*batch advanced\*\*\] /mu,
+        `${label}: bold batch-advanced event label`,
+      )
+      assert.match(
+        text,
+        zh ? /^\*\*需要你做什么：\*\*$/mu : /^\*\*What you need to do:\*\*$/mu,
+        `${label}: bold what-you-need-to-do section`,
+      )
+      assert.match(
+        text,
+        zh ? /^- 以上事件均无需处理。$/mu : /^- nothing to do for these events\.$/mu,
+        `${label}: the nothing-to-do bullet`,
+      )
+      assert.match(text, /model-distillation-v2/u, `${label}: feature fact`)
+      assert.match(text, /第 2 轮整体评审为 pass|overall review cycle 2 passed/u, `${label}: review cycle fact`)
+      assert.match(text, /`batch-9`/u, `${label}: batchId fact in inline code`)
+      assert.match(text, /`model-distillation-v2\/44`/u, `${label}: first ticket id in inline code`)
+      assert.match(text, /`model-distillation-v2\/45`/u, `${label}: second ticket id in inline code`)
+      assert.match(text, /45: Second ticket/u, `${label}: second ticket title`)
+      assert.equal(optionLines(text).length, 0, `${label}: no needs-human reply options`)
+    }
+  }
+  const coalescedZh = renderCoalescedNotification(events, 'zh')
+  assert.match(coalescedZh, /^## \[Superagent 进度汇总\] model-distillation-v2 有 2 件事$/mu)
+  const digestZh = renderDigestNotification(events, 'zh')
+  assert.match(digestZh, /^## \[Superagent 事件摘要\] model-distillation-v2 · 2 条事件$/mu)
+  assert.match(digestZh, /^另有 2 条事件被折叠为这一条摘要，没有逐条发送。$/mu)
+  assert.match(digestZh, /^feature model-distillation-v2（2 条）：$/mu)
+})
+
+test('mixed coalesced and digest messages keep the needs-human 04 reply options', () => {
+  const events = [completedEvent(), needsHumanEvent()]
+  for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
+    for (const [name, text] of [
+      ['coalesced', renderCoalescedNotification(events, language)],
+      ['digest', renderDigestNotification(events, language)],
+    ] as const) {
+      const label = `${name}/${language}`
+      assertSupportedMarkdown(text, label)
+      assertNoLocalPathsOrEntry(text, label)
+      assert.match(text, zh ? /^\*\*需要你做什么：\*\*$/mu : /^\*\*What you need to do:\*\*$/mu, `${label}: bold action section`)
+      assert.match(text, zh ? /^\*\*回复选项\*\*/mu : /^\*\*Reply options\*\*/mu, `${label}: 04 reply block`)
+      assert.equal(optionLines(text).length, 3, `${label}: three reply options`)
+      assert.match(text, zh ? /^- \[\*\*需要人处理\*\*\] /mu : /^- \[\*\*needs a human\*\*\] /mu, `${label}: bold needs-human label`)
+      assert.match(text, zh ? /^- \[\*\*交付完成\*\*\] /mu : /^- \[\*\*delivery complete\*\*\] /mu, `${label}: bold completed label`)
+      assert.match(text, zh ? /^1\. \*\*按建议处理\*\*/mu : /^1\. \*\*Act on the suggestion\*\*/mu, `${label}: option semantics`)
+    }
+  }
+})
+
 test('rendering never mutates the event, stateVersion or the fields detection owns', () => {
   const event = needsHumanEvent()
   const snapshot = structuredClone(event)
