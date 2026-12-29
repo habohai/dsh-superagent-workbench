@@ -383,6 +383,7 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     humanDecision: {
       id: 'hd-aaa',
       version: 1,
+      source: 'needs-decision',
       task: '03-decide',
       title: 'Choose the write scope',
       decide: 'Allow src/outside-scope.ts?',
@@ -538,6 +539,7 @@ test('two decision requests are never merged into one card', () => {
     humanDecision: {
       id: 'hd-bbb',
       version: 1,
+      source: 'needs-decision',
       task: '04-other',
       title: 'Pick the release branch',
       decide: 'Which branch?',
@@ -717,6 +719,83 @@ test('the interactive-card modules use only lark-cli / ctx.subprocess and never 
     'the default card transport is built over ctx.subprocess')
 })
 
+/** The system-written authorization request, as a card event carries it. */
+function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'needs-human:hd-auth@v1',
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version: 1,
+      source: 'authorization',
+      task: 'authorization',
+      title: '需要你授权一次运行',
+      decide: '要不要现在给这项工作授权一次运行？',
+      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
+      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+    },
+    ...overrides,
+  }
+}
+
+test('the authorization card is the written title, four lines and the same 2x2 buttons', () => {
+  const source = authorizationDecisionEvent()
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    assert.equal(headerTitle(rendered.card), '需要你授权一次运行')
+    assert.deepEqual(rendered.card.config, { wide_screen_mode: false, update_multi: true })
+    const labels = humanDecisionLineLabels(language)
+    assert.deepEqual(markdownText(rendered.card).split('\n'), [
+      `**${labels.decide}** 要不要现在给这项工作授权一次运行？`,
+      `**${labels.whyNow}** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。`,
+      `**${labels.recommendation}** 我的建议：授权一次，让已经准备好的工作开始跑。`,
+      `**${labels.howToReply}** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。`,
+    ], `${language}: exactly the four written lines`)
+
+    const rows = actionElements(rendered.card)
+    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], `${language}: two columns each`)
+    const buttonsList = buttons(rendered.card)
+    assert.deepEqual(buttonsList.map(button => button.text.content), language === 'zh'
+      ? ['按建议办', '看详情', '我有其他想法', '先放着']
+      : ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now'])
+    assert.equal(buttonsList[0].type, 'primary')
+    for (const button of buttonsList) assert.notEqual(button.type, 'danger')
+
+    // The card body, header and buttons never name the feature, the synthetic
+    // task id or an internal path.
+    const serialized = JSON.stringify(rendered.card)
+    for (const technical of [FEATURE, 'authorization', '.scratch/', '/Users/', 'worker', 'superagent_', 'feishu']) {
+      assert.equal(serialized.includes(technical), false, `${language}: ${technical} stays off the card`)
+    }
+  }
+})
+
+test('the authorization card records one action with its request id, version and detail payload', () => {
+  const source = authorizationDecisionEvent()
+  const decision = source.humanDecision
+  assert.ok(decision !== undefined)
+  const rendered = renderNeedsHumanCard(source, 'zh', CHAT, THREAD)
+  assert.equal(rendered.actions.length, 1)
+  const [action] = rendered.actions
+  assert.equal(action.itemKind, 'human-decision')
+  assert.equal(action.itemKey, 'decision:hd-auth')
+  assert.equal(action.itemLabel, '需要你授权一次运行')
+  assert.equal(action.stateVersion, 'needs-human:hd-auth@v1')
+  assert.equal(action.detail?.requestId, 'hd-auth')
+  assert.equal(action.detail?.version, 1)
+  assert.equal(action.detail?.task, FEATURE, 'the recorded fallback names the feature, not a fake ticket')
+  assert.deepEqual(action.choiceLabels, { act: '按建议办', decline: '我有其他想法', hold: '先放着' })
+  // The choice semantics are the card's only effect: a click tells the
+  // controller what the person said and nothing authorizes by itself.
+  assert.deepEqual(action.choiceSemantics, humanDecisionChoiceSemantics(decision, 'zh'))
+  assert.match(action.choiceSemantics.hold, /不授权/u)
+  assert.equal(action.actionId.includes('authorization'), false, 'the actionId stays opaque')
+})
 /** One open major repair request with the controller's written title + four lines. */
 function repairEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
   return {

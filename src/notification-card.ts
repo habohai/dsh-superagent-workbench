@@ -411,7 +411,10 @@ export function humanDecisionCardAction(
       label: labels.detail,
       requestId: decision.id,
       version: decision.version,
-      task: detailTicketNumber(source.feature, decision.task),
+      // An authorization request is about the feature's run scope, not one
+      // ticket: the recorded fallback names the feature instead of inventing a
+      // `feature/authorization` ticket number.
+      task: decision.source === 'authorization' ? source.feature : detailTicketNumber(source.feature, decision.task),
       title: decision.title,
       whyNow: decision.whyNow,
       recommendation: decision.recommendation,

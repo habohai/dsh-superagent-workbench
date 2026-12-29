@@ -25,8 +25,16 @@
  * and each one becomes its own `run.needs-human` event. A request whose ticket
  * has left `needs-decision` produces nothing.
  *
+ * The second escalation source is the derived `authorization` need-you row
+ * (human-friendly-notifications/05): the observer resolves it with the same
+ * predicates as the row (the feature needs a run, carries a spec, and no
+ * effective authorization covers it), and the system writes the four lines
+ * from that scope. Those requests are gated by that authorization fact instead
+ * of by a ticket; once an authorization covers the feature, the person
+ * revoked it, or the feature needs no run, the same record produces no event.
+ *
  * An open `major` repair request that carries the Portfolio Controller's
- * written title and four lines is the second escalation source
+ * written title and four lines is a third escalation source
  * (human-friendly-notifications/06). It produces its own `run.needs-human`
  * event with the same written shape, versioned by the request id and the
  * written block's `version`; a routine request, a settled request and a major
@@ -58,7 +66,8 @@
  * modules and are not implemented here.
  */
 
-import type { HumanDecisionRequest } from './human-decisions.js'
+import { HUMAN_DECISION_SOURCE_KINDS } from './human-decisions.js'
+import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 import { readRepairRequestHuman } from './repair-requests.js'
 import type { RepairRequest } from './repair-requests.js'
 import type { NotifyEventKind } from './notification-store.js'
@@ -165,6 +174,11 @@ export interface NotificationWrittenRequest {
   id: string
   /** Explicit version; a written-text update bumps it and notifies once more. */
   version: number
+  /**
+   * Which source wrote the request, when it has one. A needs-decision and an
+   * authorization request carry it; a major repair request does not.
+   */
+  source?: HumanDecisionSourceKind
   /** Feature-qualified Task ticket id the request names; never rendered in the body. */
   task: string
   /** Human-readable title; the message heading. */
@@ -187,7 +201,28 @@ export interface NotificationWrittenRequest {
  * is rendered in the message, so a later "see details" entry never leaks a
  * ticket id, a Worker or a stack trace into the notification body.
  */
-export interface NotificationHumanDecisionState extends NotificationWrittenRequest {}
+export interface NotificationHumanDecisionState extends NotificationWrittenRequest {
+  /**
+   * Which source wrote the request. A `needs-decision` request is gated on its
+   * ticket still being `needs-decision`; an `authorization` request
+   * (human-friendly-notifications/05) is gated on the observation's
+   * `authorization` fact instead.
+   */
+  source: HumanDecisionSourceKind
+}
+
+/**
+ * The derived authorization need of one feature (human-friendly-notifications/05).
+ *
+ * The observer resolves it with the same predicates as the `authorization`
+ * `need_you` row and hands the answer to detection. `needed: false` is the
+ * explicit "no new notification": an effective authorization covers the
+ * feature, the person revoked it, or the feature needs no run right now.
+ */
+export interface NotificationAuthorizationState {
+  /** True exactly when the feature needs a run and no effective authorization covers it. */
+  needed: boolean
+}
 
 /**
  * One open `major` repair request with the Portfolio Controller's written text,
@@ -209,6 +244,12 @@ export interface NotificationObservation {
   tickets: readonly NotificationTicketState[]
   /** The feature's escalated human decision requests; absent means none. */
   humanDecisions?: readonly NotificationHumanDecisionState[]
+  /**
+   * The derived authorization need of this feature, when the observer could
+   * resolve it. Absent means the question could not be answered, and then no
+   * authorization request notifies (fail closed).
+   */
+  authorization?: NotificationAuthorizationState
   /**
    * The feature's open `major` repair requests that carry a complete written
    * title + four lines; absent means none. A request without that block and
@@ -426,6 +467,9 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.humanDecisions === undefined
       ? {}
       : { humanDecisions: observation.humanDecisions.map(normalizeHumanDecision) }),
+    ...(observation.authorization === undefined
+      ? {}
+      : { authorization: { needed: observation.authorization.needed === true } }),
     ...(observation.majorRepairRequests === undefined
       ? {}
       : { majorRepairRequests: observation.majorRepairRequests.map(normalizeRepairRequest) }),
@@ -454,6 +498,7 @@ export function notificationHumanDecisionState(
   return {
     id: requireText(request.id, 'human decision id'),
     version: requireDecisionVersion(request.version),
+    source: requireSource(request.source.kind),
     task: requireText(request.task, 'human decision task'),
     title: requireText(request.title, 'human decision title'),
     decide: requireText(request.decide, 'human decision decide line'),
@@ -485,24 +530,29 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       .filter(ticket => ticket.execution === 'needs-decision')
       .map(ticket => [ticket.id, ticket] as const),
   )
-  if (tickets.size > 0) {
-    const decisions = [...(observation.humanDecisions ?? [])]
-      .filter(decision => tickets.has(decision.task))
-      .sort((left, right) => left.id.localeCompare(right.id))
-    for (const decision of decisions) {
-      events.push({
-        kind: 'run.needs-human',
-        workspace: observation.workspace,
-        feature: observation.feature,
-        stateVersion: `needs-human:${decision.id}@v${decision.version}`,
-        itemKey: `decision:${decision.id}`,
-        // The message is the written title plus the four lines; no ticket fact
-        // is attached, so no technical field can leak into the rendered body and
-        // a legacy interactive card has no ticket item to draw.
-        tickets: [],
-        humanDecision: writtenValues(decision),
-      })
-    }
+  // The two sources are gated differently: a needs-decision request needs its
+  // ticket to still be needs-decision, while the authorization request
+  // (human-friendly-notifications/05) needs the feature to still be
+  // unauthorized. `needed: false` and an absent fact both suppress it.
+  const authorizationNeeded = observation.authorization?.needed === true
+  const decisions = [...(observation.humanDecisions ?? [])]
+    .filter(decision => (decision.source === 'authorization'
+      ? authorizationNeeded
+      : tickets.has(decision.task)))
+    .sort((left, right) => left.id.localeCompare(right.id))
+  for (const decision of decisions) {
+    events.push({
+      kind: 'run.needs-human',
+      workspace: observation.workspace,
+      feature: observation.feature,
+      stateVersion: `needs-human:${decision.id}@v${decision.version}`,
+      itemKey: `decision:${decision.id}`,
+      // The message is the written title plus the four lines; no ticket fact
+      // is attached, so no technical field can leak into the rendered body and
+      // a legacy interactive card has no ticket item to draw.
+      tickets: [],
+      humanDecision: { ...writtenValues(decision), source: decision.source },
+    })
   }
   // An open major repair request is notified because it already carries the
   // controller's written title + four lines. It never depends on a ticket
@@ -696,6 +746,7 @@ function normalizeHumanDecision(
   return {
     id: requireText(decision.id, 'human decision id'),
     version: requireDecisionVersion(decision.version),
+    source: requireSource(decision.source),
     task: requireText(decision.task, 'human decision task'),
     title: requireText(decision.title, 'human decision title'),
     decide: requireText(decision.decide, 'human decision decide line'),
@@ -757,6 +808,16 @@ function reviewCoversEveryTicket(
   const reviewed = new Set(review.reviewedTaskIds)
   if (reviewed.size !== tickets.length) return false
   return tickets.every(ticket => reviewed.has(ticket.id))
+}
+
+function requireSource(value: HumanDecisionSourceKind): HumanDecisionSourceKind {
+  if (!(HUMAN_DECISION_SOURCE_KINDS as readonly string[]).includes(value)) {
+    throw new TypeError(
+      'superagent-workbench: a human decision notification requires the source `needs-decision` or '
+        + '`authorization`.',
+    )
+  }
+  return value
 }
 
 function requireDecisionVersion(value: number): number {

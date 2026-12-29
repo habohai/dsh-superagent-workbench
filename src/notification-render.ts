@@ -178,10 +178,14 @@ export function renderHumanDecisionDetail(
 ): string {
   const zh = language === 'zh'
   const lines: string[] = [`## ${facts.title}${zh ? ' · 详情' : ' · details'}`, '']
+  const authorization = facts.kind === 'authorization'
   const ticket = facts.sourceTitle === undefined
     ? `\`${facts.task}\``
     : `\`${facts.task}\` — ${facts.sourceTitle}`
-  lines.push(`- **${zh ? '票号：' : 'Ticket:'}** ${ticket}`)
+  const scopeLabel = authorization
+    ? (zh ? '适用范围：' : 'Scope:')
+    : (zh ? '票号：' : 'Ticket:')
+  lines.push(`- **${scopeLabel}** ${ticket}`)
   lines.push(`- **${zh ? '原因：' : 'Why:'}** ${facts.whyNow}`)
   lines.push(`- **${zh ? '我的建议：' : 'My recommendation:'}** ${facts.recommendation}`)
   const record = humanDecisionRecordRows(facts, language)
@@ -206,6 +210,13 @@ function humanDecisionRecordRows(
   if (details === undefined) return []
   const zh = language === 'zh'
   const rows: string[] = []
+  if (details.scope !== undefined && details.scope.length > 0) {
+    // The authorization request's ready Tasks: detail data, never a line of
+    // the four-line message (human-friendly-notifications/05).
+    rows.push(zh
+      ? `授权范围：${details.scope.join('；')}`
+      : `scope: ${details.scope.join('; ')}`)
+  }
   if (details.lastExecution !== undefined) {
     const entry = `#${details.lastExecution}${details.lastExecutionStatus === undefined ? '' : ` ${details.lastExecutionStatus}`}`
     rows.push(zh

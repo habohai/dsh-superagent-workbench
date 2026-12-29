@@ -1063,6 +1063,7 @@ function decisionEvent(
     humanDecision: {
       id,
       version,
+      source: 'needs-decision',
       task: `${feature}/03-decide`,
       title,
       decide: 'Allow src/outside-scope.ts?',
@@ -1176,6 +1177,67 @@ test('a major repair request waits for the morning digest and keeps its four lin
     assert.match(text, /Widen this one scope, then let the Domain Lead close it\./u)
     assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
     assert.equal(text.includes('06'), false, 'no ticket id reaches the digest')
+  } finally {
+    await h.close()
+  }
+})
+
+/** The system-written authorization request event (human-friendly-notifications/05). */
+function authorizationEvent(workspace: string, feature: string, version: number): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:hd-auth@v${version}`,
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version,
+      source: 'authorization',
+      task: 'authorization',
+      title: 'Run authorization needed',
+      decide: 'Should I authorize one run for this work now?',
+      whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+      recommendation: 'My recommendation: authorize one run so the ready work can start.',
+      howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    },
+  }
+}
+
+test('an authorization request obeys quiet hours, carries its four lines into the digest and never repeats', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT)
+    const event = authorizationEvent(h.workspace, FEATURE, 1)
+    const sent = await h.policy.submit(event)
+    assert.equal(sent.outcome, 'buffered', 'the default allow list is empty: authorization does not bypass quiet hours')
+    assert.equal(h.sent.length, 0)
+    const pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+    assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
+
+    // Re-observing the same request at night adds nothing (no reminder).
+    const replay = await h.policy.submit(event)
+    assert.equal(replay.outcome, 'buffered')
+    assert.equal(replay.buffered, 0, 'the waiting entry is not duplicated')
+    assert.equal((await h.pending()).length, 1)
+
+    const digest = await h.policy.tick({ now: AT_0800 })
+    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning carries exactly one message')
+    const text = h.sent[0].text
+    assert.match(text, /Run authorization needed/u)
+    assert.match(text, /Should I authorize one run for this work now\?/u)
+    assert.match(text, /The work is ready, but no run authorization covers it/u)
+    assert.match(text, /authorize one run so the ready work can start/u)
+    assert.match(text, /Act on the suggestion/u)
+    assert.deepEqual(await h.pending(), [])
+
+    const later = await h.policy.tick({ now: AT_0900 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 1, 'nothing nags after the digest')
   } finally {
     await h.close()
   }

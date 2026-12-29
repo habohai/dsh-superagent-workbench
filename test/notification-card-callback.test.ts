@@ -98,6 +98,7 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     humanDecision: {
       id: 'hd-aaa',
       version: 1,
+      source: 'needs-decision',
       task: '03-decide',
       title: 'Choose the write scope',
       decide: 'Allow src/outside-scope.ts?',

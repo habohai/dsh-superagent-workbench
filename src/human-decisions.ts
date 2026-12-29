@@ -19,6 +19,14 @@
  * ticket's `**Execution:**` state; only the Domain Lead can escalate, and only
  * for a ticket that is already `needs-decision`.
  *
+ * human-friendly-notifications/05 adds exactly one more source to the same
+ * ledger: the derived `authorization` need-you row of a feature that needs a
+ * run but has no effective authorization. The system writes that record from
+ * the authorization scope (see {@link upsertAuthorizationDecision}); its four
+ * lines never name the feature directory, a ticket, a Worker, a UUID, a stack
+ * trace or a tool, and writing it grants nothing. The authorization state
+ * machine, the batch rows and the run grants are untouched.
+ *
  * Storage is its own plugin data file (`human-decisions.json`) with the same
  * `version: 1` shape and serialized read-modify-write + temporary-file-rename
  * convention as `notifications.json`. The id is derived from
@@ -31,6 +39,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import type { HostLanguage } from './host-language.js'
 
 /** Shape version of `human-decisions.json`. */
 export const HUMAN_DECISION_STATE_VERSION = 1
@@ -42,17 +51,42 @@ export const HUMAN_DECISION_TITLE_LIMIT = 120
 export const HUMAN_DECISION_LINE_LIMIT = 600
 
 /**
- * The only source this ticket delivers: a `needs-decision` Task ticket the
- * Domain Lead escalated. Authorization / major-repair sources belong to later
- * tickets and are deliberately absent.
+ * The Domain Lead's escalation of a `needs-decision` Task ticket: the source
+ * human-friendly-notifications/02 delivers.
  */
 export const HUMAN_DECISION_SOURCE_KIND = 'needs-decision' as const
 
+/**
+ * The second source human-friendly-notifications/05 delivers: the derived
+ * `authorization` need-you row (owner=human) of a feature that needs a run but
+ * has no effective authorization. The system writes its title and four lines
+ * from the authorization scope; no Task ticket, grant or batch row changes.
+ */
+export const AUTHORIZATION_DECISION_SOURCE_KIND = 'authorization' as const
+
+/** Every source a human decision request may come from. */
+export const HUMAN_DECISION_SOURCE_KINDS = [
+  HUMAN_DECISION_SOURCE_KIND,
+  AUTHORIZATION_DECISION_SOURCE_KIND,
+] as const
+
+/** Where a human decision request came from. */
+export type HumanDecisionSourceKind = (typeof HUMAN_DECISION_SOURCE_KINDS)[number]
+
+/**
+ * Synthetic task id of the system-written authorization request.
+ *
+ * It mirrors the `authorization` row number of `need_you`
+ * (`authorization:<feature>`): a request always needs a task id, and the
+ * authorization decision is not about a single ticket.
+ */
+export const AUTHORIZATION_DECISION_TASK = 'authorization'
+
 /** Where a human decision request came from. */
 export interface HumanDecisionSource {
-  /** The escalation source; this ticket only delivers `needs-decision`. */
-  kind: typeof HUMAN_DECISION_SOURCE_KIND
-  /** Feature-qualified Task ticket id (`<feature>/<NN>`). */
+  /** The escalation source. */
+  kind: HumanDecisionSourceKind
+  /** Feature-qualified Task ticket id (`<feature>/<NN>`), or {@link AUTHORIZATION_DECISION_TASK}. */
   task: string
   /** Ticket title at escalation time, for the later detail view. */
   title?: string
@@ -82,6 +116,12 @@ export interface HumanDecisionDetails {
   needs?: readonly string[]
   /** Workspace-relative ticket file, for the later detail view. */
   file?: string
+  /**
+   * Feature-qualified Task ids the authorization would let run
+   * (human-friendly-notifications/05). Present only on an `authorization`
+   * request; it is detail data, never part of the four-line message.
+   */
+  scope?: readonly string[]
 }
 
 /** One durable human decision request. */
@@ -134,7 +174,13 @@ export interface HumanDecisionState {
 export interface HumanDecisionDetailFacts {
   /** Human-readable title; the detail heading. */
   title: string
-  /** Feature-qualified ticket number, e.g. `demo/03-decide`. */
+  /**
+   * Which source the request came from. An `authorization` request names the
+   * Workspace/feature scope instead of a ticket, so the detail view labels the
+   * line accordingly (human-friendly-notifications/05).
+   */
+  kind?: HumanDecisionSourceKind
+  /** Feature-qualified ticket number (`demo/03-decide`), or the feature of an authorization. */
   task: string
   /** Line 2 of the request: why a person is needed now. */
   whyNow: string
@@ -159,15 +205,140 @@ export interface HumanDecisionDetailFacts {
 export function humanDecisionDetailFacts(
   request: HumanDecisionRequest,
 ): HumanDecisionDetailFacts {
+  const authorization = request.source.kind === AUTHORIZATION_DECISION_SOURCE_KIND
   return {
     title: request.title,
-    task: `${request.feature}/${request.task}`,
+    kind: request.source.kind,
+    // An authorization decision is about the feature's run scope, not about one
+    // ticket: naming `demo/authorization` as a ticket number would be a lie.
+    task: authorization ? request.feature : `${request.feature}/${request.task}`,
     whyNow: request.whyNow,
     recommendation: request.recommendation,
     howToReply: request.howToReply,
     ...(request.source.title === undefined ? {} : { sourceTitle: request.source.title }),
     details: request.details,
   }
+}
+
+/**
+ * The system-written title and four lines of one authorization request
+ * (human-friendly-notifications/05).
+ *
+ * They are written from the authorization scope, not by a model and not by the
+ * Domain Lead: the decision is always "authorize one run for this work". The
+ * text never names the feature directory, a ticket id, a Worker, a UUID, a
+ * stack trace or a tool. Only a language switch rewrites it, which is what can
+ * move the record's version (and therefore send one new message).
+ */
+export interface AuthorizationDecisionText {
+  /** Human-readable heading of the card. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the system recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply. */
+  howToReply: string
+}
+
+/**
+ * The fixed copy of one authorization decision, in the Host language.
+ *
+ * The three reply options of the fourth line are the card's own button labels,
+ * so the person can match the sentence to what they see. A click never
+ * authorizes anything: the actual grant stays the human-only panel command.
+ * @param language - Host output language.
+ * @returns the title and the four lines.
+ */
+export function authorizationDecisionText(language: HostLanguage): AuthorizationDecisionText {
+  if (language === 'zh') {
+    return {
+      title: '需要你授权一次运行',
+      decide: '要不要现在给这项工作授权一次运行？',
+      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
+      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+    }
+  }
+  return {
+    title: 'Run authorization needed',
+    decide: 'Should I authorize one run for this work now?',
+    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+    recommendation: 'My recommendation: authorize one run so the ready work can start.',
+    howToReply: 'Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
+      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
+  }
+}
+
+/** Input for the system-written authorization request. */
+export interface AuthorizationDecisionInput {
+  /** Absolute Workspace root. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Host output language for the four lines. */
+  language: HostLanguage
+  /**
+   * Feature-qualified ids of the Tasks this authorization would let run. They
+   * are detail data only (the later "see details" view), never part of the
+   * four-line message.
+   */
+  ready?: readonly string[]
+  /** ISO time; the caller's clock keeps tests deterministic. */
+  at?: string
+}
+
+/**
+ * Build the write input of the authorization request for one feature.
+ *
+ * The id is derived from `(workspace, feature, 'authorization')`, so the same
+ * need keeps its id across observations and a repeat write with identical text
+ * keeps its version (the notification dedupe then suppresses it).
+ * @param input - workspace, feature, Host language and the ready scope.
+ * @returns the input {@link upsertHumanDecision} validates and stores.
+ */
+export function authorizationDecisionInput(
+  input: AuthorizationDecisionInput,
+): HumanDecisionWriteInput {
+  const text = authorizationDecisionText(input.language)
+  const ready = (input.ready ?? [])
+    .map(id => id.trim())
+    .filter(id => id !== '')
+  return {
+    workspace: input.workspace,
+    feature: input.feature,
+    task: AUTHORIZATION_DECISION_TASK,
+    ...text,
+    source: { kind: AUTHORIZATION_DECISION_SOURCE_KIND, task: AUTHORIZATION_DECISION_TASK },
+    details: {
+      // The synthetic row sits in `blocked` until the person decides; the
+      // detail view repeats that state instead of inventing a ticket.
+      execution: 'blocked',
+      ...(ready.length === 0 ? {} : { scope: ready }),
+    },
+    ...(input.at === undefined ? {} : { at: input.at }),
+  }
+}
+
+/**
+ * Create or update the system-written authorization request of one feature.
+ *
+ * Writing this record is the whole side effect: it never grants a run, never
+ * writes a batch item or a run grant and never touches a ticket. A repeated
+ * observation with the same text keeps the version, so the notification is
+ * suppressed; a changed text (for example a Host language switch) bumps it and
+ * notifies once more.
+ * @param state - loaded ledger, mutated in place.
+ * @param input - workspace, feature, Host language and the ready scope.
+ * @returns the stored request and what changed.
+ */
+export function upsertAuthorizationDecision(
+  state: HumanDecisionState,
+  input: AuthorizationDecisionInput,
+): HumanDecisionWriteResult {
+  return upsertHumanDecision(state, authorizationDecisionInput(input))
 }
 
 /** Stable machine codes for human-decision refusals. */
@@ -397,15 +568,18 @@ export class HumanDecisionStore {
 
   /**
    * Run one ledger mutation exclusively and persist it when the callback
-   * settles. A callback that throws leaves the file unchanged.
+   * changed something. A callback that throws leaves the file unchanged, and a
+   * mutation that leaves the ledger byte-identical (a repeated observation of
+   * the same authorization need, for example) skips the write entirely.
    * @param mutate - callback that mutates the freshly loaded ledger.
    * @returns the callback's result.
    */
   run<T>(mutate: (state: HumanDecisionState) => Promise<T> | T): Promise<T> {
     const task = async (): Promise<T> => {
       const state = await this.read()
+      const before = JSON.stringify(state)
       const result = await mutate(state)
-      await this.write(state)
+      if (JSON.stringify(state) !== before) await this.write(state)
       return result
     }
     const previous = writeQueues.get(this.file) ?? Promise.resolve()
@@ -482,18 +656,20 @@ function readSource(value: unknown, file: string, id: string): HumanDecisionSour
     throw stateInvalid(file, `requests[${JSON.stringify(id)}].source must be an object`)
   }
   const record = value as Record<string, unknown>
-  if (record.kind !== HUMAN_DECISION_SOURCE_KIND) {
+  if (!(HUMAN_DECISION_SOURCE_KINDS as readonly unknown[]).includes(record.kind)) {
     throw stateInvalid(
       file,
-      `requests[${JSON.stringify(id)}].source.kind must be ${JSON.stringify(HUMAN_DECISION_SOURCE_KIND)}`,
+      `requests[${JSON.stringify(id)}].source.kind must be one of `
+        + HUMAN_DECISION_SOURCE_KINDS.map(kind => JSON.stringify(kind)).join(', '),
     )
   }
+  const kind = record.kind as HumanDecisionSourceKind
   const task = readText(record.task, file, `requests[${JSON.stringify(id)}].source.task`)
   const title = record.title === undefined
     ? undefined
     : readText(record.title, file, `requests[${JSON.stringify(id)}].source.title`)
   return {
-    kind: HUMAN_DECISION_SOURCE_KIND,
+    kind,
     task,
     ...(title === undefined ? {} : { title }),
   }
@@ -522,14 +698,17 @@ function readDetails(value: unknown, file: string, id: string): HumanDecisionDet
     ...optionalList(record.unresolved, file, `requests[${JSON.stringify(id)}].details.unresolved`),
     ...optionalList(record.needs, file, `requests[${JSON.stringify(id)}].details.needs`),
     ...optionalText(record.file, file, `requests[${JSON.stringify(id)}].details.file`),
+    ...optionalList(record.scope, file, `requests[${JSON.stringify(id)}].details.scope`),
   }
 }
 
 function normalizeSource(value: HumanDecisionSource, task: string): HumanDecisionSource {
-  if (value === null || typeof value !== 'object' || value.kind !== HUMAN_DECISION_SOURCE_KIND) {
+  if (value === null || typeof value !== 'object'
+    || !(HUMAN_DECISION_SOURCE_KINDS as readonly string[]).includes(value.kind)) {
     throw new HumanDecisionError(
       'invalid-request',
-      `A human decision request can only come from a ${JSON.stringify(HUMAN_DECISION_SOURCE_KIND)} ticket.`,
+      'A human decision request can only come from a needs-decision ticket or the derived '
+        + 'authorization row.',
       { source: value?.kind },
     )
   }
@@ -546,7 +725,7 @@ function normalizeSource(value: HumanDecisionSource, task: string): HumanDecisio
     ? undefined
     : requireSingleLine(value.title, 'source.title', 200)
   return {
-    kind: HUMAN_DECISION_SOURCE_KIND,
+    kind: value.kind,
     task,
     ...(title === undefined ? {} : { title }),
   }
@@ -571,6 +750,7 @@ function normalizeDetails(value: HumanDecisionDetails): HumanDecisionDetails {
     ...optionalArray(value.unresolved, 'details.unresolved'),
     ...optionalArray(value.needs, 'details.needs'),
     ...optionalField(value.file, 'details.file'),
+    ...optionalArray(value.scope, 'details.scope'),
   }
 }
 

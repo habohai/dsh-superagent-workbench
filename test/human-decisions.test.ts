@@ -1,19 +1,24 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  AUTHORIZATION_DECISION_SOURCE_KIND,
+  AUTHORIZATION_DECISION_TASK,
   HUMAN_DECISION_LINE_LIMIT,
   HUMAN_DECISION_TITLE_LIMIT,
   HumanDecisionError,
   HumanDecisionStore,
+  authorizationDecisionInput,
+  authorizationDecisionText,
   emptyHumanDecisionState,
   findHumanDecision,
   humanDecisionDetailFacts,
   humanDecisionId,
   humanDecisionStatePath,
   humanDecisionsForFeature,
+  upsertAuthorizationDecision,
   upsertHumanDecision,
 } from '../src/human-decisions.js'
 import type { HumanDecisionState, HumanDecisionWriteInput } from '../src/human-decisions.js'
@@ -169,7 +174,7 @@ test('blank, multi-line or over-long fields are refused with a readable reason',
   )
   assert.throws(
     () => upsertHumanDecision(state, input({
-      source: { kind: 'authorization', task: TASK } as unknown as HumanDecisionWriteInput['source'],
+      source: { kind: 'repair-request', task: TASK } as unknown as HumanDecisionWriteInput['source'],
     })),
     /can only come from/u,
   )
@@ -350,4 +355,245 @@ test('a major repair request written text never enters the human-decision ledger
   assert.equal(findHumanDecision(decisions, { workspace: '/ws/one', feature: 'alpha', task: 'alpha/06' }), undefined)
   assert.equal(created.request.human?.version, 1)
   assert.equal(readRepairRequestHuman(created.request)?.title, 'Allow the extra write scope')
+})
+
+test('a mutation that changes nothing never rewrites the ledger', async () => {
+  await withStore(async (store) => {
+    // The authorization source re-observes the same need on every transition:
+    // an unchanged upsert must not create or rewrite the file.
+    await store.run(() => undefined)
+    await assert.rejects(
+      () => stat(store.path()),
+      (error: unknown) => error !== null && typeof error === 'object'
+        && (error as { code?: unknown }).code === 'ENOENT',
+      'a no-op mutation does not create the ledger',
+    )
+
+    const written = await store.run(state => upsertHumanDecision(state, input()))
+    const before = await readFile(store.path(), 'utf8')
+    const replay = await store.run(state => upsertHumanDecision(state, input()))
+    assert.equal(replay.changed, false)
+    assert.equal(replay.request.id, written.request.id)
+    assert.equal(await readFile(store.path(), 'utf8'), before, 'identical content is not rewritten')
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** Every character string a person would read in one request. */
+function readableLines(request: {
+  title: string
+  decide: string
+  whyNow: string
+  recommendation: string
+  howToReply: string
+}): string {
+  return [request.title, request.decide, request.whyNow, request.recommendation, request.howToReply]
+    .join('\n')
+}
+
+test('the system-written authorization request is one title plus four lines and leaks no internal name', () => {
+  const state = emptyHumanDecisionState()
+  const outcome = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first', 'demo/02-second'],
+    at: AT,
+  })
+  const request = outcome.request
+  assert.equal(outcome.created, true)
+  assert.equal(request.version, 1)
+  assert.equal(request.task, AUTHORIZATION_DECISION_TASK)
+  assert.deepEqual(request.source, { kind: AUTHORIZATION_DECISION_SOURCE_KIND, task: AUTHORIZATION_DECISION_TASK })
+  assert.equal(request.details.execution, 'blocked', 'the synthetic row waits as blocked')
+  assert.deepEqual(request.details.scope, ['demo/01-first', 'demo/02-second'])
+
+  const text = authorizationDecisionText('en')
+  assert.deepEqual(
+    {
+      title: request.title,
+      decide: request.decide,
+      whyNow: request.whyNow,
+      recommendation: request.recommendation,
+      howToReply: request.howToReply,
+    },
+    text,
+    'the record carries exactly the system-written title and four lines',
+  )
+
+  // The message is the written text only: no feature directory (the internal
+  // name), no ticket id, no Worker, no UUID, no stack trace and no tool name.
+  const message = readableLines(request)
+  for (const technical of [FEATURE, 'demo/', '.scratch', 'worker', 'session:', 'stack', 'superagent_', 'feishu', 'lark']) {
+    assert.equal(message.toLowerCase().includes(technical.toLowerCase()), false, `${technical} stays off the card`)
+  }
+  assert.equal(request.title.includes('\n'), false)
+  for (const line of [request.decide, request.whyNow, request.recommendation, request.howToReply]) {
+    assert.equal(line.includes('\n'), false, 'each of the four lines is one line')
+  }
+})
+
+test('the authorization text is written in the Host language and still names no internal id', () => {
+  const zh = authorizationDecisionText('zh')
+  const en = authorizationDecisionText('en')
+  assert.notDeepEqual(zh, en)
+  assert.match(zh.title, /授权/u)
+  assert.match(zh.howToReply, /按建议办/u)
+  assert.match(zh.howToReply, /先放着/u)
+  assert.match(en.title, /authorization/u)
+  assert.match(en.howToReply, /Act on the suggestion/u)
+  for (const text of [zh, en]) {
+    const message = readableLines(text)
+    assert.equal(message.includes(FEATURE), false, 'the feature directory never appears')
+    assert.equal(/demo\/\d/u.test(message), false, 'no ticket number appears')
+  }
+})
+
+test('one authorization need keeps its id and version, and a rewritten text moves the version once', () => {
+  const state = emptyHumanDecisionState()
+  const first = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first'],
+    at: AT,
+  })
+  assert.equal(first.versionChanged, true)
+  const id = first.request.id
+
+  // Re-observing the same need rewrites identical text: same id, same version,
+  // same timestamps, and the notification dedupe therefore sends nothing.
+  const repeat = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first'],
+    at: '2026-12-29T11:00:00.000Z',
+  })
+  assert.equal(repeat.created, false)
+  assert.equal(repeat.versionChanged, false)
+  assert.equal(repeat.changed, false)
+  assert.equal(repeat.request.id, id)
+  assert.equal(repeat.request.version, 1)
+  assert.equal(repeat.request.updatedAt, AT)
+
+  // The Host language is part of the written text: a switch rewrites the record
+  // and bumps the version exactly once; the next English observation bumps it
+  // back, and neither ever repeats for the same language.
+  const zh = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'zh',
+    ready: ['demo/01-first'],
+    at: '2026-12-29T12:00:00.000Z',
+  })
+  assert.equal(zh.versionChanged, true)
+  assert.equal(zh.request.version, 2)
+  assert.equal(zh.request.id, id, 'a text update keeps the id (and therefore the detail link)')
+  const zhAgain = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'zh',
+    ready: ['demo/01-first'],
+    at: '2026-12-29T13:00:00.000Z',
+  })
+  assert.equal(zhAgain.versionChanged, false)
+  assert.equal(zhAgain.request.version, 2)
+})
+
+test('the authorization detail facts name the feature scope and the ready Tasks', () => {
+  const request = upsertAuthorizationDecision(emptyHumanDecisionState(), {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first', 'demo/02-second'],
+    at: AT,
+  }).request
+  const facts = humanDecisionDetailFacts(request)
+  assert.equal(facts.kind, 'authorization')
+  assert.equal(facts.task, FEATURE, 'the detail names the feature, not a fake ticket number')
+  assert.deepEqual(facts.details?.scope, ['demo/01-first', 'demo/02-second'])
+  assert.equal(facts.details?.execution, 'blocked')
+  assert.equal(facts.sourceTitle, undefined)
+  // The needs-decision source keeps naming the feature-qualified ticket.
+  const ticketFacts = humanDecisionDetailFacts(
+    upsertHumanDecision(emptyHumanDecisionState(), input()).request,
+  )
+  assert.equal(ticketFacts.kind, 'needs-decision')
+  assert.equal(ticketFacts.task, `${FEATURE}/${TASK}`)
+})
+
+test('an authorization record round-trips through the ledger and sorts beside the ticket requests', async () => {
+  await withStore(async (store) => {
+    const written = await store.run(state => upsertAuthorizationDecision(state, {
+      workspace: WORKSPACE,
+      feature: FEATURE,
+      language: 'zh',
+      ready: ['demo/01-first'],
+      at: AT,
+    }))
+    await store.run(state => upsertHumanDecision(state, input()))
+    const reopened = await new HumanDecisionStore(store.path()).read()
+    assert.deepEqual(reopened.requests[written.request.id], written.request)
+    assert.deepEqual(
+      humanDecisionsForFeature(reopened, WORKSPACE, FEATURE).map(request => request.source.kind),
+      ['authorization', 'needs-decision'],
+      'both sources live in one ledger and stay ordered by task id',
+    )
+    assert.equal(
+      findHumanDecision(reopened, {
+        workspace: WORKSPACE,
+        feature: FEATURE,
+        task: AUTHORIZATION_DECISION_TASK,
+      })?.source.kind,
+      'authorization',
+    )
+  })
+})
+
+test('an unknown source kind in the ledger is a readable state error', async () => {
+  await withStore(async (store, directory) => {
+    const bad = join(directory, 'bad-source.json')
+    const record = upsertAuthorizationDecision(emptyHumanDecisionState(), {
+      workspace: WORKSPACE,
+      feature: FEATURE,
+      language: 'en',
+      at: AT,
+    }).request
+    await writeFile(bad, JSON.stringify({
+      version: 1,
+      requests: { [record.id]: { ...record, source: { kind: 'repair-request', task: 'authorization' } } },
+    }), 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(bad).read(),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'state-invalid'
+        && /source\.kind must be one of/u.test(error.message),
+    )
+  })
+})
+
+test('the authorization write input is the one shape the Task operations store', () => {
+  const writeInput = authorizationDecisionInput({
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['  demo/01-first  ', ''],
+    at: AT,
+  })
+  assert.equal(writeInput.task, AUTHORIZATION_DECISION_TASK)
+  assert.deepEqual(writeInput.source, { kind: 'authorization', task: AUTHORIZATION_DECISION_TASK })
+  assert.deepEqual(writeInput.details, { execution: 'blocked', scope: ['demo/01-first'] })
+  assert.equal(writeInput.at, AT)
+  const noScope = authorizationDecisionInput({
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: [],
+  })
+  assert.deepEqual(noScope.details, { execution: 'blocked' }, 'an empty scope adds no detail row')
+  assert.equal(noScope.at, undefined, 'the caller supplies the clock')
 })

@@ -41,6 +41,7 @@ function decision(overrides: Partial<NotificationHumanDecisionState> = {}): Noti
   return {
     id: 'hd-aaa',
     version: 1,
+    source: 'needs-decision',
     task: '03-decide',
     title: 'Choose the write scope',
     decide: '是否允许改动 src/outside-scope.ts',
@@ -93,6 +94,7 @@ test('an escalated decision request is one run.needs-human event', () => {
   assert.deepEqual(event.humanDecision, {
     id: 'hd-aaa',
     version: 1,
+    source: 'needs-decision',
     task: '03-decide',
     title: 'Choose the write scope',
     decide: '是否允许改动 src/outside-scope.ts',
@@ -870,4 +872,110 @@ test('a repair request task is named feature-qualified once', () => {
   assert.equal(qualified?.task, 'demo/09')
   const bare = notificationRepairRequestState(majorRepair({ task: '09' }))
   assert.equal(bare?.task, 'demo/09', 'a bare number is qualified with the feature')
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** The system-written authorization request, as the observer hands it over. */
+function authorizationDecision(
+  overrides: Partial<NotificationHumanDecisionState> = {},
+): NotificationHumanDecisionState {
+  return {
+    id: 'hd-auth',
+    version: 1,
+    source: 'authorization',
+    task: 'authorization',
+    title: 'Run authorization needed',
+    decide: 'Should I authorize one run for this work now?',
+    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+    recommendation: 'My recommendation: authorize one run so the ready work can start.',
+    howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+      + '"Leave it for now" to hold.',
+    ...overrides,
+  }
+}
+
+test('an unauthorized feature that needs a run produces one human-decision event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+    authorization: { needed: true },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.itemKey, 'decision:hd-auth', 'the authorization request owns its own dedupe slot')
+  assert.equal(event.stateVersion, 'needs-human:hd-auth@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.equal(event.deferred, undefined, 'it takes the immediate needs-human path unless quiet hours hold it')
+  assert.equal(event.humanDecision?.source, 'authorization')
+  assert.equal(event.humanDecision?.task, 'authorization')
+  assert.equal(event.humanDecision?.title, 'Run authorization needed')
+  assert.equal(event.humanDecision?.decide, 'Should I authorize one run for this work now?')
+})
+
+test('the authorization event is suppressed once the feature is authorized, revoked or needs no run', () => {
+  const base = {
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+  }
+  assert.deepEqual(
+    detectNotificationEvents(observation({ ...base, authorization: { needed: false } })),
+    [],
+    'an effective authorization (or a revoked / no-run observation) produces no new event',
+  )
+  assert.deepEqual(
+    detectNotificationEvents(observation(base)),
+    [],
+    'without the observed authorization fact detection fails closed: the record alone never notifies',
+  )
+})
+
+test('the authorization event stays silent when the observation needs no ticket and dedupes by id and version', () => {
+  // The synthetic request names no ticket: it is the ready Task set that makes
+  // the feature need a run, and the observer already resolved that. No
+  // needs-decision ticket has to exist.
+  const base = {
+    tickets: [] as NotificationTicketState[],
+    humanDecisions: [authorizationDecision()],
+    authorization: { needed: true },
+  }
+  const first = detectNotificationEvents(observation(base))
+  assert.equal(first.length, 1, 'the request does not need a needs-decision ticket')
+  const replay = detectNotificationEvents(observation(base))
+  assert.equal(replay[0].stateVersion, first[0].stateVersion,
+    're-observing the same request and version replays the same state version (no nagging)')
+
+  const nextVersion = detectNotificationEvents(observation({
+    ...base,
+    humanDecisions: [authorizationDecision({ version: 2 })],
+  }))
+  assert.equal(nextVersion.length, 1, 'a rewritten request is one new message')
+  assert.equal(nextVersion[0].stateVersion, 'needs-human:hd-auth@v2')
+
+  const two = detectNotificationEvents(observation({
+    ...base,
+    humanDecisions: [
+      authorizationDecision(),
+      decision({ id: 'hd-bbb', task: '03-decide' }),
+    ],
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+  }))
+  assert.deepEqual(two.map(event => event.itemKey), ['decision:hd-auth', 'decision:hd-bbb'],
+    'the two sources keep separate dedupe slots and are never merged')
+})
+
+test('an authorization request whose needed flag flips back on is the same request, not a new nag', () => {
+  const base = {
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+  }
+  const sent = detectNotificationEvents(observation({ ...base, authorization: { needed: true } }))
+  const authorized = detectNotificationEvents(observation({ ...base, authorization: { needed: false } }))
+  const again = detectNotificationEvents(observation({ ...base, authorization: { needed: true } }))
+  assert.equal(sent[0].stateVersion, again[0].stateVersion,
+    'the same request id and version recur, so the existing dedupe suppresses the second message')
+  assert.deepEqual(authorized, [])
 })

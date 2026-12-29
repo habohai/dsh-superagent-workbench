@@ -7,7 +7,11 @@ import { createMemoryConversationDirectory } from '../src/conversation-directory
 import { finalReviewStateKey } from '../src/final-review.js'
 import type { FinalReviewRecord } from '../src/final-review.js'
 import { DeliverySummaryStore } from '../src/delivery-notes.js'
-import { HumanDecisionStore, upsertHumanDecision } from '../src/human-decisions.js'
+import {
+  HumanDecisionStore,
+  upsertAuthorizationDecision,
+  upsertHumanDecision,
+} from '../src/human-decisions.js'
 import type { HumanDecisionRequest } from '../src/human-decisions.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotificationTicketViewLike } from '../src/notification-events.js'
@@ -103,6 +107,8 @@ interface Harness {
   settleRepair: (requestId: string) => Promise<RepairRequest>
   sent: NotifyTransportMessage[]
   warnings: string[]
+  /** What `authorizationDecision` answers, and the language it writes the four lines in. */
+  authorization: { needed: boolean; language: 'en' | 'zh' }
   setNow: (milliseconds: number) => void
   tick: (milliseconds?: number) => Promise<NotificationPolicyTickResult>
   subscribe: () => Promise<void>
@@ -219,6 +225,7 @@ async function harness(): Promise<Harness> {
     },
     sent,
     warnings,
+    authorization: { needed: false, language: 'en' },
     setNow: (milliseconds) => {
       clock = milliseconds
     },
@@ -238,6 +245,19 @@ async function harness(): Promise<Harness> {
     tasks: {
       async listForProjection() {
         return { tasks: h.tickets }
+      },
+    },
+    authorization: {
+      async authorizationDecision(input) {
+        if (!h.authorization.needed) return { needed: false }
+        const outcome = await h.decisions.run(state => upsertAuthorizationDecision(state, {
+          workspace: input.workspace,
+          feature: input.feature,
+          language: h.authorization.language,
+          ready: h.tickets.map(ticket => ticket.id),
+          at: new Date(clock).toISOString(),
+        }))
+        return { needed: true, request: outcome.request }
       },
     },
     runs: {
@@ -937,6 +957,145 @@ test('quiet hours hold a major repair request until the morning digest', async (
     assert.equal((await h.store.read()).pending.length, 0)
     assert.ok(Object.values((await h.store.read()).lastSent)
       .includes(`needs-human:repair:${request.id}@v1`))
+  } finally {
+    await h.close()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** One ready Task that makes the fixture feature need a run. */
+function readyTicket(): NotificationTicketViewLike {
+  return ticketView({
+    id: '01-first',
+    title: 'First ticket',
+    execution: 'pending',
+    file: `.scratch/${FEATURE}/issues/01-first.md`,
+  })
+}
+
+/** A feature that needs a run and has no recorded authorization. */
+function unauthorizedHarness(h: Harness): void {
+  h.reviews = {}
+  h.runs = {}
+  h.tickets = [readyTicket()]
+  h.authorization.needed = true
+}
+
+test('an unauthorized feature that needs a run sends one authorization decision card and records it once', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    unauthorizedHarness(h)
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(observed.events[0].humanDecision?.source, 'authorization')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1, 'one message, not a window or a digest')
+
+    const text = h.sent[0].text
+    assert.match(text, /^## Run authorization needed$/mu)
+    assert.match(text, /\*\*What you need to decide:\*\* Should I authorize one run for this work now\?/u)
+    assert.match(text, /\*\*Why this needs you now:\*\* /u)
+    assert.match(text, /\*\*My recommendation:\*\* /u)
+    assert.match(text, /\*\*How you can reply:\*\* /u)
+    assert.equal(text.split('**Why this needs you now:**').length, 2, 'the body is written once')
+    for (const technical of [FEATURE, '01-first', '.scratch/', '/tmp/', 'needs-decision', 'Worker', 'feishu']) {
+      assert.equal(text.includes(technical), false, `${technical} stays off the message`)
+    }
+
+    // The system wrote the request into the 02 ledger; the row's ready Task is
+    // detail data only, never part of the message.
+    const stored = await h.decisions.read()
+    const record = Object.values(stored.requests)[0]
+    assert.ok(record, 'the authorization request is a durable human decision record')
+    assert.equal(record.source.kind, 'authorization')
+    assert.deepEqual(record.details.scope, ['01-first'])
+
+    // Re-observing the same need is suppressed, and observing an authorized
+    // feature produces no event at all.
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the same request and version is never sent twice')
+
+    h.authorization.needed = false
+    const authorized = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(authorized.events, [], 'an effective authorization removes the ask')
+    assert.equal(h.sent.length, 1, 'no new message after the authorization covers the feature')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a rewritten authorization request is one more message and then stays quiet again', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    unauthorizedHarness(h)
+    assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).results.map(r => r.outcome), ['sent'])
+    const firstVersion = h.sent.length
+    assert.equal(firstVersion, 1)
+
+    // A Host language switch rewrites the system text, so the record's version
+    // moves once: exactly one new message, then silence for the new version.
+    h.authorization.language = 'zh'
+    const bumped = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(bumped.events.map(event => event.humanDecision?.version), [2])
+    assert.deepEqual(bumped.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1].text, /需要你授权一次运行/u)
+
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 2, 'a new version is sent once, never repeatedly')
+
+    // A failed needed-flag read (the observer cannot answer) fails closed: the
+    // stored record alone never produces a message.
+    h.authorization.needed = false
+    assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).events, [])
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an authorization request waits for the morning digest during quiet hours and never auto-nags', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    unauthorizedHarness(h)
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    h.setNow(night)
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'],
+      'the default allow list is empty: authorization does not bypass quiet hours')
+    assert.equal(h.sent.length, 0)
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+
+    // A second observation while held adds nothing to the buffer: the same
+    // request and version is already waiting, so the morning digest still
+    // carries it exactly once (no auto-nagging).
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['buffered'])
+    assert.equal(replay.results[0].buffered, 0, 'the waiting entry is not duplicated')
+    assert.equal((await h.store.read()).pending.length, 1)
+    assert.equal(h.sent.length, 0)
+
+    const morning = Date.parse('2026-12-22T08:05:00+08:00')
+    const digest = await h.tick(morning)
+    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning digest carries it once')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /Run authorization needed|需要你授权一次运行/u)
+
+    const later = await h.tick(morning + 30 * MINUTE)
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 1, 'nothing nags after the digest')
   } finally {
     await h.close()
   }

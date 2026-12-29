@@ -165,6 +165,16 @@
 5. **失败与并发。** Host 的拒绝或读取失败在行内以 `role="alert"` 的 `data-need-you-action-error` 原文回显；提交中两个按钮都 `disabled`，按行去重，重复点击不会发第二次请求。成功后按钮恢复可操作。
 6. **文案与测试。** zh/en 键：`needYou.kind.authorization`、`needYou.waiting.authorization`、`needYou.hint.authorization`、`needYou.authorization.grant|granting|revoke|revoking|grantAria|revokeAria|granted|revoked`、`error.needYouAuthorizationNoWorkspace`；Host 提示为 `needYouRowHint('authorization', language)`。`test/need-you-row-kind.test.ts` 覆盖行来源（ready + spec；blocked-only / 无 spec 不出行）、owner=human、授权后消失、revoked 不再出行、pending batch item / issued run grant 覆盖、owner 过滤与 controller aggregate；`test/client-need-you.test.ts` 覆盖两个控件走 `/superagent-authority` 的 grant / revoke、授权后行消失、失败行内回显、提交中禁用与重复点击、zh/en 与 aria-label。
 
+#### 决策记录：授权请求也发飞书通知（human-friendly-notifications/05）
+
+`need-you-ownership/04` 定下了授权行的来源与控件；本记录把同一个 human 行接进飞书通知，让「要你授权」也变成一条看得懂、能点选的人类决定。范围只加这一来源：不改授权状态机、不写 run grant、不加大修复请求（06）与 DL 会话提问（07）。
+
+1. **同一个闸门，两个出口。** `TaskOperations.authorizationDecision({ workspace, feature })` 复用授权行的判据（`featureNeedsRun` + `spec.md` + run authority / batch item / run grant 覆盖率 + revoked 边界），返回「此刻是否需要人授权」。需要时它把系统写的标题 + 四行写进 02 的 `human-decisions.json`（`source.kind: 'authorization'`、`task: 'authorization'`、`details.scope` 记就绪票，`details.execution: 'blocked'` 与行一致）；覆盖 / 撤销 / 无需 run / 缺 spec / 三个授权记录读不出来（fail closed）时都不写、不发。行与通知因此不可能不一致。
+2. **四行由系统按授权范围写。** `src/human-decisions.ts` 的 `authorizationDecisionText(language)` 给出 zh / en 两套：标题「需要你授权一次运行」，四行分别是「要不要现在给这项工作授权一次运行」/「工作已就绪但没有覆盖它的运行授权」/「授权一次让就绪工作开跑」/「点按建议办表示同意，授予动作仍由人在面板确认」。正文不含内部目录名（feature 目录）、票号、Worker、UUID、报错原文或工具名；feature 与就绪票只出现在「看详情」，详细版把「票号」换成「适用范围」并列出 `details.scope`。
+3. **卡片、按钮与勿扰完全复用 02/03/04。** 通知走同一条 `run.needs-human` 事件与 `id@version` 去重（`itemKey: decision:<id>`）：同一请求 / 版本重复观测不重发，系统文本变化（如 Host 语言切换）升一次版本只再发一条，绝不自动催；白天立即发，夜里进 `pending`，08:00 摘要仍带写入的标题与四行。卡片就是 03 的手机卡片：标题 + 四行 + 两行两列按钮（按建议办 / 看详情 / 我有其他想法 / 先放着）。
+4. **按钮只注入对话回复。** 点击仍走 03 的回调消费者：把选择含义作为一条回复注入总控会话、更新卡片；不授权、不写 run grant、不改批次 / 票 / 授权状态，`/superagent-authority` 仍是人类唯一授权入口，「看详情」只发一条详细版。授权成功后重新观测得到的 `needed` 为 false，行与通知一起消失。
+5. **测试。** `test/task-operations.test.ts`（四种不需要 + 写一次 + 票不变 + 坏记录 fail closed）、`test/need-you-row-kind.test.ts`（行与判定同闸门）、`test/human-decisions.test.ts`（系统四行 / 版本 / scope / 坏 source）、`test/notification-events.test.ts`、`test/notification-observer.test.ts`、`test/notification-policy.test.ts`、`test/notification-quiet-hours.test.ts`、`test/notification-render.test.ts`、`test/notification-send.test.ts`、`test/notification-store.test.ts`、`test/notification-card.test.ts`；真实 Host 见 `test/host/notification-card.test.mjs`（真实 observer 发卡、点按只回复、看详情给适用范围、授权后不再发）与 `test/host/progress-notify.test.mjs`（lark-cli 正文只含四行、发送不产生任何授权文件）。
+
 ### 写范围不再阻塞自动调度（write-scope-docs/01）
 
 - `scanPortfolioAutoSchedule` 读的 `TaskOperations.readiness` 不再因写范围相交把 ready 票移出 ready frontier：与本 Workspace `running` / `review` 票写范围重叠的 ready 票照常成为候选并唤醒总控（不再因 `no-ready-task` 跳过）。写范围字段仍解析、保留，用于说明与审查；调度依赖只看 DAG（同 feature `Blocked by`、跨 feature spec `**Depends on:**`），slot 容量等其它等待不变；冲突在 merge 时解。详见 [运行编排](runs.md) 的「写范围不再阻塞调度：依赖只看 DAG」。
