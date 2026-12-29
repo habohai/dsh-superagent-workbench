@@ -633,7 +633,7 @@ export const en = {
   // Global quiet-hours setting, editable only from the Controller workbench
   // (notify-ui/03). Errors are readable locally; the Host validates again.
   'quietHours.title': 'Quiet hours',
-  'quietHours.hint': 'One global window for this Host. Inside it only needs-human notifications are sent immediately; other notifications are held for one digest when the window ends. Times use the configured quiet-hours time zone.',
+  'quietHours.hint': 'One global window for this Host. Inside it notifications are held for one digest when the window ends (a chat can allow a kind explicitly in the allow list). Times use the configured quiet-hours time zone.',
   'quietHours.enabled': 'Enable quiet hours',
   'quietHours.enabledAria': 'Enable quiet hours',
   'quietHours.start': 'Start',
@@ -1270,7 +1270,7 @@ export const zh: Record<MessageKey, string> = {
   'notify.readError': '读取通知状态失败：{message}',
   // 全局勿扰时段设置，只在总控工作台可改（notify-ui/03）。
   'quietHours.title': '勿扰时段',
-  'quietHours.hint': '整台 Host 共用一份。勿扰时段内只有「需要你处理」的通知立即发送，其余通知先累积，到窗口结束时合并成一条 digest。时间按勿扰时段配置的时区判断。',
+  'quietHours.hint': '整台 Host 共用一份。勿扰时段内的通知默认先累积，到窗口结束时合并成一条 digest（某个群可在 allow 列表里显式放行某类）。时间按勿扰时段配置的时区判断。',
   'quietHours.enabled': '启用勿扰时段',
   'quietHours.enabledAria': '启用勿扰时段',
   'quietHours.start': '开始',
