@@ -505,6 +505,9 @@ export function eventKey(event: NotifyEvent, target: NotificationTarget): Notifi
     workspace: event.workspace,
     feature: event.feature,
     eventKind: event.kind,
+    // One escalated human decision request is its own dedupe slot; every other
+    // event omits it and keeps the spec's four-tuple key.
+    ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
   }
 }
 

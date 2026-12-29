@@ -52,6 +52,7 @@ before(async () => {
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
     lark: await load('notification-lark.js'),
+    decisions: await load('human-decisions.js'),
   }
 })
 
@@ -240,18 +241,29 @@ async function addTicket(workspace, id) {
   return path
 }
 
+/**
+ * One escalated human decision request: the only production needs-human event
+ * (human-friendly-notifications/02). The body is the written title plus four
+ * lines and nothing else.
+ */
 function needsHumanEvent(workspace, version) {
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
     stateVersion: version,
-    tickets: [{
-      id: '01-first',
-      title: 'First ticket',
-      execution: 'needs-decision',
-      file: `.scratch/${FEATURE}/issues/01-first.md`,
-    }],
+    itemKey: 'decision:hd-host-01',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-host-01',
+      version: Number(version.split('#').at(-1) ?? 1),
+      task: '01-first',
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
   }
 }
 
@@ -350,19 +362,19 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
     assert.equal(hostFlagValue(calls[0].argv, '--content'), '-')
     assert.equal(calls[0].argv.includes('--markdown'), false)
     assert.ok(calls[0].idempotencyKey !== undefined && calls[0].idempotencyKey.length <= 50)
-    assert.equal(calls[0].title, '[Superagent needs a human] demo', 'the needs-human heading is the real post title')
+    assert.equal(calls[0].title, 'Choose the write scope', 'the written title is the real post title')
     assert.equal(calls[0].mdTag, 'md')
     assert.doesNotMatch(calls[0].markdown, /^## /mu, 'the heading is not repeated in the body')
-    assert.match(calls[0].markdown, /^- `01-first` · First ticket — needs-decision: waiting for your decision$/mu, 'one concise ticket line')
-    assert.match(calls[0].markdown, /^\*\*Next step:\*\* /mu)
-    assert.match(calls[0].markdown, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
-    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.match(calls[0].markdown, /^2\. \*\*Decline\*\*/mu)
-    assert.match(calls[0].markdown, /^3\. \*\*Hold\*\*/mu)
-    assert.match(calls[0].markdown, /`answer`/u, 'the options use inline code and the concrete next action')
-    assert.match(calls[0].markdown, /01-first/u)
-    assert.equal((calls[0].markdown.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once')
-    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+    const bodyLines = calls[0].markdown.trimEnd().split('\n')
+    assert.deepEqual(bodyLines, [
+      '**What you need to decide:** Allow src/outside-scope.ts?',
+      '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
+      '**My recommendation:** Widen the write scope and rerun the ticket.',
+      '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    ], 'exactly the four written lines make up the body')
+    for (const technical of ['01-first', 'First ticket', 'needs-decision', 'superagent', '.scratch/', '/Users/']) {
+      assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the human body`)
+    }
 
     const state = await runtime.store.read()
     assert.equal(Object.keys(state.lastSent).length, 1, 'the sent state version is recorded')
@@ -502,12 +514,13 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
     const key = hostFlagValue(log[0].args, '--idempotency-key')
     assert.ok(key !== undefined && key.length <= 50)
     const payload = JSON.parse(log[0].stdin)
-    assert.equal(payload.zh_cn.title, '[Superagent needs a human] demo')
+    assert.equal(payload.zh_cn.title, 'Choose the write scope')
     assert.equal(payload.zh_cn.content[0][0].tag, 'md')
     const md = payload.zh_cn.content[0][0].text
-    assert.match(md, /^\*\*Next step:\*\*/mu)
-    assert.match(md, /^\*\*Reply options\*\*: reply `1`/mu)
+    assert.match(md, /^\*\*What you need to decide:\*\* /mu)
+    assert.match(md, /^\*\*How you can reply:\*\* /mu)
     assert.doesNotMatch(md, /^## /mu, 'the heading is not repeated in the body')
+    assert.equal(md.includes('01-first'), false)
 
     const saved = JSON.parse(await readFile(notificationFile, 'utf8'))
     assert.equal(Object.values(saved.lastSent)[0], event.stateVersion, 'the delivered version is recorded')
@@ -1394,7 +1407,7 @@ test('a blocked ticket and draft churn produce no human notification on the real
   assert.deepEqual(observed.results, [])
 })
 
-test('a needs-decision ticket is delivered immediately at night on the real Host', async () => {
+test('a needs-decision ticket alone is silent; an escalated four-line request is delivered at night', async () => {
   const { workspace } = await createFeatureWorkspace('needs-decision-night')
   const issues = join(workspace, '.scratch', FEATURE, 'issues')
   await writeFile(
@@ -1411,11 +1424,31 @@ test('a needs-decision ticket is delivered immediately at night on the real Host
   )
 
   const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const ticketOnly = await observer.buildObservation(workspace, FEATURE)
+  assert.deepEqual(modules.events.detectNotificationEvents(ticketOnly), [],
+    'a Worker needs-decision report is the Domain Lead question, not a human message')
+
+  // The Domain Lead cannot answer it and escalates through the new entry.
+  const decisionStore = new modules.decisions.HumanDecisionStore()
+  await decisionStore.run(state => modules.decisions.upsertHumanDecision(state, {
+    workspace,
+    feature: FEATURE,
+    task: 'demo/01',
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    source: { kind: 'needs-decision', task: 'demo/01' },
+    details: { execution: 'needs-decision', summary: 'the change needs src/outside-scope.ts' },
+  }))
+
   const events = modules.events.detectNotificationEvents(
     await observer.buildObservation(workspace, FEATURE),
   )
   assert.deepEqual(events.map(event => event.kind), ['run.needs-human'])
-  assert.equal(events[0].deferred, undefined, 'needs-decision keeps the immediate path')
+  assert.equal(events[0].deferred, undefined, 'an escalated request keeps the immediate path')
+  assert.equal(events[0].tickets.length, 0, 'no ticket fact travels with the message')
 
   const night = Date.parse('2026-12-22T23:30:00+08:00')
   const runtime = await createRuntime(workspace, { now: night })
@@ -1425,15 +1458,21 @@ test('a needs-decision ticket is delivered immediately at night on the real Host
     const submitted = await runtime.policy.submit(events[0])
     assert.equal(submitted.outcome, 'sent', 'needs-human is in the default quiet-hours allow list')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, '[Superagent needs a human] demo')
-    assert.match(calls[0].markdown, /demo\/01/u)
-    assert.match(calls[0].markdown, /the change needs src\/outside-scope\.ts/u)
-    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
+    assert.equal(calls[0].title, 'Choose the write scope')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Allow src/outside-scope.ts?',
+      '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
+      '**My recommendation:** Widen the write scope and rerun the ticket.',
+      '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    ], 'the delivered body is exactly the written title plus four lines')
+    for (const technical of ['demo/01', 'worker-1', 'the change needs src/outside-scope.ts']) {
+      assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the body`)
+    }
     assert.equal((await runtime.store.read()).pending.length, 0)
 
     const replay = await runtime.policy.submit(events[0])
     assert.equal(replay.outcome, 'suppressed')
-    assert.equal(calls.length, 1, 'the same needs-decision state is not re-sent')
+    assert.equal(calls.length, 1, 'the same request version is not re-sent')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }

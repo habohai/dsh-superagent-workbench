@@ -465,3 +465,80 @@ test('rendering never mutates the event, stateVersion or the fields detection ow
   assert.deepEqual(event, snapshot)
   assert.equal(event.stateVersion, version)
 })
+
+/** One escalated human decision request event; the only production needs-human shape. */
+function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2',
+    feature: FEATURE,
+    stateVersion: 'needs-human:hd-aaa@v1',
+    itemKey: 'decision:hd-aaa',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-aaa',
+      version: 1,
+      task: TICKET_ID,
+      title: '选择这次验收的范围',
+      decide: '是否允许把验收范围扩大到 src/outside-scope.ts？',
+      whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+      recommendation: '把写范围扩大到 src/outside-scope.ts 后重跑这张票。',
+      howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    },
+    ...overrides,
+  }
+}
+
+test('an escalated decision renders exactly the written title plus four lines', () => {
+  const event = decisionEvent()
+  const zh = renderNotification(event, 'zh').trimEnd().split('\n')
+  assert.equal(zh[0], '## 选择这次验收的范围')
+  assert.equal(zh[1], '')
+  assert.deepEqual(zh.slice(2), [
+    '**要你决定什么：** 是否允许把验收范围扩大到 src/outside-scope.ts？',
+    '**为什么现在需要你：** 这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    '**我的建议：** 把写范围扩大到 src/outside-scope.ts 后重跑这张票。',
+    '**你可以怎么回：** 回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+  ])
+
+  const en = renderNotification(event, 'en').trimEnd().split('\n')
+  assert.equal(en[0], '## 选择这次验收的范围', 'the written title is verbatim in both languages')
+  assert.deepEqual(en.slice(2), [
+    '**What you need to decide:** 是否允许把验收范围扩大到 src/outside-scope.ts？',
+    '**Why this needs you now:** 这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    '**My recommendation:** 把写范围扩大到 src/outside-scope.ts 后重跑这张票。',
+    '**How you can reply:** 回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+  ])
+})
+
+test('a decision message never renders ticket facts, a Worker, a UUID, a stack trace or a tool name', () => {
+  // Even when ticket facts are present on the event (a legacy card path update
+  // or a hand-built event), the decision body must use only the written text.
+  const event = decisionEvent({
+    tickets: [ticket({ lastExecutionSummary: LONG_SUMMARY, lastExecutionUnresolved: [UNRESOLVED] })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderNotification(event, language)
+    for (const technical of [
+      TICKET_ID,
+      FEATURE,
+      '.scratch/',
+      '/Users/',
+      'worker-session:',
+      'superagent_task',
+      'Reply options',
+      'Next step',
+    ]) {
+      assert.equal(text.includes(technical), false, `${language}: ${technical} is not in the human message`)
+    }
+    assert.equal(hasMarkdownTable(text), false, `${language}: no table`)
+    assert.equal(text.trimEnd().split('\n').length, 6, `${language}: a heading, a blank line and exactly four lines`)
+  }
+})
+
+test('a legacy needs-human event without a written request keeps the 04 template', () => {
+  // An old Host may have queued a snapshot before this build; it still renders.
+  const text = renderNotification(needsHumanEvent(), 'en')
+  assert.match(text, /## \[Superagent needs a human\]/u)
+  assert.match(text, /\*\*Next step:\*\*/u)
+})

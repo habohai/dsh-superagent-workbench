@@ -16,9 +16,15 @@
  *   failures of one streak),
  * - a batch advancing (`batch.advanced`).
  *
- * `needs-decision` stays a human event: the Domain Lead records the question
- * on the ticket and lets the Host prompt the person. `run.orchestrator-failed`
- * (the five durable orchestrator-failure kinds) and `run.completed` are the
+ * `needs-decision` is a human event only after the Domain Lead explicitly
+ * escalates (human-friendly-notifications/02): a Worker reporting
+ * `needs-decision` is the Domain Lead's cue to answer it itself, and the ticket
+ * state alone never notifies. The Domain Lead escalates by writing a durable
+ * human decision request (`src/human-decisions.ts`) with a human-readable title
+ * and exactly four lines; the observation carries the feature's open requests
+ * and each one becomes its own `run.needs-human` event. A request whose ticket
+ * has left `needs-decision` produces nothing. `run.orchestrator-failed` (the
+ * five durable orchestrator-failure kinds) and `run.completed` are the
  * remaining system-level events and keep their previous detection rules.
  *
  * Detection is a pure function of the state the Host already keeps (Task
@@ -28,13 +34,15 @@
  * re-entrant: a Host restart that re-observes the same state again produces
  * the same event with the same `stateVersion`, and the `needsSend`/`markSent`
  * dedupe then suppresses the second send. The version is derived from durable
- * state, never from a clock, so it survives a restart.
+ * state (a request id plus its explicit version), never from a clock, so it
+ * survives a restart.
  *
  * Rendering and sending are ticket 02's other halves (`notification-send.ts`);
  * coalescing, rate limiting and quiet hours live in the policy and quiet-hours
  * modules and are not implemented here.
  */
 
+import type { HumanDecisionRequest } from './human-decisions.js'
 import type { NotifyEventKind } from './notification-store.js'
 import type { OrchestratorFailureKind } from './orchestrator.js'
 
@@ -127,6 +135,33 @@ export interface NotificationOrchestratorFailureState {
   orchestrator?: string
 }
 
+/**
+ * One escalated human decision request, as detection sees it.
+ *
+ * Only the fields the notification needs travel here. The stored record also
+ * keeps a source reference and detail data (`src/human-decisions.ts`); neither
+ * is rendered in the message, so a later "see details" entry never leaks a
+ * ticket id, a Worker or a stack trace into the notification body.
+ */
+export interface NotificationHumanDecisionState {
+  /** Stable request id (`hd-…`), also the dedupe item. */
+  id: string
+  /** Explicit record version; a text update bumps it and notifies once more. */
+  version: number
+  /** Feature-qualified Task ticket id the request was escalated for. */
+  task: string
+  /** Human-readable title; the message heading. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the Domain Lead's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply. */
+  howToReply: string
+}
+
 /** One observation of everything the three events depend on. */
 export interface NotificationObservation {
   /** Absolute Workspace root. */
@@ -135,6 +170,8 @@ export interface NotificationObservation {
   feature: string
   /** Every Task ticket of the feature. */
   tickets: readonly NotificationTicketState[]
+  /** The feature's escalated human decision requests; absent means none. */
+  humanDecisions?: readonly NotificationHumanDecisionState[]
   /** The feature's run record, when one exists. No current trigger reads it. */
   run?: NotificationRunState
   /** The latest recorded overall review, when one exists. */
@@ -206,6 +243,19 @@ export interface NotifyEvent {
   review?: NotifyEventReviewFact
   /** Present on a `run.orchestrator-failed` event. */
   orchestratorFailure?: NotifyEventOrchestratorFailureFact
+  /**
+   * Present on the `run.needs-human` event of an escalated decision request.
+   * The renderer emits the written title plus the four lines and nothing else;
+   * a legacy event without it (an old queued snapshot) keeps the 04 template.
+   */
+  humanDecision?: NotificationHumanDecisionState
+  /**
+   * Dedupe item inside one event kind: each human decision request is its own
+   * message, so `(chat, workspace, feature, kind)` alone would overwrite the
+   * slot of the previous request and re-send it. Absent for every other event,
+   * which keeps the spec's four-tuple dedupe key.
+   */
+  itemKey?: string
   /**
    * Reserved: keeps a human-waiting event on the coalescing-window /
    * quiet-hours pending path instead of the immediate needs-human path.
@@ -291,10 +341,12 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.orchestratorFailure === undefined
       ? {}
       : { orchestratorFailure: observation.orchestratorFailure }),
+    ...(observation.humanDecisions === undefined
+      ? {}
+      : { humanDecisions: observation.humanDecisions.map(normalizeHumanDecision) }),
   }
   const events: NotifyEvent[] = []
-  const needsHuman = detectNeedsHuman(normalized)
-  if (needsHuman !== undefined) events.push(needsHuman)
+  events.push(...detectNeedsHuman(normalized))
   const completed = detectCompleted(normalized)
   if (completed !== undefined) events.push(completed)
   const orchestratorFailed = detectOrchestratorFailed(normalized)
@@ -303,37 +355,75 @@ export function detectNotificationEvents(observation: NotificationObservation): 
 }
 
 /**
- * The one human-waiting state the Host still prompts on: a ticket whose
- * `**Execution:**` is `needs-decision`.
+ * Adapt one stored human decision request to the observation shape.
  *
- * A `blocked`, `failed` or `draft` ticket, a `dispatch-failed` run and an
- * overall-review `findings` verdict are all Domain-Lead-owned: the Domain Lead
- * retries, requeues, finalises, re-reviews or re-authorizes, and only escalates
- * to the person by writing the question onto a `needs-decision` ticket. Those
- * states therefore never produce a `run.needs-human` event here.
+ * @param request - the durable record.
+ * @returns only the fields detection and rendering read.
  */
-function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | undefined {
-  const personTickets = observation.tickets
-    .filter(ticket => ticket.execution === 'needs-decision')
-    .sort((left, right) => left.id.localeCompare(right.id))
-  if (personTickets.length === 0) return undefined
-
-  // The version is a stable snapshot of the state that needs a person: a new
-  // needs-decision ticket or a new execution entry on one changes it (send
-  // once more), while an unrelated running Worker or a Domain-Lead-owned
-  // state (blocked / failed / draft / review findings / dispatch failure)
-  // does not.
-  const ticketVersion = personTickets
-    .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`)
-    .join(',')
-
+export function notificationHumanDecisionState(
+  request: HumanDecisionRequest,
+): NotificationHumanDecisionState {
   return {
-    kind: 'run.needs-human',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    stateVersion: `needs-human:${ticketVersion}`,
-    tickets: personTickets.map(toEventTicket),
+    id: requireText(request.id, 'human decision id'),
+    version: requireDecisionVersion(request.version),
+    task: requireText(request.task, 'human decision task'),
+    title: requireText(request.title, 'human decision title'),
+    decide: requireText(request.decide, 'human decision decide line'),
+    whyNow: requireText(request.whyNow, 'human decision why-now line'),
+    recommendation: requireText(request.recommendation, 'human decision recommendation line'),
+    howToReply: requireText(request.howToReply, 'human decision how-to-reply line'),
   }
+}
+
+/**
+ * The human-waiting events of one observation: exactly one per escalated human
+ * decision request whose ticket is currently `needs-decision`.
+ *
+ * A ticket that only reports `needs-decision` (a Worker Report, a Domain Lead
+ * state write) is not a notification: the Domain Lead answers it itself. Only
+ * an explicit request recorded through the DL's `request_human_decision` entry
+ * turns it into a message. A request whose ticket has moved on produces
+ * nothing, and every request is its own event (one message per request, never
+ * merged into a progress summary).
+ *
+ * The version is `needs-human:<request id>@v<version>`: re-observing the same
+ * record is suppressed by the existing dedupe, while a new record or a text
+ * update (new version) notifies once more.
+ */
+function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
+  const tickets = new Map(
+    observation.tickets
+      .filter(ticket => ticket.execution === 'needs-decision')
+      .map(ticket => [ticket.id, ticket] as const),
+  )
+  if (tickets.size === 0) return []
+  const decisions = [...(observation.humanDecisions ?? [])]
+    .filter(decision => tickets.has(decision.task))
+    .sort((left, right) => left.id.localeCompare(right.id))
+  return decisions.map((decision) => {
+    const stateVersion = `needs-human:${decision.id}@v${decision.version}`
+    return {
+      kind: 'run.needs-human',
+      workspace: observation.workspace,
+      feature: observation.feature,
+      stateVersion,
+      itemKey: `decision:${decision.id}`,
+      // The message is the written title plus the four lines; no ticket fact is
+      // attached, so no technical field can leak into the rendered body and a
+      // legacy interactive card has no ticket item to draw.
+      tickets: [],
+      humanDecision: {
+        id: decision.id,
+        version: decision.version,
+        task: decision.task,
+        title: decision.title,
+        decide: decision.decide,
+        whyNow: decision.whyNow,
+        recommendation: decision.recommendation,
+        howToReply: decision.howToReply,
+      },
+    }
+  })
 }
 
 function detectCompleted(observation: NotificationObservation): NotifyEvent | undefined {
@@ -412,6 +502,21 @@ function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind 
   return value as OrchestratorFailureKind
 }
 
+function normalizeHumanDecision(
+  decision: NotificationHumanDecisionState,
+): NotificationHumanDecisionState {
+  return {
+    id: requireText(decision.id, 'human decision id'),
+    version: requireDecisionVersion(decision.version),
+    task: requireText(decision.task, 'human decision task'),
+    title: requireText(decision.title, 'human decision title'),
+    decide: requireText(decision.decide, 'human decision decide line'),
+    whyNow: requireText(decision.whyNow, 'human decision why-now line'),
+    recommendation: requireText(decision.recommendation, 'human decision recommendation line'),
+    howToReply: requireText(decision.howToReply, 'human decision how-to-reply line'),
+  }
+}
+
 function normalizeTicket(ticket: NotificationTicketState): NotificationTicketState {
   const id = requireText(ticket.id, 'ticket id')
   const execution = requireText(ticket.execution, `execution state of ticket ${id}`)
@@ -471,6 +576,15 @@ function reviewCoversEveryTicket(
   const reviewed = new Set(review.reviewedTaskIds)
   if (reviewed.size !== tickets.length) return false
   return tickets.every(ticket => reviewed.has(ticket.id))
+}
+
+function requireDecisionVersion(value: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new TypeError(
+      'superagent-workbench: a human decision request requires a positive integer version.',
+    )
+  }
+  return value
 }
 
 function requireText(value: string, label: string): string {

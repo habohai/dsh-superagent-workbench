@@ -1,0 +1,291 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  HUMAN_DECISION_LINE_LIMIT,
+  HUMAN_DECISION_TITLE_LIMIT,
+  HumanDecisionError,
+  HumanDecisionStore,
+  emptyHumanDecisionState,
+  findHumanDecision,
+  humanDecisionId,
+  humanDecisionStatePath,
+  humanDecisionsForFeature,
+  upsertHumanDecision,
+} from '../src/human-decisions.js'
+import type { HumanDecisionState, HumanDecisionWriteInput } from '../src/human-decisions.js'
+
+const WORKSPACE = '/workspace/human-decisions'
+const FEATURE = 'demo'
+const TASK = 'demo/03-decide'
+const AT = '2026-12-29T10:00:00.000Z'
+
+function input(overrides: Partial<HumanDecisionWriteInput> = {}): HumanDecisionWriteInput {
+  const task = overrides.task ?? TASK
+  return {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    task,
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    source: { kind: 'needs-decision', task, title: 'Choose the write scope' },
+    details: { execution: 'needs-decision', lastExecution: 4, lastExecutionStatus: 'needs-decision' },
+    at: AT,
+    ...overrides,
+  }
+}
+
+async function withStore(
+  run: (store: HumanDecisionStore, directory: string) => Promise<void>,
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), 'human-decisions-'))
+  try {
+    await run(new HumanDecisionStore(join(directory, 'human-decisions.json')), directory)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+test('the id is stable for one ticket identity and differs across workspace, feature and task', () => {
+  const id = humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: TASK })
+  assert.equal(id, humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: TASK }))
+  assert.match(id, /^hd-[0-9a-f]{24}$/u)
+  assert.notEqual(id, humanDecisionId({ workspace: '/other', feature: FEATURE, task: TASK }))
+  assert.notEqual(id, humanDecisionId({ workspace: WORKSPACE, feature: 'other', task: TASK }))
+  assert.notEqual(id, humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: 'demo/04' }))
+})
+
+test('the plugin data ledger path stays under the plugin data directory', () => {
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = '/tmp/dsh-home-fixture'
+  try {
+    assert.equal(
+      humanDecisionStatePath(),
+      '/tmp/dsh-home-fixture/data/dsh-superagent-workbench/human-decisions.json',
+    )
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+})
+
+test('the first write creates version 1 with the written text, source and details', () => {
+  const state = emptyHumanDecisionState()
+  const result = upsertHumanDecision(state, input())
+  assert.equal(result.created, true)
+  assert.equal(result.versionChanged, true)
+  assert.equal(result.changed, true)
+  assert.deepEqual(result.request, {
+    id: humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: TASK }),
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    task: TASK,
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    source: { kind: 'needs-decision', task: TASK, title: 'Choose the write scope' },
+    details: { execution: 'needs-decision', lastExecution: 4, lastExecutionStatus: 'needs-decision' },
+    version: 1,
+    createdAt: AT,
+    updatedAt: AT,
+  })
+})
+
+test('identical text keeps the version and a changed line bumps it once', () => {
+  const state = emptyHumanDecisionState()
+  const first = upsertHumanDecision(state, input())
+  const again = upsertHumanDecision(state, input({ at: '2026-12-29T10:05:00.000Z' }))
+  assert.equal(again.created, false)
+  assert.equal(again.versionChanged, false)
+  assert.equal(again.changed, false)
+  assert.equal(again.request.version, 1)
+  assert.equal(again.request.createdAt, AT)
+  assert.equal(again.request.updatedAt, AT, 'an unchanged rewrite does not move updatedAt')
+
+  const widened = upsertHumanDecision(state, input({
+    recommendation: 'Widen the write scope to src/outside-scope.ts and rerun the ticket.',
+    at: '2026-12-29T10:10:00.000Z',
+  }))
+  assert.equal(widened.request.id, first.request.id, 'the id survives an update')
+  assert.equal(widened.request.version, 2)
+  assert.equal(widened.versionChanged, true)
+  assert.equal(widened.request.updatedAt, '2026-12-29T10:10:00.000Z')
+  assert.equal(widened.request.title, first.request.title, 'untouched lines are kept verbatim')
+})
+
+test('detail-only refreshes never bump the notification version', () => {
+  const state = emptyHumanDecisionState()
+  upsertHumanDecision(state, input())
+  const refreshed = upsertHumanDecision(state, input({
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 5,
+      lastExecutionStatus: 'needs-decision',
+      summary: 'a newer Worker report',
+      unresolved: ['still outside the write scope'],
+      needs: ['answer'],
+      file: '.scratch/demo/issues/03-decide.md',
+    },
+    at: '2026-12-29T10:20:00.000Z',
+  }))
+  assert.equal(refreshed.versionChanged, false)
+  assert.equal(refreshed.changed, true)
+  assert.equal(refreshed.request.version, 1, 'details are not part of the message, so they do not re-notify')
+  assert.equal(refreshed.request.details.lastExecution, 5)
+  assert.deepEqual(refreshed.request.details.unresolved, ['still outside the write scope'])
+})
+
+test('blank, multi-line or over-long fields are refused with a readable reason', () => {
+  const state = emptyHumanDecisionState()
+  for (const field of ['title', 'decide', 'whyNow', 'recommendation', 'howToReply'] as const) {
+    assert.throws(
+      () => upsertHumanDecision(state, input({ [field]: '   ' })),
+      /non-empty/u,
+      `${field} is mandatory`,
+    )
+    assert.throws(
+      () => upsertHumanDecision(state, input({ [field]: 'two\nlines' })),
+      /must be one line/u,
+      `${field} is one line`,
+    )
+  }
+  assert.throws(
+    () => upsertHumanDecision(state, input({ title: 'x'.repeat(HUMAN_DECISION_TITLE_LIMIT + 1) })),
+    /longer than/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, input({ decide: 'x'.repeat(HUMAN_DECISION_LINE_LIMIT + 1) })),
+    /longer than/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, input({
+      source: { kind: 'authorization', task: TASK } as unknown as HumanDecisionWriteInput['source'],
+    })),
+    /can only come from/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, input({ source: { kind: 'needs-decision', task: 'demo/04' } })),
+    /names ticket/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, input({
+      task: 'demo/03',
+      details: { execution: 'needs-decision', lastExecution: 0 },
+    })),
+    /positive integer/u,
+  )
+  assert.equal(Object.keys(state.requests).length, 0, 'a refused write leaves no record behind')
+})
+
+test('the ledger round-trips across store instances and keeps the four written lines', async () => {
+  await withStore(async (store) => {
+    const written = await store.run(state => upsertHumanDecision(state, input()))
+    const reopened = await new HumanDecisionStore(store.path()).read()
+    assert.deepEqual(reopened.requests[written.request.id], written.request)
+    assert.equal(reopened.version, 1)
+    const raw = await readFile(store.path(), 'utf8')
+    assert.match(raw, /"version": 1/u)
+    assert.match(raw, /"title": "Choose the write scope"/u)
+  })
+})
+
+test('a missing ledger reads as empty; a malformed one is a readable state error', async () => {
+  await withStore(async (store, directory) => {
+    assert.deepEqual(await new HumanDecisionStore(join(directory, 'absent.json')).read(), {
+      version: 1,
+      requests: {},
+    })
+
+    const brokenJson = join(directory, 'broken.json')
+    await writeFile(brokenJson, '{ not json', 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(brokenJson).read(),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'state-invalid'
+        && /not valid JSON/u.test(error.message),
+    )
+
+    const wrongShape = join(directory, 'wrong.json')
+    await writeFile(wrongShape, JSON.stringify({ version: 1, requests: { a: { id: 'b' } } }), 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(wrongShape).read(),
+      (error: unknown) => error instanceof HumanDecisionError && /must match its key/u.test(error.message),
+    )
+
+    const unsupported = join(directory, 'v2.json')
+    await writeFile(unsupported, JSON.stringify({ version: 2, requests: {} }), 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(unsupported).read(),
+      (error: unknown) => error instanceof HumanDecisionError && /unsupported version/u.test(error.message),
+    )
+    assert.equal(store.path().endsWith('human-decisions.json'), true)
+  })
+})
+
+test('concurrent writes to one ledger file are serialized and keep every request', async () => {
+  await withStore(async (store) => {
+    await Promise.all([
+      store.run(state => upsertHumanDecision(state, input({ task: 'demo/03-a' }))),
+      store.run(state => upsertHumanDecision(state, input({ task: 'demo/04-b', title: 'Pick a branch' }))),
+      store.run(state => upsertHumanDecision(state, input({ task: 'demo/05-c', title: 'Approve the plan' }))),
+    ])
+    const state = await store.read()
+    assert.deepEqual(
+      Object.values(state.requests).map(request => request.task).sort(),
+      ['demo/03-a', 'demo/04-b', 'demo/05-c'],
+    )
+  })
+})
+
+test('feature queries filter by workspace and feature, and lookups use the ticket identity', () => {
+  const state = emptyHumanDecisionState()
+  upsertHumanDecision(state, input({ task: 'demo/04-second', title: 'Second request' }))
+  upsertHumanDecision(state, input())
+  upsertHumanDecision(state, input({
+    workspace: '/workspace/other',
+    task: 'demo/01-other',
+    source: { kind: 'needs-decision', task: 'demo/01-other' },
+  }))
+  const requests = humanDecisionsForFeature(state, WORKSPACE, FEATURE)
+  assert.deepEqual(requests.map(request => request.task), ['demo/03-decide', 'demo/04-second'],
+    'requests of one feature are sorted by task id')
+  assert.equal(humanDecisionsForFeature(state, '/workspace/other', FEATURE).length, 1)
+  assert.equal(
+    findHumanDecision(state, { workspace: WORKSPACE, feature: FEATURE, task: TASK })?.title,
+    'Choose the write scope',
+  )
+  assert.equal(
+    findHumanDecision(state, { workspace: WORKSPACE, feature: FEATURE, task: 'demo/99-missing' }),
+    undefined,
+  )
+})
+
+test('the stored ledger keeps only the written text, source and detail data', async () => {
+  await withStore(async (store) => {
+    const written = await store.run(state => upsertHumanDecision(state, input()))
+    const keys = Object.keys(written.request).sort()
+    assert.deepEqual(keys, [
+      'createdAt',
+      'decide',
+      'details',
+      'feature',
+      'howToReply',
+      'id',
+      'recommendation',
+      'source',
+      'task',
+      'title',
+      'updatedAt',
+      'version',
+      'whyNow',
+      'workspace',
+    ], 'the record has no Worker, session, UUID or stack field to leak into a message')
+  })
+})

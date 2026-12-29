@@ -40,7 +40,10 @@
  */
 
 import type { HostLanguage } from './host-language.js'
-import type { NotifyEvent } from './notification-events.js'
+import type {
+  NotificationHumanDecisionState,
+  NotifyEvent,
+} from './notification-events.js'
 
 /** Longest one-sentence cause shown in a needs-human ticket line. */
 const NEEDS_HUMAN_REASON_LIMIT = 88
@@ -87,6 +90,31 @@ export interface NeedsHumanCardContent {
 }
 
 /**
+ * Render one escalated human decision request (human-friendly-notifications/02).
+ *
+ * The message is exactly the written title plus the four lines the Domain Lead
+ * wrote: what you need to decide, why this needs you now, my recommendation and
+ * how you can reply. No ticket id, Worker, UUID, stack trace or tool name is
+ * emitted, and the stored source / detail data is not rendered at all. The
+ * four labels are fixed copy in the Host language; the four values are verbatim.
+ * @param decision - the escalated request facts.
+ * @param language - Host output language.
+ * @returns the message body: a heading and four lines.
+ */
+export function renderHumanDecisionNotification(
+  decision: NotificationHumanDecisionState,
+  language: HostLanguage,
+): string {
+  const zh = language === 'zh'
+  const lines: string[] = [`## ${decision.title}`, '']
+  lines.push(`**${zh ? '要你决定什么：' : 'What you need to decide:'}** ${decision.decide}`)
+  lines.push(`**${zh ? '为什么现在需要你：' : 'Why this needs you now:'}** ${decision.whyNow}`)
+  lines.push(`**${zh ? '我的建议：' : 'My recommendation:'}** ${decision.recommendation}`)
+  lines.push(`**${zh ? '你可以怎么回：' : 'How you can reply:'}** ${decision.howToReply}`)
+  return `${lines.join('\n')}\n`
+}
+
+/**
  * Render one event as a self-contained Feishu Markdown message.
  *
  * The heading, bold fact labels, list and inline code (the feature, ticket ids
@@ -104,7 +132,14 @@ export function renderNotification(
   language: HostLanguage,
   summary?: string,
 ): string {
-  if (event.kind === 'run.needs-human') return renderNeedsHumanNotification(event, language)
+  if (event.kind === 'run.needs-human') {
+    // An escalated request is the only production needs-human event; a legacy
+    // snapshot without one keeps the 04 ticket template.
+    if (event.humanDecision !== undefined) {
+      return renderHumanDecisionNotification(event.humanDecision, language)
+    }
+    return renderNeedsHumanNotification(event, language)
+  }
   const zh = language === 'zh'
   const title = zh ? zhTitle(event) : enTitle(event)
   const lines: string[] = [`## ${title}`, '']
@@ -248,7 +283,9 @@ function isNeedsHuman(event: NotifyEvent): boolean {
  */
 function markdownReplyOptions(events: readonly NotifyEvent[], language: HostLanguage): string[] {
   const zh = language === 'zh'
-  const human = events.filter(isNeedsHuman)
+  // A decision request already carries its own written reply line; the generic
+  // 1 / 2 / 3 block belongs to the legacy ticket template only.
+  const human = events.filter(event => isNeedsHuman(event) && event.humanDecision === undefined)
   if (human.length === 0) return []
   const acts: string[] = []
   const declines: string[] = []
@@ -418,6 +455,10 @@ function markdownActionBullets(events: readonly NotifyEvent[], language: HostLan
   for (const event of events) {
     if (event.kind === 'run.completed') continue
     if (event.kind === 'run.needs-human') {
+      if (event.humanDecision !== undefined) {
+        pushUnique(bullets, sentenceEnd(event.humanDecision.howToReply, language))
+        continue
+      }
       pushUnique(bullets, sentenceEnd(needsHumanNextStep(event, language), language))
       continue
     }
@@ -534,12 +575,35 @@ export function renderDigestNotification(
  */
 function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[] {
   if (event.kind !== 'run.needs-human') return [`- ${eventSummary(event, language)}`]
+  if (event.humanDecision !== undefined) return decisionGroupedLines(event, language)
   const rows = needsHumanRows(event, language)
   if (rows.length === 0) {
     return [`- [**${kindLabel(event.kind, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
   }
   const label = kindLabel(event.kind, language)
   return rows.map(row => `- [**${label}**] ${row}`)
+}
+
+/**
+ * One escalated request inside a coalesced or digest message.
+ *
+ * The quiet-hours digest is the only grouped shape a decision can reach (a
+ * human configured the allow list to hold needs-human back at night). It still
+ * shows the written title and the four lines, never a ticket fact, so the
+ * content survives the digest unchanged.
+ */
+function decisionGroupedLines(event: NotifyEvent, language: HostLanguage): string[] {
+  const decision = event.humanDecision
+  if (decision === undefined) return []
+  const zh = language === 'zh'
+  const label = kindLabel(event.kind, language)
+  return [
+    `- [**${label}**] ${decision.title}`,
+    `  - **${zh ? '要你决定什么：' : 'What you need to decide:'}** ${decision.decide}`,
+    `  - **${zh ? '为什么现在需要你：' : 'Why this needs you now:'}** ${decision.whyNow}`,
+    `  - **${zh ? '我的建议：' : 'My recommendation:'}** ${decision.recommendation}`,
+    `  - **${zh ? '你可以怎么回：' : 'How you can reply:'}** ${decision.howToReply}`,
+  ]
 }
 
 function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {

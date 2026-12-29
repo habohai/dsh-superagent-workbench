@@ -7,9 +7,10 @@
  * This module closes that gap without adding a timer:
  *
  * - `buildObservation(workspace, feature)` reads the durable facts the Host
- *   already keeps (the feature's Task tickets, its run record, the recorded
- *   overall review and the open orchestrator-failure row) and assembles the
- *   pure `NotificationObservation` that `detectNotificationEvents` consumes.
+ *   already keeps (the feature's Task tickets, its escalated human decision
+ *   requests, its run record, the recorded overall review and the open
+ *   orchestrator-failure row) and assembles the pure
+ *   `NotificationObservation` that `detectNotificationEvents` consumes.
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
  *   buckets, quiet hours and the `lastSent` state-version dedupe.
@@ -37,8 +38,10 @@ import { join } from 'node:path'
 import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import { finalReviewStateKey } from './final-review.js'
 import type { FinalReviewStore } from './final-review.js'
+import { HumanDecisionStore, humanDecisionsForFeature } from './human-decisions.js'
 import {
   detectNotificationEvents,
+  notificationHumanDecisionState,
   notificationTicketState,
 } from './notification-events.js'
 import type {
@@ -94,6 +97,12 @@ export interface NotificationObserverDeps {
   workspaces: Pick<WorkspaceStore, 'read'>
   /** Durable notification state; its `lastSent` is the dedupe memory. */
   notifications: NotificationStore
+  /**
+   * Durable human decision requests (human-friendly-notifications/02). Only an
+   * escalated request whose ticket is `needs-decision` becomes a needs-human
+   * event; defaults to the plugin data ledger.
+   */
+  decisions?: Pick<HumanDecisionStore, 'read'>
   /** The policy that owns coalescing / buckets / quiet hours / dedupe. */
   policy: Pick<NotificationPolicy, 'submitAll' | 'retractDeferred'>
   /** Open orchestrator-failure rows; defaults to there being none. */
@@ -180,6 +189,7 @@ export interface NotificationObserver {
 export function createNotificationObserver(deps: NotificationObserverDeps): NotificationObserver {
   const warn = deps.warn ?? (() => undefined)
   const failures = deps.failures ?? (async () => [])
+  const decisions = deps.decisions ?? new HumanDecisionStore()
 
   async function runOf(
     state: Awaited<ReturnType<WorkspaceRunStore['read']>>,
@@ -202,11 +212,12 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
-    const [listed, runState, reviewState, failureRows] = await Promise.all([
+    const [listed, runState, reviewState, failureRows, decisionState] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
       deps.runs.read(),
       deps.reviews.read(),
       failures(),
+      decisions.read(),
     ])
     const run = await runOf(runState, workspace, feature)
     const review = reviewState.reviews[finalReviewStateKey(workspace, feature)]
@@ -218,10 +229,13 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
         cycle: review.cycle,
         reviewedTaskIds: review.reviewedTaskIds,
       }
+    const humanDecisions = humanDecisionsForFeature(decisionState, workspace, feature)
+      .map(request => notificationHumanDecisionState(request))
     return {
       workspace,
       feature,
       tickets: listed.tasks.map(view => notificationTicketState(view)),
+      ...(humanDecisions.length === 0 ? {} : { humanDecisions }),
       ...(run === undefined ? {} : { run }),
       ...(reviewFact === undefined ? {} : { review: reviewFact }),
       ...(failure === undefined

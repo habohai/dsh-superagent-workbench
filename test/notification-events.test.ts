@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { detectNotificationEvents, notificationTicketState } from '../src/notification-events.js'
 import type {
+  NotificationHumanDecisionState,
   NotificationObservation,
   NotificationTicketState,
   NotificationTicketViewLike,
@@ -29,6 +30,21 @@ function observation(overrides: Partial<NotificationObservation> = {}): Notifica
   }
 }
 
+/** One escalated human decision request, the only production needs-human source. */
+function decision(overrides: Partial<NotificationHumanDecisionState> = {}): NotificationHumanDecisionState {
+  return {
+    id: 'hd-aaa',
+    version: 1,
+    task: '03-decide',
+    title: 'Choose the write scope',
+    decide: '是否允许改动 src/outside-scope.ts',
+    whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    recommendation: '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+    howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    ...overrides,
+  }
+}
+
 test('the sendable vocabulary is only needs-human, completed and orchestrator-failed', () => {
   assert.deepEqual([...NOTIFY_EVENT_KINDS], [
     'run.needs-human',
@@ -37,7 +53,7 @@ test('the sendable vocabulary is only needs-human, completed and orchestrator-fa
   ], 'batch.advanced and run.failed are retired, not switched off')
 })
 
-test('a needs-decision ticket is one run.needs-human event', () => {
+test('a needs-decision ticket on its own is not a human notification', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({
       id: '03-decide',
@@ -51,65 +67,105 @@ test('a needs-decision ticket is one run.needs-human event', () => {
     })],
     run: { status: 'needs-decision', stopReason: 'ticket-needs-decision' },
   }))
+  assert.deepEqual(events, [],
+    'a Worker report or a Domain Lead state write is answered by the Domain Lead, not escalated to a person')
+})
+
+test('an escalated decision request is one run.needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision()],
+  }))
   assert.equal(events.length, 1)
   const [event] = events
   assert.equal(event.kind, 'run.needs-human')
   assert.equal(event.workspace, WORKSPACE)
   assert.equal(event.feature, FEATURE)
-  assert.equal(event.deferred, undefined, 'a needs-decision ticket is the immediate needs-human path')
-  assert.equal(event.tickets.length, 1)
-  assert.equal(event.tickets[0].id, '03-decide')
-  assert.equal(event.tickets[0].execution, 'needs-decision')
-  assert.equal(event.tickets[0].lastExecutionSummary, 'the change needs src/outside-scope.ts')
-  assert.equal(event.tickets[0].lastExecutionContinuation, 'widen the write scope and rerun')
-  assert.deepEqual(event.tickets[0].lastExecutionNeeds, ['answer'])
-  assert.equal(event.stateVersion, 'needs-human:03-decide@needs-decision#2')
-  assert.equal(event.run, undefined, 'no current trigger attaches a run fact')
+  assert.equal(event.deferred, undefined, 'an escalated request takes the immediate needs-human path')
+  assert.equal(event.itemKey, 'decision:hd-aaa', 'each request owns its dedupe slot')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.deepEqual(event.humanDecision, {
+    id: 'hd-aaa',
+    version: 1,
+    task: '03-decide',
+    title: 'Choose the write scope',
+    decide: '是否允许改动 src/outside-scope.ts',
+    whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    recommendation: '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+    howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+  })
+  assert.equal(event.stateVersion, 'needs-human:hd-aaa@v1')
+  assert.equal(event.run, undefined, 'no run fact is attached to a decision event')
 })
 
-test('the needs-decision version is stable, changes on a new execution entry, and is order independent', () => {
-  const atTwo = detectNotificationEvents(observation({
+test('the decision version is stable on replay and changes for a new record or version', () => {
+  const needsDecision = {
     tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
-  }))
-  const again = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
-  }))
-  assert.equal(atTwo[0].stateVersion, again[0].stateVersion,
-    'the same needs-decision state replays the same version')
+    humanDecisions: [decision()],
+  }
+  const first = detectNotificationEvents(observation(needsDecision))
+  const replay = detectNotificationEvents(observation(needsDecision))
+  assert.equal(first[0].stateVersion, replay[0].stateVersion,
+    'the same request and version replay the same state version')
 
-  const atThree = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 3 })],
+  const nextVersion = detectNotificationEvents(observation({
+    ...needsDecision,
+    humanDecisions: [decision({ version: 2 })],
   }))
-  assert.notEqual(atTwo[0].stateVersion, atThree[0].stateVersion,
-    'a new execution entry on the needs-decision ticket is a different state')
+  assert.equal(nextVersion[0].stateVersion, 'needs-human:hd-aaa@v2',
+    'a text update is a new version and notifies once more')
 
-  const first = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 }),
-      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
-    ],
+  const another = detectNotificationEvents(observation({
+    humanDecisions: [decision({ id: 'hd-bbb', task: '04-second' })],
+    tickets: [ticket({ id: '04-second', execution: 'needs-decision' })],
   }))
-  const second = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
-      ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 }),
-    ],
-  }))
-  assert.equal(first[0].stateVersion, second[0].stateVersion)
-  assert.equal(first[0].stateVersion, 'needs-human:01-first@needs-decision#2,02-second@needs-decision#4')
+  assert.equal(another[0].stateVersion, 'needs-human:hd-bbb@v1',
+    'a new record is a new state version')
 })
 
-test('a newly observed needs-decision ticket changes the version', () => {
-  const before = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 })],
-  }))
-  const after = detectNotificationEvents(observation({
+test('several open requests produce one event each and are never merged', () => {
+  const events = detectNotificationEvents(observation({
     tickets: [
-      ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 }),
-      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 3 }),
+      ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 }),
+      ticket({ id: '04-second', execution: 'needs-decision', lastExecution: 5 }),
+    ],
+    humanDecisions: [
+      decision(),
+      decision({
+        id: 'hd-bbb',
+        task: '04-second',
+        title: 'Pick the release branch',
+        decide: '这次修复进 dev 还是 hotfix 分支？',
+        whyNow: '两条分支都需要这个修复，但验证只能跑一条。',
+        recommendation: '先进 hotfix，再由 dev 合并。',
+        howToReply: '回复 1 hotfix / 2 dev / 3 挂起',
+      }),
     ],
   }))
-  assert.notEqual(before[0].stateVersion, after[0].stateVersion)
+  assert.deepEqual(events.map(event => event.itemKey), ['decision:hd-aaa', 'decision:hd-bbb'])
+  assert.deepEqual(events.map(event => event.stateVersion), ['needs-human:hd-aaa@v1', 'needs-human:hd-bbb@v1'])
+  assert.deepEqual(events.map(event => event.humanDecision?.title), [
+    'Choose the write scope',
+    'Pick the release branch',
+  ], 'each request keeps its own written text; no progress summary is produced')
+})
+
+test('a request whose ticket left needs-decision is silent', () => {
+  for (const execution of ['pending', 'running', 'blocked', 'done', 'dropped']) {
+    const events = detectNotificationEvents(observation({
+      tickets: [ticket({ id: '03-decide', execution })],
+      humanDecisions: [decision()],
+    }))
+    assert.deepEqual(events, [], `a ${execution} ticket is not waiting for the escalated decision`)
+  }
+})
+
+test('a request for another ticket or feature is not attached to this ticket', () => {
+  const mismatch = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision({ task: '04-other' })],
+  }))
+  assert.deepEqual(mismatch, [], 'the request must name the ticket it was escalated for')
 })
 
 test('the 44-blocked / 51-failed fixture produces no human notification at all', () => {
@@ -221,7 +277,7 @@ test('a post-integration verification streak never notifies', () => {
   assert.deepEqual(events, [], 'the Domain Lead requeues verification; no run.failed exists any more')
 })
 
-test('a needs-decision ticket and a Domain-Lead-owned state share one needs-human event', () => {
+test('Domain-Lead-owned states beside a needs-decision ticket still never notify', () => {
   const events = detectNotificationEvents(observation({
     tickets: [
       ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
@@ -229,10 +285,8 @@ test('a needs-decision ticket and a Domain-Lead-owned state share one needs-huma
       ticket({ id: '03-third', execution: 'draft' }),
     ],
   }))
-  assert.equal(events.length, 1)
-  assert.deepEqual(events[0].tickets.map(candidate => candidate.id), ['02-second'],
-    'only the needs-decision ticket is a human-waiting state')
-  assert.equal(events[0].stateVersion, 'needs-human:02-second@needs-decision#3')
+  assert.deepEqual(events, [],
+    'a blocked or draft ticket is Domain-Lead-owned and the needs-decision ticket was not escalated')
 })
 
 test('process noise never produces an event', () => {
@@ -412,10 +466,10 @@ test('a pass review is run.completed only; no needs-human findings event is adde
   assert.equal(events[0].deferred, undefined)
 })
 
-test('a needs-human event carries the latest execution summary, continuation and unresolved items', () => {
+test('a decision event carries no ticket facts at all', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({
-      id: '01-first',
+      id: '03-decide',
       title: 'First ticket',
       execution: 'needs-decision',
       lastExecution: 4,
@@ -425,38 +479,53 @@ test('a needs-human event carries the latest execution summary, continuation and
       lastExecutionContinuation: 'widen the write scope and rerun',
       lastExecutionNeeds: ['answer'],
     })],
+    humanDecisions: [decision({ task: '03-decide' })],
   }))
   assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-  const [eventTicket] = events[0].tickets
-  assert.equal(eventTicket.lastExecution, 4)
-  assert.equal(eventTicket.lastExecutionStatus, 'needs-decision')
-  assert.equal(eventTicket.lastExecutionSummary, 'the change needs src/outside-scope.ts')
-  assert.deepEqual(eventTicket.lastExecutionUnresolved, ['src/outside-scope.ts is outside the write scope'])
-  assert.equal(eventTicket.lastExecutionContinuation, 'widen the write scope and rerun')
-  assert.deepEqual(eventTicket.lastExecutionNeeds, ['answer'])
+  assert.deepEqual(events[0].tickets, [],
+    'the notification body may not name a ticket, a Worker, a stack trace or a tool')
+  assert.equal(events[0].humanDecision?.task, '03-decide',
+    'the source ticket stays in the stored record, not in the message facts')
 })
 
-test('the needs-human template renders the needs-decision question and its reply options', () => {
+test('the decision template is the written title plus the four lines and nothing else', () => {
   const [event] = detectNotificationEvents(observation({
-    tickets: [ticket({
-      id: '03-decide',
-      title: 'Choose the write scope',
-      execution: 'needs-decision',
-      lastExecution: 2,
-      lastExecutionSummary: 'the change needs src/outside-scope.ts',
-      lastExecutionContinuation: 'widen the write scope and rerun',
-    })],
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision()],
   }))
   for (const language of ['zh', 'en'] as const) {
     const message = renderNotification(event, language)
-    assert.match(message, /03-decide/u)
-    assert.match(message, /the change needs src\/outside-scope\.ts/u)
-    assert.match(message, /widen the write scope and rerun/u)
+    const lines = message.trimEnd().split('\n')
+    assert.equal(lines[0], '## Choose the write scope', `${language}: the written title is the heading`)
+    assert.equal(lines[1], '', `${language}: one blank line separates the heading`)
+    assert.deepEqual(lines.slice(2).map(line => line.replace(/^\*\*[^*]+\*\* /u, '')), [
+      '是否允许改动 src/outside-scope.ts',
+      '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+      '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+      '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    ], `${language}: exactly the four written lines follow, verbatim`)
   }
   const english = renderNotification(event, 'en')
-  assert.match(english, /^\*\*Reply options\*\*/mu)
-  assert.match(english, /^1\. \*\*Act on the suggestion\*\*/mu)
+  assert.match(english, /^\*\*What you need to decide:\*\* /mu)
+  assert.match(english, /^\*\*Why this needs you now:\*\* /mu)
+  assert.match(english, /^\*\*My recommendation:\*\* /mu)
+  assert.match(english, /^\*\*How you can reply:\*\* /mu)
+  const chinese = renderNotification(event, 'zh')
+  assert.match(chinese, /^\*\*要你决定什么：\*\* /mu)
+  assert.match(chinese, /^\*\*为什么现在需要你：\*\* /mu)
+  assert.match(chinese, /^\*\*我的建议：\*\* /mu)
+  assert.match(chinese, /^\*\*你可以怎么回：\*\* /mu)
+})
+
+test('the decision message never contains a ticket id, Worker, UUID, stack trace or tool name', () => {
+  const [event] = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision()],
+  }))
+  const message = renderNotification(event, 'en')
+  for (const technical of ['03-decide', 'demo/03', 'Worker', 'worker-1', 'uuid', 'superagent_task', 'at src/', 'stack']) {
+    assert.equal(message.includes(technical), false, `${technical} is not part of the human message`)
+  }
 })
 
 test('notificationTicketState carries the latest execution facts', () => {
@@ -582,7 +651,8 @@ test('the orchestrator-failed version is stable per record and changes for a new
 test('orchestrator-failed adds to the current needs-human and completed events', () => {
   const cases: Array<[string, Partial<NotificationObservation>]> = [
     ['run.needs-human', {
-      tickets: [ticket({ id: '01-first', execution: 'needs-decision', lastExecution: 2 })],
+      tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+      humanDecisions: [decision({ task: '03-decide' })],
     }],
     ['run.completed', {
       tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],

@@ -679,3 +679,60 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     await h.close()
   }
 })
+
+/** One escalated human decision request event (the only production needs-human shape). */
+function decisionEvent(
+  workspace: string,
+  feature: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      task: `${feature}/03-decide`,
+      title,
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('each escalated decision request is one immediate message, never a merged summary', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const first = decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, FEATURE, 'hd-bbb', 1, 'Pick the release branch')
+
+    const results = await h.policy.submitAll([first, second])
+    assert.deepEqual(results.map(result => result.outcome), ['sent', 'sent'])
+    assert.equal(h.sent.length, 2, 'two requests are two messages')
+    assert.match(h.sent[0].text, /^## Choose the write scope$/mu)
+    assert.match(h.sent[1].text, /^## Pick the release branch$/mu)
+    assert.equal(h.sent[0].text.includes('Pick the release branch'), false, 'no request is folded into another')
+    assert.deepEqual((await h.store.read()).pending, [], 'a decision request never enters the coalescing window')
+
+    const replay = await h.policy.submitAll([first, second])
+    assert.deepEqual(replay.map(result => result.outcome), ['suppressed', 'suppressed'],
+      're-observing the same request versions sends nothing')
+    assert.equal(h.sent.length, 2)
+
+    const updated = decisionEvent(h.workspace, FEATURE, 'hd-aaa', 2, 'Choose the write scope')
+    const changed = await h.policy.submit(updated)
+    assert.equal(changed.outcome, 'sent')
+    assert.equal(h.sent.length, 3, 'a new version is one more message')
+  } finally {
+    await h.close()
+  }
+})

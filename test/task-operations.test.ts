@@ -17,6 +17,7 @@ import {
   schedulabilityFromTasks,
   schedulabilityTickets,
 } from '../src/feature-schedulability-read.js'
+import { HumanDecisionStore } from '../src/human-decisions.js'
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
@@ -126,6 +127,8 @@ interface HomeOptions {
   experience?: TaskExperienceDeps
   /** Extra Host services, for example a subagent interrupt spy. */
   services?: Record<string, unknown>
+  /** Make the Workspace binding refuse the caller with this readable reason. */
+  bindingError?: string
 }
 
 async function withHome<T>(
@@ -156,6 +159,7 @@ async function withHome<T>(
     } as unknown as Context
     const workspaceOperations = {
       async requireBoundMain() {
+        if (options.bindingError !== undefined) throw new Error(options.bindingError)
         return { workspace: { root } }
       },
     } as unknown as WorkspaceOperations
@@ -1463,5 +1467,148 @@ test('the first finalisation names the fixed orchestrator and keeps it for the d
       'the fixed name is derived from its own Session id before any grant exists')
     assert.equal(record.spawnedAt, undefined,
       'with no Portfolio Controller yet, the first delegate materialises the reserved Session')
+  })
+})
+
+test('request_human_decision records the four lines, keeps the execution state and survives a restart', async () => {
+  await withHome('task-human-decision-record', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03', execution: 'needs-decision', title: 'Choose the write scope' },
+    ])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '03-task.md')
+    const before = await readFile(ticketPath, 'utf8')
+    const text = {
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    }
+    const result = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+    })
+    assert.equal(result.created, true)
+    assert.equal(result.versionChanged, true)
+    assert.equal(result.changed, true)
+    assert.equal(result.decision.task, 'demo/03')
+    assert.equal(result.decision.version, 1)
+    assert.equal(result.decision.source.kind, 'needs-decision')
+    assert.equal(result.decision.source.task, 'demo/03')
+    assert.equal(result.decision.details.execution, 'needs-decision')
+    assert.equal(result.decision.details.file, '.scratch/demo/issues/03-task.md')
+    assert.equal(result.task.execution, 'needs-decision', 'the returned Task view is unchanged')
+
+    const after = await readFile(ticketPath, 'utf8')
+    assert.equal(after, before, 'the escalation never rewrites the ticket file')
+
+    // A new store instance reads the same ledger: the record survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[result.decision.id]
+    assert.ok(stored)
+    assert.deepEqual(
+      {
+        title: stored.title,
+        decide: stored.decide,
+        whyNow: stored.whyNow,
+        recommendation: stored.recommendation,
+        howToReply: stored.howToReply,
+      },
+      text,
+    )
+
+    const again = await tasks.requestHumanDecision({ agent, feature: 'demo', task: 'demo/03', ...text })
+    assert.equal(again.created, false)
+    assert.equal(again.versionChanged, false)
+    assert.equal(again.decision.version, 1, 'identical text does not notify again')
+
+    const updated = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      recommendation: 'Widen the write scope to src/outside-scope.ts and rerun the ticket.',
+    })
+    assert.equal(updated.decision.id, result.decision.id, 'the stable id survives an update')
+    assert.equal(updated.decision.version, 2)
+    assert.equal(updated.versionChanged, true)
+    assert.equal(updated.task.execution, 'needs-decision')
+  })
+})
+
+test('request_human_decision refuses every ticket that is not needs-decision', async () => {
+  await withHome('task-human-decision-refuses', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'pending' },
+      { number: '02', execution: 'blocked' },
+      { number: '04', execution: 'failed' },
+      { number: '05', execution: 'done' },
+    ])
+    for (const task of ['demo/01', 'demo/02', 'demo/04', 'demo/05']) {
+      await assert.rejects(
+        () => tasks.requestHumanDecision({
+          agent,
+          feature: 'demo',
+          task,
+          title: 'A decision',
+          decide: 'Decide this.',
+          whyNow: 'It is needed now.',
+          recommendation: 'Do the safe thing.',
+          howToReply: 'Reply 1 or 2.',
+        }),
+        (error: unknown) => error instanceof TaskOperationError
+          && error.code === 'invalid-transition'
+          && /only a needs-decision Task can be escalated/u.test(error.message),
+        task,
+      )
+    }
+    const state = await new HumanDecisionStore().read()
+    assert.deepEqual(state.requests, {}, 'a refused escalation writes no record')
+  })
+})
+
+test('request_human_decision refuses a caller that is not the bound Domain Lead', async () => {
+  await withHome('task-human-decision-unbound', async (_root, tasks, agent) => {
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        task: 'demo/03',
+        title: 'A decision',
+        decide: 'Decide this.',
+        whyNow: 'It is needed now.',
+        recommendation: 'Do the safe thing.',
+        howToReply: 'Reply 1 or 2.',
+      }),
+      /not-main-session/u,
+    )
+  }, { bindingError: 'not-main-session: Workspace is bound to Domain Lead session-other, not this session.' })
+})
+
+test('request_human_decision requires a title and all four non-empty lines', async () => {
+  await withHome('task-human-decision-fields', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '03', execution: 'needs-decision' }])
+    for (const field of ['title', 'decide', 'whyNow', 'recommendation', 'howToReply'] as const) {
+      await assert.rejects(
+        () => tasks.requestHumanDecision({
+          agent,
+          feature: 'demo',
+          task: 'demo/03',
+          title: 'A decision',
+          decide: 'Decide this.',
+          whyNow: 'It is needed now.',
+          recommendation: 'Do the safe thing.',
+          howToReply: 'Reply 1 or 2.',
+          [field]: '   ',
+        }),
+        (error: unknown) => error instanceof TaskOperationError
+          && error.code === 'invalid-request'
+          && new RegExp(`${field}`, 'u').test(error.message),
+        field,
+      )
+    }
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
   })
 })

@@ -142,7 +142,16 @@ export interface SubscriptionKey extends ConversationRef {
   feature: string
 }
 
-/** Identity of one dedupe slot: `(chatId, workspace, feature, eventKind)`. */
+/**
+ * Identity of one dedupe slot: `(chatId, workspace, feature, eventKind)` plus
+ * an optional `itemKey`.
+ *
+ * `itemKey` is the one extension (human-friendly-notifications/02): each
+ * escalated human decision request is its own message, so without it two
+ * requests of one feature would share a slot, overwrite each other's version
+ * and be re-sent in a loop. Every other event leaves it absent, which keeps the
+ * spec's four-tuple key unchanged.
+ */
 export interface NotificationKey {
   chatId: string
   /** Optional thread selector; it is not part of the dedupe identity. */
@@ -150,6 +159,8 @@ export interface NotificationKey {
   workspace: string
   feature: string
   eventKind: NotifyEventKind
+  /** Optional per-item slot (a human decision request id). */
+  itemKey?: string
 }
 
 /** Per-chat token bucket record (ticket 03 rate limiting). */
@@ -439,17 +450,22 @@ export class NotificationQuietHoursStore {
  * The thread id is deliberately absent: the spec's key is
  * `(chatId, workspace, feature, eventKind)`, so one event is suppressed for a
  * whole chat even when several of its threads subscribed. That is the
- * anti-noise choice: two threads in one chat are still one person.
+ * anti-noise choice: two threads in one chat are still one person. The optional
+ * `itemKey` only subdivides one kind into per-item slots (each human decision
+ * request); without it the key is the spec's four-tuple.
  * @param key - the event identity.
  * @returns the stable `lastSent` map key.
  */
 export function dedupeKey(key: NotificationKey): string {
-  return JSON.stringify([
+  const parts: string[] = [
     requireText(key.chatId, 'chatId'),
     requireText(key.workspace, 'workspace'),
     requireText(key.feature, 'feature'),
     requireEventKind(key.eventKind),
-  ])
+  ]
+  const itemKey = optionalText(key.itemKey, 'itemKey')
+  if (itemKey !== undefined) parts.push(itemKey)
+  return JSON.stringify(parts)
 }
 
 /** One decoded `lastSent` entry, as `status` reports it. */
@@ -458,6 +474,8 @@ export interface DecodedDedupeKey {
   workspace: string
   feature: string
   eventKind: NotifyEventKind
+  /** Present for a per-item slot such as one human decision request. */
+  itemKey?: string
 }
 
 /**
@@ -472,13 +490,20 @@ export function parseDedupeKey(key: string): DecodedDedupeKey | undefined {
   } catch {
     return undefined
   }
-  if (!Array.isArray(parsed) || parsed.length !== 4) return undefined
-  const [chatId, workspace, feature, eventKind] = parsed
+  if (!Array.isArray(parsed) || (parsed.length !== 4 && parsed.length !== 5)) return undefined
+  const [chatId, workspace, feature, eventKind, itemKey] = parsed
   if (typeof chatId !== 'string' || chatId.trim() === '') return undefined
   if (typeof workspace !== 'string' || workspace.trim() === '') return undefined
   if (typeof feature !== 'string' || feature.trim() === '') return undefined
   if (!(NOTIFY_EVENT_KINDS as readonly string[]).includes(eventKind as string)) return undefined
-  return { chatId, workspace, feature, eventKind: eventKind as NotifyEventKind }
+  if (itemKey !== undefined && (typeof itemKey !== 'string' || itemKey.trim() === '')) return undefined
+  return {
+    chatId,
+    workspace,
+    feature,
+    eventKind: eventKind as NotifyEventKind,
+    ...(itemKey === undefined ? {} : { itemKey }),
+  }
 }
 
 /** Find the stored workspace master switch for one Workspace root. */

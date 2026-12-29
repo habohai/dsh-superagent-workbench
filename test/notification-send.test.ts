@@ -1592,3 +1592,89 @@ test('an all-needs-human group uses one card; a mixed group keeps the 04 coalesc
     await h.close()
   }
 })
+
+/** One escalated human decision request event. */
+function decisionEvent(
+  workspace: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      task: '03-decide',
+      title,
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('each escalated request is its own message and keeps its own dedupe slot', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const recording = recordingTransport()
+    const notify = sender(h, recording.transport)
+    const first = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, 'hd-bbb', 1, 'Pick the release branch')
+
+    assert.equal((await notify.publish(first)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 1)
+    assert.equal(recording.sent[0]?.text, renderNotification(first, 'en'))
+    assert.match(recording.sent[0]?.text ?? '', /## Choose the write scope/u)
+
+    // A second request is a second message, not a merged progress summary.
+    assert.equal((await notify.publish(second)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 2)
+    assert.match(recording.sent[1]?.text ?? '', /## Pick the release branch/u)
+
+    // Publishing the first request again must stay suppressed: the second
+    // request's slot did not overwrite its version.
+    assert.equal((await notify.publish(first)).results[0]?.outcome, 'suppressed')
+    assert.equal(recording.sent.length, 2)
+    assert.equal((await notify.publish(second)).results[0]?.outcome, 'suppressed')
+
+    // A real update of one request sends exactly one new message.
+    const updated = decisionEvent(h.workspace, 'hd-aaa', 2, 'Choose the write scope')
+    assert.equal((await notify.publish(updated)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 3)
+    assert.match(recording.sent[2]?.text ?? '', /## Choose the write scope/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the decision message has no technical field even when the event carries one', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const recording = recordingTransport()
+    const notify = sender(h, recording.transport)
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    event.tickets = [{
+      id: '03-decide',
+      title: 'Choose the write scope',
+      execution: 'needs-decision',
+      file: `.scratch/${FEATURE}/issues/03-decide.md`,
+    }]
+    assert.equal((await notify.publish(event)).results[0]?.outcome, 'sent')
+    const text = recording.sent[0]?.text ?? ''
+    for (const technical of ['03-decide', 'superagent', 'needs-decision', '.scratch/']) {
+      assert.equal(text.includes(technical), false, `${technical} stays out of the sent body`)
+    }
+    assert.match(text, /^## Choose the write scope$/mu)
+  } finally {
+    await h.close()
+  }
+})
