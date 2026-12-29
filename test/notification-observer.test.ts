@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
 import { finalReviewStateKey } from '../src/final-review.js'
 import type { FinalReviewRecord } from '../src/final-review.js'
+import { DeliverySummaryStore } from '../src/delivery-notes.js'
 import { HumanDecisionStore, upsertHumanDecision } from '../src/human-decisions.js'
 import type { HumanDecisionRequest } from '../src/human-decisions.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
@@ -110,6 +111,17 @@ async function harness(): Promise<Harness> {
   }])
   const store = new NotificationStore(join(root, 'notifications.json'))
   const decisions = new HumanDecisionStore(join(root, 'human-decisions.json'))
+  const deliverySummaries = new DeliverySummaryStore(join(root, 'delivery-summaries.json'))
+  // The Domain Lead's written delivery text; a completion without it is not a
+  // deliverable message (human-friendly-notifications/04).
+  await deliverySummaries.upsert({
+    workspace,
+    feature: FEATURE,
+    title: '交付完成',
+    summary: '把改动交付并验证通过。',
+    by: SESSION,
+    at: new Date(NOW).toISOString(),
+  })
   let clock = NOW
   const sent: NotifyTransportMessage[] = []
   const warnings: string[] = []
@@ -216,6 +228,7 @@ async function harness(): Promise<Harness> {
     },
     notifications: store,
     decisions,
+    deliverySummaries,
     policy,
     failures: async () => h.failures,
     warn: message => warnings.push(message),
@@ -294,32 +307,18 @@ test('buildObservation omits facts that do not exist', async () => {
   }
 })
 
-test('observe submits detected events to the policy and the ten-minute window throttles run.completed', async () => {
+test('observe submits a detected delivery at once and dedupes the state version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const first = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(first.events.map(event => event.kind), ['run.completed'])
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'run.completed waits for the coalescing window')
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1, 'a delivery result is one message, not a window')
+    assert.equal((await h.store.read()).pending.length, 0)
 
     const early = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(early.results.map(result => result.outcome), ['buffered'])
-    assert.equal(early.results[0].buffered, 0, 'an already pending state version is not buffered again')
-
-    const state = await h.store.read()
-    assert.equal(state.pending.length, 1, 'a repeated observation never adds a second pending entry')
-
-    const notYet = await h.tick(NOW + 9 * MINUTE)
-    assert.equal(notYet.sent.length, 0, 'the window has not expired yet')
-    assert.equal(h.sent.length, 0)
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1, 'the window expires into one message')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /overall review cycle 1 passed/u)
-
-    const afterSend = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(afterSend.results.map(result => result.outcome), ['suppressed'])
+    assert.deepEqual(early.results.map(result => result.outcome), ['suppressed'])
     assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
   } finally {
     await h.close()
@@ -353,16 +352,15 @@ test('an observer-built observation with done + dropped tickets and a pass revie
     assert.deepEqual(events.map(event => event.kind), ['run.completed'])
     assert.equal(events[0].stateVersion, 'completed:review-7')
     assert.equal(events[0].review?.cycle, 7)
-    assert.equal(events[0].tickets.length, 11)
-    assert.ok(events[0].tickets.every(candidate => candidate.id !== '06-dropped'))
+    assert.deepEqual(events[0].tickets, [], 'a delivery result names no ticket')
+    assert.deepEqual(events[0].delivery, { title: '交付完成', summary: '把改动交付并验证通过。' })
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'run.completed still waits for the coalescing window')
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.match(h.sent[0].text, /all 11 tickets of this feature are done and overall review cycle 7 passed/u)
-    assert.doesNotMatch(h.sent[0].text, /06-dropped/u)
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## 交付完成$/mu)
+    assert.doesNotMatch(h.sent[0].text, /06-dropped|01-ticket|\.scratch\//u,
+      'the delivery text never names a ticket or an internal path')
   } finally {
     await h.close()
   }
@@ -397,13 +395,13 @@ test('the first run silently seeds current state versions; restart stays quiet; 
     const changed = await restarted.reconcile()
     assert.equal(changed.seeded, false)
     assert.equal(changed.submitted, 1)
-    assert.deepEqual(changed.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'the changed completion still waits for the coalescing window')
+    assert.deepEqual(changed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1, 'a new delivery is one message of its own')
 
     state = await h.store.read()
-    assert.equal(state.pending.length, 1)
-    assert.equal(state.pending[0].eventKind, 'run.completed')
-    assert.equal(state.pending[0].stateVersion, 'completed:review-2')
+    assert.equal(state.pending.length, 0)
+    assert.equal(state.lastSent[JSON.stringify([CHAT, h.workspace, FEATURE, 'run.completed'])],
+      'completed:review-2')
   } finally {
     await h.close()
   }
@@ -675,6 +673,8 @@ test('a batch advance re-observes the passed feature and emits no batch notifica
       newlyPassed: [{ workspace: h.workspace, feature: FEATURE, reviewPassedAt: '2026-12-21T11:55:00.000Z' }],
     })
     assert.deepEqual(completed[0].events.map(event => event.kind), ['run.completed'])
+    assert.deepEqual(completed[0].results.map(result => result.outcome), ['sent'],
+      'a delivery result is its own immediate message')
 
     const repeated = await h.observer.observeBatchAdvance({ batchId: 'batch-1', newlyPassed: [] })
     assert.deepEqual(repeated, [])
@@ -717,7 +717,7 @@ test('review findings and draft tickets produce no event and nothing pending', a
   }
 })
 
-test('a needs-decision reminder is still delivered immediately during quiet hours', async () => {
+test('an escalated decision request now waits for the morning digest during quiet hours', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -733,10 +733,12 @@ test('a needs-decision reminder is still delivered immediately during quiet hour
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'])
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
-      'needs-human is in the default quiet-hours allow list, so it bypasses the window')
-    assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).pending.length, 0)
+    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'],
+      'the default allow list is empty: no kind bypasses quiet hours')
+    assert.equal(h.sent.length, 0)
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
   } finally {
     await h.close()
   }

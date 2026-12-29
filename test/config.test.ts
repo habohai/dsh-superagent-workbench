@@ -190,17 +190,17 @@ describe('Config', () => {
     assert.equal(notify.bucket.refillMs, 600_000)
   })
 
-  test('defaults quiet hours to 22:00-08:00 Asia/Shanghai with only needs-human allowed', () => {
+  test('defaults quiet hours to 22:00-08:00 Asia/Shanghai with nothing allowed through', () => {
     const quietHours = validate({}).notify.quietHours
     assert.deepEqual(quietHours, {
       enabled: true,
       start: '22:00',
       end: '08:00',
-      allow: ['needs-human'],
+      allow: [],
       digestAt: '08:00',
       timeZone: 'Asia/Shanghai',
       perChat: {},
-    })
+    }, 'no notification kind bypasses quiet hours by default')
   })
 
   test('accepts notification policy overrides and fills omitted values', () => {

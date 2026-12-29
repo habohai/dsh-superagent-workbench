@@ -8,9 +8,10 @@
  *
  * - `buildObservation(workspace, feature)` reads the durable facts the Host
  *   already keeps (the feature's Task tickets, its escalated human decision
- *   requests, its run record, the recorded overall review and the open
- *   orchestrator-failure row) and assembles the pure
- *   `NotificationObservation` that `detectNotificationEvents` consumes.
+ *   requests, its run record, the recorded overall review, the open
+ *   orchestrator-failure row and the Domain Lead's written delivery summary)
+ *   and assembles the pure `NotificationObservation` that
+ *   `detectNotificationEvents` consumes.
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
  *   buckets, quiet hours and the `lastSent` state-version dedupe.
@@ -38,6 +39,7 @@ import { join } from 'node:path'
 import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import { finalReviewStateKey } from './final-review.js'
 import type { FinalReviewStore } from './final-review.js'
+import { DeliverySummaryStore, findDeliverySummary } from './delivery-notes.js'
 import { HumanDecisionStore, humanDecisionsForFeature } from './human-decisions.js'
 import {
   detectNotificationEvents,
@@ -103,6 +105,12 @@ export interface NotificationObserverDeps {
    * event; defaults to the plugin data ledger.
    */
   decisions?: Pick<HumanDecisionStore, 'read'>
+  /**
+   * Durable delivery title + summary written by the Domain Lead
+   * (human-friendly-notifications/04). Without a record a passing review
+   * produces no `run.completed` event at all; defaults to the plugin data file.
+   */
+  deliverySummaries?: Pick<DeliverySummaryStore, 'read'>
   /** The policy that owns coalescing / buckets / quiet hours / dedupe. */
   policy: Pick<NotificationPolicy, 'submitAll' | 'retractDeferred'>
   /** Open orchestrator-failure rows; defaults to there being none. */
@@ -190,6 +198,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   const warn = deps.warn ?? (() => undefined)
   const failures = deps.failures ?? (async () => [])
   const decisions = deps.decisions ?? new HumanDecisionStore()
+  const deliverySummaries = deps.deliverySummaries ?? new DeliverySummaryStore()
 
   async function runOf(
     state: Awaited<ReturnType<WorkspaceRunStore['read']>>,
@@ -212,12 +221,13 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
-    const [listed, runState, reviewState, failureRows, decisionState] = await Promise.all([
+    const [listed, runState, reviewState, failureRows, decisionState, deliveryState] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
       deps.runs.read(),
       deps.reviews.read(),
       failures(),
       decisions.read(),
+      deliverySummaries.read(),
     ])
     const run = await runOf(runState, workspace, feature)
     const review = reviewState.reviews[finalReviewStateKey(workspace, feature)]
@@ -231,11 +241,15 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       }
     const humanDecisions = humanDecisionsForFeature(decisionState, workspace, feature)
       .map(request => notificationHumanDecisionState(request))
+    const delivery = findDeliverySummary(deliveryState, { workspace, feature })
     return {
       workspace,
       feature,
       tickets: listed.tasks.map(view => notificationTicketState(view)),
       ...(humanDecisions.length === 0 ? {} : { humanDecisions }),
+      ...(delivery === undefined
+        ? {}
+        : { deliverySummary: { title: delivery.title, summary: delivery.summary } }),
       ...(run === undefined ? {} : { run }),
       ...(reviewFact === undefined ? {} : { review: reviewFact }),
       ...(failure === undefined

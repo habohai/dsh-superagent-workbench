@@ -16,8 +16,17 @@
  * code; coalesced and digest messages always carry a heading, bold event
  * labels, a list and a bold "what you need to do" section.
  *
- * {@link renderNotification} renders one event; a `run.needs-human` event is
- * Feishu Markdown with a one-screen summary (needs-human-notifications/04):
+ * {@link renderNotification} renders one event. A `run.completed` event is the
+ * delivery result (human-friendly-notifications/04): the Domain Lead's written
+ * title and one-sentence summary plus two fixed lines (the overall review
+ * passed, no action needed). It never carries a feature directory name, a
+ * ticket id, a status list, a count or an automatic summary, and it is always
+ * its own message: the grouped renderers below reject it. A
+ * `run.orchestrator-failed` event is a short alert (what happened / what you
+ * need to do), not a four-line decision card.
+ *
+ * A `run.needs-human` event is Feishu Markdown with a one-screen summary
+ * (needs-human-notifications/04):
  *
  * - the heading names the feature once;
  * - every ticket is one line, `id · title — state: one-sentence cause`, where
@@ -231,29 +240,89 @@ export function renderNotification(
   language: HostLanguage,
   summary?: string,
 ): string {
-  if (event.kind === 'run.needs-human') {
-    // An escalated request is the only production needs-human event; a legacy
-    // snapshot without one keeps the 04 ticket template.
-    if (event.humanDecision !== undefined) {
-      return renderHumanDecisionNotification(event.humanDecision, language)
-    }
-    return renderNeedsHumanNotification(event, language)
+  switch (event.kind) {
+    case 'run.needs-human':
+      // An escalated request is the only production needs-human event; a
+      // legacy snapshot without one keeps the 04 ticket template.
+      return event.humanDecision === undefined
+        ? renderNeedsHumanNotification(event, language)
+        : renderHumanDecisionNotification(event.humanDecision, language)
+    case 'run.completed':
+      return renderDeliveryNotification(event, language)
+    case 'run.orchestrator-failed':
+      return renderOrchestratorFailureAlert(event, language)
+  }
+}
+
+/**
+ * Render one feature's delivery result as exactly three lines
+ * (human-friendly-notifications/04).
+ *
+ * The heading and the first line are the Domain Lead's written title and
+ * summary, verbatim. The other two lines are fixed copy: the overall review
+ * passed and no human action is needed. Nothing here re-reads tickets, counts
+ * events or names the feature directory, so the message cannot leak an
+ * internal name, a ticket id, a status list or a statistic. A missing written
+ * record is not renderable: detection never emits such an event and this
+ * renderer refuses it instead of inventing a fallback.
+ * @param event - a `run.completed` event carrying the written delivery facts.
+ * @param language - Host output language.
+ * @returns the three-line message body.
+ */
+export function renderDeliveryNotification(event: NotifyEvent, language: HostLanguage): string {
+  if (event.kind !== 'run.completed') {
+    throw new TypeError(
+      `superagent-workbench: a delivery message requires a run.completed event, got ${JSON.stringify(event.kind)}.`,
+    )
+  }
+  const delivery = event.delivery
+  if (delivery === undefined) {
+    throw new TypeError(
+      'superagent-workbench: a delivery message requires the Domain Lead\'s written title and summary; '
+        + 'none was recorded, so no delivery message is sent.',
+    )
   }
   const zh = language === 'zh'
-  const title = zh ? zhTitle(event) : enTitle(event)
-  const lines: string[] = [`## ${title}`, '']
-  // Ticket 04's optional model sentence rides above the template facts; a
-  // missing or blank sentence simply leaves the plain template.
-  const sentence = summary === undefined ? '' : summary.trim()
-  if (sentence !== '') lines.push(sentence, '')
-  lines.push(zh ? `- **feature：** \`${event.feature}\`` : `- **feature:** \`${event.feature}\``)
-  lines.push(zh
-    ? `- **发生了什么：** ${whatHappened(event, language)}`
-    : `- **What happened:** ${whatHappened(event, language)}`)
-  lines.push(zh
-    ? `- **需要你做什么：** ${whatToDo(event, language)}`
-    : `- **What you need to do:** ${whatToDo(event, language)}`)
-  return `${lines.join('\n')}\n`
+  const title = requireWrittenText(delivery.title, 'delivery title')
+  const summary = requireWrittenText(delivery.summary, 'delivery summary')
+  return [
+    `## ${title}`,
+    '',
+    `**${zh ? '交付了什么：' : 'What was delivered:'}** ${summary}`,
+    `**${zh ? '结果如何：' : 'The result:'}** ${zh ? '整体验收通过。' : 'the overall review passed.'}`,
+    `**${zh ? '是否需要人操作：' : 'Do you need to do anything:'}** ${zh ? '无需处理。' : 'nothing to do.'}`,
+    '',
+  ].join('\n')
+}
+
+/**
+ * Render one system-level orchestrator failure as a short alert
+ * (human-friendly-notifications/04).
+ *
+ * Two lines only: what happened and what the person should do. It is not a
+ * four-line decision request and does not list tickets or statistics; the
+ * recorded failure message is the "what happened" fact. Quiet hours and the
+ * phone layout apply exactly as to every other notification.
+ * @param event - a `run.orchestrator-failed` event.
+ * @param language - Host output language.
+ */
+export function renderOrchestratorFailureAlert(event: NotifyEvent, language: HostLanguage): string {
+  const zh = language === 'zh'
+  const detail = compactText(event.orchestratorFailure?.message)
+  const what = detail === ''
+    ? (zh ? '编排者未能启动或完成这次运行。' : 'the orchestrator could not start or finish this run.')
+    : detail
+  const action = zh
+    ? '请到「待你处理」确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。'
+    : 'open "waiting for you", confirm the cause, then re-authorize or retry the run; '
+      + 'you can also reply in this chat with your decision.'
+  return [
+    `## ${zh ? '[Superagent 编排者失败]' : '[Superagent orchestrator failed]'}`,
+    '',
+    `**${zh ? '出了什么事：' : 'What happened:'}** ${sentenceEnd(what, language)}`,
+    `**${zh ? '需要你做什么：' : 'What you need to do:'}** ${action}`,
+    '',
+  ].join('\n')
 }
 
 /**
@@ -599,7 +668,7 @@ export function renderCoalescedNotification(
   events: readonly NotifyEvent[],
   language: HostLanguage,
 ): string {
-  const list = requireEvents(events)
+  const list = requireGroupableEvents(events)
   const zh = language === 'zh'
   const features = featureNames(list)
   const scope = features.join(zh ? '、' : ', ')
@@ -630,7 +699,7 @@ export function renderDigestNotification(
   events: readonly NotifyEvent[],
   language: HostLanguage,
 ): string {
-  const list = requireEvents(events)
+  const list = requireGroupableEvents(events)
   const zh = language === 'zh'
   const groups = groupByFeature(list)
   const scope = [...groups.values()].map(group => group[0].feature).join(zh ? '、' : ', ')
@@ -711,6 +780,38 @@ function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
     throw new TypeError('superagent-workbench: rendering a notification group requires at least one event.')
   }
   return list
+}
+
+/**
+ * A grouped message may not carry a delivery result.
+ *
+ * A delivery is exactly one three-line message of its own
+ * (human-friendly-notifications/04); folding it into a coalesced window or a
+ * digest would emit a progress summary and could add a count or another
+ * event's facts. The policy never groups one; this guard makes a regression
+ * fail its send instead of leaking a merged message.
+ */
+function requireGroupableEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
+  const list = requireEvents(events)
+  const delivery = list.find(event => event.kind === 'run.completed')
+  if (delivery !== undefined) {
+    throw new TypeError(
+      'superagent-workbench: a delivery result is always sent as its own three-line message and is never '
+        + 'coalesced or digested with other events.',
+    )
+  }
+  return list
+}
+
+/** Require one written delivery value; blank text is not renderable. */
+function requireWrittenText(value: string | undefined, label: string): string {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') {
+    throw new TypeError(
+      `superagent-workbench: a delivery message requires a non-empty ${label} written by the Domain Lead.`,
+    )
+  }
+  return text
 }
 
 function featureNames(events: readonly NotifyEvent[]): string[] {

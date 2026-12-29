@@ -126,8 +126,12 @@ function completedEvent(workspace: string, overrides: Partial<NotifyEvent> = {})
     workspace,
     feature: FEATURE,
     stateVersion: 'completed:review-2',
-    tickets: [{ id: '01-first', title: 'First ticket', execution: 'done', file: `.scratch/${FEATURE}/issues/01-first.md` }],
+    tickets: [],
     review: { verdict: 'pass', cycle: 2 },
+    delivery: {
+      title: '登录改造已完成',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
     ...overrides,
   }
 }
@@ -349,8 +353,6 @@ test('the non-needs-human single notifications also route to Feishu post Markdow
       const markers = gatewayMarkdownMarkers(text)
       assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
       assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
-      assert.ok(markers.includes('list'), `${label}: a list marker is present`)
-      assert.ok(markers.includes('inline-code'), `${label}: an inline-code marker is present`)
       assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
       assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
       assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
@@ -359,8 +361,8 @@ test('the non-needs-human single notifications also route to Feishu post Markdow
 
   for (const language of ['zh', 'en'] as const) {
     for (const text of [
-      renderCoalescedNotification([completed, orchestrator], language),
-      renderDigestNotification([completed, orchestrator], language),
+      renderCoalescedNotification([orchestrator, needsHumanEvent(workspace)], language),
+      renderDigestNotification([orchestrator, needsHumanEvent(workspace)], language),
     ]) {
       const label = `grouped/${language}`
       const markers = gatewayMarkdownMarkers(text)
@@ -510,22 +512,31 @@ test('coalesced and digest templates reuse the concise ticket line, next step an
   }
 })
 
-test('the completed template says nothing is required', () => {
+test('the delivery template is three lines built from the written title and summary', () => {
   const zh = renderNotification(completedEvent('/workspace/demo'), 'zh')
-  assert.match(zh, /^## \[Superagent 交付完成\] demo$/mu)
-  assert.match(zh, /^- \*\*feature：\*\* `demo`$/mu)
-  assert.match(zh, /^- \*\*发生了什么：\*\* 该 feature 的 1 张票全部为 done，第 2 轮整体评审为 pass。$/mu)
-  assert.match(zh, /^- \*\*需要你做什么：\*\* 无需处理；这次交付已经收尾。$/mu)
-  assert.doesNotMatch(zh, /回复选项|Reply options/u, 'only needs-human messages carry reply options')
+  assert.equal(zh, [
+    '## 登录改造已完成',
+    '',
+    '**交付了什么：** 新的登录流程已经上线，旧入口仍然可用。',
+    '**结果如何：** 整体验收通过。',
+    '**是否需要人操作：** 无需处理。',
+    '',
+  ].join('\n'))
+  assert.doesNotMatch(zh, /回复选项|Reply options|demo|01-first|\.scratch\//u,
+    'no reply options, no feature directory and no ticket id')
 
   const en = renderNotification(completedEvent('/workspace/demo'), 'en')
-  assert.match(en, /^## \[Superagent delivery complete\] demo$/mu)
-  assert.match(en, /^- \*\*feature:\*\* `demo`$/mu)
-  assert.match(en, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
-  assert.match(en, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
+  assert.equal(en, [
+    '## 登录改造已完成',
+    '',
+    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
+    '**The result:** the overall review passed.',
+    '**Do you need to do anything:** nothing to do.',
+    '',
+  ].join('\n'))
 })
 
-test('the orchestrator-failed template names the failure kind and message and asks for a decision', () => {
+test('the orchestrator-failed template is a short alert: what happened and what you need to do', () => {
   const event = orchestratorFailedEvent('/workspace/demo', {
     stateVersion: 'orchestrator-failed:contract-tag-missing:2026-12-22T10:00:00.000Z',
     orchestratorFailure: {
@@ -535,15 +546,16 @@ test('the orchestrator-failed template names the failure kind and message and as
     },
   })
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /^## \[Superagent 编排者失败\] demo$/mu)
-  assert.match(zh, /^- \*\*发生了什么：\*\* 编排者失败（`contract-tag-missing`）：repository "repo" has no contract tag。$/mu)
-  assert.match(zh, /待你处理/u)
-  assert.match(zh, /重新授权或重试 run/u)
-  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：/mu)
+  assert.match(zh, /^## \[Superagent 编排者失败\]$/mu)
+  assert.match(zh, /^\*\*出了什么事：\*\* repository "repo" has no contract tag。$/mu)
+  assert.match(zh, /^\*\*需要你做什么：\*\* 请到「待你处理」/mu)
+  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：|`contract-tag-missing`|demo/u,
+    'the alert names no feature directory and no raw kind token')
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /^## \[Superagent orchestrator failed\] demo$/mu)
-  assert.match(en, /^- \*\*What happened:\*\* the orchestrator failed \(`contract-tag-missing`\): repository "repo" has no contract tag\.$/mu)
+  assert.match(en, /^## \[Superagent orchestrator failed\]$/mu)
+  assert.match(en, /^\*\*What happened:\*\* repository "repo" has no contract tag\.$/mu)
+  assert.match(en, /^\*\*What you need to do:\*\* open "waiting for you"/mu)
   assert.match(en, /re-authorize or retry the run/u)
   assert.match(en, /reply in this chat/u)
 })
@@ -576,7 +588,7 @@ test('the orchestrator-failed template is the fixed template and dedupes by stat
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
     assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
-    assert.match(transport.sent[0].text, /orchestrator failed \(`model-error`\)/u)
+    assert.match(transport.sent[0].text, /^\*\*What happened:\*\* the orchestrator stopped on a model error\.$/mu)
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
@@ -597,9 +609,11 @@ test('send, sendMany and publish deliver exactly the fixed templates', async () 
     assert.equal(sent.outcome, 'sent')
     assert.equal(direct.sent[0].text, renderNotification(event, 'en'))
 
+    // A delivery result is never grouped, so the coalesced case uses two
+    // human-waiting events.
     const grouped = recordingTransport()
-    const first = completedEvent(h.workspace, { stateVersion: 'completed:review-3' })
-    const second = completedEvent(h.workspace, { stateVersion: 'completed:review-4' })
+    const first = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
+    const second = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:02-second@blocked#4' })
     const many = await sender(h, grouped.transport).sendMany([first, second], { chatId: CHAT, threadId: THREAD })
     assert.equal(many.outcome, 'sent')
     assert.equal(grouped.sent[0].text, renderCoalescedNotification([first, second], 'en'))
@@ -627,7 +641,8 @@ test('a subscribed event is sent once and recorded in the dedupe table', async (
     assert.equal(transport.sent.length, 1)
     assert.equal(transport.sent[0].chatId, CHAT)
     assert.equal(transport.sent[0].threadId, THREAD)
-    assert.match(transport.sent[0].text, /^- \*\*feature:\*\* `demo`$/mu)
+    assert.match(transport.sent[0].text, /^## 登录改造已完成$/mu)
+    assert.match(transport.sent[0].text, /^\*\*What was delivered:\*\*/mu)
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
   } finally {
     await h.close()
@@ -1263,8 +1278,8 @@ test('all three event kinds are delivered as post JSON through the lark-cli tran
   assert.equal(fake.calls.length, events.length)
   const expectedTitles = [
     '[Superagent needs a human] demo',
-    '[Superagent delivery complete] demo',
-    '[Superagent orchestrator failed] demo',
+    '登录改造已完成',
+    '[Superagent orchestrator failed]',
   ]
   for (const [index, event] of events.entries()) {
     const spec = fake.calls[index]
@@ -1298,13 +1313,13 @@ test('all three event kinds are delivered as post JSON through the lark-cli tran
 test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {
   const workspace = '/workspace/demo'
   const first = needsHumanEvent(workspace)
-  const second = completedEvent(workspace, {
-    stateVersion: 'completed:review-3',
+  // A delivery result is never grouped, so this grouped message carries two
+  // human-waiting events.
+  const second = needsHumanEvent(workspace, {
+    stateVersion: 'needs-human:02-second@blocked#3',
     tickets: [
-      { id: '01-first', title: 'First ticket', execution: 'done', file: '.scratch/demo/issues/01-first.md' },
-      { id: '02-second', title: 'Second ticket', execution: 'done', file: '.scratch/demo/issues/02-second.md' },
+      { id: '02-second', title: 'Second ticket', execution: 'blocked', file: '.scratch/demo/issues/02-second.md' },
     ],
-    review: { verdict: 'pass', cycle: 3 },
   })
 
   const coalescedFake = new RecordingLarkSubprocess()
@@ -1579,12 +1594,12 @@ test('an all-needs-human group uses one card; a mixed group keeps the 04 coalesc
       cards: { isReady: () => true },
     })
     const third = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:03-third@blocked#1', tickets: [{ id: '03-third', title: 'Third ticket', execution: 'blocked' }] })
-    const completed = completedEvent(h.workspace, { stateVersion: 'completed:review-9' })
-    const mixed = await mixedSender.sendMany([third, completed], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    const failure = orchestratorFailedEvent(h.workspace, { stateVersion: 'orchestrator-failed:model-error:2026-12-22T11:00:00.000Z' })
+    const mixed = await mixedSender.sendMany([third, failure], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
     assert.equal(mixed.outcome, 'sent')
     assert.equal(mixedTransport.sent.length, 1)
     assert.equal(mixedTransport.sent[0].card, undefined, 'a mixed group is not partially turned into a card')
-    assert.equal(mixedTransport.sent[0].text, renderCoalescedNotification([third, completed], 'en'))
+    assert.equal(mixedTransport.sent[0].text, renderCoalescedNotification([third, failure], 'en'))
     assert.match(mixedTransport.sent[0].text, /^\*\*Reply options\*\*/mu)
     const mixedState = await h.store.read()
     assert.equal(mixedState.cardActions[groupButtons[0].value.actionId as string].stateVersion, first.stateVersion)

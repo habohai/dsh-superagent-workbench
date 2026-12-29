@@ -5,15 +5,21 @@
  * Sending every detected event would be noise, so this layer owns the two
  * anti-noise rules from the spec:
  *
- * 1. **Coalescing window** — `run.completed` events for one feature enter
+ * 1. **Coalescing window** — deferred human-waiting events for one feature enter
  *    `pending` with `dueAt = now + windowMs` (ten minutes by default). When the
  *    window expires, or the buffer reaches its safety cap, the events are
- *    rendered as one message that still names every event. `run.needs-human`
- *    and `run.orchestrator-failed` bypass the window and are sent immediately:
- *    a person is waiting on them. A `run.needs-human` event marked `deferred`
- *    would still take the coalescing-window / quiet-hours pending path; no
- *    observation sets that flag since human-friendly-notifications/01 retired
- *    the deferred triggers (drafts and overall-review findings).
+ *    rendered as one message that still names every event. `run.needs-human`,
+ *    `run.orchestrator-failed` and `run.completed` bypass the window and are
+ *    sent immediately: a person is waiting on the first two, and a delivery
+ *    result is always one three-line message of its own
+ *    (human-friendly-notifications/04). A `run.needs-human` event marked
+ *    `deferred` would still take the coalescing-window / quiet-hours pending
+ *    path; no observation sets that flag since human-friendly-notifications/01
+ *    retired the deferred triggers (drafts and overall-review findings).
+ *
+ *    A delivery entry is never folded into a grouped message: at the morning
+ *    digest it leaves as its own three-line message, while the other kinds keep
+ *    the one-digest shape.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -24,7 +30,9 @@
  * `tick(now?)` and never starts a timer. `src/index.ts` hands that tick to the
  * Portfolio scheduler's already-running interval, so `dueAt` and token refill
  * are evaluated on the Host's existing cadence. Quiet hours (ticket 05) add a
- * third reason to the same `pending` buffer.
+ * third reason to the same `pending` buffer: every kind, including a night
+ * decision and a delivery result, waits for `digestAt` unless a chat's `allow`
+ * list explicitly names its kind.
  *
  * Delivery still goes through the ticket-02 sender. `sendMany` checks every
  * contained state version and records every version after one successful
@@ -207,10 +215,18 @@ export interface NotificationPolicyDeps {
   warn?: NotificationWarn
 }
 
-/** Event kinds that skip the coalescing window because a person is waiting. */
+/**
+ * Event kinds that skip the coalescing window.
+ *
+ * `run.needs-human` / `run.orchestrator-failed` are sent immediately because a
+ * person is waiting; `run.completed` because a delivery result is always one
+ * three-line message of its own and must never be merged into a summary
+ * (human-friendly-notifications/04).
+ */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
   'run.needs-human',
   'run.orchestrator-failed',
+  'run.completed',
 ]
 
 /**
@@ -617,7 +633,43 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       // digest a chat may receive this tick. If the chat is quiet again (a
       // missed digest after a long Host stop), the quiet entries wait for the
       // next digest instead of leaking out at night.
-      const rateLimitEntries = entries.filter(entry => entry.reason === 'rate-limit')
+      // A delivery result is never folded into a digest: it leaves as its own
+      // three-line message, so it is handled separately from every other kind.
+      const deliveryEntries = entries.filter(entry => entry.eventKind === 'run.completed')
+      const otherEntries = entries.filter(entry => entry.eventKind !== 'run.completed')
+      for (const entry of deliveryEntries) {
+        const event = eventOf(entry)
+        if (event === undefined) {
+          removals.add(pendingKey(entry))
+          continue
+        }
+        if (quietNow) {
+          reschedules.set(pendingKey(entry), {
+            dueAt: assessment.digestAtMs,
+            reason: 'quiet-hours',
+          })
+          continue
+        }
+        if (bucket.tokens < 1) {
+          reschedules.set(pendingKey(entry), {
+            dueAt: nowMs + config.coalesce.windowMs,
+            reason: 'rate-limit',
+          })
+          continue
+        }
+        const result = await deps.sender.sendMany([event], targetOf(entry), { mode: 'coalesced' })
+        if (result.outcome === 'sent') {
+          bucket.tokens -= 1
+          removals.add(pendingKey(entry))
+          sent.push(result)
+        } else if (result.outcome === 'suppressed') {
+          // Unsubscribed or already sent: keeping it would retry forever.
+          removals.add(pendingKey(entry))
+        } else {
+          reschedules.set(pendingKey(entry), { dueAt: nowMs + config.coalesce.windowMs })
+        }
+      }
+      const rateLimitEntries = otherEntries.filter(entry => entry.reason === 'rate-limit')
       const allowedRateLimit = quietNow
         ? rateLimitEntries.filter(entry => quietHoursLetsEventThrough(
           assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
@@ -626,10 +678,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
         ? rateLimitEntries.filter(entry => !quietHoursLetsEventThrough(
           assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
         : []
-      const digestEntries = entries.filter(entry => allowedRateLimit.includes(entry)
+      const digestEntries = otherEntries.filter(entry => allowedRateLimit.includes(entry)
         || (entry.reason === 'quiet-hours' && !quietNow))
-      const deferredQuiet = entries.filter(entry => entry.reason === 'quiet-hours' && quietNow)
-      const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit'
+      const deferredQuiet = otherEntries.filter(entry => entry.reason === 'quiet-hours' && quietNow)
+      const windowEntries = otherEntries.filter(entry => entry.reason !== 'rate-limit'
         && entry.reason !== 'quiet-hours')
       const quietWindows = quietNow
         ? windowEntries.filter(entry => !quietHoursLetsEventThrough(
