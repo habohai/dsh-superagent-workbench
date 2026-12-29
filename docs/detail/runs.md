@@ -353,7 +353,7 @@
 
 - 扫描本 Workspace/feature 的 `running` 任务及其 Worker Session 引用；缺失的进程状态绝不当作成功。
 - 先解析 feature，再取得（或回收）该 feature 的 recovery 租约（旧 `{root}` 记录兼容读取）；`leases` 中 holder 已不活跃（例如重启后的编排者会话）或心跳超时的陈旧租约被回收，原因进入 `warnings`；同 feature 租约仍有效时以 `workspace-busy` 拒绝（同一 Workspace 的其它 feature 不受影响）。
-- 读取 Worker Session 最终 assistant 消息中的结构化 Report：这是新 Worker 唯一的 Report 交付路径。若最终 assistant 消息的 JSON 无效，只有 pre-0.4（DSH 0.4 之前）的旧 Worker Session 会只读回退到它自己事件中最近一次已接受（带成功 `tool/result`）的 `structured_output` 工具调用，参数仍走同一个 validator；DSH 0.4 已移除该工具，新 Worker 不会有这种调用。有效则按 Report 规则追加并映射执行状态（`done` → `review`）；无效或缺失则记为 `failed`。
+- 读取 Worker Session 最终 assistant 消息中的结构化 Report：这是新 Worker 唯一的 Report 交付路径。最终消息可以在 Report JSON 前后带自然语言说明，JSON 也可以放在 Markdown 代码围栏里：读取时取消息中最后一个语法合法的顶层 JSON 对象，再走同一个 validator（纯 JSON 路径不变；规则见 [tasks](tasks.md)）。若没有合法对象或 JSON 无效，只有 pre-0.4（DSH 0.4 之前）的旧 Worker Session 会只读回退到它自己事件中最近一次已接受（带成功 `tool/result`）的 `structured_output` 工具调用，参数仍走同一个 validator；DSH 0.4 已移除该工具，新 Worker 不会有这种调用。有效则按 Report 规则追加并映射执行状态（`done` → `review`）；无效或缺失则记为 `failed`。
 - 幂等：重复进入不会重复追加 Report、清理、合并或启动 Worker；已 `done` 的任务跳过。
 - 只结算：不重建编排者会话（不调用 `subagents.startActivation`）、不重新派工、不签发新 grant；run record 的 `owner` 保留原值，状态置为 `stopped`（`stopReason: host-restart-recovery`），并释放回收到的租约。
 - 不改变 triage `Status`、不回滚已集成的 merge、不删除未提交内容；保留工作树/分支，并把需要人跟进的条件写进结果与 Context record。

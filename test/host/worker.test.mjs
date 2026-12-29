@@ -655,6 +655,62 @@ test('invalid business Reports do not fake success and preserve the task worktre
   }
 })
 
+test('a Worker Report preceded by natural-language prose is accepted and validated (07 regression)', async () => {
+  for (const [label, prefix] of [
+    ['checks', 'All checks passed and the change is ready for integration.\n\n'],
+    ['accept', 'All acceptance criteria are satisfied.\n\n'],
+  ]) {
+    const provider = `harness-prose-${label}`
+    const value = report()
+    const prepared = await prepareTask(
+      `worker-prose-${label}`,
+      provider,
+      async function* (options) {
+        if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+          yield* emitText(prefix + JSON.stringify(value))
+          return
+        }
+        yield* emitText('final answer')
+      },
+    )
+    const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+    assert.equal(result.isError, false, result.text)
+    const outcome = result.result.value
+    assert.equal(outcome.outcome, 'done')
+    assert.equal(outcome.execution, 'review')
+    assert.deepEqual(outcome.report, value, 'prose is ignored once the Report object is extracted')
+    const ticket = await readFile(prepared.ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* review$/m)
+    assert.match(ticket, /^\*\*Reports:\*\* 1:done$/m)
+    assert.match(ticket, /^- \*\*Status:\*\* done$/m)
+  }
+})
+
+test('a prose-wrapped Report still goes through the strict schema validation in the real Host', async () => {
+  const provider = 'harness-prose-invalid-schema'
+  const prepared = await prepareTask(
+    'worker-prose-invalid-schema',
+    provider,
+    async function* (options) {
+      if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+        yield* emitText('All checks passed.\n\n' + JSON.stringify(report({ status: 'finished' })))
+        return
+      }
+      yield* emitText('final answer')
+    },
+  )
+  const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+  assert.equal(result.isError, false, result.text)
+  const outcome = result.result.value
+  assert.equal(outcome.outcome, 'invalid-report')
+  assert.equal(outcome.report, undefined)
+  assert.equal(outcome.execution, 'failed')
+  assert.match(outcome.message, /status must be one of/u)
+  const ticket = await readFile(prepared.ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* failed$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:failed$/m)
+})
+
 test('all-skipped verification is not a verification pass for a done Report', async () => {
   const skippedTask = await prepareTask(
     'worker-all-skipped',
