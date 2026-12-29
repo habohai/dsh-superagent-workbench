@@ -2056,7 +2056,9 @@ test('a major repair request is one card plus its four-line text with its own cl
     assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'the same phone layout')
     assert.equal(message.text, renderNotification(event, 'en'))
     assert.equal(message.text.trimEnd().split('\n').length, 6)
-    const serializedCard = JSON.stringify(card)
+    // Opaque action ids are a digest of the event identity; a short task
+    // number like "06" can legitimately appear inside the hex digest.
+    const serializedCard = JSON.stringify(card).replace(/nh_[0-9a-f]+/gu, '')
     for (const technical of ['06', 'demo', '.scratch/', 'needs-decision', 'superagent_task']) {
       assert.equal(serializedCard.includes(technical), false, `${technical} stays off the card`)
     }
