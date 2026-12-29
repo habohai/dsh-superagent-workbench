@@ -28,6 +28,13 @@
  * coalescing, rate limiting and quiet hours are tickets 03–05 and are not
  * implemented here.
  *
+ * A ticket whose `Execution:` is `failed` (for example an aborted Worker
+ * whose Report was invalid) is a task stage `person` state just like
+ * `blocked` / `needs-decision`, so it triggers the same immediate
+ * `run.needs-human` event (needs-human-notifications/03). It does not feed
+ * `run.failed`: that signal stays reserved for a `blocked` ticket with at
+ * least two consecutive verification failures.
+ *
  * Two further human-waiting states also reuse `run.needs-human` instead of
  * adding a new kind (progress-notify/08): an overall review verdict `findings`
  * whose run sits in `needs-decision`, and a `draft` ticket awaiting
@@ -36,9 +43,9 @@
  * immediate needs-human path. Their facts ride on the same needs-human event,
  * so they never open a second dedupe slot next to an existing needs-human
  * event. The state version is anchored on the person state (blocked /
- * needs-decision tickets, a dispatch failure, review findings); draft facts
- * only version a draft-only state, so adding, retitling or finalising a draft
- * never reopens the same person reminder.
+ * needs-decision / failed tickets, a dispatch failure, review findings);
+ * draft facts only version a draft-only state, so adding, retitling or
+ * finalising a draft never reopens the same person reminder.
  */
 
 import type { NotifyEventKind } from './notification-store.js'
@@ -428,8 +435,13 @@ export function detectNotificationEvents(observation: NotificationObservation): 
 }
 
 function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | undefined {
+  // `failed` is a person state too (task stage person / awaiting-human): the
+  // Worker aborted or its structured Report was invalid, so a human has to
+  // step in exactly as for `blocked` / `needs-decision`. It is deliberately
+  // not routed through `detectFailed`, which is only the verification streak.
   const personTickets = observation.tickets.filter(ticket => !isVerificationBlocked(ticket)
-    && (ticket.execution === 'blocked' || ticket.execution === 'needs-decision'))
+    && (ticket.execution === 'blocked' || ticket.execution === 'needs-decision'
+      || ticket.execution === 'failed'))
   const dispatchFailed = observation.run?.stopReason === 'dispatch-failed'
   // A draft ticket is outside the schedulable Task set: a person must approve
   // and finalise it before anything can run. It is a human-waiting state too,
@@ -449,8 +461,9 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | u
     && draftTickets.length === 0 && reviewFindings === undefined) return undefined
 
   // The version is a stable snapshot of the state that needs a person: a new
-  // blocked ticket or a new dispatch failure changes it (send once more), while
-  // an unrelated running Worker does not.
+  // blocked / needs-decision / failed ticket, a new execution entry on one of
+  // them, or a new dispatch failure changes it (send once more), while an
+  // unrelated running Worker does not.
   const ticketVersion = personTickets
     .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`)
     .sort()
