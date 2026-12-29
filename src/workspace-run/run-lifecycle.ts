@@ -51,6 +51,8 @@ import type {
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   clearOrchestratorFailures,
+  orchestratorNotifications,
+  orchestratorReviewNotification,
   orchestratorScopes,
   recordOrchestratorFailure,
   restoreOrchestratorScope,
@@ -673,16 +675,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           }
         }
 
-        /** Text of the waiting-review prompt. `wake` selects the old post-turn marker. */
-        const reviewPromptText = (featureName: string, wake: boolean): string => [
-          ...(wake ? [`SUPERAGENT_REVIEW_REQUIRED: the run for feature ${featureName} is not complete.`] : []),
-          `Every finalised Task of feature ${featureName} is done and integrated (draft tickets are not part of the current Task set), but the feature has no current pass overall review.`,
-          wake ? 'Perform the overall review now, before anything else.' : 'Perform the overall review now, in this same turn, before anything else.',
-          `Call superagent_review action "status" for feature ${featureName}, then action "record" with verdict "pass" `
-            + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
-          'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
-          'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
-        ].join('\n')
+        /**
+         * Finalised Task ids of one waiting-review suspension, captured when
+         * the gate decided and reused by the post-turn fallback so both
+         * prompts describe the very same review as one decision.
+         */
+        let reviewTaskIds: readonly string[] = []
 
         /**
          * Prompt the orchestrator to perform the overall review now, in the
@@ -732,13 +730,23 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             // The orchestrator is inside the start tool call that produced the
             // waiting-review gate. `sendMessage` steers the running Session,
             // so the prompt is announced at the next step of this turn —
-            // there is no delayed wake and no ended turn in between.
-            await ctx.subagents.sendMessage(
-              mainAgent,
-              SessionId(owner),
-              [{ type: 'text', text: reviewPromptText(record.feature, false) }],
-              { signal: new AbortController().signal },
-            )
+            // there is no delayed wake and no ended turn in between. The
+            // prompt itself is one compact Host notification card.
+            const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+              sender: mainAgent,
+              sessionId: owner,
+              notification: orchestratorReviewNotification({
+                workspace: record.workspace,
+                feature: record.feature,
+                grantId: runGrantId,
+                taskIds: reviewTaskIds,
+              }),
+              signal: new AbortController().signal,
+            })
+            if (!delivery.delivered) {
+              throw new Error(delivery.error
+                ?? `the Host notification was not delivered (${delivery.reason ?? 'unknown'})`)
+            }
           } catch (error) {
             progress.reviewWoken = false
             try {
@@ -774,12 +782,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 )
                 return
               }
-              await ctx.subagents.sendMessage(
-                mainAgent,
-                SessionId(current.owner),
-                [{ type: 'text', text: reviewPromptText(current.feature, true) }],
-                { signal: new AbortController().signal },
-              )
+              const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+                sender: mainAgent,
+                sessionId: current.owner,
+                notification: orchestratorReviewNotification({
+                  workspace: current.workspace,
+                  feature: current.feature,
+                  grantId: runGrantId,
+                  taskIds: reviewTaskIds,
+                  afterTurn: true,
+                }),
+                signal: new AbortController().signal,
+              })
+              if (!delivery.delivered) {
+                ctx.logger.warn(
+                  'superagent: re-prompting the run orchestrator for the overall review after its turn ended failed: %s',
+                  delivery.error ?? String(delivery.reason ?? 'unknown'),
+                )
+              }
             } catch (error) {
               ctx.logger.warn('superagent: re-prompting the run orchestrator for the overall review after its turn ended failed: %o', error)
               try {
@@ -809,6 +829,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               if (gate.kind === 'missing') {
                 status = 'waiting-review'
                 waitingReview = true
+                // The review card names the exact finalised set the gate
+                // judged, so the prompt and its post-turn fallback describe
+                // the same decision instead of a stale list.
+                reviewTaskIds = partitionFinalisedTasks(listed.tasks).finalised
+                  .map(task => task.id)
+                  .sort()
               } else if (gate.kind === 'findings') {
                 status = 'needs-decision'
                 stopState = {
