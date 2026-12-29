@@ -191,6 +191,14 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     ? 'the Markdown text with 1/2/3 options'
     : 'the four written lines')
 
+  /**
+   * Whether the text fallback of a failed card send can differ from the card
+   * failure at all. A refused / invalid message would fail identically on the
+   * text path, so those two codes are not retried.
+   */
+  const textFallbackMakesSense = (receipt: NotifyTransportResult): boolean => receipt.code !== 'chat-not-allowed'
+    && receipt.code !== 'invalid-message'
+
   /** Persist the actionId -> feature / stateVersion / chatId / semantics map after a card delivery. */
   const rememberCard = async (card: RenderedNeedsHumanCard, label: string): Promise<void> => {
     const stamp = nowMs()
@@ -294,7 +302,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       )
       return { ...base, outcome: 'failed', reason }
     }
-    if (!receipt.delivered && card !== undefined) {
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
       // A card that could not be delivered must never leave a message whose
       // buttons cannot be clicked: send the same four written lines as text.
       warn(
@@ -432,7 +440,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       )
       return { ...base, outcome: 'failed', reason }
     }
-    if (!receipt.delivered && card !== undefined) {
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
       warn(
         `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
           + `could not be delivered (${receipt.code ?? 'unknown'}): ${receipt.detail ?? 'no detail'}. `

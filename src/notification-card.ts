@@ -20,6 +20,15 @@
  * the Host's `ctx.subprocess`, the same login and allowlist as ticket 05) and
  * a tiny routing transport that keeps every non-card message on the 05
  * Markdown path unchanged.
+ *
+ * The production shape is the human decision card
+ * (human-friendly-notifications/03): `renderHumanDecisionCard` renders the
+ * written title plus exactly the four written lines, then two rows of two
+ * buttons — the recommendation and "see details", then "I have another idea"
+ * and "leave it for now". The recommendation is the only solid button, the
+ * detail button carries its own action kind, and no card uses a red button.
+ * The legacy per-ticket rows above remain only for an old queued snapshot; a
+ * decision request is always its own card and is never merged with another.
  */
 
 import { createHash } from 'node:crypto'
