@@ -10,6 +10,8 @@ import {
   createWorkbenchWorkspace,
 } from './helpers/workspace-fixture.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   emitText,
   emitToolCall,
   report,
@@ -75,8 +77,7 @@ function reportMessagesOf(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function eventText(event) {
@@ -306,7 +307,7 @@ function completingOrchestrator(feature, workspace, options = {}) {
   return async function* handler(turn) {
     const text = messageText(turn)
     const latest = lastMessageText(turn)
-    grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
+    grantId = latestNotificationGrantId(turn) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
     assert.ok(grantId, `the orchestrator prompt names its grant for ${feature}`)
     const toolNames = (turn.tools ?? []).map(tool => tool.name)
     assert.equal(
@@ -340,7 +341,7 @@ function completingOrchestrator(feature, workspace, options = {}) {
     // The Host refuses to complete the delegated run until the overall review
     // is recorded: answer its review hard check with one pass review.
     if (phase === 'running' && (latest.includes('waiting-review')
-      || text.includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      || lastUserNotificationCard(options)?.k === 'orchestrator-review')) {
       phase = 'review'
       yield* emitToolCall(REVIEW_TOOL, {
         action: 'record',
@@ -393,7 +394,7 @@ function failingOrchestrator(feature, workspace) {
   return async function* handler(turn) {
     const text = messageText(turn)
     const latest = lastMessageText(turn)
-    grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
+    grantId = latestNotificationGrantId(turn) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
     assert.ok(grantId)
     assert.equal((turn.tools ?? []).some(tool => tool.name === 'send_message'), false)
     assert.equal(initialMatterText(turn).includes('send_message'), false)
@@ -655,7 +656,7 @@ test('a feature waiting for a human does not stop the others; the controller agg
   orchestratorHandlers.set('blocked-one', async function* (options) {
     const text = messageText(options)
     const latest = lastMessageText(options)
-    const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+    const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
     assert.ok(grantId)
     assert.equal((options.tools ?? []).some(tool => tool.name === 'send_message'), false)
     assert.equal(initialMatterText(options).includes('send_message'), false)

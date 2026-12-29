@@ -225,6 +225,10 @@ before(async () => {
 
   const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
   await mkdir(dataDir, { recursive: true })
+  // These cases assert immediate delivery; do not let the wall clock's quiet
+  // hours change the outcome (the quiet-hours rules have their own tests).
+  await writeFile(join(dataDir, 'notification-quiet-hours.json'),
+    JSON.stringify({ enabled: false, start: '22:00', end: '08:00' }), 'utf8')
   notificationFile = join(dataDir, 'notifications.json')
   decisionFile = join(dataDir, 'human-decisions.json')
   // The workspace switch's resolved target is enough for sender.publish: the

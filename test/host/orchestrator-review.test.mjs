@@ -5,11 +5,16 @@ import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  deferred,
+  latestNotificationGrantId,
+deferred,
   emitReport,
   emitText,
   emitToolCall,
   report,
+  integrationWakeGrantId,
+  integrationWakeMessagesOf,
+  notificationCardOf,
+  notificationCardsOf,
   runPlan,
   scriptedWorker,
   ticketBody,
@@ -68,14 +73,14 @@ test('the orchestrator performs the overall review after the run, refusing findi
         // A finished integration queue request wakes the suspended Session to
         // call superagent_run start again under the SAME grant.
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -215,14 +220,14 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
         // A finished integration queue request wakes the suspended Session to
         // call superagent_run start again under the SAME grant.
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -302,8 +307,18 @@ test('the Host refuses completion without a pass overall review and wakes an orc
     },
     orchestrator: async function* (options) {
       const messages = options.messages ?? []
-      const reviewWake = messages.filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      const lastTool = lastToolMessageText(options)
+      // The Host now steers the review card into the same turn right after
+      // start returns waiting-review. Simulate a model that ignores that
+      // prompt and final-replies without reviewing; the Host must fall back
+      // to a new-turn review wake.
+      if (lastTool.includes('waiting-review') && !finalRepliedWithoutReview) {
+        finalRepliedWithoutReview = true
+        startResultText = lastTool
+        yield* emitText('orchestrator final reply without the overall review')
+        return
+      }
+      const reviewWake = messages.filter(message => notificationCardOf(message)?.k === 'orchestrator-review')
       if (reviewWake.length > 0) {
         reviewWakeSeen = true
         // Hold the prompted review until the test has observed the run is
@@ -330,32 +345,21 @@ test('the Host refuses completion without a pass overall review and wakes an orc
       }
       // Follow the normal integration wake protocol until the run reaches the
       // review hard check.
-      const integrationWakes = messages.filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
-      const lastTool = lastToolMessageText(options)
       if (lastTool.includes('waiting-integration')) {
         yield* emitText('orchestrator waits for integration')
         return
       }
-      if (lastTool.includes('waiting-review') && !finalRepliedWithoutReview) {
-        // The reported bug: the model final-replies right after start returns
-        // waiting-review instead of performing the overall review. The Host
-        // must still prompt it.
-        finalRepliedWithoutReview = true
-        startResultText = lastTool
-        yield* emitText('orchestrator final reply without the overall review')
-        return
-      }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -432,8 +436,7 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
-      const reviewWake = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      const reviewWake = (options.messages ?? []).filter(message => notificationCardOf(message)?.k === 'orchestrator-review')
       if (reviewWake.length > 0) {
         reviewWakeSeen = true
         if (!reviewRecorded) {
@@ -451,18 +454,17 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
         yield* emitText('orchestrator reported the findings')
         return
       }
-      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -546,19 +548,18 @@ test('a run that stops on a failed Task triggers no overall review and surfaces 
     },
     orchestrator: async function* (options) {
       const text = messageText(options)
-      if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) reviewPrompted = true
-      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (notificationCardsOf(options).some(card => card.k === 'orchestrator-review')) reviewPrompted = true
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -629,14 +630,14 @@ test('a waiting report records the report without a need_you row or a notificati
       const wakes = wakeMessagesOf(options)
       if (wakes.length > handledWakes) {
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -713,11 +714,16 @@ test('a waiting report records the report without a need_you row or a notificati
   const delivered = hostOrchestratorReports(controller)
     .find(report => report.source.grantId === grantId && report.source.state === 'waiting')
   assert.ok(delivered)
-  assert.match(delivered.text, /^SUPERAGENT_REPORT waiting\n/u)
-  assert.ok(delivered.text.includes(`workspace: ${workspace}`), 'the delivered report carries the authoritative Workspace')
-  assert.match(delivered.text, /feature: demo/u)
-  assert.ok(delivered.text.includes(`grant: ${grantId}`), 'the delivered report carries the grant id')
-  assert.match(delivered.text, /no-progressable-work/u)
+  const waitingCard = JSON.parse(delivered.text)
+  assert.equal(waitingCard.v, 1)
+  assert.equal(waitingCard.k, 'orchestrator-report')
+  assert.equal(waitingCard.a.st, 'waiting')
+  assert.equal(waitingCard.a.ws, workspace, 'the delivered report card carries the authoritative Workspace')
+  assert.equal(waitingCard.a.f, 'demo')
+  assert.equal(waitingCard.a.g, grantId, 'the delivered report card carries the grant id')
+  assert.match(waitingCard.p, /^SUPERAGENT_REPORT waiting/u)
+  assert.match(waitingCard.p, /no-progressable-work/u)
+  assert.match(waitingCard.n, /self-healing wait/u)
 
   const status = await callTool(ctx, controller, 'superagent_portfolio', { action: 'batch_status', batchId })
   assert.equal(status.isError, false, status.text)

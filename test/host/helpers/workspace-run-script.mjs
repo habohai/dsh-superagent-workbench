@@ -248,3 +248,72 @@ export function scriptedMain({ mainRunArgs, worker, ctx }) {
     yield* emitText('acknowledged')
   }
 }
+
+/** Plain text of one model-facing message's content blocks. */
+function modelMessageText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text')
+    .map(block => block.text)
+    .join('')
+}
+
+/**
+ * The compact Host notification card one model-facing message carries, if any.
+ * A card delivered through a subagent tree can carry DSH's "Agent ... sent a
+ * message:" prefix, so the JSON is located from its last `{"v":1` start.
+ */
+export function notificationCardOf(message) {
+  if (message?.role !== 'user') return undefined
+  const text = modelMessageText(message)
+  const start = text.lastIndexOf('{"v":1')
+  if (start < 0) return undefined
+  try {
+    const card = JSON.parse(text.slice(start).trim())
+    return card !== null && typeof card === 'object' && typeof card.k === 'string' ? card : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Every compact Host notification card in one model request, oldest first. */
+export function notificationCardsOf(options) {
+  return (options.messages ?? [])
+    .filter(message => message.role === 'user')
+    .map(notificationCardOf)
+    .filter(card => card !== undefined)
+}
+
+/** Whether the Host asked for the overall review (same-turn prompt or wake card). */
+export function reviewPrompted(options) {
+  return notificationCardsOf(options).some(card => card.k === 'orchestrator-review')
+}
+
+/** User messages that are waiting-integration wake cards. */
+export function integrationWakeMessagesOf(options) {
+  return (options.messages ?? []).filter(message => (
+    message.role === 'user' && notificationCardOf(message)?.k === 'orchestrator-integration-wake'
+  ))
+}
+
+/** Grant named by one integration-wake card, falling back to the old text form. */
+export function integrationWakeGrantId(message) {
+  return notificationCardOf(message)?.a?.g
+    ?? /"grantId": "([^"]+)"/u.exec(modelMessageText(message))?.[1]
+}
+
+/** The Host notification card carried by the latest user-role message, if any. */
+export function lastUserNotificationCard(options) {
+  const messages = (options.messages ?? []).filter(message => message.role === 'user')
+  return messages.length === 0 ? undefined : notificationCardOf(messages.at(-1))
+}
+
+/** Grant id carried by the newest Host card that names one (start / wake / review / report). */
+export function latestNotificationGrantId(options) {
+  const card = notificationCardsOf(options)
+    .filter(candidate => typeof candidate.a?.g === 'string')
+    .at(-1)
+  return card?.a?.g
+}

@@ -12,6 +12,8 @@ import {
 } from './helpers/workspace-fixture.mjs'
 import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -65,8 +67,7 @@ function messageText(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function orchestratorPromptsOf(options) {
@@ -288,28 +289,29 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* worker(options)
           return
         }
-        const prompts = orchestratorPromptsOf(options)
-        if (prompts.length > 0) {
+        const orchestratorCards = notificationCardsOf(options)
+          .filter(card => card.k.startsWith('orchestrator-'))
+        if (orchestratorCards.length > 0 || messageText(options).includes('Superagent Run Orchestrator')) {
           // A fixed orchestrator Session keeps its whole history across runs
-          // and Host restarts, so the LAST orchestrator prompt is the one
-          // naming the grant this turn works under (never a stale earlier one).
-          const promptText = messageText({ messages: [prompts.at(-1)] })
-          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+          // and Host restarts. The latest user card is this turn's trigger and
+          // the latest card naming a grant is the grant this turn works under.
+          const trigger = lastUserNotificationCard(options)
+          const grantId = latestNotificationGrantId(options)
+            ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
           if (grantId === undefined) {
-            // The first-finalisation hook creates the fixed orchestrator
-            // Session before any delegate exists: answer its standby prompt
-            // without calling a tool, then wait for the grant-bearing prompt.
-            assert.match(promptText, /draft to pending/u)
+            assert.equal(trigger?.k, 'orchestrator-standby',
+              'the orchestrator is asked to stand by before any grant exists')
             yield* emitText('standing by for a run grant')
             return
           }
           // The Host will not complete the delegated run until the overall
-          // review is recorded; answer its prompt with one pass review.
-          if (lastUserMessageText(options).includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          // review is recorded; answer its review card with one pass review.
+          if (trigger?.k === 'orchestrator-review') {
             if (!reviewedGrants.has(grantId)) {
               reviewedGrants.add(grantId)
-              const feature = /Superagent feature "([^"]+)"/u.exec(promptText)?.[1]
-              assert.ok(feature, 'the orchestrator prompt names the feature')
+              const feature = trigger.a?.f
+                ?? /Superagent feature "([^"]+)"/u.exec(messageText(options))?.[1]
+              assert.ok(feature, 'the orchestrator notification names the feature')
               yield* emitToolCall(REVIEW_TOOL, {
                 action: 'record',
                 feature,
@@ -324,13 +326,12 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           }
           // Wakes from an earlier run stay in the kept history: only the ones
           // naming this turn's grant count for the continued orchestrator.
-          const wakes = wakeMessagesOf(options).filter(message => (
-            messageText({ messages: [message] }).includes(`"grantId": "${grantId}"`)
-          ))
+          const wakes = integrationWakeMessagesOf(options)
+            .filter(message => integrationWakeGrantId(message) === grantId)
           const handled = state.handledWakes.get(grantId) ?? 0
           if (wakes.length > handled) {
             state.handledWakes.set(grantId, wakes.length)
-            const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+            const wakeGrantId = integrationWakeGrantId(wakes.at(-1))
             assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
             assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })

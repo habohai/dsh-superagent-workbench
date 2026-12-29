@@ -1333,6 +1333,10 @@ test('the first Host boot silently seeds the completed baseline; a restart stays
     await first.close()
   }
 
+  // This case asserts immediate reconcile submission; keep the wall clock's
+  // quiet hours from buffering the delivery (quiet hours have their own tests).
+  await writeFile(join(dataDir, 'notification-quiet-hours.json'),
+    JSON.stringify({ enabled: false, start: '22:00', end: '08:00' }), 'utf8')
   const second = await openRealHost({ bundle: true, home })
   try {
     const restarted = JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8'))

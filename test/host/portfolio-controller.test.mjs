@@ -12,6 +12,8 @@ import {
 } from './helpers/workspace-fixture.mjs'
 import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   emitText,
   emitToolCall,
   runPlan,
@@ -54,8 +56,7 @@ function messageText(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function errorCode(result) {
@@ -181,8 +182,8 @@ before(async () => {
         return
       }
       if (text.includes('Superagent Run Orchestrator')) {
-        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
-          const grantId = /"grantId": "([^"]+)"/u.exec(text)?.[1]
+        if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
+          const grantId = latestNotificationGrantId(options)
             ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
           if (grantId !== undefined && !reviewedGrants.has(grantId)) {
             reviewedGrants.add(grantId)
@@ -205,14 +206,14 @@ before(async () => {
           // An integration queue result wakes the suspended orchestrator to
           // call superagent_run start again under the SAME grant.
           handledWakes = wakes.length
-          const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+          const wakeGrantId = integrationWakeGrantId(wakes.at(-1))
           assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
           yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: wakeGrantId })
           return
         }
         if (orchestratorStep === 0) {
           orchestratorStep = 1
-          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+          const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
           assert.ok(grantId, 'the orchestrator prompt names its grant')
           yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
           return

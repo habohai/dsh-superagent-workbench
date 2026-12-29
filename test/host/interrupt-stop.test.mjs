@@ -23,7 +23,8 @@ import {
 import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  RUN_TOOL,
+  latestNotificationGrantId,
+RUN_TOOL,
   deferred,
   emitReport,
   emitText,
@@ -502,7 +503,7 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
       }
       if (orchestratorStep === 0) {
         orchestratorStep = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return

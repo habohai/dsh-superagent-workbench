@@ -7,6 +7,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -398,7 +400,8 @@ test('a controller model switch reaches the fixed orchestrator while an explicit
       const prompts = (options.messages ?? []).filter(message => message.role === 'user'
         && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
       const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      const grantId = latestNotificationGrantId(options)
+        ?? /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
       if (grantId === undefined) {
         // The first finalisation standby turn holds here so the Session is
         // already created on the controller's original model before switching.

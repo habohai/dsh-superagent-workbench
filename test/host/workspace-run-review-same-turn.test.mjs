@@ -16,7 +16,8 @@ import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  emitText,
+  latestNotificationGrantId,
+emitText,
   emitToolCall,
   runPlan,
   scriptedWorker,
@@ -88,7 +89,7 @@ test('the waiting-review prompt lands in the same turn and a pass review complet
       sawLegacyWake ||= legacyReviewWakes(options) > 0
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -194,7 +195,7 @@ test('a findings overall review recorded in the same turn marks the run needs-de
       sawLegacyWake ||= legacyReviewWakes(options) > 0
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -281,7 +282,7 @@ test('a turn that ends without the review is woken once, and the already-woken s
       const lastToolText = lastTool === undefined ? '' : messageText({ messages: [lastTool] })
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return

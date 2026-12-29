@@ -21,7 +21,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  emitText,
+  latestNotificationGrantId,
+emitText,
   emitToolCall,
   runPlan,
   scriptedWorker,
@@ -319,7 +320,7 @@ test('a delegated run keeps its turn open in waiting-integration and resumes in 
         return
       }
       if (orchestratorStarts.length === 0) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         orchestratorStarts.push(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })

@@ -5,7 +5,8 @@ import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  deferred,
+  latestNotificationGrantId,
+deferred,
   emitText,
   emitToolCall,
   runPlan,
@@ -132,7 +133,7 @@ test('a failed orchestrator Workspace check refuses the start and never begins t
     orchestrator: async function* (options) {
       if (orchestratorStep === 0) {
         orchestratorStep = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }

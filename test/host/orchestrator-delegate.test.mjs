@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  deferred,
+  latestNotificationGrantId,
+deferred,
   emitText,
   emitToolCall,
   runPlan,
@@ -119,7 +120,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
       }
       if (orchestratorStep === 0) {
         orchestratorStep = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return

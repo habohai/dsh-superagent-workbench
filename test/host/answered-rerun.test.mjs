@@ -15,6 +15,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -149,12 +151,12 @@ function allText(options) {
 }
 
 function userWakes(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText(message).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function grantIdOf(options) {
-  return /"grantId": "([^"]+)"/u.exec(allText(options))?.[1]
+  const wake = integrationWakeMessagesOf(options).at(-1)
+  return wake === undefined ? undefined : integrationWakeGrantId(wake)
 }
 
 async function waitUntil(predicate, label, timeoutMs = 25000) {
@@ -249,8 +251,7 @@ test('answer -> pending re-dispatches the Task through running -> review -> done
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
-      if ((options.messages ?? []).some(message => message.role === 'user'
-        && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
         if (!reviewRecorded) {
           reviewRecorded = true
           yield* emitToolCall(REVIEW_TOOL, {
@@ -276,7 +277,7 @@ test('answer -> pending re-dispatches the Task through running -> review -> done
         return
       }
       if (orchestratorStarts.length === 0) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         orchestratorStarts.push(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })

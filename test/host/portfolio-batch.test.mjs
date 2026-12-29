@@ -10,6 +10,8 @@ import {
   createWorkbenchWorkspace,
 } from './helpers/workspace-fixture.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -48,8 +50,7 @@ function messageText(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function errorCode(result) {
@@ -234,9 +235,9 @@ before(async () => {
       }
       const text = messageText(options)
       if (text.includes('Superagent Run Orchestrator')) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
-        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+        if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
           if (!reviewedGrants.has(grantId)) {
             reviewedGrants.add(grantId)
             const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
@@ -259,7 +260,7 @@ before(async () => {
           // An integration queue result wakes the suspended orchestrator to
           // call superagent_run start again under the SAME grant.
           handledWakes.set(grantId, wakes.length)
-          const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+          const wakeGrantId = integrationWakeGrantId(wakes.at(-1))
           assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
           assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
           yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
