@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { emitText } from './helpers/workspace-run-script.mjs'
+import { emitText, ticketBody } from './helpers/workspace-run-script.mjs'
 
 const CHAT = 'oc_card_host_chat'
 const FEATURE = 'demo'
@@ -312,6 +312,9 @@ before(async () => {
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({
     notify: {
+      // The authorization test below drives the real observer; quiet hours are
+      // covered by the unit tests, so keep this Host in daytime delivery mode.
+      quietHours: { enabled: false },
       larkCli: {
         transport: 'lark-cli',
         command: scriptPath,
@@ -507,11 +510,125 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   assert.equal(stored.consumed, undefined, 'a detail click leaves the choice buttons usable')
 })
 
+test('the real observer turns an unauthorized feature into one authorization card; buttons only reply', async () => {
+  const observer = ctx.get('superagentNotifyObserver')
+  assert.ok(observer, 'the Host provides the notification observer service')
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  const issues = join(workspace, '.scratch', FEATURE, 'issues')
+  const ticketPath = join(issues, '01-first.md')
+  const ticket = ticketBody('01', 'First ready ticket')
+  await writeFile(ticketPath, ticket, 'utf8')
+  await writeFile(
+    join(workspace, '.scratch', FEATURE, 'spec.md'),
+    `# ${FEATURE} spec\n\n**Goal:** Exercise the authorization request.\n`,
+    'utf8',
+  )
+
+  const cardsBefore = (await cardSends()).length
+  const observed = await observer.observe(workspace, FEATURE)
+  assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'],
+    'a feature that needs a run without an authorization is one human decision')
+  assert.equal(observed.events[0].humanDecision?.source, 'authorization')
+  assert.equal(observed.events[0].humanDecision?.task, 'authorization')
+  assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+
+  const sends = await cardSends()
+  assert.equal(sends.length, cardsBefore + 1, 'the real lark-cli delivered one authorization card')
+  const card = JSON.parse(sends.at(-1).stdin)
+  assert.equal(card.header.title.content, 'Run authorization needed', 'the system-written title is the header')
+  const body = card.elements[0].content.split('\n')
+  assert.equal(body.length, 4, 'exactly four Markdown lines, one per written line')
+  assert.deepEqual(body.filter(line => line.startsWith('**')), [
+    '**What you need to decide:** Should I authorize one run for this work now?',
+    '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
+    '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
+    '**How you can reply:** Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
+      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
+  ], 'exactly the four written lines make up the body')
+  const buttons = card.elements
+    .filter(element => element.tag === 'action')
+    .flatMap(element => element.actions ?? [])
+  assert.deepEqual(buttons.map(button => button.text.content), [
+    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+  ])
+  const serialized = JSON.stringify(card)
+  for (const technical of [FEATURE, '01-first', '.scratch/', '/Users/', 'worker', 'superagent_']) {
+    assert.equal(serialized.includes(technical), false, `${technical} stays off the card`)
+  }
+
+  // The system wrote the request into the 02 ledger; the ready ticket is detail
+  // data only.
+  const decisions = JSON.parse(await readFile(decisionFile, 'utf8'))
+  const authorization = Object.values(decisions.requests)
+    .find(record => record.source.kind === 'authorization')
+  assert.ok(authorization, 'the authorization request is a durable human decision record')
+  assert.deepEqual(authorization.details.scope, [`${FEATURE}/01`])
+
+  // Re-observing the same need is silent: no repeat, no auto-nag.
+  assert.deepEqual((await observer.observe(workspace, FEATURE)).results.map(result => result.outcome), ['suppressed'])
+  assert.equal((await cardSends()).length, cardsBefore + 1)
+
+  // Clicking the recommendation only injects a conversation reply. It must not
+  // authorize, write a batch / grant, or change the ticket.
+  const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
+  await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the authorization choice message')
+  const [choiceText] = await controllerChoiceMessages(actionId)
+  assert.match(choiceText, /choice=act/u)
+  assert.match(choiceText, /Act on my recommendation/u)
+  for (const file of ['portfolio-run-authority.json', 'batches.json', 'run-grants.json']) {
+    await assert.rejects(
+      () => readFile(join(dataDir, file), 'utf8'),
+      (error) => error?.code === 'ENOENT',
+      `${file} must not be written by a card click`,
+    )
+  }
+  assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'a card click never changes the ticket')
+
+  // "See details" answers with the authorization scope and the ready Task in
+  // the same chat, once.
+  const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
+  assert.ok(detailButton, 'the authorization card offers the detail button')
+  const postsBefore = (await postSends()).length
+  const choiceMessagesBefore = (await controllerChoiceMessages(detailButton.value.actionId)).length
+  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(detailButton.value.actionId, { event_id: 'evt-card-host-auth-detail' }))}\n`, 'utf8')
+  await waitFor(async () => (await postSends()).length === postsBefore + 1, 'the authorization detail message')
+  const detailPost = (await postSends()).at(-1)
+  const detailText = JSON.parse(detailPost.stdin).zh_cn.content[0][0].text
+  assert.match(detailText, /^- \*\*Scope:\*\* `/mu, 'the detail names the feature scope')
+  assert.ok(detailText.includes(`- **Scope:** \`${FEATURE}\``), 'the scope line names the feature')
+  assert.match(detailText, /^ {2}- scope: demo\/01$/mu, 'the detail names the ready Task the authorization would let run')
+  assert.equal(detailText.includes('**Ticket:**'), false, 'an authorization request is not a ticket')
+  assert.equal(
+    (await controllerChoiceMessages(detailButton.value.actionId)).length,
+    choiceMessagesBefore,
+    'a detail click never prompts the controller',
+  )
+
+  // An effective authorization removes the ask: no event, no new card. The
+  // authority is written directly (the human-only panel command is not part of
+  // this test), which is exactly the state the gate reads.
+  const authority = await import(pathToFileURL(join(host.workspace, 'lib', 'portfolio-run-authority.js')).href)
+  await new authority.PortfolioRunAuthorityStore().run(async (state) => {
+    authority.grantPortfolioRunAuthority(state, {
+      scope: { kind: 'selected', items: [{ workspace, feature: FEATURE }] },
+      grantedBy: 'human',
+    })
+  })
+  const authorized = await observer.observe(workspace, FEATURE)
+  assert.deepEqual(authorized.events, [], 'an authorized feature has nothing to ask')
+  assert.equal((await cardSends()).length, cardsBefore + 1, 'no new card after authorizing')
+})
+
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {
   const state = await readState()
   const actionId = Object.keys(state.cardActions).find(id => state.cardActions[id].consumed?.injected === true)
-  assert.ok(actionId, 'the first test recorded one injected action')
+  assert.ok(actionId, 'an earlier test recorded one injected action')
   assert.equal((await controllerChoiceMessages(actionId)).length, 1)
+  // Earlier tests in this file delivered their own cards / detail posts and
+  // card updates; the invariants here are about this action, not absolute totals.
+  const apiBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
+  const postsBefore = (await postSends()).length
 
   // Duplicate the same NDJSON line: the persisted actionId / event_id claim
   // ignores it and never calls the controller prompt or the card update again.
@@ -520,10 +637,10 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
   assert.equal((await controllerChoiceMessages(actionId)).length, 1, 'a repeated callback does not inject again')
   assert.equal(
     (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length,
-    1,
+    apiBefore,
     'a repeated callback does not update the card again',
   )
-  assert.equal((await postSends()).length, 1, 'a repeated callback does not send a detail message')
+  assert.equal((await postSends()).length, postsBefore, 'a repeated callback does not send a detail message')
 
   // Kill the persistent consumer child: the Host reconnects with backoff and
   // the fake executable replays its whole events file on the new attempt.
@@ -538,10 +655,10 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
   assert.equal((await controllerChoiceMessages(actionId)).length, 1, 'a reconnect replay does not inject again')
   assert.equal(
     (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length,
-    1,
+    apiBefore,
     'a reconnect replay does not update the card again',
   )
-  assert.equal((await postSends()).length, 1, 'a reconnect replay does not send the detail again')
+  assert.equal((await postSends()).length, postsBefore, 'a reconnect replay does not send the detail again')
   const consumed = (await readState()).cardActions[actionId].consumed
   assert.equal(consumed?.injected, true)
 

@@ -819,3 +819,59 @@ test('an optional itemKey splits one event kind into per-item dedupe slots', asy
 function legacyKeyForSameChat(): NotificationKey {
   return key({ eventKind: 'run.needs-human' })
 }
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+test('an authorization request gets its own dedupe slot and keeps no ticket id', async () => {
+  await withStateFile(async (file, store) => {
+    const key: NotificationKey = { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', eventKind: 'run.needs-human' }
+    const decisionKey = dedupeKey(key)
+    assert.equal(decisionKey, dedupeKey(key), 'the key is the four-tuple plus the event kind')
+    // The item key (one slot per request) is applied by the sender; the store's
+    // dedupe value is the state version, so two requests cannot collide when
+    // they have different versions.
+    await store.run(state => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true, chatId: CHAT })
+      assert.equal(notificationNeedsSend(state, key, 'needs-human:hd-auth@v1'), true)
+      notificationMarkSent(state, key, 'needs-human:hd-auth@v1')
+    })
+    const reopened = await new NotificationStore(file).read()
+    assert.equal(notificationNeedsSend(reopened, key, 'needs-human:hd-auth@v1'), false,
+      'the same request and version is suppressed across a restart')
+    assert.equal(notificationNeedsSend(reopened, key, 'needs-human:hd-auth@v2'), true,
+      'a rewritten request is a new version and is sent once')
+
+    // The card's "see details" payload of an authorization request names the
+    // synthetic task id and the feature scope, never a fabricated ticket.
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-auth',
+      itemLabel: 'Run authorization needed',
+      title: 'Run authorization needed',
+      stateVersion: 'needs-human:hd-auth@v1',
+      choiceLabels: { act: 'Act on the suggestion', decline: 'I have another idea', hold: 'Leave it for now' },
+      detail: {
+        label: 'See details',
+        requestId: 'hd-auth',
+        version: 1,
+        task: 'demo',
+        title: 'Run authorization needed',
+        whyNow: 'The work is ready, but no run authorization covers it.',
+        recommendation: 'Authorize one run so the ready work can start.',
+        howToReply: 'Tap "Act on the suggestion" to agree.',
+        sends: [],
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const withCard = await new NotificationStore(file).read()
+    assert.equal(withCard.cardActions[record.actionId].detail?.requestId, 'hd-auth')
+    assert.equal(withCard.cardActions[record.actionId].detail?.task, 'demo',
+      'an authorization detail names the feature scope, not a fake ticket number')
+  })
+})

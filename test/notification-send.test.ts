@@ -1626,6 +1626,7 @@ function decisionEvent(
     humanDecision: {
       id,
       version,
+      source: 'needs-decision',
       task: '03-decide',
       title,
       decide: 'Allow src/outside-scope.ts?',
@@ -1866,6 +1867,97 @@ test('the decision message has no technical field even when the event carries on
       assert.equal(text.includes(technical), false, `${technical} stays out of the sent body`)
     }
     assert.match(text, /^## Choose the write scope$/mu)
+  } finally {
+    await h.close()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** The system-written authorization request event. */
+function authorizationEvent(workspace: string, version: number): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:hd-auth@v${version}`,
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version,
+      source: 'authorization',
+      task: 'authorization',
+      title: 'Run authorization needed',
+      decide: 'Should I authorize one run for this work now?',
+      whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+      recommendation: 'My recommendation: authorize one run so the ready work can start.',
+      howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    },
+  }
+}
+
+test('an authorization request is sent as its four-line card and deduped by id and version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = authorizationEvent(h.workspace, 1)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'the authorization request is one interactive card')
+    const card = message.card as {
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; content?: string; layout?: string; actions?: Array<{ type?: string; text: { content: string } }> }>
+    }
+    assert.equal(card.header.title.content, 'Run authorization needed')
+    assert.deepEqual(card.elements[0].content?.split('\n'), [
+      '**What you need to decide:** Should I authorize one run for this work now?',
+      '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
+      '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
+      '**How you can reply:** Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    ])
+    assert.deepEqual(
+      card.elements.filter(element => element.tag === 'action').map(row => row.layout),
+      ['bisected', 'bisected'],
+    )
+    for (const technical of [FEATURE, '.scratch/', '/workspace/', 'superagent_', 'demo/']) {
+      assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'decision:hd-auth')
+
+    // Repeating the same version sends nothing; a rewritten request (a new
+    // version) sends exactly one more message.
+    assert.equal((await notifications.send(event, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(
+      (await notifications.send(authorizationEvent(h.workspace, 2), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(transport.sent.length, 2)
+    assert.equal(
+      (await notifications.send(authorizationEvent(h.workspace, 2), { chatId: CHAT, threadId: THREAD })).outcome,
+      'suppressed',
+    )
+    assert.equal(transport.sent.length, 2, 'a new version is sent once, never repeatedly')
   } finally {
     await h.close()
   }

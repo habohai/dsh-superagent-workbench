@@ -521,6 +521,7 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     humanDecision: {
       id: 'hd-aaa',
       version: 1,
+      source: 'needs-decision',
       task: TICKET_ID,
       title: '选择这次验收的范围',
       decide: '是否允许把验收范围扩大到 src/outside-scope.ts？',
@@ -668,4 +669,99 @@ test('a detail message without readable detail data still names the ticket and t
   }
   assert.match(renderHumanDecisionDetail(facts, 'zh'), /这条请求还没有执行记录/u)
   assert.match(renderHumanDecisionDetail(facts, 'en'), /has no execution record yet/u)
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** The system-written authorization request, as the observer hands it over. */
+function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2',
+    feature: FEATURE,
+    stateVersion: 'needs-human:hd-auth@v1',
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version: 1,
+      source: 'authorization',
+      task: 'authorization',
+      title: '需要你授权一次运行',
+      decide: '要不要现在给这项工作授权一次运行？',
+      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
+      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+    },
+    ...overrides,
+  }
+}
+
+test('an authorization request renders exactly its written title plus four lines', () => {
+  const event = authorizationDecisionEvent()
+  const zh = renderNotification(event, 'zh').trimEnd().split('\n')
+  assert.equal(zh[0], '## 需要你授权一次运行')
+  assert.equal(zh[1], '')
+  assert.deepEqual(zh.slice(2), [
+    '**要你决定什么：** 要不要现在给这项工作授权一次运行？',
+    '**为什么现在需要你：** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+    '**我的建议：** 我的建议：授权一次，让已经准备好的工作开始跑。',
+    '**你可以怎么回：** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+  ])
+
+  const en = renderNotification(event, 'en').trimEnd().split('\n')
+  assert.deepEqual(en.slice(2), [
+    '**What you need to decide:** 要不要现在给这项工作授权一次运行？',
+    '**Why this needs you now:** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+    '**My recommendation:** 我的建议：授权一次，让已经准备好的工作开始跑。',
+    '**How you can reply:** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+  ])
+
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderNotification(event, language)
+    for (const technical of [FEATURE, '.scratch/', '/Users/', 'authorization', 'Worker', 'superagent_', 'lark']) {
+      assert.equal(text.includes(technical), false, `${language}: ${technical} is not in the human message`)
+    }
+    assert.equal(hasMarkdownTable(text), false, `${language}: no table`)
+    assert.equal(text.trimEnd().split('\n').length, 6, `${language}: a heading, a blank line and exactly four lines`)
+  }
+})
+
+test('the authorization request survives the morning digest with its four lines', () => {
+  const event = authorizationDecisionEvent()
+  const digest = renderDigestNotification([event], 'zh')
+  assert.match(digest, /需要你授权一次运行/u)
+  for (const label of ['要你决定什么：', '为什么现在需要你：', '我的建议：', '你可以怎么回：']) {
+    assert.ok(digest.includes(label), `${label} survives the digest`)
+  }
+  // The morning digest keeps 04's grouped per-feature shape (it is not a
+  // decision message); this ticket only requires that the four written lines
+  // survive into it, which the assertions above prove.
+})
+
+test('the authorization detail names the scope and the ready Tasks, not a fake ticket number', () => {
+  const facts = {
+    title: '需要你授权一次运行',
+    kind: 'authorization' as const,
+    task: FEATURE,
+    whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+    recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
+    howToReply: '点「按建议办」表示同意。',
+    details: { execution: 'blocked', scope: [`${FEATURE}/01-first`, `${FEATURE}/02-second`] },
+  }
+  const zh = renderHumanDecisionDetail(facts, 'zh')
+  assert.ok(zh.includes('`' + FEATURE + '`'), 'the scope line names the feature in the detail view')
+  assert.match(zh, /^- \*\*适用范围：\*\* /mu)
+  assert.ok(zh.includes(`  - 授权范围：${FEATURE}/01-first；${FEATURE}/02-second`))
+  assert.equal(zh.includes('票号'), false, 'an authorization request is not a ticket')
+  assert.equal(zh.includes('authorization'), false, 'the synthetic task id is not shown')
+
+  const en = renderHumanDecisionDetail(facts, 'en')
+  assert.ok(en.includes('`' + FEATURE + '`'), 'the scope line names the feature in the detail view')
+  assert.match(en, /^- \*\*Scope:\*\* /mu)
+  assert.ok(en.includes(`  - scope: ${FEATURE}/01-first; ${FEATURE}/02-second`))
+  assert.equal(en.includes('Ticket:'), false)
+  assert.equal(hasMarkdownTable(en), false)
 })

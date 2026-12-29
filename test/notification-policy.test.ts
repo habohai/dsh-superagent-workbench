@@ -700,6 +700,7 @@ function decisionEvent(
     humanDecision: {
       id,
       version,
+      source: 'needs-decision',
       task: `${feature}/03-decide`,
       title,
       decide: 'Allow src/outside-scope.ts?',
@@ -734,6 +735,56 @@ test('each escalated decision request is one immediate message, never a merged s
     const changed = await h.policy.submit(updated)
     assert.equal(changed.outcome, 'sent')
     assert.equal(h.sent.length, 3, 'a new version is one more message')
+  } finally {
+    await h.close()
+  }
+})
+
+/** The system-written authorization request event (human-friendly-notifications/05). */
+function authorizationEvent(workspace: string, feature: string, version: number): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:hd-auth@v${version}`,
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version,
+      source: 'authorization',
+      task: 'authorization',
+      title: 'Run authorization needed',
+      decide: 'Should I authorize one run for this work now?',
+      whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+      recommendation: 'My recommendation: authorize one run so the ready work can start.',
+      howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    },
+  }
+}
+
+test('an authorization request is one immediate message and is deduped by id and version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const event = authorizationEvent(h.workspace, FEATURE, 1)
+
+    const submitted = await h.policy.submit(event)
+    assert.equal(submitted.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'a person is waiting: it bypasses the coalescing window')
+    assert.match(h.sent[0].text, /^## Run authorization needed$/mu)
+    assert.match(h.sent[0].text, /\*\*What you need to decide:\*\*/u)
+    assert.deepEqual((await h.store.read()).pending, [], 'it never enters the window')
+
+    assert.equal((await h.policy.submit(event)).outcome, 'suppressed',
+      're-observing the same request and version sends nothing')
+    assert.equal(h.sent.length, 1)
+
+    assert.equal((await h.policy.submit(authorizationEvent(h.workspace, FEATURE, 2))).outcome, 'sent')
+    assert.equal(h.sent.length, 2, 'a rewritten request is exactly one more message')
+    assert.equal((await h.policy.submit(authorizationEvent(h.workspace, FEATURE, 2))).outcome, 'suppressed')
+    assert.equal(h.sent.length, 2)
   } finally {
     await h.close()
   }

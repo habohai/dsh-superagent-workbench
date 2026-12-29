@@ -287,6 +287,34 @@ function needsHumanEvent(workspace, version) {
   }
 }
 
+/**
+ * The system-written authorization request event
+ * (human-friendly-notifications/05): the second human-decision source. Its
+ * body is the title plus four lines, and its buttons only ever reply — sending
+ * it must not create or change any authorization record.
+ */
+function authorizationEvent(workspace, version) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: version,
+    itemKey: 'decision:hd-host-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-host-auth',
+      version: Number(version.split('@v').at(-1) ?? 1),
+      source: 'authorization',
+      task: 'authorization',
+      title: '需要你授权一次运行',
+      decide: '要不要现在给这项工作授权一次运行？',
+      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
+      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+    },
+  }
+}
+
 async function fakeGateway(calls) {
   const { defineTool } = await import('@deepseek-ai/dsh-tools')
   return host.ctx.tools.register(defineTool({
@@ -1607,5 +1635,64 @@ test('the controller whitelist lets the notification transport reach feishu_send
   } finally {
     disposeGateway()
     await controllerHandle.dispose()
+  }
+})
+
+test('a real lark-cli sends the authorization four lines once and never grants anything', async () => {
+  const { workspace, ticketPath, ticket } = await createFeatureWorkspace('authorization-request')
+  const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
+  try {
+    await subscribe(runtime, workspace)
+    const event = authorizationEvent(workspace, 'needs-human:hd-host-auth@v1')
+
+    const first = await runtime.sender.publish(event)
+    assert.deepEqual(first.results.map(entry => entry.outcome), ['sent'])
+    assert.equal(calls.length, 1, 'the fake lark-cli delivered exactly one message')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post')
+    assert.equal(calls[0].title, '需要你授权一次运行', 'the system-written title is the post title')
+    // This runtime renders in English, so the labels are English; the record's
+    // own four lines are shown verbatim (a real Host writes them in its own
+    // language, so text and labels always match).
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** 要不要现在给这项工作授权一次运行？',
+      '**Why this needs you now:** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
+      '**My recommendation:** 我的建议：授权一次，让已经准备好的工作开始跑。',
+      '**How you can reply:** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+    ], 'exactly the system-written four lines make up the body')
+    for (const technical of [FEATURE, '01-first', '.scratch/', '/Users/', 'superagent', 'worker']) {
+      assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the human body`)
+      assert.equal(String(calls[0].title).includes(technical), false, `${technical} stays out of the title`)
+    }
+
+    // Sending the notification never authorizes anything: no authority, batch
+    // or grant record is created and the ticket file is byte-identical.
+    for (const file of ['portfolio-run-authority.json', 'batches.json', 'run-grants.json']) {
+      await assert.rejects(
+        () => readFile(join(host.home, 'data', 'dsh-superagent-workbench', file), 'utf8'),
+        (error) => error?.code === 'ENOENT',
+        `${file} must not appear from a notification send`,
+      )
+    }
+    assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'the ticket file is untouched')
+
+    // The same request and version is never sent twice; a rewritten version is
+    // exactly one more message.
+    assert.deepEqual((await runtime.sender.publish(event)).results.map(entry => entry.outcome), ['suppressed'])
+    assert.equal(calls.length, 1)
+    assert.deepEqual(
+      (await runtime.sender.publish(authorizationEvent(workspace, 'needs-human:hd-host-auth@v2')))
+        .results.map(entry => entry.outcome),
+      ['sent'],
+    )
+    assert.equal(calls.length, 2)
+    assert.deepEqual(
+      (await runtime.sender.publish(authorizationEvent(workspace, 'needs-human:hd-host-auth@v2')))
+        .results.map(entry => entry.outcome),
+      ['suppressed'],
+    )
+    assert.equal(calls.length, 2, 'a new version is sent once, never repeatedly')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
   }
 })

@@ -1612,3 +1612,171 @@ test('request_human_decision requires a title and all four non-empty lines', asy
     assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
   })
 })
+
+/* -------------------------------------------------------------------------- */
+/* The authorization decision the notification observer reads                  */
+/* (human-friendly-notifications/05)                                           */
+/* -------------------------------------------------------------------------- */
+
+/** Every character string a person would read in one authorization request. */
+function authorizationMessage(request: {
+  title: string
+  decide: string
+  whyNow: string
+  recommendation: string
+  howToReply: string
+}): string {
+  return [request.title, request.decide, request.whyNow, request.recommendation, request.howToReply].join('\n')
+}
+
+test('a ready feature without authorization yields the system-written decision and writes it exactly once', async () => {
+  await withHome('task-authorization-decision', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01', title: 'Ready ticket' }])
+    const ticketFile = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const before = await readFile(ticketFile, 'utf8')
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(decision.workspace, root)
+    assert.equal(decision.feature, 'demo')
+    assert.equal(decision.needed, true)
+    assert.equal(decision.reason, 'needs-authorization')
+    const request = decision.request
+    assert.ok(request, 'a needed authorization carries the system-written request')
+    assert.equal(request.source.kind, 'authorization')
+    assert.equal(request.task, 'authorization')
+    assert.deepEqual(request.details.scope, ['demo/01'])
+    assert.deepEqual(
+      [request.id.startsWith('hd-'), request.version],
+      [true, 1],
+    )
+
+    // The message is the written title plus four lines: no feature directory,
+    // no ticket id, no Worker, no UUID, no stack trace and no tool name.
+    const message = authorizationMessage(request)
+    for (const technical of ['demo', '.scratch', '01-task', 'worker', 'feishu', 'lark', 'superagent_', 'session:']) {
+      assert.equal(message.toLowerCase().includes(technical.toLowerCase()), false, `${technical} stays off the card`)
+    }
+    assert.equal(request.decide.length > 0, true)
+
+    // The record is durable; the second read keeps the id and version, so the
+    // notification dedupe suppresses a repeat.
+    const stored = await new HumanDecisionStore().read()
+    assert.deepEqual(stored.requests[request.id], request)
+    const again = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(again.needed, true)
+    assert.equal(again.request?.id, request.id)
+    assert.equal(again.request?.version, 1)
+
+    // Reading or writing the decision never changes the ticket.
+    assert.equal(await readFile(ticketFile, 'utf8'), before)
+  })
+})
+
+test('an effective authorization, a revoked one or a feature that needs no run yields no decision', async () => {
+  await withHome('task-authorization-gates', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01', title: 'Ready ticket' }])
+
+    const { PortfolioRunAuthorityStore, grantPortfolioRunAuthority, revokePortfolioRunAuthority } =
+      await import('../src/portfolio-run-authority.js')
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      grantPortfolioRunAuthority(state, {
+        scope: { kind: 'selected', items: [{ workspace: root, feature: 'demo' }] },
+        grantedBy: 'human',
+      })
+    })
+    const covered = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([covered.needed, covered.reason], [false, 'covered'])
+    assert.equal(covered.request, undefined, 'an authorized feature has nothing to ask')
+
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      revokePortfolioRunAuthority(state, { revokedBy: 'human' })
+    })
+    const revoked = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([revoked.needed, revoked.reason], [false, 'revoked'],
+      'a person who said no is never asked again')
+
+    // A pending batch item for a fresh pair covers it exactly like the
+    // authority does (the revoked authority above still governs the first).
+    await writeFeature(root, 'second', [{ number: '01' }])
+    const { BatchStore, createBatchRecord } = await import('../src/batch-authorization.js')
+    const batch = createBatchRecord({
+      authorizedBy: 'controller-session',
+      invocationSeq: 1,
+      items: [{ workspace: root, feature: 'second' }],
+    })
+    await new BatchStore().run(async (state) => {
+      state.batches[batch.id] = batch
+    })
+    const batched = await tasks.authorizationDecision({ workspace: root, feature: 'second' })
+    assert.deepEqual([batched.needed, batched.reason], [false, 'covered'])
+
+    // An issued run grant covers it too.
+    await writeFeature(root, 'third', [{ number: '01' }])
+    const { RunGrantStore, issueRunGrant } = await import('../src/run-grant.js')
+    await new RunGrantStore().run(async (state) => {
+      const outcome = issueRunGrant(state, {
+        workspace: root,
+        feature: 'third',
+        authorizedBy: 'controller-session',
+      })
+      assert.equal(outcome.ok, true)
+    })
+    const granted = await tasks.authorizationDecision({ workspace: root, feature: 'third' })
+    assert.deepEqual([granted.needed, granted.reason], [false, 'covered'])
+
+    // Nothing is written for a covered / revoked feature.
+    const stored = await new HumanDecisionStore().read()
+    assert.deepEqual(stored.requests, {})
+  })
+})
+
+test('a feature with no run need or no spec produces no authorization decision', async () => {
+  await withHome('task-authorization-none', async (root, tasks) => {
+    // Every ticket is done: the feature needs no run.
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const done = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([done.needed, done.reason], [false, 'no-run-needed'])
+
+    // A pending ticket without the spec.md the controller's run checks require.
+    await writeFeature(root, 'demo', [{ number: '02' }])
+    await rm(join(root, '.scratch', 'demo', 'spec.md'))
+    const noSpec = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([noSpec.needed, noSpec.reason], [false, 'no-spec'])
+
+    // An unknown feature is simply not an authorization row.
+    const missing = await tasks.authorizationDecision({ workspace: root, feature: 'absent' })
+    assert.deepEqual([missing.needed, missing.reason], [false, 'no-run-needed'])
+
+    // An archived feature is cold storage: the row producer skips it, so the
+    // notification source must skip it too (a legacy marker-only archive still
+    // has its live ticket files).
+    const { writeFeatureArchiveMarker } = await import('../src/feature-archive.js')
+    await writeFeature(root, 'wrapped', [{ number: '01' }])
+    await writeFeatureArchiveMarker(root, 'wrapped', { archivedBy: 'planning-session' })
+    const archived = await tasks.authorizationDecision({ workspace: root, feature: 'wrapped' })
+    assert.deepEqual([archived.needed, archived.reason], [false, 'no-run-needed'])
+
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {},
+      'no request is written for a feature that needs no authorization')
+  })
+})
+
+test('the authorization decision refuses an empty explicit workspace and unreadable coverage records', async () => {
+  await withHome('task-authorization-invalid', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await assert.rejects(
+      () => tasks.authorizationDecision({ workspace: '   ', feature: 'demo' }),
+      (error: unknown) => error instanceof TaskOperationError && error.code === 'invalid-request',
+    )
+
+    // A corrupt run-authority record makes the coverage question unanswerable:
+    // the gate fails closed instead of inventing a decision (and writes nothing).
+    const { portfolioRunAuthorityStatePath } = await import('../src/portfolio-run-authority.js')
+    const authorityFile = portfolioRunAuthorityStatePath()
+    await mkdir(join(authorityFile, '..'), { recursive: true })
+    await writeFile(authorityFile, '{ not json', 'utf8')
+    const unreadable = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([unreadable.needed, unreadable.reason], [false, 'state-unreadable'])
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
+  })
+})
