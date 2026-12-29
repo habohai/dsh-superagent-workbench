@@ -1276,7 +1276,8 @@ test('all five event kinds are delivered as Markdown through the lark-cli transp
   }
   const needsHumanBody = larkBody(fake.calls[0])
   assert.match(needsHumanBody, /^## \[Superagent needs a human\] demo$/mu)
-  assert.match(needsHumanBody, /^\*\*What happened:\*\*$/mu)
+  assert.match(needsHumanBody, /^\*\*Next step:\*\*/mu)
+  assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
   assert.match(needsHumanBody, /`superagent_task`/u)
   assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
 })
