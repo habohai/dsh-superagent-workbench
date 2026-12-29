@@ -419,6 +419,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     reviews: shared.finalReviewStore,
     workspaces: shared.store,
     notifications: notificationStore,
+    decisions: humanDecisionStore,
+    repairRequests: shared.repairRequestStore,
     deliverySummaries: new DeliverySummaryStore(),
     policy: notificationPolicy,
     failures: () => readOrchestratorFailures(),

@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { detectNotificationEvents, notificationTicketState } from '../src/notification-events.js'
+import {
+  detectNotificationEvents,
+  notificationRepairRequestState,
+  notificationTicketState,
+  writtenHumanRequest,
+} from '../src/notification-events.js'
 import type {
   NotificationHumanDecisionState,
   NotificationObservation,
   NotificationTicketState,
   NotificationTicketViewLike,
 } from '../src/notification-events.js'
+import type { RepairRequest } from '../src/repair-requests.js'
 import { renderNotification } from '../src/notification-render.js'
 import { NOTIFY_EVENT_KINDS } from '../src/notification-store.js'
 
@@ -731,4 +737,137 @@ test('detection rejects a malformed orchestrator-failure record', () => {
     })),
     /non-empty orchestrator failure time/u,
   )
+})
+
+/** One open major repair request carrying the controller's written title + four lines. */
+function majorRepair(overrides: Partial<RepairRequest> = {}): RepairRequest {
+  return {
+    id: 'rr-aaa',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    task: 'demo/06',
+    kind: 'authorization',
+    risk: 'major',
+    status: 'open',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: '.scratch/demo/issues/06.md line 42: TypeError: cannot read properties of undefined',
+    suggestion: 'Ask the human before changing the boundary; see superagent_task.',
+    createdAt: '2026-12-21T11:00:00.000Z',
+    requestedBy: 'controller-session',
+    human: {
+      title: '这处改动要不要扩大授权范围',
+      decide: '是否允许这次修复改到授权边界之外的代码。',
+      whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+      recommendation: '先扩大这一处范围，再由领域主责收尾。',
+      howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起。',
+      version: 1,
+    },
+    ...overrides,
+  }
+}
+
+function repairObservation(request: RepairRequest): NotificationObservation {
+  const state = notificationRepairRequestState(request)
+  return observation(state === undefined ? {} : { majorRepairRequests: [state] })
+}
+
+test('an open major repair request with written text is one needs-human event that never reads the technical fields', () => {
+  const request = majorRepair()
+  const state = notificationRepairRequestState(request)
+  assert.ok(state)
+  const events = detectNotificationEvents(observation({ majorRepairRequests: [state] }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.workspace, WORKSPACE)
+  assert.equal(event.feature, FEATURE)
+  assert.equal(event.deferred, undefined, 'a repair request takes the immediate needs-human path')
+  assert.equal(event.itemKey, 'repair:rr-aaa')
+  assert.equal(event.stateVersion, 'needs-human:repair:rr-aaa@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.equal(event.humanDecision, undefined)
+  assert.deepEqual(event.majorRepair, {
+    id: 'rr-aaa',
+    version: 1,
+    task: 'demo/06',
+    title: '这处改动要不要扩大授权范围',
+    decide: '是否允许这次修复改到授权边界之外的代码。',
+    whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+    recommendation: '先扩大这一处范围，再由领域主责收尾。',
+    howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起。',
+  })
+  const rendered = renderNotification(event, 'zh')
+  for (const technical of [
+    FEATURE,
+    'demo/06',
+    'controller-session',
+    'src/private/scope.ts',
+    'TypeError',
+    'superagent_task',
+  ]) {
+    assert.equal(rendered.includes(technical), false, `${technical} stays out of the message`)
+  }
+})
+
+test('only an open major request with a complete written block notifies', () => {
+  for (const [label, request] of [
+    ['routine', majorRepair({ risk: 'routine' })],
+    ['accepted', majorRepair({ status: 'accepted' })],
+    ['rejected', majorRepair({ status: 'rejected' })],
+    ['stale', majorRepair({ status: 'stale' })],
+    ['without written text', majorRepair({ human: undefined })],
+    ['with a partial block', majorRepair({
+      human: { ...majorRepair().human!, decide: '' },
+    })],
+  ] as [string, RepairRequest][]) {
+    assert.equal(notificationRepairRequestState(request), undefined, `${label} is not a notification source`)
+    assert.deepEqual(detectNotificationEvents(repairObservation(request)), [], `${label} produces no event`)
+  }
+})
+
+test('a repair request version is stable on replay and a new version or request notifies once more', () => {
+  const base = notificationRepairRequestState(majorRepair())!
+  const replay = notificationRepairRequestState(majorRepair())!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [base] }))[0].stateVersion,
+    detectNotificationEvents(observation({ majorRepairRequests: [replay] }))[0].stateVersion,
+    'the same request and version replay the same state version',
+  )
+  const next = notificationRepairRequestState(majorRepair({
+    human: { ...majorRepair().human!, recommendation: '改成先进 hotfix。', version: 2 },
+  }))!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [next] }))[0].stateVersion,
+    'needs-human:repair:rr-aaa@v2',
+    'a rewritten line is a new version and notifies once more',
+  )
+  const another = notificationRepairRequestState(majorRepair({ id: 'rr-bbb', task: 'demo/07' }))!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [another] }))[0].stateVersion,
+    'needs-human:repair:rr-bbb@v1',
+    'a new request is a new state version',
+  )
+})
+
+test('an escalated decision and an open major repair request are two separate events', () => {
+  const repair = notificationRepairRequestState(majorRepair())!
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision()],
+    majorRepairRequests: [repair],
+  }))
+  assert.deepEqual(events.map(event => event.itemKey), ['decision:hd-aaa', 'repair:rr-aaa'])
+  assert.deepEqual(events.map(event => event.stateVersion), [
+    'needs-human:hd-aaa@v1',
+    'needs-human:repair:rr-aaa@v1',
+  ])
+  assert.equal(writtenHumanRequest(events[0])?.title, 'Choose the write scope')
+  assert.equal(writtenHumanRequest(events[1])?.title, '这处改动要不要扩大授权范围')
+})
+
+test('a repair request task is named feature-qualified once', () => {
+  const qualified = notificationRepairRequestState(majorRepair({ task: 'demo/09' }))
+  assert.equal(qualified?.task, 'demo/09')
+  const bare = notificationRepairRequestState(majorRepair({ task: '09' }))
+  assert.equal(bare?.task, 'demo/09', 'a bare number is qualified with the feature')
 })

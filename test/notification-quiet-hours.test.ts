@@ -1124,3 +1124,59 @@ test('a decision request held back by an empty allow list waits for the morning 
     await h.close()
   }
 })
+
+/** One open major repair request event carrying the controller's written text. */
+function repairEvent(
+  workspace: string,
+  feature: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:repair:${id}@v${version}`,
+    itemKey: `repair:${id}`,
+    tickets: [],
+    majorRepair: {
+      id,
+      version,
+      task: `${feature}/06`,
+      title,
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('a major repair request waits for the morning digest and keeps its four lines', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT)
+    const sent = await h.policy.submit(repairEvent(h.workspace, FEATURE, 'rr-aaa', 1, 'Allow the extra write scope'))
+    assert.equal(sent.outcome, 'buffered', 'the default allow list is empty, so a repair request waits too')
+    assert.equal(h.sent.length, 0)
+    const pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+    assert.equal(pending[0].eventKind, 'run.needs-human')
+    assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
+
+    h.setNow(AT_0800)
+    const ticked = await h.policy.tick({ now: AT_0800 })
+    assert.equal(ticked.sent.length + ticked.digests.length, 1, 'one morning message carries the request')
+    const text = h.sent[0].text
+    assert.match(text, /Allow the extra write scope/u)
+    assert.match(text, /May this repair touch code outside the ticket write scope\?/u)
+    assert.match(text, /Without it the rerun is refused again\./u)
+    assert.match(text, /Widen this one scope, then let the Domain Lead close it\./u)
+    assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
+    assert.equal(text.includes('06'), false, 'no ticket id reaches the digest')
+  } finally {
+    await h.close()
+  }
+})

@@ -17,6 +17,8 @@ import {
   upsertHumanDecision,
 } from '../src/human-decisions.js'
 import type { HumanDecisionState, HumanDecisionWriteInput } from '../src/human-decisions.js'
+import { readRepairRequestHuman, requestRepair } from '../src/repair-requests.js'
+import type { RepairRequestState } from '../src/repair-requests.js'
 
 const WORKSPACE = '/workspace/human-decisions'
 const FEATURE = 'demo'
@@ -319,4 +321,33 @@ test('the stored ledger keeps only the written text, source and detail data', as
       'workspace',
     ], 'the record has no Worker, session, UUID or stack field to leak into a message')
   })
+})
+
+test('a major repair request written text never enters the human-decision ledger', async () => {
+  // The 02 ledger is the needs-decision escalation record. A 06 major repair
+  // request keeps its written text on the repair-request row, so the two
+  // sources cannot overwrite each other's id or dedupe slot.
+  const repairs: RepairRequestState = { version: 1, requests: {} }
+  const created = requestRepair(repairs, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/06',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary.',
+    human: {
+      title: 'Allow the extra write scope',
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+    actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+  })
+  const decisions = emptyHumanDecisionState()
+  assert.deepEqual(humanDecisionsForFeature(decisions, '/ws/one', 'alpha'), [],
+    'a repair request creates no decision record')
+  assert.equal(findHumanDecision(decisions, { workspace: '/ws/one', feature: 'alpha', task: 'alpha/06' }), undefined)
+  assert.equal(created.request.human?.version, 1)
+  assert.equal(readRepairRequestHuman(created.request)?.title, 'Allow the extra write scope')
 })

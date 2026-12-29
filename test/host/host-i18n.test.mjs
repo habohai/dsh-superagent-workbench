@@ -156,6 +156,16 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     )
     assert.match(portfolio.parameters.properties.owner.description, CJK, 'the owner filter description is Chinese')
     assert.match(portfolio.description, /owner/, 'the Chinese tool description names the owner filter')
+    for (const field of ['humanTitle', 'humanDecide', 'humanWhyNow', 'humanRecommendation', 'humanHowToReply']) {
+      assert.match(portfolio.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(portfolio.parameters.properties.humanTitle.description, /标题/, 'the title parameter is described as a heading')
+    assert.match(portfolio.parameters.properties.humanHowToReply.description, /你可以怎么回/,
+      'the fourth line is described in the same words as the message')
+    for (const text of ['humanTitle', '四行', 'routine 请求永远不通知', '绝不等于批准']) {
+      assert.ok(portfolio.description.includes(text), `the Chinese tool description carries ${text}`)
+    }
 
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
     assert.equal(skills.length, 8)
@@ -256,6 +266,14 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(portfolio.parameters.properties.owner.description, /domain-lead/i)
     assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
     assert.match(portfolio.description, /owner/i)
+    for (const field of ['humanTitle', 'humanDecide', 'humanWhyNow', 'humanRecommendation', 'humanHowToReply']) {
+      assert.equal(CJK.test(portfolio.parameters.properties[field].description), false,
+        `the English ${field} description stays English`)
+    }
+    assert.match(portfolio.parameters.properties.humanDecide.description, /what the person must decide/i)
+    for (const text of ['humanTitle', 'four lines', 'routine request never notifies', 'never an approval']) {
+      assert.ok(portfolio.description.includes(text), `the English tool description carries ${text}`)
+    }
 
     const workspaceCommand = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(workspaceCommand)

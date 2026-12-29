@@ -71,7 +71,8 @@ import {
   repairRequestStatePath,
   requestRepair as recordRepairRequest,
 } from './repair-requests.js'
-import type { RepairRequest } from './repair-requests.js'
+import type { RepairRequest, RepairRequestHumanTextInput } from './repair-requests.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
@@ -153,7 +154,7 @@ export function portfolioControllerPrompt(): string {
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
     '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
-    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace Domain Lead may settle accepted / rejected / stale.',
+    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. For a major request also write the human-facing text with humanTitle, humanDecide, humanWhyNow, humanRecommendation and humanHowToReply: one plain-language title plus the four lines (what you need to decide / why this needs you now / my recommendation / how you can reply), never a directory, ticket id, Worker, UUID, raw error or tool name. That written text is the whole body of the one human notification an open major request produces; without it the request still records but nobody is notified, and a routine request never notifies. Settling or closing the request stops the notification. You may create open only; you may not approve or settle it, and a card click is only a conversation reply for you to act on.',
     '- action "batch_authorize": after the human explicitly invokes `/workspace-dispatch` in this Session, authorize the (workspace, feature) pairs they chose (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
@@ -912,7 +913,9 @@ export interface PortfolioControllerOperations {
   /**
    * Leave one structured repair request for the owning Workspace planning
    * Session. Only the controller may create open; a major request also derives
-   * a need_you row marked as needing approval and never enters a queue.
+   * a need_you row marked as needing approval and never enters a queue, and a
+   * major request that carries the written human title + four lines also
+   * produces one human notification (human-friendly-notifications/06).
    */
   requestRepair(input: {
     agent: Agent
@@ -926,6 +929,12 @@ export interface PortfolioControllerOperations {
     suggestion?: string
     cause?: string
     files?: string[]
+    /**
+     * Optional written title + four lines for the human notification. The five
+     * values are validated together and persisted on the ledger row; omitting
+     * the block is legal, and only an open major request that has it notifies.
+     */
+    human?: RepairRequestHumanTextInput
     signal?: AbortSignal
   }): Promise<PortfolioControllerRequestRepairResult>
   /** Read the durable run authority this controller starts runs from (read-only). */
@@ -2268,8 +2277,13 @@ export function createPortfolioControllerOperations(
         ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
         ...(input.cause === undefined ? {} : { cause: input.cause }),
         ...(input.files === undefined ? {} : { files: input.files }),
+        ...(input.human === undefined ? {} : { human: input.human }),
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
+      // The ledger was written. Tell the installed notification observer so an
+      // open major request with written text is notified once; it is
+      // fire-and-forget and must never turn a recorded request into a failure.
+      notifyFeatureChanged(workspaceRoot, feature)
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
       const needYou = approvalRequired
         ? repairRequestNeedYouRow(outcome.request, hostLanguage(ctx))
@@ -2284,6 +2298,17 @@ export function createPortfolioControllerOperations(
         lines.push(
           'This is a major request: it also appears as a need_you row marked needs-approval and stays out of '
             + 'every execution queue until a human explicitly approves it.',
+        )
+      }
+      if (approvalRequired && outcome.request.human !== undefined) {
+        lines.push(
+          `The person is notified once with the written title and four lines (version ${outcome.request.human.version}); `
+            + 'a card click is only a conversation reply and never approves or settles the request.',
+        )
+      } else if (approvalRequired) {
+        lines.push(
+          'No human notification was produced because the request carries no written title and four lines; '
+            + 'rewrite it with humanTitle, humanDecide, humanWhyNow, humanRecommendation and humanHowToReply.',
         )
       }
       return {

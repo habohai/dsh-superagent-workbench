@@ -716,3 +716,94 @@ test('the interactive-card modules use only lark-cli / ctx.subprocess and never 
   assert.match(indexSource, /createLarkCliInteractiveCardTransport\(\{\s*subprocess: ctx\.get\('subprocess'\)/u,
     'the default card transport is built over ctx.subprocess')
 })
+
+/** One open major repair request with the controller's written title + four lines. */
+function repairEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'needs-human:repair:rr-aaa@v1',
+    itemKey: 'repair:rr-aaa',
+    tickets: [],
+    majorRepair: {
+      id: 'rr-aaa',
+      version: 1,
+      task: '06',
+      title: '这处改动要不要扩大授权范围',
+      decide: '是否允许把这次修复改到授权边界之外的代码？',
+      whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+      recommendation: '先扩大这一处授权范围，再由领域主责收尾。',
+      howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起',
+    },
+    ...overrides,
+  }
+}
+
+test('a major repair request reuses the decision card: written title, four lines, two rows of four buttons', () => {
+  const source = repairEvent({
+    tickets: [ticket({ id: '06-major', lastExecutionSummary: 'worker-session: 9c1 failed in src/a.test.ts' })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    assert.equal(headerTitle(rendered.card), '这处改动要不要扩大授权范围')
+    assert.deepEqual(rendered.card.config, { wide_screen_mode: false, update_multi: true })
+    const labels = humanDecisionLineLabels(language)
+    assert.deepEqual(markdownText(rendered.card).split('\n'), [
+      `**${labels.decide}** 是否允许把这次修复改到授权边界之外的代码？`,
+      `**${labels.whyNow}** 不扩大范围，这次修复重跑仍会被拒绝。`,
+      `**${labels.recommendation}** 先扩大这一处授权范围，再由领域主责收尾。`,
+      `**${labels.howToReply}** 回复 1 同意扩大 / 2 保持现状 / 3 先挂起`,
+    ])
+    const rows = actionElements(rendered.card)
+    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], 'the same two-by-two phone layout')
+    assert.equal(rendered.actions.length, 1, 'one request per card')
+    assert.equal(rendered.actions[0].itemKind, 'human-decision')
+    assert.equal(rendered.actions[0].itemKey, 'repair:rr-aaa')
+    assert.equal(rendered.actions[0].detail?.requestId, 'rr-aaa')
+    assert.equal(rendered.actions[0].detail?.version, 1)
+    assert.equal(rendered.actions[0].detail?.task, 'demo/06', 'the detail view names the ticket once')
+  }
+})
+
+test('a major repair request card never shows a feature, ticket, Worker, path, error or tool name', () => {
+  const source = repairEvent({
+    tickets: [ticket({
+      id: '06-major',
+      title: 'Authorization boundary',
+      file: `.scratch/${FEATURE}/issues/06-major.md`,
+      lastExecutionSummary: 'worker-session: 9c1 TypeError in src/a.test.ts',
+    })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const serialized = JSON.stringify(renderNeedsHumanCard(source, language, CHAT).card)
+    for (const technical of [
+      '06-major',
+      `"${FEATURE}"`,
+      '.scratch/',
+      '/Users/',
+      'worker-session:',
+      'needs-decision',
+      'superagent_task',
+      '9c1',
+      'TypeError',
+      'Authorization boundary',
+    ]) {
+      assert.equal(serialized.includes(technical), false, `${language}: ${technical} stays off the card`)
+    }
+    assert.ok(serialized.includes('这处改动要不要扩大授权范围'), 'the written title is the header')
+  }
+})
+
+test('two major repair requests are never merged into one card', () => {
+  const merged = renderNeedsHumanCardGroup(
+    [repairEvent(), repairEvent({
+      stateVersion: 'needs-human:repair:rr-bbb@v1',
+      itemKey: 'repair:rr-bbb',
+      majorRepair: { ...repairEvent().majorRepair!, id: 'rr-bbb', title: '另一件事' },
+    })],
+    'zh',
+    CHAT,
+  )
+  assert.equal(merged, undefined, 'each request stays its own card / message')
+})

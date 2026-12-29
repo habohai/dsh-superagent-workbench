@@ -8,9 +8,10 @@
  *
  * - `buildObservation(workspace, feature)` reads the durable facts the Host
  *   already keeps (the feature's Task tickets, its escalated human decision
- *   requests, its run record, the recorded overall review, the open
- *   orchestrator-failure row and the Domain Lead's written delivery summary)
- *   and assembles the pure `NotificationObservation` that
+ *   requests, its open major repair requests that carry the controller's
+ *   written title + four lines, its run record, the recorded overall review,
+ *   the open orchestrator-failure row and the Domain Lead's written delivery
+ *   summary) and assembles the pure `NotificationObservation` that
  *   `detectNotificationEvents` consumes.
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
@@ -44,8 +45,11 @@ import { HumanDecisionStore, humanDecisionsForFeature } from './human-decisions.
 import {
   detectNotificationEvents,
   notificationHumanDecisionState,
+  notificationRepairRequestState,
   notificationTicketState,
 } from './notification-events.js'
+import { RepairRequestStore, openMajorRepairRequests } from './repair-requests.js'
+import type { RepairRequestState } from './repair-requests.js'
 import type {
   NotificationObservation,
   NotificationOrchestratorFailureState,
@@ -105,6 +109,13 @@ export interface NotificationObserverDeps {
    * event; defaults to the plugin data ledger.
    */
   decisions?: Pick<HumanDecisionStore, 'read'>
+  /**
+   * Durable repair-request ledger (human-friendly-notifications/06). An open
+   * `major` request that carries the controller's written title + four lines is
+   * one needs-human event; a routine request, a settled request and a major
+   * request without that block produce none. Defaults to the plugin data file.
+   */
+  repairRequests?: { read(): Promise<RepairRequestState> }
   /**
    * Durable delivery title + summary written by the Domain Lead
    * (human-friendly-notifications/04). Without a record a passing review
@@ -198,6 +209,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   const warn = deps.warn ?? (() => undefined)
   const failures = deps.failures ?? (async () => [])
   const decisions = deps.decisions ?? new HumanDecisionStore()
+  const repairRequests = deps.repairRequests ?? new RepairRequestStore()
   const deliverySummaries = deps.deliverySummaries ?? new DeliverySummaryStore()
 
   async function runOf(
@@ -221,12 +233,13 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
-    const [listed, runState, reviewState, failureRows, decisionState, deliveryState] = await Promise.all([
+    const [listed, runState, reviewState, failureRows, decisionState, repairState, deliveryState] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
       deps.runs.read(),
       deps.reviews.read(),
       failures(),
       decisions.read(),
+      repairRequests.read(),
       deliverySummaries.read(),
     ])
     const run = await runOf(runState, workspace, feature)
@@ -241,12 +254,20 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       }
     const humanDecisions = humanDecisionsForFeature(decisionState, workspace, feature)
       .map(request => notificationHumanDecisionState(request))
+    // Only an open major request with a complete written block becomes a
+    // message: the adapter refuses a routine request and never falls back to
+    // the ledger's technical fields.
+    const majorRepairRequests = openMajorRepairRequests(repairState, workspace)
+      .filter(request => request.feature === feature)
+      .map(request => notificationRepairRequestState(request))
+      .filter((request): request is NonNullable<typeof request> => request !== undefined)
     const delivery = findDeliverySummary(deliveryState, { workspace, feature })
     return {
       workspace,
       feature,
       tickets: listed.tasks.map(view => notificationTicketState(view)),
       ...(humanDecisions.length === 0 ? {} : { humanDecisions }),
+      ...(majorRepairRequests.length === 0 ? {} : { majorRepairRequests }),
       ...(delivery === undefined
         ? {}
         : { deliverySummary: { title: delivery.title, summary: delivery.summary } }),

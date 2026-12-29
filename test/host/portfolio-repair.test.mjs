@@ -256,6 +256,61 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
 
   const ledgerAfterMajor = JSON.parse(await readFile(ledgerPath, 'utf8'))
   assert.equal(ledgerAfterMajor.requests[majorValue.request.id].status, 'open', 'need_you is read-only')
+  assert.equal(ledgerAfterMajor.requests[majorValue.request.id].human, undefined,
+    'a major request without the written block records no human text')
+
+  // A major request may carry the controller's written title + four lines; they
+  // are persisted on the row and are the only content of the human notification.
+  const humanArgs = {
+    task: 'demo/04',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: '.scratch/demo/issues/04.md line 12: TypeError: undefined is not a function',
+    suggestion: 'Ask the human before changing the boundary.',
+    humanTitle: 'Allow the extra write scope',
+    humanDecide: 'May this repair touch code outside the ticket write scope?',
+    humanWhyNow: 'Without it the rerun is refused again.',
+    humanRecommendation: 'Widen this one scope, then let the Domain Lead close it.',
+    humanHowToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }
+  const withHuman = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, humanArgs))
+  assert.equal(withHuman.isError, false, withHuman.text)
+  const humanValue = withHuman.result.value
+  assert.deepEqual(humanValue.request.human, {
+    title: 'Allow the extra write scope',
+    decide: 'May this repair touch code outside the ticket write scope?',
+    whyNow: 'Without it the rerun is refused again.',
+    recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    version: 1,
+  })
+  assert.match(humanValue.message, /written title and four lines/u)
+  const ledgerAfterHuman = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.deepEqual(ledgerAfterHuman.requests[humanValue.request.id].human, humanValue.request.human,
+    'the written block is persisted on the ledger row')
+
+  // A partial written block is refused readably and never writes a half row.
+  const ledgerBeforePartial = Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length
+  const partial = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    task: 'demo/05',
+    risk: 'major',
+    humanTitle: 'Only a title',
+  }))
+  assert.equal(partial.isError, true, partial.text)
+  assert.match(partial.text, /requires humanDecide/u)
+  assert.equal(
+    Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length,
+    ledgerBeforePartial,
+    'a refused partial block writes no row',
+  )
+  const blankLine = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    ...humanArgs,
+    task: 'demo/05',
+    humanWhyNow: '   ',
+  }))
+  assert.equal(blankLine.isError, true, blankLine.text)
+  assert.match(blankLine.text, /non-empty humanWhyNow/u)
 
   // No execution queue was touched: no run record and no unexpired grant exists
   // for the feature the major request names.

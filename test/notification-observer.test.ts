@@ -23,6 +23,8 @@ import type { NotificationPolicyTickResult } from '../src/notification-policy.js
 import { createNotificationSender } from '../src/notification-send.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
 import { NotificationStore, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
+import { requestRepair, settleRepairRequest } from '../src/repair-requests.js'
+import type { RepairRequest, RepairRequestState } from '../src/repair-requests.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import { workspaceRunStateKey } from '../src/workspace-run.js'
 import type { WorkspaceRunRecord } from '../src/workspace-run.js'
@@ -93,6 +95,12 @@ interface Harness {
   runs: Record<string, WorkspaceRunRecord>
   reviews: Record<string, FinalReviewRecord>
   failures: NotificationOrchestratorFailureRow[]
+  /** The durable repair-request ledger the observer reads. */
+  repairs: RepairRequestState
+  /** Record one major repair request with its written title + four lines. */
+  recordRepair: (overrides?: Partial<RepairRequest>) => Promise<RepairRequest>
+  /** Settle one recorded repair request as accepted. */
+  settleRepair: (requestId: string) => Promise<RepairRequest>
   sent: NotifyTransportMessage[]
   warnings: string[]
   setNow: (milliseconds: number) => void
@@ -176,6 +184,39 @@ async function harness(): Promise<Harness> {
     runs: { [workspaceRunStateKey(workspace, FEATURE)]: runRecord(workspace) },
     reviews: { [finalReviewStateKey(workspace, FEATURE)]: reviewRecord(workspace) },
     failures: [],
+    repairs: { version: 1, requests: {} },
+    recordRepair: async (overrides = {}) => {
+      const outcome = requestRepair(h.repairs, {
+        workspace,
+        feature: FEATURE,
+        task: '01-first',
+        kind: 'authorization',
+        risk: 'major',
+        phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+        evidence: '.scratch/demo/issues/01-first.md line 12: TypeError: undefined is not a function',
+        suggestion: 'Ask the human before changing the boundary; see superagent_task.',
+        human: {
+          title: 'Allow the extra write scope',
+          decide: 'May this repair touch code outside the ticket write scope?',
+          whyNow: 'Without it the rerun is refused again.',
+          recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+          howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        },
+        actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+        ...overrides,
+      })
+      return outcome.request
+    },
+    settleRepair: async (requestId) => {
+      const settled = settleRepairRequest(h.repairs, {
+        id: requestId,
+        status: 'accepted',
+        actor: { role: 'workspace-planning', sessionId: 'planning-main' },
+        workspaceMainSessionId: 'planning-main',
+        resolution: 'Approved after the written request.',
+      })
+      return settled
+    },
     sent,
     warnings,
     setNow: (milliseconds) => {
@@ -228,6 +269,11 @@ async function harness(): Promise<Harness> {
     },
     notifications: store,
     decisions,
+    repairRequests: {
+      async read() {
+        return h.repairs
+      },
+    },
     deliverySummaries,
     policy,
     failures: async () => h.failures,
@@ -770,6 +816,127 @@ test('a review-findings run never leaves a pending retractable snapshot', async 
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an open major repair request is one delivered four-line message, deduped by request version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const request = await h.recordRepair()
+    assert.equal(request.human?.version, 1)
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.deepEqual(observation.majorRepairRequests?.map(entry => entry.id), [request.id])
+    assert.deepEqual(observation.tickets.map(ticket => ticket.id), ['01-first'],
+      'no ticket fact is attached to the repair request')
+
+    /** The delivered messages that carry the written repair request. */
+    const repairMessages = (): NotifyTransportMessage[] => h.sent.filter(
+      message => message.text.includes('Allow the extra write scope'),
+    )
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    const repairEvents = first.events.filter(event => event.majorRepair !== undefined)
+    assert.equal(repairEvents.length, 1)
+    assert.equal(repairEvents[0].stateVersion, `needs-human:repair:${request.id}@v1`)
+    assert.equal(repairMessages().length, 1, 'the repair request is one message')
+    assert.match(repairMessages()[0].text, /\*\*What you need to decide:\*\* May this repair touch code outside the ticket write scope\?/u)
+    for (const technical of ['01-first', 'demo', '.scratch/', 'controller-session', 'TypeError', 'superagent_task']) {
+      assert.equal(repairMessages()[0].text.includes(technical), false, `${technical} stays out of the message`)
+    }
+
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(
+      replay.results.filter(result => result.event.majorRepair !== undefined)
+        .every(result => result.outcome === 'suppressed'),
+      true,
+      'the same request and version is not re-sent',
+    )
+    assert.equal(repairMessages().length, 1)
+
+    // Re-writing the four lines is a new version and is sent exactly once more.
+    await h.recordRepair({ human: { ...request.human!, recommendation: 'Widen it and rerun tonight.', version: 1 } })
+    const updated = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(updated.events.find(event => event.majorRepair !== undefined)?.stateVersion,
+      `needs-human:repair:${request.id}@v2`)
+    assert.equal(repairMessages().length, 2)
+    await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(repairMessages().length, 2, 'the new version is sent once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a settled repair request stops notifying and a routine request never starts', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    /** The delivered messages that carry a written repair request. */
+    const repairMessages = (): NotifyTransportMessage[] => h.sent.filter(
+      message => message.text.includes('Allow the extra write scope'),
+    )
+    const routine = await h.recordRepair({ task: '02-routine', risk: 'routine' })
+    assert.equal(routine.risk, 'routine')
+    const routineObservation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(routineObservation.majorRepairRequests, undefined, 'a routine request is not a source')
+    const before = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(before.events.some(event => event.majorRepair !== undefined), false)
+    assert.equal(repairMessages().length, 0, 'a routine request never notifies')
+
+    const major = await h.recordRepair()
+    await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(repairMessages().length, 1)
+
+    await h.settleRepair(major.id)
+    const afterSettle = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(afterSettle.events.some(event => event.majorRepair?.id === major.id), false,
+      'a settled request is not open and produces no event')
+    assert.equal(repairMessages().length, 1, 'settling does not send a new message')
+    assert.equal(
+      (await h.observer.buildObservation(h.workspace, FEATURE)).majorRepairRequests,
+      undefined,
+    )
+
+    // A missing written block records but never notifies, and no technical
+    // excerpt is substituted for it.
+    const silent = await h.recordRepair({ task: '03-silent', human: undefined })
+    assert.equal(silent.human, undefined)
+    assert.equal((await h.observer.observe(h.workspace, FEATURE)).events
+      .some(event => event.majorRepair !== undefined), false)
+    assert.equal(repairMessages().length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('quiet hours hold a major repair request until the morning digest', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const request = await h.recordRepair()
+    // 22:30 Asia/Shanghai is inside the default 22:00-08:00 quiet window.
+    const night = Date.parse('2026-12-21T22:30:00+08:00')
+    h.setNow(night)
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    const repairEvent = observed.events.find(event => event.majorRepair !== undefined)
+    assert.ok(repairEvent)
+    const submitted = observed.results.find(result => result.event.majorRepair !== undefined)
+    assert.equal(submitted?.outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'nothing is sent at night')
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.filter(entry => entry.stateVersion === repairEvent.stateVersion).length, 1)
+    assert.equal(pending.find(entry => entry.stateVersion === repairEvent.stateVersion)?.reason, 'quiet-hours')
+
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    await h.tick(morning)
+    const repairMessages = h.sent.filter(message => message.text.includes('Allow the extra write scope'))
+    assert.equal(repairMessages.length, 1, 'the digest carries the request once')
+    assert.equal((await h.store.read()).pending.length, 0)
+    assert.ok(Object.values((await h.store.read()).lastSent)
+      .includes(`needs-human:repair:${request.id}@v1`))
   } finally {
     await h.close()
   }

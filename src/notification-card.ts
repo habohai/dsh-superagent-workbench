@@ -28,12 +28,20 @@
  * and "leave it for now". The recommendation is the only solid button, the
  * detail button carries its own action kind, and no card uses a red button.
  * The legacy per-ticket rows above remain only for an old queued snapshot; a
- * decision request is always its own card and is never merged with another.
+ * written request is always its own card and is never merged with another.
+ *
+ * An open major repair request (human-friendly-notifications/06) reuses that
+ * exact card: `writtenHumanRequest` returns its written title and four lines,
+ * so the header and body are the controller's text and no feature name, ticket
+ * id, Worker, UUID, raw error or tool name reaches the card. Its buttons are a
+ * conversation reply only; they never approve or settle the request.
  */
 
 import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
-import type { NotificationHumanDecisionState, NotifyEvent } from './notification-events.js'
+import type { NotifyEvent } from './notification-events.js'
+import { writtenHumanRequest } from './notification-events.js'
+import type { NotificationWrittenRequest } from './notification-events.js'
 import { humanDecisionLineLabels, needsHumanCardContent } from './notification-render.js'
 import type { NeedsHumanActionItem } from './notification-render.js'
 import {
@@ -144,7 +152,14 @@ export interface HumanDecisionCardSource {
   workspace: string
   feature: string
   stateVersion: string
-  decision: NotificationHumanDecisionState
+  /** The written title and four lines; a DL escalation or a major repair request. */
+  decision: NotificationWrittenRequest
+  /**
+   * The per-event dedupe item key (`decision:<id>` or `repair:<id>`). It is
+   * part of the opaque actionId, so the two sources keep separate click slots;
+   * omitted means `decision:<id>`.
+   */
+  itemKey?: string
 }
 
 /**
@@ -192,13 +207,14 @@ export function needsHumanCardActions(
   threadId?: string,
 ): NeedsHumanCardAction[] {
   if (event.kind !== 'run.needs-human') return []
-  const decision = event.humanDecision
-  if (decision !== undefined) {
+  const written = writtenHumanRequest(event)
+  if (written !== undefined) {
     return [humanDecisionCardAction({
       workspace: event.workspace,
       feature: event.feature,
       stateVersion: event.stateVersion,
-      decision,
+      decision: written,
+      ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
     }, language, chatId, threadId)]
   }
   const content = needsHumanCardContent(event, language)
@@ -278,13 +294,14 @@ export function renderNeedsHumanCard(
   chatId: string,
   threadId?: string,
 ): RenderedNeedsHumanCard {
-  const decision = event.humanDecision
-  if (decision !== undefined) {
+  const written = writtenHumanRequest(event)
+  if (written !== undefined) {
     return renderHumanDecisionCard({
       workspace: event.workspace,
       feature: event.feature,
       stateVersion: event.stateVersion,
-      decision,
+      decision: written,
+      ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
     }, language, chatId, threadId)
   }
   const content = needsHumanCardContent(event, language)
@@ -364,13 +381,14 @@ export function humanDecisionCardAction(
 ): NeedsHumanCardAction {
   const decision = source.decision
   const labels = HUMAN_DECISION_CARD_LABELS[language]
+  const itemKey = source.itemKey ?? `decision:${decision.id}`
   return {
     actionId: needsHumanCardActionId({
       workspace: source.workspace,
       feature: source.feature,
       stateVersion: source.stateVersion,
       chatId,
-      itemKey: `decision:${decision.id}`,
+      itemKey,
     }),
     workspace: source.workspace,
     feature: source.feature,
@@ -378,7 +396,7 @@ export function humanDecisionCardAction(
     stateVersion: source.stateVersion,
     chatId,
     ...(threadId === undefined ? {} : { threadId }),
-    itemKey: `decision:${decision.id}`,
+    itemKey,
     itemKind: 'human-decision',
     itemLabel: decision.title,
     title: decision.title,
@@ -393,13 +411,23 @@ export function humanDecisionCardAction(
       label: labels.detail,
       requestId: decision.id,
       version: decision.version,
-      task: `${source.feature}/${decision.task}`,
+      task: detailTicketNumber(source.feature, decision.task),
       title: decision.title,
       whyNow: decision.whyNow,
       recommendation: decision.recommendation,
       howToReply: decision.howToReply,
     },
   }
+}
+
+/**
+ * The feature-qualified ticket number the detail message names.
+ *
+ * `requestRepair` accepts `<NN>` and `<feature>/<NN>`; the detail view names the
+ * ticket exactly once, so an already-qualified value is kept as written.
+ */
+function detailTicketNumber(feature: string, task: string): string {
+  return task.startsWith(`${feature}/`) ? task : `${feature}/${task}`
 }
 
 /**
@@ -413,7 +441,7 @@ export function humanDecisionCardAction(
  * @returns one full sentence per choice.
  */
 export function humanDecisionChoiceSemantics(
-  decision: NotificationHumanDecisionState,
+  decision: NotificationWrittenRequest,
   language: HostLanguage,
 ): Record<NotificationCardChoice, string> {
   if (language === 'zh') {
@@ -512,7 +540,7 @@ export function renderNeedsHumanCardGroup(
   threadId?: string,
 ): RenderedNeedsHumanCard | undefined {
   if (events.length === 1) return renderNeedsHumanCard(events[0], language, chatId, threadId)
-  if (events.some(event => event.humanDecision !== undefined)) return undefined
+  if (events.some(event => writtenHumanRequest(event) !== undefined)) return undefined
   const zh = language === 'zh'
   const pairs = events.map(event => ({
     event,

@@ -819,3 +819,61 @@ test('an optional itemKey splits one event kind into per-item dedupe slots', asy
 function legacyKeyForSameChat(): NotificationKey {
   return key({ eventKind: 'run.needs-human' })
 }
+
+test('a pending major repair request keeps its written text and its own dedupe slot across a restart', async () => {
+  await withStateFile(async (file, store) => {
+    const event = {
+      kind: 'run.needs-human' as const,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      stateVersion: 'needs-human:repair:rr-aaa@v1',
+      itemKey: 'repair:rr-aaa',
+      tickets: [],
+      majorRepair: {
+        id: 'rr-aaa',
+        version: 1,
+        task: 'demo/06',
+        title: 'Allow the extra write scope',
+        decide: 'May this repair touch code outside the ticket write scope?',
+        whyNow: 'Without it the rerun is refused again.',
+        recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      },
+    }
+    await store.run((state) => {
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      state.pending.push(pending('demo', {
+        eventKind: 'run.needs-human',
+        stateVersion: event.stateVersion,
+        reason: 'quiet-hours',
+        dueAt: '2026-12-22T00:00:00.000Z',
+        event,
+      }))
+    })
+
+    // A fresh store is a simulated Host restart: the captured event survives
+    // with the written block, so the morning digest still renders it.
+    const restarted = new NotificationStore(file)
+    const reread = await restarted.read()
+    assert.equal(reread.pending.length, 1)
+    assert.deepEqual(reread.pending[0].event?.majorRepair, event.majorRepair)
+    assert.equal(reread.pending[0].reason, 'quiet-hours')
+
+    const repairKey = key({ eventKind: 'run.needs-human', itemKey: 'repair:rr-aaa' })
+    assert.equal(notificationNeedsSend(reread, repairKey, event.stateVersion), true)
+    assert.equal(
+      notificationNeedsSend(reread, key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }), event.stateVersion),
+      true,
+      'the repair slot and a decision slot are separate dedupe keys',
+    )
+    await restarted.run((state) => {
+      notificationMarkSent(state, repairKey, event.stateVersion)
+    })
+    const after = await restarted.read()
+    assert.equal(notificationNeedsSend(after, repairKey, event.stateVersion), false)
+    assert.equal(notificationNeedsSend(after, key({ eventKind: 'run.needs-human' }), event.stateVersion), true,
+      'a key without the item slot is untouched')
+    assert.deepEqual(parseDedupeKey(dedupeKey(repairKey))?.itemKey, 'repair:rr-aaa')
+  })
+})
