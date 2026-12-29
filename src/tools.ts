@@ -13,6 +13,7 @@ import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { DeliverySummaryStore } from './delivery-notes.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceVerificationConfig, WorkspaceVerifyConfigAuditEntry } from './workspace-verify-config.js'
 
@@ -532,6 +533,15 @@ export function registerWorkspaceTools(
           summary: deliverySummaryText,
           by: String(agent.session.header.id),
         })
+        // A successful write re-observes the feature through the installed
+        // notification observer, like every other durable state transition.
+        // That observation reuses the existing detection, state-version dedupe,
+        // quiet hours and policy: a completed, review-passed feature that had no
+        // delivery text before can now emit its one three-line run.completed, a
+        // repeat of the same summary is suppressed by its unchanged version, and
+        // a quiet-hours write waits for the morning digest. The hook is
+        // fire-and-forget, so a notification failure never fails this write.
+        notifyFeatureChanged(bindingResult.workspace.root, feature)
         return {
           action,
           message: `Recorded the delivery summary for feature ${feature} (${written.created ? 'created' : 'updated'}): `
