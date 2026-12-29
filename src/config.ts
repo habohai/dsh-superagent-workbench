@@ -67,6 +67,21 @@ export const DEFAULT_NOTIFY_QUIET_HOURS_DIGEST_AT = '08:00'
 /** Default IANA time zone quiet hours are judged in. */
 export const DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE = 'Asia/Shanghai'
 
+/** Accepted notification transport choices; `lark-cli` is the default. */
+export const NOTIFY_LARK_CLI_TRANSPORTS = ['lark-cli', 'tool'] as const
+
+/** One accepted notification transport choice. */
+export type NotifyLarkCliTransport = (typeof NOTIFY_LARK_CLI_TRANSPORTS)[number]
+
+/** Default notification transport: the official lark-cli over ctx.subprocess. */
+export const DEFAULT_NOTIFY_LARK_CLI_TRANSPORT: NotifyLarkCliTransport = 'lark-cli'
+
+/** Default lark-cli executable; a Dock-launched Host may need an absolute path. */
+export const DEFAULT_NOTIFY_LARK_CLI_COMMAND = 'lark-cli'
+
+/** Default lark-cli profile: empty adds no `--profile` flag. */
+export const DEFAULT_NOTIFY_LARK_CLI_PROFILE = ''
+
 /** Accepted spellings of `notify.quietHours.allow`: short labels and event kinds. */
 export const QUIET_HOURS_ALLOW_VALUES = [
   'needs-human',
@@ -148,11 +163,34 @@ export interface NotificationQuietHoursConfig {
 }
 
 /**
+ * Outbound notification transport settings (needs-human-notifications/05).
+ *
+ * `lark-cli` is the default and required path: the official CLI is called
+ * through the Host's `ctx.subprocess` as an already logged-in bot, without
+ * `habo-assistant`, a gateway tool or a Session binding. `tool` keeps the old
+ * `feishu_send_to_chat` gateway transport as an explicit opt-in fallback.
+ *
+ * `chatAllowlist` is fail closed: an empty list, or a chat id that is not in
+ * it, never invokes `lark-cli` and therefore sends nothing.
+ */
+export interface NotificationLarkCliConfig {
+  /** `lark-cli` (default) or the explicit-opt-in `tool` fallback. */
+  transport: NotifyLarkCliTransport
+  /** Executable name or absolute path of lark-cli. */
+  command: string
+  /** Optional lark-cli profile; empty means no `--profile` flag. */
+  profile: string
+  /** Chat ids the bot may post to; empty means fail closed. */
+  chatAllowlist: string[]
+}
+
+/**
  * Progress-notification policy settings.
  *
  * Ticket 03 owns the coalescing window and the token bucket; ticket 05 extends
- * the same section with `quietHours`. Every value is Config-overridable so the
- * defaults below can be tuned without changing code.
+ * the same section with `quietHours`. needs-human-notifications/05 adds the
+ * `larkCli` transport block. Every value is Config-overridable so the defaults
+ * below can be tuned without changing code.
  */
 export interface NotifyConfig {
   coalesce: NotificationCoalesceConfig
@@ -160,7 +198,20 @@ export interface NotifyConfig {
   quietHours: NotificationQuietHoursConfig
 }
 
-/** Spec defaults for the notification policy. */
+/** The plugin's validated `Config.notify`: the schema always fills `larkCli`. */
+export interface ConfiguredNotifyConfig extends NotifyConfig {
+  larkCli: NotificationLarkCliConfig
+}
+
+/** Spec defaults for the lark-cli transport block. */
+export const DEFAULT_NOTIFY_LARK_CLI_CONFIG: NotificationLarkCliConfig = {
+  transport: DEFAULT_NOTIFY_LARK_CLI_TRANSPORT,
+  command: DEFAULT_NOTIFY_LARK_CLI_COMMAND,
+  profile: DEFAULT_NOTIFY_LARK_CLI_PROFILE,
+  chatAllowlist: [],
+}
+
+/** Spec defaults for the notification policy (coalescing, bucket, quiet hours). */
 export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   coalesce: {
     windowMs: DEFAULT_NOTIFY_COALESCE_WINDOW_MS,
@@ -179,6 +230,12 @@ export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
     timeZone: DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE,
     perChat: {},
   },
+}
+
+/** Defaults for the plugin's full `Config.notify`: the policy plus the lark-cli transport. */
+export const DEFAULT_NOTIFY_SETTINGS: ConfiguredNotifyConfig = {
+  ...DEFAULT_NOTIFY_CONFIG,
+  larkCli: DEFAULT_NOTIFY_LARK_CLI_CONFIG,
 }
 
 /**
@@ -240,8 +297,8 @@ export interface Config {
   }
   /** Post-integration full verification from plugin Config, per repository slot. */
   verify: VerificationConfig
-  /** Progress-notification coalescing, rate limiting and quiet hours (tickets 03/05). */
-  notify: NotifyConfig
+  /** Progress-notification coalescing, rate limiting, quiet hours and transport (tickets 03/05). */
+  notify: ConfiguredNotifyConfig
   /** rtk rewrite hook installed through the Host process's BASH_ENV. */
   rtk: RtkConfig
 }
@@ -282,6 +339,18 @@ const quietHoursSchema = z.object({
   timeZone: timeZoneSchema.default(DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE),
   perChat: z.dict(quietHoursChatSchema).default({}),
 }).default(DEFAULT_NOTIFY_CONFIG.quietHours)
+
+/**
+ * Outbound transport block: lark-cli by default, with an explicit `tool`
+ * opt-in fallback. `chatAllowlist` defaults to an empty list and is fail
+ * closed; a blank `command` falls back to the default executable name.
+ */
+const larkCliSchema = z.object({
+  transport: z.union([...NOTIFY_LARK_CLI_TRANSPORTS]).default(DEFAULT_NOTIFY_LARK_CLI_TRANSPORT),
+  command: z.string().default(DEFAULT_NOTIFY_LARK_CLI_COMMAND),
+  profile: z.string().default(DEFAULT_NOTIFY_LARK_CLI_PROFILE),
+  chatAllowlist: z.array(z.string()).default([]),
+}).default(DEFAULT_NOTIFY_LARK_CLI_CONFIG)
 
 /**
  * Official schema for the plugin's configuration row.
@@ -335,7 +404,8 @@ export const Config: z<Config> = z.object({
       refillMs: DEFAULT_NOTIFY_BUCKET_REFILL_MS,
     }),
     quietHours: quietHoursSchema,
-  }).default(DEFAULT_NOTIFY_CONFIG),
+    larkCli: larkCliSchema,
+  }).default(DEFAULT_NOTIFY_SETTINGS),
   rtk: z.object({
     enabled: z.boolean().default(true),
   }).default({ enabled: true }),
