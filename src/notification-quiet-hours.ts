@@ -34,17 +34,19 @@ import type {
 } from './config.js'
 import type { NotifyEventKind } from './notification-store.js'
 
-/** Short labels accepted in `allow`, mapped to the real event kinds. */
+/**
+ * Short labels accepted in `allow`, mapped to the real event kinds.
+ *
+ * The `batch-advanced` / `failed` spellings are no longer mapped: their event
+ * kinds were retired by human-friendly-notifications/01, so an allow entry
+ * naming them lets nothing through (while `Config` still accepts the spelling
+ * so an older Config keeps validating).
+ */
 const QUIET_HOURS_EVENT_ALIASES: Readonly<Record<string, NotifyEventKind>> = {
   'needs-human': 'run.needs-human',
   'run.needs-human': 'run.needs-human',
   completed: 'run.completed',
   'run.completed': 'run.completed',
-  'batch-advanced': 'batch.advanced',
-  'batch.advanced': 'batch.advanced',
-  'batch_advanced': 'batch.advanced',
-  failed: 'run.failed',
-  'run.failed': 'run.failed',
 }
 
 /** Effective quiet-hours settings after the per-chat override is applied. */

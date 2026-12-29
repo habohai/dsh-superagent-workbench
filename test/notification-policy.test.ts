@@ -7,7 +7,6 @@ import { DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
 import type { NotifyConfigInput } from '../src/notification-policy.js'
 import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
 import type { MemoryConversationDirectory } from '../src/conversation-directory.js'
-import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationPolicy,
@@ -154,22 +153,6 @@ function needsHumanEvent(
   }
 }
 
-function failedEvent(workspace: string, ticket: string): NotifyEvent {
-  return {
-    kind: 'run.failed',
-    workspace,
-    feature: FEATURE,
-    stateVersion: `failed:${ticket}:2`,
-    tickets: [{
-      id: ticket,
-      title: `${ticket} title`,
-      execution: 'blocked',
-      file: `.scratch/${FEATURE}/issues/${ticket}.md`,
-    }],
-    verificationFailures: 2,
-  }
-}
-
 function orchestratorFailedEvent(workspace: string, version: string): NotifyEvent {
   return {
     kind: 'run.orchestrator-failed',
@@ -267,7 +250,7 @@ test('two completed events for one feature inside ten minutes send exactly one m
   }
 })
 
-test('run.needs-human and run.failed bypass the coalescing window and send immediately', async () => {
+test('run.needs-human bypasses the coalescing window and sends immediately', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -281,11 +264,6 @@ test('run.needs-human and run.failed bypass the coalescing window and send immed
     assert.match(h.sent[0].text, /^- `01-first` · .* — blocked: /mu, 'one compact ticket line')
     assert.equal((h.sent[0].text.match(/01-first title/gu) ?? []).length, 1, 'the ticket title appears once')
     assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
-
-    const failed = await h.policy.submit(failedEvent(h.workspace, '01-first'))
-    assert.equal(failed.outcome, 'sent')
-    assert.equal(h.sent.length, 2, 'run.failed does not wait for the window')
-    assert.match(h.sent[1].text, /verification failed twice/u)
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
@@ -490,19 +468,29 @@ test('the coalesced template names every event and the digest caps each feature 
   assert.equal((digest.match(/^- \[\*\*delivery complete\*\*\] /gmu) ?? []).length, 2, 'a feature shows at most two event lines')
 })
 
+/**
+ * A hand-built deferred needs-human event.
+ *
+ * Detection no longer produces one (human-friendly-notifications/01 retired
+ * the draft / review-findings triggers), but `deferred` stays part of the
+ * event shape and the policy still routes it through the coalescing window and
+ * quiet hours, so the policy keeps covering that path with a literal event.
+ */
 function deferredHumanEvent(workspace: string, cycle: number): NotifyEvent {
-  const events = detectNotificationEvents({
+  return {
+    kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
-    tickets: [
-      { id: '01-first', title: 'First ticket', execution: 'done', lastExecution: 4 },
-      { id: '02-draft', title: 'Draft follow-up', execution: 'draft' },
-    ],
-    review: { verdict: 'findings', cycle, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  })
-  assert.equal(events.length, 1)
-  return events[0]
+    stateVersion: `needs-human:review@findings@cycle-${cycle}`,
+    tickets: [{
+      id: '02-draft',
+      title: 'Draft follow-up',
+      execution: 'draft',
+      file: `.scratch/${FEATURE}/issues/02-draft.md`,
+    }],
+    review: { verdict: 'findings', cycle },
+    deferred: true,
+  }
 }
 
 test('deferred needs-human states use the coalescing window by day and dedupe by state version', async () => {
@@ -550,77 +538,6 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
     assert.equal((await h.policy.submit(nextCycle)).outcome, 'buffered', 'a new review cycle notifies again')
     await h.policy.tick({ now: NOW + 20 * MINUTE })
     assert.equal(h.sent.length, 2)
-  } finally {
-    await h.close()
-  }
-})
-
-test('changing the draft set does not re-send a blocked reminder; a new blocked state still sends', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    const blocked = {
-      id: '01-first',
-      title: 'First ticket',
-      execution: 'blocked',
-      blockedCause: 'integration-conflict',
-      lastExecution: 4,
-      lastExecutionStatus: 'blocked',
-      lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
-      file: `.scratch/${FEATURE}/issues/01-first.md`,
-    }
-    const withDrafts = detectNotificationEvents({
-      workspace: h.workspace,
-      feature: FEATURE,
-      tickets: [
-        blocked,
-        { id: '02-draft', title: 'Draft follow-up', execution: 'draft' },
-        { id: '03-draft', title: 'Second follow-up', execution: 'draft' },
-      ],
-    })
-    assert.equal(withDrafts.length, 1)
-    assert.match(withDrafts[0].stateVersion, /01-first@blocked#4/u)
-    assert.doesNotMatch(withDrafts[0].stateVersion, /draft/u)
-
-    const first = await h.policy.submit(withDrafts[0])
-    assert.equal(first.outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
-    assert.match(h.sent[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
-    assert.match(h.sent[0].text, /requeue_integration/u)
-    assert.match(h.sent[0].text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion/mu)
-    assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
-    assert.equal((h.sent[0].text.match(/^1\. \*\*Act on the suggestion\*\*: .*01-first/u) ?? []).length, 0,
-      'the reply options do not repeat the ticket title')
-
-    const finalised = detectNotificationEvents({
-      workspace: h.workspace,
-      feature: FEATURE,
-      tickets: [blocked],
-    })
-    assert.equal(finalised[0].stateVersion, withDrafts[0].stateVersion,
-      'finalising the drafts replays the same blocked state version')
-    assert.equal((await h.policy.submit(finalised[0])).outcome, 'suppressed')
-    assert.equal(h.sent.length, 1, 'the unchanged blocked reminder is not sent a second time')
-
-    const changedDraftSet = detectNotificationEvents({
-      workspace: h.workspace,
-      feature: FEATURE,
-      tickets: [blocked, { id: '04-draft', title: 'Another draft', execution: 'draft' }],
-    })
-    assert.equal(changedDraftSet[0].stateVersion, withDrafts[0].stateVersion)
-    assert.equal((await h.policy.submit(changedDraftSet[0])).outcome, 'suppressed')
-    assert.equal(h.sent.length, 1)
-
-    const newBlockedState = detectNotificationEvents({
-      workspace: h.workspace,
-      feature: FEATURE,
-      tickets: [{ ...blocked, lastExecution: 5, lastExecutionSummary: 'the conflict is still unresolved' }],
-    })
-    assert.notEqual(newBlockedState[0].stateVersion, withDrafts[0].stateVersion)
-    assert.equal((await h.policy.submit(newBlockedState[0])).outcome, 'sent')
-    assert.equal(h.sent.length, 2, 'a different blocked state notifies again')
   } finally {
     await h.close()
   }

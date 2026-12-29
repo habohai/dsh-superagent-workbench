@@ -321,28 +321,6 @@ function completedEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
   }
 }
 
-function batchAdvancedEvent(): NotifyEvent {
-  return {
-    kind: 'batch.advanced',
-    workspace: WORKSPACE,
-    feature: FEATURE,
-    stateVersion: 'batch-advanced:batch-9:model-distillation-v2@2026-12-21T10:00:00.000Z',
-    tickets: [],
-    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-  }
-}
-
-function failedEvent(): NotifyEvent {
-  return {
-    kind: 'run.failed',
-    workspace: WORKSPACE,
-    feature: FEATURE,
-    stateVersion: 'failed:model-distillation-v2/44:3',
-    tickets: [ticket({ execution: 'blocked' })],
-    verificationFailures: 3,
-  }
-}
-
 function orchestratorFailedEvent(): NotifyEvent {
   return {
     kind: 'run.orchestrator-failed',
@@ -358,7 +336,7 @@ function orchestratorFailedEvent(): NotifyEvent {
   }
 }
 
-test('the four non-needs-human single templates are Feishu Markdown in zh and en', () => {
+test('the non-needs-human single templates are Feishu Markdown in zh and en', () => {
   const completedZh = renderNotification(completedEvent(), 'zh')
   const completedEn = renderNotification(completedEvent(), 'en')
   assert.match(completedZh, /^## \[Superagent 交付完成\] model-distillation-v2$/mu)
@@ -370,20 +348,6 @@ test('the four non-needs-human single templates are Feishu Markdown in zh and en
   assert.match(completedEn, /^- \*\*What happened:\*\* all 2 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
   assert.match(completedEn, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
 
-  const batchZh = renderNotification(batchAdvancedEvent(), 'zh')
-  const batchEn = renderNotification(batchAdvancedEvent(), 'en')
-  assert.match(batchZh, /^## \[Superagent 批次推进\] model-distillation-v2$/mu)
-  assert.match(batchZh, /^- \*\*发生了什么：\*\* 批次 `batch-9` 中的该 feature 已通过整体验收（review pass），批次继续推进。$/mu)
-  assert.match(batchEn, /^## \[Superagent batch advanced\] model-distillation-v2$/mu)
-  assert.match(batchEn, /^- \*\*What happened:\*\* the feature passed its overall review \(review pass\) in batch `batch-9`; the batch continues\.$/mu)
-
-  const failedZh = renderNotification(failedEvent(), 'zh')
-  const failedEn = renderNotification(failedEvent(), 'en')
-  assert.match(failedZh, /^## \[Superagent 连续验证失败\] model-distillation-v2$/mu)
-  assert.match(failedZh, /^- \*\*发生了什么：\*\* 票 `model-distillation-v2\/44`（44: IL0QT8 修复 ai-dx 现场验收（含 IL66CO 复测）） 已连续 3 次集成后验证失败。$/mu)
-  assert.match(failedEn, /^## \[Superagent verification failed twice\] model-distillation-v2$/mu)
-  assert.match(failedEn, /^- \*\*What happened:\*\* ticket `model-distillation-v2\/44`（44: IL0QT8 修复 ai-dx 现场验收（含 IL66CO 复测）） failed post-integration verification 3 times in a row\.$/mu)
-
   const orchestratorZh = renderNotification(orchestratorFailedEvent(), 'zh')
   const orchestratorEn = renderNotification(orchestratorFailedEvent(), 'en')
   assert.match(orchestratorZh, /^## \[Superagent 编排者失败\] model-distillation-v2$/mu)
@@ -394,10 +358,6 @@ test('the four non-needs-human single templates are Feishu Markdown in zh and en
   for (const [label, text] of [
     ['completed/zh', completedZh],
     ['completed/en', completedEn],
-    ['batch.advanced/zh', batchZh],
-    ['batch.advanced/en', batchEn],
-    ['run.failed/zh', failedZh],
-    ['run.failed/en', failedEn],
     ['run.orchestrator-failed/zh', orchestratorZh],
     ['run.orchestrator-failed/en', orchestratorEn],
   ] as const) {
@@ -417,7 +377,7 @@ test('the four non-needs-human single templates are Feishu Markdown in zh and en
 })
 
 test('coalesced and digest messages without needs-human are Feishu Markdown with bold event labels', () => {
-  const events = [completedEvent(), batchAdvancedEvent()]
+  const events = [completedEvent(), completedEvent({ stateVersion: 'completed:review-3' })]
   for (const language of ['zh', 'en'] as const) {
     const zh = language === 'zh'
     for (const [name, text] of [
@@ -442,10 +402,10 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
         zh ? /^- \[\*\*交付完成\*\*\] /mu : /^- \[\*\*delivery complete\*\*\] /mu,
         `${label}: bold delivery-complete event label`,
       )
-      assert.match(
+      assert.doesNotMatch(
         text,
-        zh ? /^- \[\*\*批次推进\*\*\] /mu : /^- \[\*\*batch advanced\*\*\] /mu,
-        `${label}: bold batch-advanced event label`,
+        /批次推进|batch advanced|连续验证失败|verification failed twice/u,
+        `${label}: no retired event label survives`,
       )
       assert.match(
         text,
@@ -459,7 +419,6 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
       )
       assert.match(text, /model-distillation-v2/u, `${label}: feature fact`)
       assert.match(text, /第 2 轮整体评审为 pass|overall review cycle 2 passed/u, `${label}: review cycle fact`)
-      assert.match(text, /`batch-9`/u, `${label}: batchId fact in inline code`)
       assert.match(text, /`model-distillation-v2\/44`/u, `${label}: first ticket id in inline code`)
       assert.match(text, /`model-distillation-v2\/45`/u, `${label}: second ticket id in inline code`)
       assert.match(text, /45: Second ticket/u, `${label}: second ticket title`)

@@ -7,7 +7,7 @@ import { createMemoryConversationDirectory } from '../src/conversation-directory
 import { finalReviewStateKey } from '../src/final-review.js'
 import type { FinalReviewRecord } from '../src/final-review.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
-import type { NotificationBatchAdvanceState, NotificationTicketViewLike } from '../src/notification-events.js'
+import type { NotificationTicketViewLike } from '../src/notification-events.js'
 import {
   createNotificationObserver,
   installNotificationObserver,
@@ -207,9 +207,8 @@ test('buildObservation assembles tickets, run, review and the orchestrator failu
       execution: 'blocked',
       blockedCause: 'verification-failed',
       executionEntries: [
-        { execution: 1, status: 'done', reference: 'integration:01-first' },
-        { execution: 2, status: 'blocked', reference: 'verification:01-first', summary: 'verification failed' },
-        { execution: 3, status: 'blocked', reference: 'verification:01-first', summary: 'verification failed again' },
+        { execution: 2, status: 'blocked', summary: 'verification failed' },
+        { execution: 3, status: 'blocked', summary: 'verification failed again' },
       ],
     })]
     h.failures = [{
@@ -231,8 +230,6 @@ test('buildObservation assembles tickets, run, review and the orchestrator failu
     assert.equal(observation.tickets[0].title, 'First ticket')
     assert.equal(observation.tickets[0].execution, 'blocked')
     assert.equal(observation.tickets[0].blockedCause, 'verification-failed')
-    assert.equal(observation.tickets[0].verificationFailures, 2)
-    assert.equal(observation.tickets[0].verificationFailureSince, 2)
     assert.equal(observation.tickets[0].lastExecution, 3)
     assert.equal(observation.tickets[0].file, `.scratch/${FEATURE}/issues/01-first.md`)
 
@@ -250,32 +247,23 @@ test('buildObservation assembles tickets, run, review and the orchestrator failu
     })
 
     const kinds = detectNotificationEvents(observation).map(event => event.kind).sort()
-    assert.deepEqual(kinds, ['run.failed', 'run.orchestrator-failed'])
+    assert.deepEqual(kinds, ['run.orchestrator-failed'],
+      'a blocked ticket and a verification streak are Domain-Lead-owned; only the orchestrator failure notifies')
   } finally {
     await h.close()
   }
 })
 
-test('buildObservation omits facts that do not exist and carries a transient batchAdvance only when supplied', async () => {
+test('buildObservation omits facts that do not exist', async () => {
   const h = await harness()
   try {
     h.runs = {}
     h.reviews = {}
-    const batchAdvance: NotificationBatchAdvanceState = {
-      batchId: 'batch-1',
-      newlyPassed: [{ workspace: h.workspace, feature: FEATURE, reviewPassedAt: '2026-12-21T11:50:00.000Z' }],
-    }
     const plain = await h.observer.buildObservation(h.workspace, FEATURE)
     assert.equal(plain.run, undefined)
     assert.equal(plain.review, undefined)
     assert.equal(plain.orchestratorFailure, undefined)
-    assert.equal(plain.batchAdvance, undefined)
-
-    const withBatch = await h.observer.buildObservation(h.workspace, FEATURE, { batchAdvance })
-    assert.deepEqual(withBatch.batchAdvance, batchAdvance)
-    const events = detectNotificationEvents(withBatch)
-    assert.deepEqual(events.map(event => event.kind), ['batch.advanced'])
-    assert.equal(events[0].stateVersion, `batch-advanced:batch-1:${FEATURE}@2026-12-21T11:50:00.000Z`)
+    assert.deepEqual(detectNotificationEvents(plain), [])
   } finally {
     await h.close()
   }
@@ -415,210 +403,6 @@ test('unsubscribed features never send, and the seed records no lastSent entry f
   }
 })
 
-test('batch.advanced is built from the transient newlyPassed and a repeated report does not resend', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.runs = {}
-    h.reviews = {}
-    const newlyPassed = [{
-      workspace: h.workspace,
-      feature: FEATURE,
-      reviewPassedAt: '2026-12-21T11:50:00.000Z',
-    }]
-    const first = await h.observer.observeBatchAdvance({ batchId: 'batch-1', newlyPassed })
-    assert.equal(first.length, 1)
-    assert.deepEqual(first[0].events.map(event => event.kind), ['batch.advanced'])
-    assert.equal(first[0].events[0].stateVersion, `batch-advanced:batch-1:${FEATURE}@2026-12-21T11:50:00.000Z`)
-    assert.deepEqual(first[0].results.map(result => result.outcome), ['buffered'])
-
-    // A duplicate advance reports an empty newlyPassed list: no event, no send.
-    const repeated = await h.observer.observeBatchAdvance({ batchId: 'batch-1', newlyPassed: [] })
-    assert.deepEqual(repeated, [])
-
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-
-    // Even the same transient list replayed cannot pass the state-version dedupe.
-    const replay = await h.observer.observeBatchAdvance({ batchId: 'batch-1', newlyPassed })
-    assert.deepEqual(replay[0].results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-  } finally {
-    await h.close()
-  }
-})
-
-test('needs-human observation is submitted immediately, and the same state is suppressed', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.tickets = [ticketView({
-      execution: 'blocked',
-      executionEntries: [{ execution: 4, status: 'blocked', summary: 'the Worker stopped blocked' }],
-    })]
-    h.reviews = {}
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-
-    const second = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(second.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-  } finally {
-    await h.close()
-  }
-})
-
-test('an observer-built failed ticket is an immediate needs-human reminder with its failure reason', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.reviews = {}
-    h.runs = {
-      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
-        status: 'stopped',
-        stopReason: 'no-progressable-work',
-        stopMessage: 'ticket 51 failed with an invalid Worker Report and needs a person',
-      }),
-    }
-    const failedWorkerReport = (execution: number, summary: string): NotificationTicketViewLike => ticketView({
-      id: 'model-distillation-v2/51',
-      title: 'Distil the loop',
-      execution: 'failed',
-      executionEntries: [{ execution, status: 'failed', summary }],
-    })
-    h.tickets = [failedWorkerReport(4, 'Invalid structured Report: Worker stopped with reason aborted.')]
-
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.events[0].deferred, undefined, 'a failed ticket takes the immediate needs-human path')
-    assert.deepEqual(first.events[0].tickets.map(candidate => candidate.id), ['model-distillation-v2/51'])
-    assert.equal(first.events[0].stateVersion, 'needs-human:model-distillation-v2/51@failed#4')
-    assert.equal(first.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /model-distillation-v2\/51/u)
-    assert.match(h.sent[0].text, /Invalid structured Report: Worker stopped with reason aborted\./u)
-
-    const again = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(again.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the same failed ticket state is not re-sent')
-
-    h.tickets = [failedWorkerReport(5, 'Worker stopped again')]
-    const changed = await h.observer.observe(h.workspace, FEATURE)
-    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion)
-    assert.equal(changed.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1].text, /Worker stopped again/u)
-  } finally {
-    await h.close()
-  }
-})
-
-test('an observer observation of 44 blocked plus 51 failed is one run.needs-human naming both', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.reviews = {}
-    h.runs = {
-      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
-        status: 'stopped',
-        stopReason: 'no-progressable-work',
-        stopMessage: '44 blocked and 51 failed both need a person',
-      }),
-    }
-    h.tickets = [
-      ticketView({
-        id: 'model-distillation-v2/44',
-        title: 'Blocked worker report',
-        execution: 'blocked',
-        executionEntries: [{ execution: 1, status: 'blocked', summary: 'the Worker reported blocked' }],
-      }),
-      ticketView({
-        id: 'model-distillation-v2/51',
-        title: 'Distil the loop',
-        execution: 'failed',
-        executionEntries: [{
-          execution: 4,
-          status: 'failed',
-          summary: 'Invalid structured Report: Worker stopped with reason aborted.',
-        }],
-      }),
-    ]
-
-    const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'],
-      'the blocked and the failed ticket share one event; neither adds a run.failed')
-    assert.deepEqual(observed.events[0].tickets.map(candidate => candidate.id), [
-      'model-distillation-v2/44',
-      'model-distillation-v2/51',
-    ])
-    assert.equal(observed.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /model-distillation-v2\/44/u)
-    assert.match(h.sent[0].text, /model-distillation-v2\/51/u)
-    assert.match(h.sent[0].text, /Invalid structured Report: Worker stopped with reason aborted\./u)
-
-    const again = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(again.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-  } finally {
-    await h.close()
-  }
-})
-
-test('a blocked needs-human reminder is not re-sent when its draft set changes', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.reviews = {}
-    const blocked = ticketView({
-      id: '01-first',
-      title: 'First ticket',
-      execution: 'blocked',
-      blockedCause: 'integration-conflict',
-      executionEntries: [{ execution: 4, status: 'blocked', summary: 'merge conflict in src/a.ts' }],
-    })
-    h.tickets = [blocked, ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })]
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
-    assert.match(h.sent[0].text, /merge conflict in src\/a\.ts/u)
-    assert.match(h.sent[0].text, /requeue_integration/u)
-
-    h.tickets = [blocked]
-    const finalised = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(finalised.events[0].stateVersion, first.events[0].stateVersion,
-      'finalising the draft replays the same blocked state version')
-    assert.deepEqual(finalised.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-
-    h.tickets = [blocked, ticketView({ id: '03-draft', title: 'New draft', execution: 'draft' })]
-    const added = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(added.events[0].stateVersion, first.events[0].stateVersion)
-    assert.deepEqual(added.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-
-    h.tickets = [{
-      ...blocked,
-      executionEntries: [
-        ...(blocked.executionEntries ?? []),
-        { execution: 5, status: 'blocked', summary: 'still in conflict' },
-      ],
-    }]
-    const changed = await h.observer.observe(h.workspace, FEATURE)
-    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion,
-      'a new execution entry is a different blocked state')
-    assert.deepEqual(changed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 2)
-  } finally {
-    await h.close()
-  }
-})
-
 test('the installed observer is what the state-transition helpers call, and the disposer removes it', async () => {
   const calls: Array<{ workspace: string; feature: string }> = []
   const batchCalls: Array<{ batchId: string; newlyPassed: readonly unknown[] }> = []
@@ -664,7 +448,194 @@ test('the installed observer is what the state-transition helpers call, and the 
   assert.equal(batchCalls.length, 1)
 })
 
-test('observe detects review findings and draft tickets as one deferred needs-human event and dedupes it', async () => {
+test('a needs-decision observation is submitted immediately, and the same state is suppressed', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [ticketView({
+      execution: 'needs-decision',
+      executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
+    })]
+    h.reviews = {}
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].deferred, undefined, 'needs-decision is the immediate needs-human path')
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /the change needs src\/outside-scope\.ts/u)
+
+    const second = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(second.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the same needs-decision state is not re-sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('an observer-built blocked ticket produces no notification', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({
+      id: '44-blocked',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      executionEntries: [{ execution: 4, status: 'blocked', summary: 'merge conflict in src/a.ts' }],
+    })]
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events, [], 'a blocked ticket is the Domain Lead decision')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an observer-built failed Worker report produces no notification', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {
+      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
+        status: 'stopped',
+        stopReason: 'no-progressable-work',
+        stopMessage: 'ticket 51 failed with an invalid Worker Report',
+      }),
+    }
+    h.tickets = [ticketView({
+      id: 'model-distillation-v2/51',
+      title: 'Distil the loop',
+      execution: 'failed',
+      executionEntries: [{ execution: 4, status: 'failed', summary: 'Invalid structured Report: Worker stopped with reason aborted.' }],
+    })]
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events, [], 'a failed Worker report is the Domain Lead retry decision')
+    assert.equal(h.sent.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an observer observation of 44 blocked plus 51 failed sends nothing', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {
+      [workspaceRunStateKey(h.workspace, FEATURE)]: runRecord(h.workspace, {
+        status: 'stopped',
+        stopReason: 'no-progressable-work',
+        stopMessage: '44 blocked and 51 failed both need a person',
+      }),
+    }
+    h.tickets = [
+      ticketView({
+        id: 'model-distillation-v2/44',
+        title: 'Blocked worker report',
+        execution: 'blocked',
+        executionEntries: [{ execution: 1, status: 'blocked', summary: 'the Worker reported blocked' }],
+      }),
+      ticketView({
+        id: 'model-distillation-v2/51',
+        title: 'Distil the loop',
+        execution: 'failed',
+        executionEntries: [{ execution: 4, status: 'failed', summary: 'Invalid structured Report: Worker stopped with reason aborted.' }],
+      }),
+    ]
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events, [])
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0, 'the host stays silent for Domain-Lead-owned tickets')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a needs-decision reminder is not re-sent when its draft set changes', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    const needsDecision = ticketView({
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'needs-decision',
+      executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
+    })
+    h.tickets = [needsDecision, ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })]
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+
+    h.tickets = [needsDecision]
+    const finalised = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(finalised.events[0].stateVersion, first.events[0].stateVersion,
+      'finalising the draft replays the same needs-decision state version')
+    assert.deepEqual(finalised.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    h.tickets = [needsDecision, ticketView({ id: '03-draft', title: 'New draft', execution: 'draft' })]
+    const added = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(added.events[0].stateVersion, first.events[0].stateVersion)
+    assert.deepEqual(added.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    h.tickets = [{
+      ...needsDecision,
+      executionEntries: [
+        ...(needsDecision.executionEntries ?? []),
+        { execution: 5, status: 'needs-decision', summary: 'still waiting for the scope decision' },
+      ],
+    }]
+    const changed = await h.observer.observe(h.workspace, FEATURE)
+    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion,
+      'a new execution entry is a different needs-decision state')
+    assert.deepEqual(changed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a batch advance re-observes the passed feature and emits no batch notification', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.runs = {}
+    h.reviews = {}
+    // One ticket still pending: the re-observation detects nothing, and the
+    // batch advance itself is not an event.
+    h.tickets = [ticketView({ execution: 'pending' })]
+    const first = await h.observer.observeBatchAdvance({
+      batchId: 'batch-1',
+      newlyPassed: [{ workspace: h.workspace, feature: FEATURE, reviewPassedAt: '2026-12-21T11:50:00.000Z' }],
+    })
+    assert.equal(first.length, 1, 'the call site still gets one outcome per unique feature')
+    assert.deepEqual(first[0].events, [], 'a batch advancing is not a human notification')
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    // A delivery completion is still detected on the same transition.
+    h.tickets = [ticketView({ execution: 'done' })]
+    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, { cycle: 2 })
+    const completed = await h.observer.observeBatchAdvance({
+      batchId: 'batch-1',
+      newlyPassed: [{ workspace: h.workspace, feature: FEATURE, reviewPassedAt: '2026-12-21T11:55:00.000Z' }],
+    })
+    assert.deepEqual(completed[0].events.map(event => event.kind), ['run.completed'])
+
+    const repeated = await h.observer.observeBatchAdvance({ batchId: 'batch-1', newlyPassed: [] })
+    assert.deepEqual(repeated, [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('review findings and draft tickets produce no event and nothing pending', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -681,102 +652,48 @@ test('observe detects review findings and draft tickets as one deferred needs-hu
     h.runs[workspaceRunStateKey(h.workspace, FEATURE)] = runRecord(h.workspace, {
       status: 'needs-decision',
       stopReason: 'review-findings',
-      stopMessage: 'the overall review recorded findings; a human decision is needed',
+      stopMessage: 'the overall review recorded findings; the Domain Lead re-works them',
     })
 
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.events[0].deferred, true, 'review findings and drafts use the coalescing window by day')
-    assert.equal(first.events[0].review?.verdict, 'findings')
-    assert.equal(first.events[0].review?.cycle, 3)
-    assert.deepEqual(first.events[0].tickets.map(candidate => candidate.id), ['02-draft'])
-    assert.match(first.events[0].stateVersion, /review@findings@cycle-3/u)
-    assert.doesNotMatch(first.events[0].stateVersion, /02-draft@draft#0/u,
-      'the draft set is context on the findings reminder, not its state version')
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'the deferred needs-human state uses the coalescing window by day')
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events, [], 'review findings and drafts are Domain-Lead-owned')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
 
-    let state = await h.store.read()
-    assert.equal(state.pending.length, 1)
-    assert.equal(state.pending[0].eventKind, 'run.needs-human')
-    assert.equal(state.pending[0].stateVersion, first.events[0].stateVersion)
-    assert.equal(state.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
-
-    const repeated = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(repeated.results.map(result => result.outcome), ['buffered'])
-    assert.equal(repeated.results[0].buffered, 0)
-    state = await h.store.read()
-    assert.equal(state.pending.length, 1, 'the same deferred needs-human state never buffers twice')
-
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /02-draft/u)
-    assert.match(h.sent[0].text, /Draft follow-up/u)
-
-    const after = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(after.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
+    const ticked = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(ticked.sent.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('review findings and draft tickets wait for the morning digest in quiet hours', async () => {
+test('a needs-decision reminder is still delivered immediately during quiet hours', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const night = Date.parse('2026-12-21T23:30:00+08:00')
-    const morning = Date.parse('2026-12-22T08:00:00+08:00')
     h.setNow(night)
-    h.tickets = [
-      ticketView({ id: '01-first', execution: 'done' }),
-      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
-    ]
-    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      findings: ['the follow-up is still a draft'],
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-    h.runs[workspaceRunStateKey(h.workspace, FEATURE)] = runRecord(h.workspace, {
-      status: 'needs-decision',
-      stopReason: 'review-findings',
-      stopMessage: 'the overall review recorded findings; a human decision is needed',
-    })
+    h.reviews = {}
+    h.tickets = [ticketView({
+      id: '01-first',
+      execution: 'needs-decision',
+      executionEntries: [{ execution: 3, status: 'needs-decision', summary: 'choose the write scope' }],
+    })]
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(observed.events[0].deferred, true)
-    assert.deepEqual(observed.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'nothing is sent immediately during quiet hours')
-
-    const waiting = await h.store.read()
-    assert.equal(waiting.pending.length, 1)
-    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
-
-    const early = await h.tick(morning - MINUTE)
-    assert.equal(early.sent.length, 0)
-    assert.equal(early.digests.length, 0)
-    assert.equal(h.sent.length, 0, 'nothing goes out before digestAt')
-
-    const due = await h.tick(morning)
-    assert.equal(due.digests.length, 1, 'the waiting state goes out as exactly one morning digest')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
+      'needs-human is in the default quiet-hours allow list, so it bypasses the window')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /folded into this single digest/u)
-    assert.match(h.sent[0].text, /02-draft/u)
     assert.equal((await h.store.read()).pending.length, 0)
-
-    const after = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(after.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the digest sent state version is not re-sent')
   } finally {
     await h.close()
   }
 })
 
-test('finalising a draft before the window expires retracts its buffered deferred needs-human notification', async () => {
+test('a review-findings run never leaves a pending retractable snapshot', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -784,54 +701,24 @@ test('finalising a draft before the window expires retracts its buffered deferre
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
     ]
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.events[0].deferred, true)
-    assert.equal((await h.store.read()).pending.length, 1)
+    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      cycle: 3,
+      reviewedTaskIds: ['01-first'],
+    })
+    assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).events, [])
 
-    // The human finalises the draft before the ten-minute window is due.
+    // Finalising the draft cannot resurrect a notification that was never queued.
     h.tickets = [
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
     ]
     const after = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(after.events, [], 'a finalised draft no longer produces a needs-human event')
-    assert.equal((await h.store.read()).pending.length, 0, 'the buffered snapshot is retracted')
-
+    assert.deepEqual(after.events, [])
+    assert.equal((await h.store.read()).pending.length, 0)
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
-    assert.equal(h.sent.length, 0, 'the finalised draft notification is never sent')
-  } finally {
-    await h.close()
-  }
-})
-
-test('a changed draft replaces its buffered deferred needs-human snapshot with the new version', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    h.tickets = [
-      ticketView({ id: '01-first', execution: 'done' }),
-      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
-    ]
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    const firstVersion = first.events[0].stateVersion
-
-    h.tickets = [
-      ticketView({ id: '01-first', execution: 'done' }),
-      ticketView({ id: '02-draft', title: 'Draft follow-up (revised)', execution: 'draft' }),
-    ]
-    const changed = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(changed.events.length, 1)
-    assert.notEqual(changed.events[0].stateVersion, firstVersion)
-    const pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1, 'the stale snapshot is replaced, not kept beside the new one')
-    assert.equal(pending[0].stateVersion, changed.events[0].stateVersion)
-
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /Draft follow-up \(revised\)/u)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }

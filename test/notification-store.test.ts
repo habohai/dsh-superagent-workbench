@@ -413,7 +413,7 @@ test('a full history of sent versions keeps the latest and does not grow per eve
 test('the dedupe key is the spec four-tuple and ignores the thread', () => {
   assert.equal(dedupeKey(key()), dedupeKey(key({ threadId: 'om_topic' })))
   assert.notEqual(dedupeKey(key()), dedupeKey(key({ feature: 'other' })))
-  assert.notEqual(dedupeKey(key()), dedupeKey(key({ eventKind: 'run.failed' })))
+  assert.notEqual(dedupeKey(key()), dedupeKey(key({ eventKind: 'run.orchestrator-failed' })))
   const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.needs-human' })))
   assert.deepEqual(decoded, {
     chatId: CHAT,
@@ -439,7 +439,7 @@ test('run.orchestrator-failed is a recognised kind with its own dedupe slot', as
     })
     const version = 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'
     await store.run((state) => {
-      notificationMarkSent(state, key({ eventKind: 'run.failed' }), 'failed:01-first:4')
+      notificationMarkSent(state, key({ eventKind: 'run.completed' }), 'completed:review-4')
       notificationMarkSent(state, key({ eventKind: 'run.orchestrator-failed' }), version)
     })
     const state = await store.read()
@@ -450,9 +450,9 @@ test('run.orchestrator-failed is a recognised kind with its own dedupe slot', as
       'a newer orchestrator-failure record notifies again',
     )
     assert.equal(
-      notificationNeedsSend(state, key({ eventKind: 'run.failed' }), version),
+      notificationNeedsSend(state, key({ eventKind: 'run.completed' }), version),
       true,
-      'run.failed and run.orchestrator-failed do not share a dedupe slot',
+      'run.completed and run.orchestrator-failed do not share a dedupe slot',
     )
     const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.orchestrator-failed' })))
     assert.equal(decoded?.eventKind, 'run.orchestrator-failed')

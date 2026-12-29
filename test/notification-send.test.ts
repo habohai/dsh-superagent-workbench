@@ -335,23 +335,11 @@ test('needs-human notifications are Feishu post Markdown: heading, bold, list an
   }
 })
 
-test('the four non-needs-human single notifications also route to Feishu post Markdown', () => {
+test('the non-needs-human single notifications also route to Feishu post Markdown', () => {
   const workspace = '/workspace/demo'
   const completed = completedEvent(workspace)
-  const batch = completedEvent(workspace, {
-    kind: 'batch.advanced',
-    stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
-    tickets: [],
-    review: undefined,
-    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-  })
-  const failed = needsHumanEvent(workspace, {
-    kind: 'run.failed',
-    stateVersion: 'failed:01-first:4',
-    verificationFailures: 2,
-  })
   const orchestrator = orchestratorFailedEvent(workspace)
-  const events: NotifyEvent[] = [completed, batch, failed, orchestrator]
+  const events: NotifyEvent[] = [completed, orchestrator]
 
   for (const event of events) {
     for (const language of ['zh', 'en'] as const) {
@@ -370,8 +358,8 @@ test('the four non-needs-human single notifications also route to Feishu post Ma
 
   for (const language of ['zh', 'en'] as const) {
     for (const text of [
-      renderCoalescedNotification([completed, batch], language),
-      renderDigestNotification([completed, batch], language),
+      renderCoalescedNotification([completed, orchestrator], language),
+      renderDigestNotification([completed, orchestrator], language),
     ]) {
       const label = `grouped/${language}`
       const markers = gatewayMarkdownMarkers(text)
@@ -534,45 +522,6 @@ test('the completed template says nothing is required', () => {
   assert.match(en, /^- \*\*feature:\*\* `demo`$/mu)
   assert.match(en, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
   assert.match(en, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
-})
-
-test('the batch-advanced template names the batch and says the controller continues', () => {
-  const event = completedEvent('/workspace/demo', {
-    kind: 'batch.advanced',
-    stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
-    tickets: [],
-    review: undefined,
-    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-  })
-  const zh = renderNotification(event, 'zh')
-  assert.match(zh, /^## \[Superagent 批次推进\] demo$/mu)
-  assert.match(zh, /批次推进/u)
-  assert.match(zh, /^- \*\*发生了什么：\*\* 批次 `batch-9` 中的该 feature 已通过整体验收（review pass），批次继续推进。$/mu)
-  assert.match(zh, /无需处理/u)
-  const en = renderNotification(event, 'en')
-  assert.match(en, /^## \[Superagent batch advanced\] demo$/mu)
-  assert.match(en, /batch advanced/u)
-  assert.match(en, /`batch-9`/u)
-  assert.match(en, /nothing to do/u)
-})
-
-test('the failed template names the streak and asks for a decision', () => {
-  const event = needsHumanEvent('/workspace/demo', {
-    kind: 'run.failed',
-    stateVersion: 'failed:01-first:4',
-    tickets: [{ id: '01-first', title: 'First ticket', execution: 'blocked', file: `.scratch/${FEATURE}/issues/01-first.md` }],
-    verificationFailures: 2,
-  })
-  const zh = renderNotification(event, 'zh')
-  assert.match(zh, /^## \[Superagent 连续验证失败\] demo$/mu)
-  assert.match(zh, /连续验证失败/u)
-  assert.match(zh, /^- \*\*发生了什么：\*\* 票 `01-first`（First ticket） 已连续 2 次集成后验证失败。$/mu)
-  assert.match(zh, /修代码还是只重跑验证/u)
-  const en = renderNotification(event, 'en')
-  assert.match(en, /^## \[Superagent verification failed twice\] demo$/mu)
-  assert.match(en, /verification failed twice/u)
-  assert.match(en, /^- \*\*What happened:\*\* ticket `01-first`（First ticket） failed post-integration verification 2 times in a row\.$/mu)
-  assert.match(en, /fix the code or only re-run verification/u)
 })
 
 test('the orchestrator-failed template names the failure kind and message and asks for a decision', () => {
@@ -1286,7 +1235,7 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post')
 })
 
-test('all five event kinds are delivered as post JSON through the lark-cli transport', async () => {
+test('all three event kinds are delivered as post JSON through the lark-cli transport', async () => {
   const fake = new RecordingLarkSubprocess()
   const transport = createLarkCliNotifyTransport({
     subprocess: fake,
@@ -1298,25 +1247,11 @@ test('all five event kinds are delivered as post JSON through the lark-cli trans
   const events: NotifyEvent[] = [
     needsHumanEvent(workspace),
     completedEvent(workspace),
-    completedEvent(workspace, {
-      kind: 'batch.advanced',
-      stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
-      tickets: [],
-      review: undefined,
-      batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-    }),
-    needsHumanEvent(workspace, {
-      kind: 'run.failed',
-      stateVersion: 'failed:01-first:4',
-      verificationFailures: 2,
-    }),
     orchestratorFailedEvent(workspace),
   ]
   assert.deepEqual(events.map(event => event.kind), [
     'run.needs-human',
     'run.completed',
-    'batch.advanced',
-    'run.failed',
     'run.orchestrator-failed',
   ])
 
@@ -1328,8 +1263,6 @@ test('all five event kinds are delivered as post JSON through the lark-cli trans
   const expectedTitles = [
     '[Superagent needs a human] demo',
     '[Superagent delivery complete] demo',
-    '[Superagent batch advanced] demo',
-    '[Superagent verification failed twice] demo',
     '[Superagent orchestrator failed] demo',
   ]
   for (const [index, event] of events.entries()) {
