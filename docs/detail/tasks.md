@@ -91,6 +91,8 @@
 - 解绑 / 换绑后旧会话降为普通会话，面板角色回落到其它角色（无其它角色即 `other`），不再出现在该 Workspace 的领域主责读取里；历史会话与 Workspace 数据（记录、文档、仓库）不受影响。
 - 读取侧（`workspace-read-route.ts` / `portfolio-controller.ts` / `panel-session-role.ts`）共用 `src/domain-lead-binding.ts` 的 `uniqueBoundWorkspace` 按唯一绑定解析，不再用 `find(...)` 取第一个匹配；若历史数据仍把同一会话绑到多个 Workspace，这些读取按「没有唯一绑定」处理（不给 `domain-lead` 角色、不猜 Workspace），而不是显示第一个。
 
+- 交付摘要入口与唤醒时机（dl-feature-done-wake/01）：只有绑定该 Workspace 的领域主责能用 `superagent_workspace` 的 `set-delivery-summary` 写某个 feature 的交付标题与一句说明（各单行，写进插件数据目录的 `delivery-summaries.json`），这是交付完成消息唯一的文案来源；Host 不自动生成、不摘要、不调用模型润色。整体评审记录为 `pass`、feature 达到 done 且该 feature 还没有交付摘要时，Host 立即给该 Workspace 绑定的领域主责会话发一条简短的 Host 自有消息（消息 source 为插件的 `superagent-delivery-wake`，不是人发消息；首行 `SUPERAGENT_DELIVERY_SUMMARY`，正文提示调用 `set-delivery-summary` 写标题 + 一句话；DL 冷启动时用同文 prompt 冷恢复）；只发这一条、只发给该 Workspace 的领域主责，不向人发飞书。findings、未定稿 / 未完成 / blocked 票、已有交付摘要，以及同一 feature / review cycle 的重复评审记录都不发；唤醒记录落在 `delivery-summary-wakes.json`（按 workspace + feature + review cycle），Host 重启后不重复。领域主责写好后仍走既有交付完成观测与去重（见 [运行与编排](runs.md)）。
+
 ### Task 与 Worker
 
 - Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送或导入时写入的 `External`。

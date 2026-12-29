@@ -13,6 +13,7 @@ import {
   runPlan,
   scriptedWorker,
   ticketBody,
+  waitFor,
 } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -21,6 +22,35 @@ const RUN_TOOL = 'superagent_run'
 const CONTEXT_TOOL = 'superagent_context'
 const REVIEW_TOOL = 'superagent_review'
 const REVIEW_HEADING = '# Read-only auxiliary review'
+const DELIVERY_WAKE_MARKER = 'SUPERAGENT_DELIVERY_SUMMARY'
+const DELIVERY_WAKE_FEATURE_PREFIX = 'SUPERAGENT_DELIVERY_SUMMARY_FEATURE '
+/** Host service the delivery-summary write re-observes through. */
+const NOTIFY_OBSERVER_SERVICE = 'superagentNotifyObserver'
+
+/**
+ * Delivery-summary wake messages the Host queued to a Domain Lead Session.
+ *
+ * The real Host delivers the wake as a Host-authored user message (its source is
+ * the plugin's `superagent-delivery-wake`), so the scripted model sees it in the
+ * turn's message list. A message stays in the history of every later turn, so
+ * count it once by its exact text.
+ */
+const deliveryWakes = []
+const seenDeliveryWakes = new Set()
+
+function noteDeliveryWakes(options) {
+  for (const message of options.messages ?? []) {
+    if (message.role !== 'user') continue
+    const blocks = typeof message.content === 'string'
+      ? [{ type: 'text', text: message.content }]
+      : message.content ?? []
+    const text = blocks.filter(block => block?.type === 'text').map(block => block.text).join('')
+    if (!text.includes(DELIVERY_WAKE_MARKER)) continue
+    if (seenDeliveryWakes.has(text)) continue
+    seenDeliveryWakes.add(text)
+    deliveryWakes.push(text)
+  }
+}
 
 /** A complete finding-task draft: a review ticket missing any field is refused. */
 function findingTask(title, overrides = {}) {
@@ -98,6 +128,7 @@ function registerAdapter(provider, handler) {
 
 function providerHandler({ worker = scriptedWorker(), reviewer } = {}) {
   return async function* handler(options) {
+    noteDeliveryWakes(options)
     const text = promptText(options)
     if (text.includes(REVIEW_HEADING)) {
       if (reviewer === undefined) throw new Error('the test was not prepared for an auxiliary reviewer turn')
@@ -1201,4 +1232,119 @@ test('a findings review never converges a stopped verification-failed run', asyn
     findings.result.value.closeout.unresolved.some(item => /Last run stopped \(verification-failed/u.test(item)),
     `the stopped run is not silently hidden: ${findings.text}`,
   )
+})
+
+test('a pass review wakes the Workspace Domain Lead once to write the missing delivery summary', async () => {
+  const seen = deliveryWakes.length
+  const provider = nextProvider('delivery-wake')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-delivery-wake', provider)
+
+  // A second Workspace with its own bound Domain Lead: it must never receive
+  // this feature's delivery request.
+  const otherProvider = nextProvider('delivery-wake-other')
+  const otherCalls = registerAdapter(otherProvider, providerHandler({ worker: scriptedWorker() }))
+  await createBoundWorkspace('review-delivery-wake-other', otherProvider)
+
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(recorded.isError, false, recorded.text)
+  await waitFor(() => deliveryWakes.length === seen + 1, 'the delivery-summary wake')
+  const wake = deliveryWakes[seen]
+  assert.equal(wake.split('\n')[0], DELIVERY_WAKE_MARKER)
+  assert.match(wake, /superagent_workspace action set-delivery-summary/u)
+  assert.match(wake, /feature demo/u)
+  const featureLine = wake.split('\n')[1]
+  assert.ok(featureLine.startsWith(DELIVERY_WAKE_FEATURE_PREFIX))
+  assert.deepEqual(JSON.parse(featureLine.slice(DELIVERY_WAKE_FEATURE_PREFIX.length)), {
+    workspace,
+    feature: 'demo',
+    cycle: 1,
+    reviewFile: '.scratch/demo/reviews/code-review.md',
+  })
+  assert.equal(
+    otherCalls.some(options => promptText(options).includes(DELIVERY_WAKE_MARKER)),
+    false,
+    'the other Workspace Domain Lead never receives this delivery request',
+  )
+
+  // A repeated review record is the same feature / review cycle: at most one
+  // wake, even though the review write path reaches the wake again.
+  const retry = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(retry.isError, false, retry.text)
+  assert.equal(retry.result.value.alreadyRecorded, true)
+  await agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, seen + 1, 'the same review cycle is woken once')
+
+  // The Domain Lead then writes the title and sentence through the existing
+  // entry point: the wake is never repeated and the existing delivery
+  // observation still runs exactly once for that write.
+  const observer = ctx.get(NOTIFY_OBSERVER_SERVICE)
+  assert.ok(observer, 'the plugin installs the notification observer')
+  const observations = []
+  const rawObserve = observer.observe
+  observer.observe = function (observedWorkspace, observedFeature) {
+    observations.push({ workspace: observedWorkspace, feature: observedFeature })
+    return rawObserve.call(this, observedWorkspace, observedFeature)
+  }
+  try {
+    const written = await callTool(ctx, agent, WORKSPACE_TOOL, {
+      action: 'set-delivery-summary',
+      feature: 'demo',
+      title: 'Build header delivered',
+      summary: 'The header build is done and integrated.',
+    })
+    assert.equal(written.isError, false, written.text)
+    assert.equal(written.result.value.deliverySummary.title, 'Build header delivered')
+    await waitFor(
+      () => observations.length === 1,
+      'the existing delivery observation after the summary write',
+    )
+    assert.deepEqual(observations[0], { workspace, feature: 'demo' })
+  } finally {
+    observer.observe = rawObserve
+  }
+  await agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, seen + 1, 'writing the summary never wakes the Domain Lead again')
+})
+
+test('findings and an existing delivery summary never wake the Domain Lead for delivery text', async () => {
+  const findingsStart = deliveryWakes.length
+  const findingsProvider = nextProvider('delivery-wake-findings')
+  registerAdapter(findingsProvider, providerHandler({ worker: scriptedWorker() }))
+  const findingsRun = await createBoundWorkspace('review-delivery-wake-findings', findingsProvider)
+  await writeTicket(findingsRun.workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(findingsRun.agent, 'demo', ['01'])
+  const findings = await callTool(ctx, findingsRun.agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The overall review recorded one gap.',
+    findings: ['The header validation is missing.'],
+  }))
+  assert.equal(findings.isError, false, findings.text)
+  await findingsRun.agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, findingsStart, 'a findings verdict asks for no delivery text')
+
+  const summaryStart = deliveryWakes.length
+  const summaryProvider = nextProvider('delivery-wake-summary')
+  registerAdapter(summaryProvider, providerHandler({ worker: scriptedWorker() }))
+  const summaryRun = await createBoundWorkspace('review-delivery-wake-summary', summaryProvider)
+  await writeTicket(summaryRun.workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(summaryRun.agent, 'demo', ['01'])
+  const written = await callTool(ctx, summaryRun.agent, WORKSPACE_TOOL, {
+    action: 'set-delivery-summary',
+    feature: 'demo',
+    title: 'Build header delivered',
+    summary: 'The header build is done and integrated.',
+  })
+  assert.equal(written.isError, false, written.text)
+  const recorded = await callTool(ctx, summaryRun.agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(recorded.isError, false, recorded.text)
+  await summaryRun.agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, summaryStart, 'a feature that already has delivery text is never woken')
 })

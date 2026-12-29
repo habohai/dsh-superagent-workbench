@@ -62,6 +62,8 @@
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -71,6 +73,8 @@ import {
 } from './task-stage.js'
 import type { NeedYouOwner, TaskStage } from './task-stage.js'
 import type { RepairRequestState } from './repair-requests.js'
+import { findDeliverySummary } from './delivery-notes.js'
+import type { DeliverySummaryStore } from './delivery-notes.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -1294,6 +1298,358 @@ export function createRepairSettlementNotifier(
     },
     stop() {
       stopped = true
+    },
+  }
+}
+
+/**
+ * Wake the Domain Lead to write the missing delivery summary after a pass.
+ *
+ * A feature reaches `done` when its overall review is recorded as `pass`, but
+ * the delivery-complete notification renders text only the bound Domain Lead
+ * can write (`superagent_workspace` action `set-delivery-summary`, see
+ * `delivery-notes.ts`). Before this wake existed the Domain Lead was never told
+ * the review passed, so nobody wrote the summary and the human never received
+ * the three-line delivery result.
+ *
+ * This service is the one decision point for that wake:
+ * - it never messages the human and never writes a summary or title itself: it
+ *   only queues one Host-authored follow-up turn to the Workspace's bound
+ *   Domain Lead Session (`planningSessionId`), carrying the plugin's own
+ *   `superagent-delivery-wake` message source so it is never read as a human
+ *   prompt; a cold Session is resumed behind the same text through the
+ *   `sessionController.prompt` (`mode: 'queue'`) path the planning wake-up uses;
+ * - it only sends while the feature still has no delivery summary;
+ * - it records every delivered wake in its own durable journal
+ *   (`delivery-summary-wakes.json`) keyed by `(workspace, feature, review
+ *   cycle)`, so a repeated review record, another Host process or a restart
+ *   after delivery never prompts again. A later review cycle is a new key and
+ *   may wake once more.
+ *
+ * A delivery failure is logged, not thrown, and is not recorded: the next
+ * attempt (a repeated review record, or a later review read) retries it instead
+ * of losing the wake.
+ */
+
+/** First line marker of the delivery-summary wake message. */
+export const DELIVERY_SUMMARY_WAKE_MARKER = 'SUPERAGENT_DELIVERY_SUMMARY'
+
+/** Prefix of the machine-readable feature / cycle line in that message. */
+export const DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX = 'SUPERAGENT_DELIVERY_SUMMARY_FEATURE '
+
+/** Absolute path of the durable delivery-summary wake journal. */
+export function deliverySummaryWakeStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'delivery-summary-wakes.json')
+}
+
+/** One feature / review cycle the Domain Lead is asked to summarize. */
+export interface DeliverySummaryWakeTarget {
+  /** Absolute Workspace root the feature belongs to. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Recorded overall review cycle the wake belongs to. */
+  cycle: number
+  /** Review file path relative to the Workspace root, quoted in the message. */
+  reviewFile: string
+}
+
+/** Stable journal key: at most one wake per feature and review cycle. */
+export function deliverySummaryWakeKey(
+  target: Pick<DeliverySummaryWakeTarget, 'workspace' | 'feature' | 'cycle'>,
+): string {
+  return `${target.workspace}\u0000${target.feature}\u0000${String(target.cycle)}`
+}
+
+/** One durable delivered wake. */
+export interface DeliverySummaryWakeRecord extends DeliverySummaryWakeTarget {
+  /** The Domain Lead Session the message was queued to. */
+  planningSessionId: string
+  /** ISO instant the Host accepted the prompt. */
+  deliveredAt: string
+}
+
+/** The plugin-owned delivery-summary wake journal. */
+export interface DeliverySummaryWakeState {
+  version: 1
+  wakes: Record<string, DeliverySummaryWakeRecord>
+}
+
+function emptyDeliverySummaryWakeState(): DeliverySummaryWakeState {
+  return { version: 1, wakes: {} }
+}
+
+function assertDeliverySummaryWakeRecord(key: string, value: unknown, target: string): void {
+  if (!isPlainRecord(value)
+    || typeof value.workspace !== 'string'
+    || typeof value.feature !== 'string'
+    || typeof value.cycle !== 'number'
+    || typeof value.reviewFile !== 'string'
+    || typeof value.planningSessionId !== 'string'
+    || typeof value.deliveredAt !== 'string') {
+    throw new Error(
+      `superagent-workbench: delivery-summary wake state at ${target} has an unsupported shape at ${key}`,
+    )
+  }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the delivery-summary wake
+ * journal, in the same convention as the repair-request ledger. The file path
+ * is injectable so a unit test can use a temporary journal (and a second store
+ * instance on the same file models a Host restart).
+ */
+export class DeliverySummaryWakeStore {
+  /** Serializes this store's own read-modify-write cycles. */
+  private tail = Promise.resolve()
+
+  /**
+   * @param file - absolute journal path; defaults to the plugin data file.
+   */
+  constructor(private readonly file: string = deliverySummaryWakeStatePath()) {}
+
+  /** Absolute path this store reads and writes. */
+  path(): string {
+    return this.file
+  }
+
+  /** Read the journal without creating the file. */
+  async read(): Promise<DeliverySummaryWakeState> {
+    let raw
+    try {
+      raw = await readFile(this.file, 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyDeliverySummaryWakeState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch {
+      throw new Error(`superagent-workbench: delivery-summary wake state at ${this.file} is not valid JSON`)
+    }
+    if (!isPlainRecord(parsed) || parsed.version !== 1 || !isPlainRecord(parsed.wakes)) {
+      throw new Error(
+        `superagent-workbench: delivery-summary wake state at ${this.file} has an unsupported shape`,
+      )
+    }
+    for (const [key, record] of Object.entries(parsed.wakes)) {
+      assertDeliverySummaryWakeRecord(key, record, this.file)
+    }
+    return {
+      version: 1,
+      wakes: { ...parsed.wakes } as Record<string, DeliverySummaryWakeRecord>,
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it when the callback settles. */
+  run<T>(mutate: (state: DeliverySummaryWakeState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: DeliverySummaryWakeState): Promise<void> {
+    const target = this.file
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+/**
+ * Build the exact Domain Lead message asking for the missing delivery summary.
+ *
+ * First the marker, then the machine-readable feature / cycle line, then the
+ * short human text. It names the one action to call and states that the Host
+ * never writes the text, so the Domain Lead does not wait for a generated
+ * summary.
+ * @param target - the workspace, feature, review cycle and review file.
+ * @returns the prompt text, newline-terminated.
+ */
+export function buildDeliverySummaryWakePrompt(target: DeliverySummaryWakeTarget): string {
+  const payload = {
+    workspace: target.workspace,
+    feature: target.feature,
+    cycle: target.cycle,
+    reviewFile: target.reviewFile,
+  }
+  const lines = [
+    DELIVERY_SUMMARY_WAKE_MARKER,
+    `${DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX}${JSON.stringify(payload)}`,
+    `The overall review for feature ${target.feature} passed (cycle ${target.cycle}, ${target.reviewFile}) `
+      + 'and every finalised Task is done, but the delivery summary is still missing.',
+    `Write it now: call superagent_workspace action set-delivery-summary with feature ${target.feature}, `
+      + 'a short human-readable title and one sentence saying what was delivered.',
+    'Only the bound Domain Lead can write it; the Host never writes, summarizes or polishes this text. '
+      + 'Once it is saved, the existing delivery-complete notification is sent once.',
+  ]
+  return `${lines.join('\n')}\n`
+}
+
+/** Plugin-unique message source of one Host-delivered delivery-summary wake. */
+export const DELIVERY_SUMMARY_WAKE_SOURCE_KIND = 'superagent-delivery-wake' as const
+
+/** Source carried by every Host-delivered delivery-summary wake. */
+export interface DeliverySummaryWakeSource {
+  readonly kind: 'superagent-delivery-wake'
+  readonly workspace: string
+  readonly feature: string
+  readonly cycle: number
+}
+
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface MessageSourceMap {
+    'superagent-delivery-wake': DeliverySummaryWakeSource
+  }
+}
+
+/**
+ * Build the model-visible Host message that asks for the delivery summary.
+ *
+ * The message carries the plugin's own source, so it is a Host-authored turn
+ * rather than a human prompt: the transcript and every reader that looks for a
+ * human-issued message keep telling them apart.
+ * @param target - the workspace, feature, review cycle and review file.
+ * @returns the frozen user message delivered to the Domain Lead Session.
+ */
+export function createDeliverySummaryWakeMessage(target: DeliverySummaryWakeTarget): UserMessage {
+  return createUserMessage({
+    content: [{ type: 'text', text: buildDeliverySummaryWakePrompt(target) }],
+    source: {
+      kind: DELIVERY_SUMMARY_WAKE_SOURCE_KIND,
+      workspace: target.workspace,
+      feature: target.feature,
+      cycle: target.cycle,
+    },
+  })
+}
+
+/** Runtime seams the delivery-summary wake calls. */
+export interface DeliverySummaryWakeRuntime {
+  /**
+   * Queue the Host message to a live Domain Lead Session as a follow-up turn.
+   * @returns false when that Session is not live, so the caller cold-resumes it.
+   */
+  followup(sessionId: string, message: UserMessage): boolean
+  /** Deliver one prompt through the Host session controller (cold resume). */
+  prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<unknown>
+  /** Host logger for a readable prompt failure. */
+  warn(message: string, detail?: unknown): void
+}
+
+/** Dependencies of the delivery-summary wake. */
+export interface DeliverySummaryWakeDeps {
+  /** Workspace listing that resolves the bound Domain Lead Session. */
+  workspaces: PlanningWakeupWorkspaces
+  /** Durable delivery summaries: a feature that already has one is never woken. */
+  summaries: Pick<DeliverySummaryStore, 'read'>
+  runtime: DeliverySummaryWakeRuntime
+  /** Override the durable journal (tests). */
+  store?: DeliverySummaryWakeStore
+  /** Override the clock (tests). */
+  now?: () => number
+}
+
+/** Outcome of one delivery-summary wake attempt. It never throws. */
+export type DeliverySummaryWakeOutcome =
+  | { kind: 'delivered'; planningSessionId: string }
+  /** This feature / review cycle was already woken (in this or an earlier run). */
+  | { kind: 'duplicate' }
+  /** The feature already has a delivery summary; nothing is needed. */
+  | { kind: 'summary-recorded' }
+  | {
+    kind: 'skipped'
+    reason: 'workspace-not-found' | 'no-planning-session' | 'prompt-failed'
+  }
+
+/** The delivery-summary wake used by the review record path. */
+export interface DeliverySummaryWake {
+  /** Wake the bound Domain Lead once for this feature / review cycle. Never throws. */
+  notice(target: DeliverySummaryWakeTarget): Promise<DeliverySummaryWakeOutcome>
+}
+
+function deliverySummaryWakeErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Create the Host's delivery-summary wake.
+ *
+ * Every call is serialized, and the durable journal is consulted before the
+ * prompt: an already delivered `(workspace, feature, cycle)` key is never
+ * prompted again, and the key is written only after the Host accepted the
+ * prompt, so a failed attempt is retried by the next call instead of being
+ * treated as delivered.
+ * @param deps - workspace listing, delivery summaries, prompt seam and journal.
+ * @returns the wake surface used by the review record path.
+ */
+export function createDeliverySummaryWake(deps: DeliverySummaryWakeDeps): DeliverySummaryWake {
+  const store = deps.store ?? new DeliverySummaryWakeStore()
+  const clock = deps.now ?? (() => Date.now())
+  let tail: Promise<unknown> = Promise.resolve()
+
+  function serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = tail.then(task, task)
+    tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  async function noticeLocked(target: DeliverySummaryWakeTarget): Promise<DeliverySummaryWakeOutcome> {
+    const summaries = await deps.summaries.read()
+    if (findDeliverySummary(summaries, { workspace: target.workspace, feature: target.feature }) !== undefined) {
+      return { kind: 'summary-recorded' }
+    }
+    const key = deliverySummaryWakeKey(target)
+    if ((await store.read()).wakes[key] !== undefined) return { kind: 'duplicate' }
+    const listing = await deps.workspaces.list()
+    const workspace = listing.workspaces.find(record => record.root === target.workspace)
+    if (workspace === undefined) return { kind: 'skipped', reason: 'workspace-not-found' }
+    // Only the Session bound to this exact Workspace is prompted; a Domain Lead
+    // of another Workspace never receives this feature's delivery request.
+    const planningSessionId = workspace.planningSessionId?.trim() ?? ''
+    if (planningSessionId === '') return { kind: 'skipped', reason: 'no-planning-session' }
+    try {
+      // A live Domain Lead receives the Host message as its own turn; a cold one
+      // is resumed behind the ordinary queued prompt. Both carry the same text.
+      if (!deps.runtime.followup(planningSessionId, createDeliverySummaryWakeMessage(target))) {
+        await deps.runtime.prompt({
+          requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(planningSessionId),
+          mode: 'queue',
+          content: [{ type: 'text', text: buildDeliverySummaryWakePrompt(target) }],
+        }, new AbortController().signal)
+      }
+    } catch (error) {
+      deps.runtime.warn(
+        `superagent: waking the Domain Lead of ${target.workspace} for the missing delivery summary failed: `
+          + deliverySummaryWakeErrorText(error),
+        error,
+      )
+      return { kind: 'skipped', reason: 'prompt-failed' }
+    }
+    await store.run(async (state) => {
+      state.wakes[key] = {
+        ...target,
+        planningSessionId,
+        deliveredAt: new Date(clock()).toISOString(),
+      }
+    })
+    return { kind: 'delivered', planningSessionId }
+  }
+
+  return {
+    async notice(target) {
+      return await serialize(() => noticeLocked(target))
     },
   }
 }

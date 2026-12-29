@@ -14,6 +14,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -22,6 +24,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { agentModelOptions } from './agent-model.js'
+import { DeliverySummaryStore } from './delivery-notes.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type {
   FinalReviewRecord,
@@ -56,6 +59,8 @@ import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { convergeRunAfterReviewPass, reviewPassConvergesRun } from './workspace-run/run-state.js'
 import { RunGrantStore, revokeRunGrant } from './run-grant.js'
+import { createDeliverySummaryWake } from './planning-wakeup.js'
+import type { DeliverySummaryWake } from './planning-wakeup.js'
 
 /** Stable failure codes before a review can be recorded. */
 export type FinalReviewErrorCode =
@@ -1286,6 +1291,12 @@ export function createFinalReviewOperations(
     retro?: Pick<RetroLedgerStore, 'read'>
     /** Explicitly authorized external issue close; defaults to the shared close client. */
     externalIssues?: Pick<ExternalIssueCloseOperations, 'close'>
+    /**
+     * The Domain Lead wake that asks for a missing delivery summary after a
+     * passing review; defaults to the Host wake over the plugin delivery-summary
+     * file. Tests inject a recorder so no prompt leaves the process.
+     */
+    deliveryWake?: DeliverySummaryWake
   },
 ): FinalReviewOperations {
   const { workspace, tasks, git, policies } = deps
@@ -1294,6 +1305,29 @@ export function createFinalReviewOperations(
   const grants = deps.grants ?? new RunGrantStore()
   const externalIssues = deps.externalIssues
     ?? createExternalIssueCloseOperations(ctx, { workspace, tasks })
+  // The delivery-summary wake is built from the real Host seams unless a test
+  // injects one. It owns the at-most-once decision (durable journal) and the
+  // "only when no summary exists" check, so every review re-entry converges on
+  // the same single message.
+  const deliveryWake = deps.deliveryWake ?? createDeliverySummaryWake({
+    workspaces: workspace,
+    summaries: new DeliverySummaryStore(),
+    runtime: {
+      // A live Domain Lead gets a Host-authored follow-up turn; a cold one is
+      // resumed behind the ordinary queued prompt, so the wake is never lost.
+      followup: (sessionId, message) => {
+        const agent = ctx.agents.get(SessionId(sessionId))
+        if (agent === undefined) return false
+        agent.followup(message)
+        return true
+      },
+      prompt: (request: SessionPromptRequest, signal: AbortSignal) => ctx.sessionController.prompt(
+        request,
+        signal,
+      ),
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    },
+  })
   const queues = new Map<string, Promise<void>>()
   // The one shared feature-state derivation also owns the retro read model, so
   // the review hint and the status / hygiene `retro` object cannot diverge.
@@ -1484,6 +1518,50 @@ export function createFinalReviewOperations(
     }
   }
 
+  /**
+   * Ask the Workspace's bound Domain Lead to write a missing delivery summary.
+   *
+   * A passing overall review means the feature is done, but the delivery
+   * completion message renders only the title + one sentence the Domain Lead
+   * writes through `superagent_workspace` action `set-delivery-summary`
+   * (`delivery-notes.ts`). Without this wake nobody tells the Domain Lead the
+   * review passed, so the human never receives the three-line delivery result.
+   *
+   * The call is made from the review write path only, and it never writes any
+   * summary, title or notification: it hands the feature / review cycle to
+   * `deliveryWake`, which owns "only when the summary is missing" and the
+   * durable at-most-once journal. The review write is already durable when this
+   * runs, so a wake failure is logged and never becomes a review failure.
+   * @param root - the Workspace root.
+   * @param feature - the reviewed feature.
+   * @param record - the recorded review cycle to wake for.
+   */
+  async function wakeMissingDeliverySummary(
+    root: string,
+    feature: string,
+    record: FinalReviewRecord,
+  ): Promise<void> {
+    if (record.verdict !== 'pass') return
+    try {
+      const outcome = await deliveryWake.notice({
+        workspace: root,
+        feature,
+        cycle: record.cycle,
+        reviewFile: record.file,
+      })
+      if (outcome.kind === 'skipped' && outcome.reason !== 'no-planning-session') {
+        ctx.logger.warn(
+          `superagent: the delivery-summary wake for feature ${feature} was skipped: ${outcome.reason}`,
+        )
+      }
+    } catch (error) {
+      ctx.logger.warn(
+        'superagent: asking the Domain Lead for the missing delivery summary failed: %o',
+        error,
+      )
+    }
+  }
+
   async function statusFor(
     root: string,
     feature: string,
@@ -1569,6 +1647,10 @@ export function createFinalReviewOperations(
         // and closing the owning waiting-review run: settle it here too.
         await settleRunAfterReview(root, feature, existing, taskIds)
         notifyFeatureChanged(root, feature)
+        // A retried record can be the first call after a Host restart that
+        // recorded the pass but could not deliver the wake: the wake's durable
+        // journal keeps a real repeat silent.
+        await wakeMissingDeliverySummary(root, feature, existing)
         const status = await statusFor(root, feature, agent, tasksNow, existing, options.signal)
         return {
           ...status,
@@ -1654,6 +1736,10 @@ export function createFinalReviewOperations(
     // covering every done Task is the `run.completed` observation; a findings
     // verdict yields no event but is still folded into the same observation.
     notifyFeatureChanged(root, feature)
+    // The recorded pass makes the feature done; if the Domain Lead has not
+    // written the delivery title + sentence yet, this is the one moment the Host
+    // tells it to. A findings verdict asks for nothing.
+    await wakeMissingDeliverySummary(root, feature, record)
     const refreshed = await tasks.list({
       agent,
       feature,
