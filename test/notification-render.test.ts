@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  renderCoalescedNotification,
+  renderDigestNotification,
+  renderNotification,
+} from '../src/notification-render.js'
+import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
+
+const FEATURE = 'model-distillation-v2'
+const TITLE = '44: IL0QT8 修复 ai-dx 现场验收（含 IL66CO 复测）'
+const TICKET_ID = 'model-distillation-v2/44'
+
+/** A first sentence long enough to need truncation, plus a second one that must stay out. */
+const LONG_SUMMARY = [
+  'The worker finished the migration pass across the repository but could not complete the acceptance checks',
+  'because the test harness depends on a legacy fixture that no longer matches the new schema and the browser evidence is still missing.',
+  'A second sentence with details that must stay in the ticket rather than the one-screen notification.',
+  'More trailing detail that must never be quoted. '.repeat(20),
+].join(' ')
+
+const UNRESOLVED = 'Confirm the stale fixture before closing.'
+const FULL_CONTINUATION = 'Re-run the live acceptance after fixing the fixture. Do not quote this second sentence.'
+
+function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
+  return {
+    id: TICKET_ID,
+    title: TITLE,
+    execution: 'blocked',
+    file: `.scratch/${FEATURE}/issues/44-il0qt8-live-acceptance.md`,
+    ...overrides,
+  }
+}
+
+function needsHumanEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2',
+    feature: FEATURE,
+    stateVersion: `needs-human:${TICKET_ID}@blocked#1`,
+    tickets: [ticket({
+      lastExecution: 2,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: LONG_SUMMARY,
+      lastExecutionUnresolved: [UNRESOLVED],
+    })],
+    ...overrides,
+  }
+}
+
+/** Mirror of the gateway's table test: a header row plus a delimiter row is a table. */
+function hasMarkdownTable(text: string): boolean {
+  const lines = text.split('\n')
+  for (let index = 1; index < lines.length; index += 1) {
+    const header = lines[index - 1] ?? ''
+    const delimiter = lines[index] ?? ''
+    if ((header.match(/\|/g) ?? []).length < 2) continue
+    if (!/^\s*\|?[\s:-]*-[\s|:-]*\|?\s*$/.test(delimiter)) continue
+    if (!/[-]{2,}/.test(delimiter)) continue
+    return true
+  }
+  return false
+}
+
+function assertSupportedMarkdown(text: string, label: string): void {
+  assert.match(text, /^#{1,6}\s+\S/mu, `${label}: heading`)
+  assert.match(text, /\*\*[^*\n]+\*\*/u, `${label}: bold`)
+  assert.match(text, /^\s*(?:[-*+]|\d+\.)\s+\S/mu, `${label}: list`)
+  assert.match(text, /`[^`\n]+`/u, `${label}: inline code`)
+  assert.equal(hasMarkdownTable(text), false, `${label}: no Markdown table`)
+}
+
+/** No template may leak a local path, an internal session id or an entry field. */
+function assertNoLocalPathsOrEntry(text: string, label: string): void {
+  assert.doesNotMatch(text, /\/Users\/|\.scratch\/|worker-session:/u, `${label}: local/internal path`)
+  assert.doesNotMatch(text, /^\s*入口：|^\s*Entry: /mu, `${label}: no entry field`)
+}
+
+function optionLines(text: string): string[] {
+  return text.split('\n').filter(line => /^\d\. \*\*/.test(line))
+}
+
+test('the model-distillation-v2/44 long-summary fixture is a one-screen message with the title once', () => {
+  for (const blockedCause of [undefined, 'integration-conflict'] as const) {
+    const event = needsHumanEvent({
+      tickets: [ticket({
+        ...(blockedCause === undefined ? {} : { blockedCause }),
+        lastExecution: 2,
+        lastExecutionStatus: 'blocked',
+        lastExecutionSummary: LONG_SUMMARY,
+        lastExecutionUnresolved: [UNRESOLVED],
+      })],
+    })
+    const zh = renderNotification(event, 'zh')
+    const en = renderNotification(event, 'en')
+    assert.ok(zh.length <= 600, `blockedCause=${blockedCause ?? 'none'}: zh is ${zh.length} chars (<= 600)`)
+    assert.ok(en.length <= 900, `blockedCause=${blockedCause ?? 'none'}: en is ${en.length} chars (<= 900)`)
+    assert.equal((zh.match(new RegExp(TITLE, 'gu')) ?? []).length, 1, 'zh: the ticket title appears once')
+    assert.equal((en.match(new RegExp(TITLE, 'gu')) ?? []).length, 1, 'en: the ticket title appears once')
+    assert.match(zh, new RegExp(`^- \`${TICKET_ID}\` · .* — 被阻塞（blocked）：`, 'mu'))
+    assert.match(en, new RegExp(`^- \`${TICKET_ID}\` · .* — blocked: `, 'm'))
+    assert.match(zh, /…/u, 'zh: an overlong first sentence is truncated')
+    assert.match(en, /…/u, 'en: an overlong first sentence is truncated')
+    assert.doesNotMatch(zh, /未决|后续建议|最新执行摘要/u)
+    assert.doesNotMatch(en, /unresolved:suggested continuation|latest execution summary/iu)
+    assert.doesNotMatch(zh, new RegExp(UNRESOLVED, 'u'))
+    assert.doesNotMatch(en, new RegExp(UNRESOLVED, 'u'))
+    assert.doesNotMatch(zh, /A second sentence with details/u)
+    assert.doesNotMatch(en, /A second sentence with details/u)
+    assertNoLocalPathsOrEntry(zh, `zh/${blockedCause ?? 'none'}`)
+    assertNoLocalPathsOrEntry(en, `en/${blockedCause ?? 'none'}`)
+    assertSupportedMarkdown(zh, `zh/${blockedCause ?? 'none'}`)
+    assertSupportedMarkdown(en, `en/${blockedCause ?? 'none'}`)
+    assert.equal(optionLines(zh).length, 3)
+    assert.equal(optionLines(en).length, 3)
+  }
+})
+
+test('the reason uses blockedCause then the summary first sentence, and falls back when both are missing', () => {
+  const fromCause = renderNotification(needsHumanEvent({
+    tickets: [ticket({
+      blockedCause: 'integration-conflict',
+      lastExecutionSummary: 'The merge conflicted in src/a.ts. The second sentence is extra.',
+    })],
+  }), 'zh')
+  assert.match(fromCause, /合并冲突（integration-conflict）；The merge conflicted in src\/a\.ts/u)
+  assert.doesNotMatch(fromCause, /The second sentence is extra/u)
+
+  const fromSummaryEn = renderNotification(needsHumanEvent({
+    tickets: [ticket({ lastExecutionSummary: 'The verification harness timed out. A trailing sentence stays out.' })],
+  }), 'en')
+  assert.match(fromSummaryEn, /— blocked: The verification harness timed out\.$/mu)
+  assert.doesNotMatch(fromSummaryEn, /A trailing sentence stays out/u)
+
+  const fromSummaryZh = renderNotification(needsHumanEvent({
+    tickets: [ticket({ lastExecutionSummary: '验证脚本超时。第二句不该出现。' })],
+  }), 'zh')
+  assert.match(fromSummaryZh, /— 被阻塞（blocked）：验证脚本超时。$/mu)
+  assert.doesNotMatch(fromSummaryZh, /第二句不该出现/u)
+
+  const zhFallback = renderNotification(needsHumanEvent({ tickets: [ticket({})] }), 'zh')
+  const enFallback = renderNotification(needsHumanEvent({ tickets: [ticket({})] }), 'en')
+  assert.match(zhFallback, /— 被阻塞（blocked）：等待人工处置$/mu)
+  assert.match(enFallback, /— blocked: waiting for a human$/mu)
+})
+
+test('the next step prefers the continuation first sentence and otherwise uses the existing suggestion', () => {
+  const withContinuation = renderNotification(needsHumanEvent({
+    tickets: [ticket({
+      blockedCause: 'integration-conflict',
+      lastExecutionSummary: LONG_SUMMARY,
+      lastExecutionContinuation: FULL_CONTINUATION,
+    })],
+  }), 'en')
+  assert.match(withContinuation, /^\*\*Next step:\*\* Re-run the live acceptance after fixing the fixture\.$/mu)
+  assert.doesNotMatch(withContinuation, /Do not quote this second sentence/u)
+  assert.doesNotMatch(withContinuation, /resolve the merge conflict/u, 'the continuation wins over the generic suggestion')
+
+  const fromSuggestion = renderNotification(needsHumanEvent({
+    tickets: [ticket({
+      blockedCause: 'integration-conflict',
+      lastExecutionSummary: 'The merge conflicted in src/a.ts.',
+    })],
+  }), 'zh')
+  assert.match(fromSuggestion, /^\*\*下一步：\*\* 先解决合并冲突.*`requeue_integration`/mu)
+  assert.match(fromSuggestion, /票推回待集成。$/mu)
+
+  const enSuggestion = renderNotification(needsHumanEvent({
+    tickets: [ticket({ blockedCause: 'integration-conflict' })],
+  }), 'en')
+  assert.match(enSuggestion, /^\*\*Next step:\*\* resolve the merge conflict, then have the Domain Lead `requeue_integration`/mu)
+  assert.match(enSuggestion, /returns to `review`\.$/mu)
+})
+
+test('missing facts fall back to readable zh/en wording instead of dropping the section', () => {
+  const empty: NotifyEvent = {
+    kind: 'run.needs-human',
+    workspace: '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2',
+    feature: FEATURE,
+    stateVersion: 'needs-human:empty',
+    tickets: [],
+  }
+  const zh = renderNotification(empty, 'zh')
+  const en = renderNotification(empty, 'en')
+  assert.match(zh, /^- 这个 feature 需要人处理。$/mu)
+  assert.match(zh, /^\*\*下一步：\*\* 详细原因在票里；请直接回复你的决定。$/mu)
+  assert.match(en, /^- this feature needs a human\.$/mu)
+  assert.match(en, /^\*\*Next step:\*\* the detail is in the ticket; reply with your decision\.$/mu)
+  assertSupportedMarkdown(zh, 'zh fallback')
+  assertSupportedMarkdown(en, 'en fallback')
+  assertNoLocalPathsOrEntry(zh, 'zh fallback')
+  assertNoLocalPathsOrEntry(en, 'en fallback')
+})
+
+test('review findings, draft and dispatch-failed each render a compact actionable summary', () => {
+  const review = needsHumanEvent({
+    stateVersion: 'needs-human:review@findings@cycle-3',
+    deferred: true,
+    tickets: [ticket({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })],
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision' },
+  })
+  const draft = needsHumanEvent({
+    stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
+    deferred: true,
+    tickets: [ticket({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })],
+  })
+  const dispatch = needsHumanEvent({
+    stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
+  })
+
+  const reviewZh = renderNotification(review, 'zh')
+  const reviewEn = renderNotification(review, 'en')
+  assert.match(reviewZh, /^- 整体评审 findings（第 3 轮）$/mu)
+  assert.match(reviewZh, /`superagent_review`/u)
+  assert.match(reviewZh, /^1\. \*\*按建议处理\*\*：.*按 findings|^1\. \*\*按建议处理\*\*：.*findings/mu)
+  assert.match(reviewEn, /^- overall review findings \(cycle 3\)$/mu)
+  assert.match(reviewEn, /The overall review findings \(cycle 3\): edit or add tickets/mu)
+  assert.match(reviewEn, /^2\. \*\*Decline\*\*: .*run stays `needs-decision`/mu)
+  assert.equal((reviewZh.match(/Draft follow-up/gu) ?? []).length, 1)
+  assert.equal((reviewEn.match(/Draft follow-up/gu) ?? []).length, 1)
+
+  const draftZh = renderNotification(draft, 'zh')
+  const draftEn = renderNotification(draft, 'en')
+  assert.match(draftZh, /^- `02-draft` · Draft follow-up — 待定稿（draft）：等待定稿$/mu)
+  assert.match(draftZh, /^1\. \*\*按建议处理\*\*：.*`set_execution` 把它定稿为 `pending`.*可调度/mu)
+  assert.match(draftZh, /^2\. \*\*拒绝\*\*：不定稿.*`cancel`/mu)
+  assert.match(draftEn, /^- `02-draft` · Draft follow-up — draft: awaiting finalisation$/mu)
+  assert.match(draftEn, /^1\. \*\*Act on the suggestion\*\*: .*`set_execution`/mu)
+  assert.match(draftEn, /^2\. \*\*Decline\*\*: Do not finalise it.*`cancel`/mu)
+
+  const dispatchZh = renderNotification(dispatch, 'zh')
+  const dispatchEn = renderNotification(dispatch, 'en')
+  assert.match(dispatchZh, /^- run 在派发 Worker 前停止（`dispatch-failed`）：the requirement worktree is dirty: src\/a\.ts$/mu)
+  assert.match(dispatchZh, /^1\. \*\*按建议处理\*\*：.*重新授权或重试/mu)
+  assert.match(dispatchZh, /^2\. \*\*拒绝\*\*：不重试/mu)
+  assert.match(dispatchEn, /^- run stopped before dispatching a Worker \(`dispatch-failed`\): the requirement worktree is dirty: src\/a\.ts$/mu)
+  assert.match(dispatchEn, /^1\. \*\*Act on the suggestion\*\*: .*re-authorizes or retries the run/mu)
+  assert.match(dispatchEn, /^2\. \*\*Decline\*\*: Do not retry; the run stays stopped/mu)
+
+  for (const [label, event] of [['review', review], ['draft', draft], ['dispatch', dispatch]] as const) {
+    for (const language of ['zh', 'en'] as const) {
+      const text = renderNotification(event, language)
+      assertSupportedMarkdown(text, `${label}/${language}`)
+      assertNoLocalPathsOrEntry(text, `${label}/${language}`)
+      assert.equal(optionLines(text).length, 3, `${label}/${language}: three reply options`)
+    }
+  }
+})
+
+test('reply options keep their actionable semantics without repeating ticket titles', () => {
+  const blocked = needsHumanEvent({
+    tickets: [ticket({ blockedCause: 'integration-conflict' })],
+  })
+  const zh = renderNotification(blocked, 'zh')
+  assert.match(zh, /^1\. \*\*按建议处理\*\*：解冲突后 `requeue_integration`.*票回到 `review`/mu)
+  assert.match(zh, /^2\. \*\*拒绝\*\*：不按建议处理.*`cancel`.*`dropped`/mu)
+  assert.match(zh, /^3\. \*\*挂起\*\*：.*不改票、不重跑、不重新评审.*不会重复提醒/mu)
+
+  const en = renderNotification(blocked, 'en')
+  assert.match(en, /^1\. \*\*Act on the suggestion\*\*: Resolve the conflict and `requeue_integration`.*returns to `review`/mu)
+  assert.match(en, /^2\. \*\*Decline\*\*: Do not act on the suggestion;.*`cancel`.*`dropped`/mu)
+  assert.match(en, /^3\. \*\*Hold\*\*: keep the current state — no ticket change, no rerun, no new review/mu)
+
+  for (const text of [zh, en]) {
+    assert.doesNotMatch(optionLines(text).join('\n'), new RegExp(TITLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'u'),
+      'the reply options do not repeat the ticket title')
+    assert.doesNotMatch(optionLines(text).join('\n'), /01-first|02-draft/u)
+    assert.equal(optionLines(text).length, 3)
+  }
+
+  const needsDecision = renderNotification(needsHumanEvent({
+    tickets: [ticket({ execution: 'needs-decision', title: 'Answer the open question', lastExecutionSummary: 'Needs a decision.' })],
+  }), 'zh')
+  assert.match(needsDecision, /^1\. \*\*按建议处理\*\*：回答待决问题后.*`answer`.*`pending` 重跑/mu)
+  assert.match(needsDecision, /^2\. \*\*拒绝\*\*：不回答.*`cancel`/mu)
+})
+
+test('coalesced and digest messages reuse the same compact ticket line, next step and reply block', () => {
+  const event = needsHumanEvent()
+  for (const language of ['zh', 'en'] as const) {
+    const single = renderNotification(event, language)
+    const singleLines = single.split('\n').filter(line => line.trim() !== '')
+    const ticketLine = singleLines.find(line => line.includes(' · ')) ?? ''
+    const stepLine = singleLines.find(line => /^\*\*(?:下一步|Next step)/u.test(line)) ?? ''
+    const options = optionLines(single)
+    assert.ok(ticketLine !== '' && stepLine !== '' && options.length === 3)
+    const step = stepLine.replace(/^\*\*(?:下一步：|Next step:)\*\* /u, '')
+    for (const grouped of [
+      renderCoalescedNotification([event], language),
+      renderDigestNotification([event], language),
+    ]) {
+      assert.ok(grouped.includes(ticketLine.replace(/^- /u, '')), 'the grouped message reuses the exact ticket line')
+      assert.ok(grouped.includes(step), 'the grouped message reuses the next-step sentence')
+      for (const option of options) assert.ok(grouped.includes(option), 'the grouped message reuses the reply block')
+      assertNoLocalPathsOrEntry(grouped, `grouped/${language}`)
+      assertSupportedMarkdown(grouped, `grouped/${language}`)
+      assert.doesNotMatch(grouped, /最新执行摘要|后续建议|未决：/u)
+      assert.doesNotMatch(grouped, /latest execution summary|suggested continuation|unresolved:/iu)
+      assert.equal((grouped.match(new RegExp(TITLE, 'gu')) ?? []).length, 1, 'the ticket title appears once')
+    }
+  }
+})
+
+test('rendering never mutates the event, stateVersion or the fields detection owns', () => {
+  const event = needsHumanEvent()
+  const snapshot = structuredClone(event)
+  const version = event.stateVersion
+  renderNotification(event, 'zh')
+  renderNotification(event, 'en')
+  renderCoalescedNotification([event], 'en')
+  renderDigestNotification([event], 'zh')
+  assert.deepEqual(event, snapshot)
+  assert.equal(event.stateVersion, version)
+})
