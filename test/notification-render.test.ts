@@ -306,22 +306,23 @@ test('coalesced and digest messages reuse the same compact ticket line, next ste
 
 const WORKSPACE = '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2'
 
+const DELIVERY_TITLE = '登录改造已完成'
+const DELIVERY_SUMMARY = '新的登录流程已经上线，旧入口仍然可用。'
+
 function completedEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
   return {
     kind: 'run.completed',
     workspace: WORKSPACE,
     feature: FEATURE,
     stateVersion: 'completed:review-2',
-    tickets: [
-      ticket({ execution: 'done' }),
-      ticket({ id: 'model-distillation-v2/45', title: '45: Second ticket', execution: 'done' }),
-    ],
+    tickets: [],
     review: { verdict: 'pass', cycle: 2 },
+    delivery: { title: DELIVERY_TITLE, summary: DELIVERY_SUMMARY },
     ...overrides,
   }
 }
 
-function orchestratorFailedEvent(): NotifyEvent {
+function orchestratorFailedEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
   return {
     kind: 'run.orchestrator-failed',
     workspace: WORKSPACE,
@@ -333,51 +334,94 @@ function orchestratorFailedEvent(): NotifyEvent {
       message: 'repository "repo" has no contract tag',
       at: '2026-12-22T10:00:00.000Z',
     },
+    ...overrides,
   }
 }
 
-test('the non-needs-human single templates are Feishu Markdown in zh and en', () => {
-  const completedZh = renderNotification(completedEvent(), 'zh')
-  const completedEn = renderNotification(completedEvent(), 'en')
-  assert.match(completedZh, /^## \[Superagent 交付完成\] model-distillation-v2$/mu)
-  assert.match(completedZh, /^- \*\*feature：\*\* `model-distillation-v2`$/mu)
-  assert.match(completedZh, /^- \*\*发生了什么：\*\* 该 feature 的 2 张票全部为 done，第 2 轮整体评审为 pass。$/mu)
-  assert.match(completedZh, /^- \*\*需要你做什么：\*\* 无需处理；这次交付已经收尾。$/mu)
-  assert.match(completedEn, /^## \[Superagent delivery complete\] model-distillation-v2$/mu)
-  assert.match(completedEn, /^- \*\*feature:\*\* `model-distillation-v2`$/mu)
-  assert.match(completedEn, /^- \*\*What happened:\*\* all 2 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
-  assert.match(completedEn, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
-
-  const orchestratorZh = renderNotification(orchestratorFailedEvent(), 'zh')
-  const orchestratorEn = renderNotification(orchestratorFailedEvent(), 'en')
-  assert.match(orchestratorZh, /^## \[Superagent 编排者失败\] model-distillation-v2$/mu)
-  assert.match(orchestratorZh, /^- \*\*发生了什么：\*\* 编排者失败（`contract-tag-missing`）：repository "repo" has no contract tag。$/mu)
-  assert.match(orchestratorEn, /^## \[Superagent orchestrator failed\] model-distillation-v2$/mu)
-  assert.match(orchestratorEn, /^- \*\*What happened:\*\* the orchestrator failed \(`contract-tag-missing`\): repository "repo" has no contract tag\.$/mu)
-
-  for (const [label, text] of [
-    ['completed/zh', completedZh],
-    ['completed/en', completedEn],
-    ['run.orchestrator-failed/zh', orchestratorZh],
-    ['run.orchestrator-failed/en', orchestratorEn],
-  ] as const) {
-    const zhLabel = label.endsWith('/zh')
-    assertSupportedMarkdown(text, label)
+test('a delivery is exactly three lines built from the written title and summary', () => {
+  const zh = renderNotification(completedEvent(), 'zh')
+  const en = renderNotification(completedEvent(), 'en')
+  assert.equal(zh, [
+    `## ${DELIVERY_TITLE}`,
+    '',
+    `**交付了什么：** ${DELIVERY_SUMMARY}`,
+    '**结果如何：** 整体验收通过。',
+    '**是否需要人操作：** 无需处理。',
+    '',
+  ].join('\n'))
+  assert.equal(en, [
+    `## ${DELIVERY_TITLE}`,
+    '',
+    `**What was delivered:** ${DELIVERY_SUMMARY}`,
+    '**The result:** the overall review passed.',
+    '**Do you need to do anything:** nothing to do.',
+    '',
+  ].join('\n'))
+  for (const [label, text] of [['zh', zh], ['en', en]] as const) {
+    // The internal feature directory, a ticket id, a status list and a count
+    // must all stay out of a delivery message.
+    assert.doesNotMatch(text, /model-distillation-v2|45|\b2\b|done|round|轮|张票/u, `${label}: no internal fact`)
     assertNoLocalPathsOrEntry(text, label)
-    assert.match(text, /^## \[Superagent /mu, `${label}: a level-2 heading`)
-    assert.match(
-      text,
-      zhLabel
-        ? /^- \*\*(?:feature：|发生了什么：|需要你做什么：)\*\*/mu
-        : /^- \*\*(?:feature:|What happened:|What you need to do:)\*\*/mu,
-      `${label}: bold fact label`,
-    )
-    assert.doesNotMatch(text, /回复选项|Reply options|^1\. \*\*/mu, `${label}: non-needs-human carry no reply options`)
+    assert.equal(text.split('\n').filter(line => line.trim() !== '').length, 4,
+      `${label}: a heading plus the three result lines`)
+  }
+})
+
+test('a delivery event without a written summary is never rendered', () => {
+  const withoutSummary = completedEvent({ delivery: undefined })
+  assert.throws(
+    () => renderNotification(withoutSummary, 'zh'),
+    /written title and summary/u,
+    'no fallback message may be invented',
+  )
+  assert.throws(
+    () => renderNotification(completedEvent({ delivery: { title: '  ', summary: 'x' } }), 'en'),
+    /non-empty delivery title/u,
+  )
+})
+
+test('a delivery result is never coalesced or digested', () => {
+  assert.throws(
+    () => renderCoalescedNotification([completedEvent()], 'zh'),
+    /never\s+coalesced or digested/u,
+  )
+  assert.throws(
+    () => renderDigestNotification([completedEvent()], 'en'),
+    /never\s+coalesced or digested/u,
+  )
+})
+
+test('an orchestrator failure is a short alert: what happened and what you need to do', () => {
+  const zh = renderNotification(orchestratorFailedEvent(), 'zh')
+  const en = renderNotification(orchestratorFailedEvent(), 'en')
+  assert.equal(zh, [
+    '## [Superagent 编排者失败]',
+    '',
+    '**出了什么事：** repository "repo" has no contract tag。',
+    '**需要你做什么：** 请到「待你处理」确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。',
+    '',
+  ].join('\n'))
+  assert.equal(en, [
+    '## [Superagent orchestrator failed]',
+    '',
+    '**What happened:** repository "repo" has no contract tag.',
+    '**What you need to do:** open "waiting for you", confirm the cause, then re-authorize or retry the run; '
+      + 'you can also reply in this chat with your decision.',
+    '',
+  ].join('\n'))
+  for (const [label, text] of [['zh', zh], ['en', en]] as const) {
+    assert.doesNotMatch(text, /model-distillation-v2|contract-tag-missing|\bfeature\b|feature：/u,
+      `${label}: no feature directory or raw kind token`)
+    assert.doesNotMatch(text, /回复选项|Reply options|^1\. \*\*/mu, `${label}: not a four-line decision card`)
+    assert.equal(text.split('\n').filter(line => line.trim() !== '').length, 3, `${label}: heading plus two lines`)
   }
 })
 
 test('coalesced and digest messages without needs-human are Feishu Markdown with bold event labels', () => {
-  const events = [completedEvent(), completedEvent({ stateVersion: 'completed:review-3' })]
+  const events = [
+    orchestratorFailedEvent(),
+    orchestratorFailedEvent({ stateVersion: 'orchestrator-failed:model-error:2026-12-22T11:00:00.000Z' }),
+  ]
   for (const language of ['zh', 'en'] as const) {
     const zh = language === 'zh'
     for (const [name, text] of [
@@ -399,8 +443,8 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
       }
       assert.match(
         text,
-        zh ? /^- \[\*\*交付完成\*\*\] /mu : /^- \[\*\*delivery complete\*\*\] /mu,
-        `${label}: bold delivery-complete event label`,
+        zh ? /^- \[\*\*编排者失败\*\*\] /mu : /^- \[\*\*orchestrator failed\*\*\] /mu,
+        `${label}: bold orchestrator-failure event label`,
       )
       assert.doesNotMatch(
         text,
@@ -414,14 +458,11 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
       )
       assert.match(
         text,
-        zh ? /^- 以上事件均无需处理。$/mu : /^- nothing to do for these events\.$/mu,
-        `${label}: the nothing-to-do bullet`,
+        zh ? /^- 请到「待你处理」/mu : /^- open "waiting for you"/mu,
+        `${label}: the short alert action bullet`,
       )
       assert.match(text, /model-distillation-v2/u, `${label}: feature fact`)
-      assert.match(text, /第 2 轮整体评审为 pass|overall review cycle 2 passed/u, `${label}: review cycle fact`)
-      assert.match(text, /`model-distillation-v2\/44`/u, `${label}: first ticket id in inline code`)
-      assert.match(text, /`model-distillation-v2\/45`/u, `${label}: second ticket id in inline code`)
-      assert.match(text, /45: Second ticket/u, `${label}: second ticket title`)
+      assert.match(text, /repository "repo" has no contract tag/u, `${label}: the recorded failure fact`)
       assert.equal(optionLines(text).length, 0, `${label}: no needs-human reply options`)
     }
   }
@@ -434,7 +475,7 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
 })
 
 test('mixed coalesced and digest messages keep the needs-human 04 reply options', () => {
-  const events = [completedEvent(), needsHumanEvent()]
+  const events = [orchestratorFailedEvent(), needsHumanEvent()]
   for (const language of ['zh', 'en'] as const) {
     const zh = language === 'zh'
     for (const [name, text] of [
@@ -448,7 +489,7 @@ test('mixed coalesced and digest messages keep the needs-human 04 reply options'
       assert.match(text, zh ? /^\*\*回复选项\*\*/mu : /^\*\*Reply options\*\*/mu, `${label}: 04 reply block`)
       assert.equal(optionLines(text).length, 3, `${label}: three reply options`)
       assert.match(text, zh ? /^- \[\*\*需要人处理\*\*\] /mu : /^- \[\*\*needs a human\*\*\] /mu, `${label}: bold needs-human label`)
-      assert.match(text, zh ? /^- \[\*\*交付完成\*\*\] /mu : /^- \[\*\*delivery complete\*\*\] /mu, `${label}: bold completed label`)
+      assert.match(text, zh ? /^- \[\*\*编排者失败\*\*\] /mu : /^- \[\*\*orchestrator failed\*\*\] /mu, `${label}: bold orchestrator label`)
       assert.match(text, zh ? /^1\. \*\*按建议处理\*\*/mu : /^1\. \*\*Act on the suggestion\*\*/mu, `${label}: option semantics`)
     }
   }

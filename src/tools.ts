@@ -12,6 +12,7 @@ import type { DomainLeadBinding, DomainLeadChoice } from './workspace-operations
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
+import { DeliverySummaryStore } from './delivery-notes.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceVerificationConfig, WorkspaceVerifyConfigAuditEntry } from './workspace-verify-config.js'
 
@@ -19,7 +20,7 @@ import type { WorkspaceVerificationConfig, WorkspaceVerifyConfigAuditEntry } fro
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。get-verify-config 只读返回本 Workspace 的验证配置与留痕（旧 → 新、理由、谁、什么时候）；set-verify-config 在人类确认候选后才写入 / 部分修改该配置的 timing、逐 slot 的 command / timeoutMs 与可选 setup（环境搭建约定，命令文本）以及可选 affected（按 changed paths 选测的 command / timeoutMs / map），并把非空 reason 连同谁、什么时候记入留痕；只有绑定该 Workspace 的领域主责可调用（非法输入或未知仓库槽位会给出可读拒绝）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。get-verify-config 只读返回本 Workspace 的验证配置与留痕（旧 → 新、理由、谁、什么时候）；set-verify-config 在人类确认候选后才写入 / 部分修改该配置的 timing、逐 slot 的 command / timeoutMs 与可选 setup（环境搭建约定，命令文本）以及可选 affected（按 changed paths 选测的 command / timeoutMs / map），并把非空 reason 连同谁、什么时候记入留痕；只有绑定该 Workspace 的领域主责可调用（非法输入或未知仓库槽位会给出可读拒绝）。面板与本工具共用同一套 Host 操作。set-delivery-summary 由绑定的领域主责写入某个 feature 交付消息的人话标题与一句说明（title + summary，均为单行；不写内部目录名、票号、状态或统计），这是交付完成消息唯一的文案来源：没有该记录就不会发出交付消息，也不会自动摘票摘要或调用模型润色。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -208,6 +209,17 @@ const DOMAIN_LEAD_BINDING_SCHEMA = {
   },
 } as const
 
+const DELIVERY_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', required: true },
+    summary: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true },
+    by: { type: 'string', required: true },
+  },
+} as const
+
 const WORKSPACE_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -233,6 +245,7 @@ const WORKSPACE_RESULT_SCHEMA = {
     verifyConfigStatus: { type: 'string' },
     verifyConfigAudit: { type: 'array', items: { type: 'string' } },
     verifyConfigAuditError: { type: 'string' },
+    deliverySummary: DELIVERY_SUMMARY_SCHEMA,
   },
 } as const
 
@@ -311,9 +324,15 @@ export function registerWorkspaceTools(
   _initOperations: InitOperations,
   controller?: Pick<PortfolioControllerOperations, 'runRequirement'>,
 ): void {
+  // The delivery title + summary the Domain Lead writes through
+  // set-delivery-summary. It is a plugin-data record (never a ticket or a
+  // model summary) that the notification observer reads when it decides
+  // whether a delivery completion may produce a message.
+  const deliverySummaries = new DeliverySummaryStore()
+
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. get-verify-config reads this Workspace\'s verification config (including the optional per-slot setup environment convention and optional affected selection) and its audit trail (old -> new, reason, who, when); set-verify-config writes or partially updates the config\'s timing and per-slot command / timeoutMs / optional setup / optional affected (changed-path -> test selection: command, timeoutMs, map) only after the human confirmed the candidate, records the non-empty reason with who and when, and only the bound Domain Lead may call it (invalid input or an unknown repository slot is refused readably). This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. set-delivery-summary records the human-readable delivery title and one-sentence summary (title + summary, both single-line) for one feature; only the bound Domain Lead may write it, and it is the only source of the delivery-complete message text: without that record no delivery message is sent, and no model summary or ticket digest is ever generated. get-verify-config reads this Workspace\'s verification config (including the optional per-slot setup environment convention and optional affected selection) and its audit trail (old -> new, reason, who, when); set-verify-config writes or partially updates the config\'s timing and per-slot command / timeoutMs / optional setup / optional affected (changed-path -> test selection: command, timeoutMs, map) only after the human confirmed the candidate, records the non-empty reason with who and when, and only the bound Domain Lead may call it (invalid input or an unknown repository slot is refused readably). This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -332,6 +351,7 @@ export function registerWorkspaceTools(
           'run-requirement',
           'get-verify-config',
           'set-verify-config',
+          'set-delivery-summary',
         ],
         required: true,
         description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
@@ -342,7 +362,7 @@ export function registerWorkspaceTools(
       },
       title: {
         type: 'string',
-        description: localizeHostText(ctx, 'Display title used when creating, importing or migrating a new Workspace. It must be unique among known Workspaces; a duplicate is refused and asks for a rename.', "创建、导入或迁移新 Workspace 时使用的显示标题。须在已有 Workspace 中唯一；重复时拒绝并要求改名。"),
+        description: localizeHostText(ctx, 'Display title used when creating, importing or migrating a new Workspace (it must be unique among known Workspaces; a duplicate is refused and asks for a rename), or the human-readable delivery title for set-delivery-summary.', "创建、导入或迁移新 Workspace 时使用的显示标题（须在已有 Workspace 中唯一；重复时拒绝并要求改名），或 set-delivery-summary 的交付人话标题。"),
       },
       binding: {
         type: 'string',
@@ -368,7 +388,11 @@ export function registerWorkspaceTools(
       },
       feature: {
         type: 'string',
-        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature, unarchive-feature and run-requirement actions. run-requirement also accepts the bound Workspace qualified id {workspaceTitle}.{feature}.', 'archive-feature、unarchive-feature 与 run-requirement 操作必填：.scratch/ 下的 feature 目录名。run-requirement 也接受绑定 Workspace 的限定 id {workspaceTitle}.{feature}。'),
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature, unarchive-feature, run-requirement and set-delivery-summary actions. run-requirement also accepts the bound Workspace qualified id {workspaceTitle}.{feature}.', 'archive-feature、unarchive-feature、run-requirement 与 set-delivery-summary 操作必填：.scratch/ 下的 feature 目录名。run-requirement 也接受绑定 Workspace 的限定 id {workspaceTitle}.{feature}。'),
+      },
+      summary: {
+        type: 'string',
+        description: localizeHostText(ctx, 'One human sentence saying what was delivered, for set-delivery-summary. It must be a single line (no line break) and is rendered verbatim as the first line of the three-line delivery message; it must not name internal directories, ticket ids, statuses or statistics. Required for set-delivery-summary; only the bound Domain Lead can write it.', 'set-delivery-summary 使用的一句话，说明交付了什么。必须单行（不能换行），会原样作为三行交付消息的第一行；不要写内部目录名、票号、状态或统计。set-delivery-summary 必填；只有绑定该 Workspace 的领域主责可写。'),
       },
       timing: {
         type: 'string',
@@ -389,7 +413,7 @@ export function registerWorkspaceTools(
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature, timing, repos, reason }, exec) {
+    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature, timing, repos, reason, summary: deliverySummaryText }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -478,6 +502,47 @@ export function registerWorkspaceTools(
             before: result.before,
             after: result.config,
           })],
+        }
+      }
+      if (action === 'set-delivery-summary') {
+        if (feature === undefined || feature.trim() === '') {
+          throw new Error('feature is required for set-delivery-summary')
+        }
+        if (title === undefined || title.trim() === '') {
+          throw new Error(
+            'title is required for set-delivery-summary: write one human-readable delivery heading',
+          )
+        }
+        if (deliverySummaryText === undefined || deliverySummaryText.trim() === '') {
+          throw new Error(
+            'summary is required for set-delivery-summary: write one human sentence saying what was delivered',
+          )
+        }
+        // Only the Domain Lead bound to this Workspace may write the delivery
+        // text; the Host resolves the binding from the calling Agent itself.
+        const bindingResult = await operations.requireBoundMain({
+          agent,
+          ...(path === undefined ? {} : { workspace: path }),
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        const written = await deliverySummaries.upsert({
+          workspace: bindingResult.workspace.root,
+          feature,
+          title,
+          summary: deliverySummaryText,
+          by: String(agent.session.header.id),
+        })
+        return {
+          action,
+          message: `Recorded the delivery summary for feature ${feature} (${written.created ? 'created' : 'updated'}): `
+            + `"${written.summary.title}". The next delivery-complete notification uses exactly this title and `
+            + 'summary; no model summary is generated.',
+          deliverySummary: {
+            title: written.summary.title,
+            summary: written.summary.summary,
+            updatedAt: written.summary.updatedAt,
+            by: written.summary.by,
+          },
         }
       }
       if (action === 'archive-feature' || action === 'unarchive-feature') {

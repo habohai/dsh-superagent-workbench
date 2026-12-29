@@ -23,9 +23,17 @@
  * human decision request (`src/human-decisions.ts`) with a human-readable title
  * and exactly four lines; the observation carries the feature's open requests
  * and each one becomes its own `run.needs-human` event. A request whose ticket
- * has left `needs-decision` produces nothing. `run.orchestrator-failed` (the
- * five durable orchestrator-failure kinds) and `run.completed` are the
- * remaining system-level events and keep their previous detection rules.
+ * has left `needs-decision` produces nothing.
+ *
+ * `run.completed` is a delivery result, not a progress report
+ * (human-friendly-notifications/04). It is detected only when the overall
+ * review passed, every counted ticket is done, and the Domain Lead has written
+ * a durable delivery title + summary (`src/delivery-notes.ts`). Without that
+ * record detection produces no event at all, so the Host can never fall back
+ * to a feature directory name, a ticket id or an automatic summary. The event
+ * carries only the two written values; the renderer turns them into three
+ * lines. `run.orchestrator-failed` (the five durable orchestrator-failure
+ * kinds) stays a short system-level alert.
  *
  * Detection is a pure function of the state the Host already keeps (Task
  * tickets, the run record, the recorded overall review and the explicit
@@ -178,6 +186,26 @@ export interface NotificationObservation {
   review?: NotificationReviewState
   /** The feature's open orchestrator-failure record, when one exists. */
   orchestratorFailure?: NotificationOrchestratorFailureState
+  /**
+   * The Domain Lead's written delivery title + summary, when one exists.
+   *
+   * Absent means the feature has no delivery text yet: a passing review then
+   * produces no `run.completed` event and therefore no message.
+   */
+  deliverySummary?: NotificationDeliverySummaryState
+}
+
+/**
+ * The two human-written values a delivery notification renders.
+ *
+ * No ticket fact, feature name, status list or count is part of it: the message
+ * is exactly a heading plus three lines, two of which are fixed copy.
+ */
+export interface NotificationDeliverySummaryState {
+  /** Human-readable heading. */
+  title: string
+  /** One sentence saying what was delivered. */
+  summary: string
 }
 
 /** One ticket fact carried by an event for template rendering. */
@@ -215,6 +243,12 @@ export interface NotifyEventReviewFact {
   cycle?: number
 }
 
+/** The two written values carried by a `run.completed` delivery event. */
+export interface NotifyEventDeliveryFact {
+  title: string
+  summary: string
+}
+
 /** The orchestrator-failure facts carried by a `run.orchestrator-failed` event. */
 export interface NotifyEventOrchestratorFailureFact {
   kind: OrchestratorFailureKind
@@ -241,6 +275,12 @@ export interface NotifyEvent {
   run?: NotifyEventRunFact
   /** Present on a `run.completed` event. */
   review?: NotifyEventReviewFact
+  /**
+   * Present on a `run.completed` event: the Domain Lead's written delivery
+   * title and one-sentence summary. The renderer emits only these plus fixed
+   * result / action lines, so no internal name, ticket id or statistic appears.
+   */
+  delivery?: NotifyEventDeliveryFact
   /** Present on a `run.orchestrator-failed` event. */
   orchestratorFailure?: NotifyEventOrchestratorFailureFact
   /**
@@ -344,6 +384,9 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.humanDecisions === undefined
       ? {}
       : { humanDecisions: observation.humanDecisions.map(normalizeHumanDecision) }),
+    ...(observation.deliverySummary === undefined
+      ? {}
+      : { deliverySummary: normalizeDeliverySummary(observation.deliverySummary) }),
   }
   const events: NotifyEvent[] = []
   events.push(...detectNeedsHuman(normalized))
@@ -426,9 +469,21 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
   })
 }
 
+/**
+ * Detect the feature's delivery completion.
+ *
+ * The event exists only when the Domain Lead wrote a delivery title + summary
+ * (human-friendly-notifications/04): the message is their two values plus two
+ * fixed lines, never an automatic summary of tickets or directories. A pass
+ * without that record is not silently turned into a progress report; the
+ * delivery message simply waits until the Domain Lead writes the text, and the
+ * same review-cycle state version is then still unsent.
+ */
 function detectCompleted(observation: NotificationObservation): NotifyEvent | undefined {
   const review = observation.review
   if (review === undefined || review.verdict !== 'pass') return undefined
+  const delivery = observation.deliverySummary
+  if (delivery === undefined) return undefined
   // A dropped ticket is a human decision to cancel it, not unfinished work
   // (the same rule as feature-state's done stage): it no longer belongs to the
   // Task set, so it neither blocks completion nor needs review coverage.
@@ -445,10 +500,11 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     workspace: observation.workspace,
     feature: observation.feature,
     stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
-    // Only the tickets that count as the delivery: the dropped ones are not
-    // done and must not make the rendered count claim they are.
-    tickets: completed.map(toEventTicket),
+    // No ticket facts: the delivery message must not name a ticket, a count or
+    // a status list. The written title + summary are the whole content.
+    tickets: [],
     review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
+    delivery: { title: delivery.title, summary: delivery.summary },
   }
 }
 
@@ -502,6 +558,15 @@ function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind 
   return value as OrchestratorFailureKind
 }
 
+function normalizeDeliverySummary(
+  delivery: NotificationDeliverySummaryState,
+): NotificationDeliverySummaryState {
+  return {
+    title: requireText(delivery.title, 'delivery summary title'),
+    summary: requireText(delivery.summary, 'delivery summary text'),
+  }
+}
+
 function normalizeHumanDecision(
   decision: NotificationHumanDecisionState,
 ): NotificationHumanDecisionState {
@@ -526,28 +591,6 @@ function normalizeTicket(ticket: NotificationTicketState): NotificationTicketSta
     execution,
     ...(ticket.blockedCause === undefined ? {} : { blockedCause: ticket.blockedCause }),
     ...(ticket.file === undefined ? {} : { file: ticket.file }),
-    ...(ticket.lastExecution === undefined ? {} : { lastExecution: ticket.lastExecution }),
-    ...(ticket.lastExecutionStatus === undefined ? {} : { lastExecutionStatus: ticket.lastExecutionStatus }),
-    ...(ticket.lastExecutionSummary === undefined ? {} : { lastExecutionSummary: ticket.lastExecutionSummary }),
-    ...(ticket.lastExecutionContinuation === undefined
-      ? {}
-      : { lastExecutionContinuation: ticket.lastExecutionContinuation }),
-    ...(ticket.lastExecutionUnresolved === undefined
-      ? {}
-      : { lastExecutionUnresolved: [...ticket.lastExecutionUnresolved] }),
-    ...(ticket.lastExecutionNeeds === undefined
-      ? {}
-      : { lastExecutionNeeds: [...ticket.lastExecutionNeeds] }),
-  }
-}
-
-function toEventTicket(ticket: NotificationTicketState): NotifyEventTicket {
-  return {
-    id: ticket.id,
-    ...(ticket.title === undefined ? {} : { title: ticket.title }),
-    execution: ticket.execution,
-    ...(ticket.file === undefined ? {} : { file: ticket.file }),
-    ...(ticket.blockedCause === undefined ? {} : { blockedCause: ticket.blockedCause }),
     ...(ticket.lastExecution === undefined ? {} : { lastExecution: ticket.lastExecution }),
     ...(ticket.lastExecutionStatus === undefined ? {} : { lastExecutionStatus: ticket.lastExecutionStatus }),
     ...(ticket.lastExecutionSummary === undefined ? {} : { lastExecutionSummary: ticket.lastExecutionSummary }),

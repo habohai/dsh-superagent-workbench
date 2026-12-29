@@ -99,6 +99,10 @@ export const DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS = false
  * an existing Config still validates after human-friendly-notifications/01
  * retired those event kinds. They name no sendable event any more, so they can
  * never let a message through: the retired kinds are gone, not switched off.
+ *
+ * The key and its values are unchanged by human-friendly-notifications/04: a
+ * human can still opt one event kind back into night delivery, but the default
+ * is an empty list so no kind — including needs-human — bypasses quiet hours.
  */
 export const QUIET_HOURS_ALLOW_VALUES = [
   'needs-human',
@@ -114,8 +118,15 @@ export const QUIET_HOURS_ALLOW_VALUES = [
 /** One accepted `quietHours.allow` value. */
 export type QuietHoursAllowValue = (typeof QUIET_HOURS_ALLOW_VALUES)[number]
 
-/** Default events still delivered immediately inside quiet hours: a person is waiting. */
-export const DEFAULT_NOTIFY_QUIET_HOURS_ALLOW: readonly QuietHoursAllowValue[] = ['needs-human']
+/**
+ * Default events still delivered immediately inside quiet hours: none.
+ *
+ * human-friendly-notifications/04 removed the old `needs-human` exception: a
+ * night decision is not more urgent than being left alone until the morning
+ * digest, and the spec says every notification kind obeys quiet hours. The
+ * `allow` key stays available for a chat that explicitly wants an exception.
+ */
+export const DEFAULT_NOTIFY_QUIET_HOURS_ALLOW: readonly QuietHoursAllowValue[] = []
 
 /** Coalescing-window settings (progress-notify/03). */
 export interface NotificationCoalesceConfig {
@@ -166,7 +177,7 @@ export interface NotificationQuietHoursConfig {
   start: string
   /** Local end time (`HH:MM`), exclusive. */
   end: string
-  /** Event kinds still delivered immediately inside the window. */
+  /** Event kinds still delivered immediately inside the window; empty by default. */
   allow: QuietHoursAllowValue[]
   /**
    * Local time the overnight digest is sent. Omitted means `end`: the policy

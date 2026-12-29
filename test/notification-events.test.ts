@@ -348,6 +348,7 @@ test('all tickets done plus a current pass review is run.completed', () => {
       ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
     ],
     review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['02-second', '01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     run: { status: 'completed', updatedAt: '2026-12-21T11:00:00.000Z' },
   }))
   assert.equal(events.length, 1)
@@ -356,7 +357,34 @@ test('all tickets done plus a current pass review is run.completed', () => {
   assert.equal(event.review?.verdict, 'pass')
   assert.equal(event.review?.cycle, 3)
   assert.equal(event.stateVersion, 'completed:review-3')
-  assert.equal(event.tickets.length, 2)
+  assert.deepEqual(event.tickets, [], 'the delivery message names no ticket')
+  assert.deepEqual(event.delivery, { title: 'Delivery title', summary: 'What was delivered.' })
+})
+
+test('a pass review without a written delivery summary produces no delivery event at all', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+  }))
+  assert.deepEqual(events, [],
+    'the Host never falls back to a feature name, a ticket id or an automatic summary')
+})
+
+test('the delivery event carries exactly the written title and summary', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'pass', cycle: 5, reviewedTaskIds: ['01-first'] },
+    deliverySummary: {
+      title: '  登录改造已完成  ',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0].delivery, {
+    title: '登录改造已完成',
+    summary: '新的登录流程已经上线，旧入口仍然可用。',
+  })
+  assert.deepEqual(events[0].tickets, [])
 })
 
 test('a pass review that misses a ticket is not a completion', () => {
@@ -366,6 +394,7 @@ test('a pass review that misses a ticket is not a completion', () => {
       ticket({ id: '02-second', execution: 'done' }),
     ],
     review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   }))
   assert.deepEqual(events, [])
 })
@@ -374,6 +403,7 @@ test('a pass review covering an extra ticket is not a completion', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'done' })],
     review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first', '02-removed'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   }))
   assert.deepEqual(events, [])
 })
@@ -382,6 +412,7 @@ test('a pass review of a feature with no tickets is not a completion', () => {
   const events = detectNotificationEvents(observation({
     tickets: [],
     review: { verdict: 'pass', cycle: 1 },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   }))
   assert.deepEqual(events, [])
 })
@@ -394,14 +425,14 @@ test('done tickets plus a dropped ticket and a pass review covering the done tic
       ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
     ],
     review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['02-second', '01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     run: { status: 'completed' },
   }))
   assert.equal(events.length, 1)
   const [event] = events
   assert.equal(event.kind, 'run.completed')
   assert.equal(event.stateVersion, 'completed:review-7')
-  assert.deepEqual(event.tickets.map(candidate => candidate.id), ['01-first', '02-second'],
-    'the cancelled ticket is not reported as a done ticket')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with a delivery result')
 })
 
 test('a dropped ticket does not let another non-done ticket count as complete', () => {
@@ -413,6 +444,7 @@ test('a dropped ticket does not let another non-done ticket count as complete', 
         ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
       ],
       review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     }))
     assert.equal(
       events.filter(event => event.kind === 'run.completed').length,
@@ -430,10 +462,12 @@ test('an all-dropped feature never produces run.completed', () => {
   assert.deepEqual(detectNotificationEvents(observation({
     tickets,
     review: { verdict: 'pass', cycle: 7, reviewedTaskIds: [] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   })), [], 'a pass reviewing nothing completes nothing')
   assert.deepEqual(detectNotificationEvents(observation({
     tickets,
     review: { verdict: 'pass', cycle: 7 },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   })), [], 'a pass without reviewedTaskIds completes nothing either')
 })
 
@@ -444,6 +478,7 @@ test('the pass review must cover exactly the non-dropped tickets', () => {
       ticket({ id: '06-dropped', execution: 'dropped' }),
     ],
     review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '06-dropped'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   })), [], 'a review that still counts the cancelled ticket is stale')
   assert.deepEqual(detectNotificationEvents(observation({
     tickets: [
@@ -452,6 +487,7 @@ test('the pass review must cover exactly the non-dropped tickets', () => {
       ticket({ id: '06-dropped', execution: 'dropped' }),
     ],
     review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   })), [], 'ignoring dropped tickets does not ignore a missing done ticket')
 })
 
@@ -459,6 +495,7 @@ test('a pass review is run.completed only; no needs-human findings event is adde
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 4 })],
     review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     run: { status: 'completed' },
   }))
   assert.deepEqual(events.map(event => event.kind), ['run.completed'])
@@ -657,6 +694,7 @@ test('orchestrator-failed adds to the current needs-human and completed events',
     ['run.completed', {
       tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
       review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+      deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     }],
   ]
   for (const [label, extra] of cases) {

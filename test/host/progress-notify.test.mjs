@@ -213,19 +213,39 @@ async function subscribe(runtime, workspace, feature = FEATURE) {
   })
 }
 
-function completedEvent(workspace, version, tickets = ['01-first']) {
+function completedEvent(workspace, version) {
   return {
     kind: 'run.completed',
     workspace,
     feature: FEATURE,
     stateVersion: version,
-    tickets: tickets.map(id => ({
-      id,
-      title: `${id} title`,
-      execution: 'done',
-      file: `.scratch/${FEATURE}/issues/${id}.md`,
-    })),
-    review: { verdict: 'pass', cycle: tickets.length === 1 ? 1 : 2 },
+    tickets: [],
+    review: { verdict: 'pass', cycle: Number(version.split('-').at(-1) ?? 1) },
+    delivery: {
+      title: '登录改造已完成',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
+  }
+}
+
+/**
+ * A hand-built deferred needs-human state; `deferred` still takes the
+ * coalescing window even though detection produces no such event any more.
+ */
+function deferredHumanEvent(workspace, cycle) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:review@findings@cycle-${cycle}`,
+    tickets: [{
+      id: '02-draft',
+      title: 'Draft follow-up',
+      execution: 'draft',
+      file: `.scratch/${FEATURE}/issues/02-draft.md`,
+    }],
+    review: { verdict: 'findings', cycle },
+    deferred: true,
   }
 }
 
@@ -529,7 +549,7 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
   }
 })
 
-test('a completed message is delivered as the fixed template with no model step', async () => {
+test('a completed message is delivered as the fixed three-line delivery with no model step', async () => {
   const { workspace } = await createFeatureWorkspace('completed-template')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -542,11 +562,15 @@ test('a completed message is delivered as the fixed template with no model step'
     const rendered = modules.send.renderNotification(event, 'en')
     const expectedPost = modules.lark.splitPostMarkdown(rendered)
     assert.equal(calls[0].title, expectedPost.title)
-    assert.equal(calls[0].title, '[Superagent delivery complete] demo', 'the completed heading is the real post title')
+    assert.equal(calls[0].title, '登录改造已完成', 'the heading is the Domain Lead-written delivery title')
     assert.equal(calls[0].markdown, expectedPost.body, 'the message body is the fixed template without its heading')
-    assert.match(calls[0].markdown, /^- \*\*feature:\*\* `demo`$/mu)
-    assert.match(calls[0].markdown, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 1 passed\.$/mu)
-    assert.match(calls[0].markdown, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
+    assert.equal(calls[0].markdown.trimEnd().split('\n').join('\n'), [
+      '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
+      '**The result:** the overall review passed.',
+      '**Do you need to do anything:** nothing to do.',
+    ].join('\n'), 'exactly three result lines')
+    assert.doesNotMatch(calls[0].markdown, /demo|01-first|\.scratch\//u,
+      'no internal directory, ticket id or statistic appears')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -608,10 +632,11 @@ test('a detected orchestrator failure reaches lark-cli urgently as a plain templ
     }
     assert.equal(calls.length, kinds.length)
     for (const [index, kind] of kinds.entries()) {
-      assert.equal(calls[index].title, '[Superagent orchestrator failed] demo')
-      assert.match(calls[index].markdown, new RegExp(`orchestrator failed \\(\`${kind}\`\\)`))
+      assert.equal(calls[index].title, '[Superagent orchestrator failed]')
+      assert.equal(calls[index].markdown.includes('demo'), false, 'the short alert names no feature directory')
       assert.match(calls[index].markdown, new RegExp(`the orchestrator failed with ${kind}`))
-      assert.match(calls[index].markdown, /^- \*\*What happened:\*\* /mu)
+      assert.match(calls[index].markdown, /^\*\*What happened:\*\* /mu)
+      assert.match(calls[index].markdown, /^\*\*What you need to do:\*\* /mu)
       assert.match(calls[index].markdown, /re-authorize or retry the run/u)
     }
     const replay = modules.events.detectNotificationEvents({
@@ -639,8 +664,8 @@ test('the coalescing window sends one message containing every event of one feat
   const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
-    await runtime.policy.submit(completedEvent(workspace, 'completed:review-2', ['01-first']))
-    await runtime.policy.submit(completedEvent(workspace, 'completed:review-3', ['02-second']))
+    await runtime.policy.submit(deferredHumanEvent(workspace, 2))
+    await runtime.policy.submit(deferredHumanEvent(workspace, 3))
 
     const early = await runtime.policy.tick({ now: Date.parse(NOW) + 9 * 60_000 })
     assert.equal(early.sent.length, 0)
@@ -650,11 +675,10 @@ test('the coalescing window sends one message containing every event of one feat
     assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].title, '[Superagent progress summary] demo has 2 event(s)', 'the coalesced heading is the real post title')
-    assert.match(calls[0].markdown, /^- \[\*\*delivery complete\*\*\] /mu, 'the event kind is a bold label')
+    assert.match(calls[0].markdown, /^- \[\*\*needs a human\*\*\] /mu, 'the event kind is a bold label')
     assert.match(calls[0].markdown, /^\*\*What you need to do:\*\*$/mu)
     assert.match(calls[0].markdown, /produced 2 event\(s\) inside the coalescing window/u)
-    assert.match(calls[0].markdown, /01-first/u)
-    assert.match(calls[0].markdown, /02-second/u)
+    assert.match(calls[0].markdown, /02-draft/u)
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
@@ -702,7 +726,7 @@ test('the token bucket folds the seventh message into one digest delivered on th
   }
 })
 
-test('quiet hours deliver needs-human at night and exactly one digest on the 08:00 tick', async () => {
+test('quiet hours hold every kind at night, then send one digest plus the delivery result at 08:00', async () => {
   const { workspace } = await createFeatureWorkspace('policy-quiet-hours')
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
@@ -711,8 +735,8 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
   try {
     await subscribe(runtime, workspace)
     const human = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#5'))
-    assert.equal(human.outcome, 'sent', 'needs-human is still immediate at night')
-    assert.equal(calls.length, 1)
+    assert.equal(human.outcome, 'buffered', 'no kind bypasses quiet hours by default')
+    assert.equal(calls.length, 0, 'nothing is delivered at night')
 
     await runtime.policy.submit(completedEvent(workspace, 'completed:review-2'))
     await runtime.policy.submit({
@@ -727,23 +751,25 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
         at: '2026-12-21T15:30:00.000Z',
       },
     })
-    assert.equal(calls.length, 1, 'the other kinds wait at night')
 
     const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 2)
+    assert.equal(waiting.pending.length, 3, 'a decision, a delivery and a failure all wait')
     assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
     assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
 
     runtime.clock.now = morning
     const early = await runtime.policy.tick({ now: morning - 60_000 })
-    assert.equal(early.sent.length, 0, 'nothing goes out before 08:00')
-    assert.equal(calls.length, 1)
+    assert.equal(early.sent.length + early.digests.length, 0, 'nothing goes out before 08:00')
+    assert.equal(calls.length, 0)
 
     const tick = await runtime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'one digest covers both night events')
+    assert.equal(tick.digests.length, 1, 'one digest covers the decision and the failure')
+    assert.equal(tick.sent.length, 1, 'the delivery result is its own message')
     assert.equal(calls.length, 2)
+    assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
+    assert.equal(calls[0].markdown.trimEnd().split('\n').length, 3, 'three result lines')
     assert.match(calls[1].title, /^\[Superagent event digest\] /u, 'the digest heading is the real post title')
-    assert.match(calls[1].markdown, /^- \[\*\*delivery complete\*\*\] /mu)
+    assert.match(calls[1].markdown, /^- \[\*\*needs a human\*\*\] /mu)
     assert.match(calls[1].markdown, /^- \[\*\*orchestrator failed\*\*\] /mu)
     assert.match(calls[1].markdown, /^\*\*What you need to do:\*\*$/mu)
     assert.match(calls[1].markdown, /folded into this single digest/u)
@@ -1104,6 +1130,20 @@ test('the Host notification observer assembles the real ticket, run and review s
       },
     },
   }), 'utf8')
+  await writeFile(join(dataDir, 'delivery-summaries.json'), JSON.stringify({
+    version: 1,
+    summaries: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        title: '登录改造已完成',
+        summary: '新的登录流程已经上线，旧入口仍然可用。',
+        by: 'observer-main',
+        createdAt: '2026-12-22T00:02:00.000Z',
+        updatedAt: '2026-12-22T00:02:00.000Z',
+      },
+    },
+  }), 'utf8')
   await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
     version: 1,
     reviews: {
@@ -1132,14 +1172,18 @@ test('the Host notification observer assembles the real ticket, run and review s
   assert.equal(observation.run?.status, 'completed')
   assert.equal(observation.review?.verdict, 'pass')
   assert.equal(observation.review?.cycle, 1)
-  assert.deepEqual(
-    modules.events.detectNotificationEvents(observation).map(event => event.kind),
-    ['run.completed'],
-  )
+  assert.deepEqual(observation.deliverySummary, {
+    title: '登录改造已完成',
+    summary: '新的登录流程已经上线，旧入口仍然可用。',
+  }, 'the observer reads the Domain Lead-written delivery text')
+  const detected = modules.events.detectNotificationEvents(observation)
+  assert.deepEqual(detected.map(event => event.kind), ['run.completed'])
+  assert.deepEqual(detected[0].tickets, [], 'the delivery event names no ticket')
 
   const observed = await observer.observe(workspace, FEATURE)
   assert.deepEqual(observed.events.map(event => event.kind), ['run.completed'])
   assert.equal(observed.results.length, 1)
+  assert.deepEqual(observed.events[0].tickets, [], 'the delivery event names no ticket')
 })
 
 test('a ticket blocked transition calls the installed observer after the write succeeded', async () => {
@@ -1246,6 +1290,20 @@ test('the first Host boot silently seeds the completed baseline; a restart stays
     referenceTaskId: 'demo/01',
     requestFingerprint: `fingerprint-${cycle}`,
   })
+  await writeFile(join(dataDir, 'delivery-summaries.json'), JSON.stringify({
+    version: 1,
+    summaries: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        title: '登录改造已完成',
+        summary: '新的登录流程已经上线，旧入口仍然可用。',
+        by: 'observer-seed-main',
+        createdAt: at,
+        updatedAt: at,
+      },
+    },
+  }), 'utf8')
   await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
     version: 1,
     reviews: { [key]: passReview(1) },
@@ -1281,6 +1339,10 @@ test('the first Host boot silently seeds the completed baseline; a restart stays
     assert.equal(changed.seeded, false)
     assert.equal(changed.seededVersions, 0)
     assert.equal(changed.submitted, 1, 'the changed state version is submitted to the policy')
+    // The delivery is submitted at once; this Host has no lark-cli, so its
+    // fail-closed transport records a failed send instead of buffering.
+    assert.equal(changed.results[0].outcome === 'buffered', false,
+      'the new delivery never waits for the coalescing window')
   } finally {
     await second.close()
   }
@@ -1317,6 +1379,20 @@ async function findingsWorkspace(label) {
         updatedAt: '2026-12-22T00:01:00.000Z',
         maxConcurrent: 1,
         tasks: {},
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'delivery-summaries.json'), JSON.stringify({
+    version: 1,
+    summaries: {
+      [key]: {
+        workspace,
+        feature: FEATURE,
+        title: '登录改造已完成',
+        summary: '新的登录流程已经上线，旧入口仍然可用。',
+        by: 'observer-main',
+        createdAt: '2026-12-22T00:02:00.000Z',
+        updatedAt: '2026-12-22T00:02:00.000Z',
       },
     },
   }), 'utf8')
@@ -1407,7 +1483,7 @@ test('a blocked ticket and draft churn produce no human notification on the real
   assert.deepEqual(observed.results, [])
 })
 
-test('a needs-decision ticket alone is silent; an escalated four-line request is delivered at night', async () => {
+test('a needs-decision ticket alone is silent; an escalated four-line request is one delivered message', async () => {
   const { workspace } = await createFeatureWorkspace('needs-decision-night')
   const issues = join(workspace, '.scratch', FEATURE, 'issues')
   await writeFile(
@@ -1450,13 +1526,14 @@ test('a needs-decision ticket alone is silent; an escalated four-line request is
   assert.equal(events[0].deferred, undefined, 'an escalated request keeps the immediate path')
   assert.equal(events[0].tickets.length, 0, 'no ticket fact travels with the message')
 
-  const night = Date.parse('2026-12-22T23:30:00+08:00')
-  const runtime = await createRuntime(workspace, { now: night })
+  // Noon in the quiet-hours time zone: daytime, so the request is sent at once.
+  const daytime = Date.parse('2026-12-22T12:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: daytime })
   const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const submitted = await runtime.policy.submit(events[0])
-    assert.equal(submitted.outcome, 'sent', 'needs-human is in the default quiet-hours allow list')
+    assert.equal(submitted.outcome, 'sent', 'a daytime decision request is sent at once')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].title, 'Choose the write scope')
     assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [

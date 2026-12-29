@@ -55,6 +55,7 @@ import { registerWorkspaceRetroSkill } from './skills.js'
 import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
 import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend } from './notification-store.js'
+import { DeliverySummaryStore } from './delivery-notes.js'
 import {
   configuredFeishuGateway,
   createFeishuConversationDirectory,
@@ -105,6 +106,7 @@ export * from './notification-transport.js'
 export * from './notification-lark.js'
 export * from './notification-card.js'
 export * from './notification-card-callback.js'
+export * from './delivery-notes.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -401,6 +403,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     reviews: shared.finalReviewStore,
     workspaces: shared.store,
     notifications: notificationStore,
+    deliverySummaries: new DeliverySummaryStore(),
     policy: notificationPolicy,
     failures: () => readOrchestratorFailures(),
     warn: (message, detail) => ctx.logger.warn(message, detail),

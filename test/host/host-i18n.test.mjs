@@ -47,7 +47,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(workspace.parameters.properties.action.enum, [
       'list', 'inspect', 'detect', 'create', 'import', 'enter', 'release', 'add-repositories',
       'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement',
-      'get-verify-config', 'set-verify-config',
+      'get-verify-config', 'set-verify-config', 'set-delivery-summary',
     ], 'the action enum lists every Host operation')
     assert.deepEqual(
       workspace.parameters.properties.timing.enum,
@@ -56,6 +56,12 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     )
     assert.match(workspace.parameters.properties.reason.description, CJK, 'the verify-config reason description is Chinese')
     assert.match(workspace.parameters.properties.repos.description, CJK, 'the verify-config repos description is Chinese')
+    assert.match(workspace.parameters.properties.summary.description, CJK,
+      'the delivery-summary summary description is Chinese')
+    assert.match(workspace.parameters.properties.summary.description, /交付/u,
+      'the delivery-summary summary description names the delivery')
+    assert.match(workspace.description, /set-delivery-summary/u,
+      'the Chinese tool description documents the delivery-summary entry')
     assert.deepEqual(
       workspace.parameters.properties.binding.enum,
       ['reuse', 'new'],

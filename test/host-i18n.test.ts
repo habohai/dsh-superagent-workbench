@@ -82,6 +82,12 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /Worker 报 needs-decision/u)
 })
 
+test('the Chinese superagent_workspace description documents the delivery-summary entry', () => {
+  assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /set-delivery-summary/u)
+  assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /交付消息/u)
+  assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /人话标题/u)
+})
+
 test('every tool and skill definition file exports its own Chinese text', () => {
   const texts: Record<string, string> = {
     CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH,

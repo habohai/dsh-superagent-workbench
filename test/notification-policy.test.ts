@@ -112,24 +112,30 @@ async function harness(options: { config?: NotifyConfigInput } = {}): Promise<Ha
   }
 }
 
+/**
+ * One delivery-complete event with the Domain Lead's written title + summary.
+ *
+ * `tickets` is accepted so older call sites keep their shape, but a delivery
+ * result carries no ticket fact: the message is the two written values plus two
+ * fixed lines (human-friendly-notifications/04).
+ */
 function completedEvent(
   workspace: string,
   feature: string,
   version: string,
-  tickets: readonly string[],
+  _tickets: readonly string[] = [],
 ): NotifyEvent {
   return {
     kind: 'run.completed',
     workspace,
     feature,
     stateVersion: version,
-    tickets: tickets.map(id => ({
-      id,
-      title: `${id} title`,
-      execution: 'done',
-      file: `.scratch/${feature}/issues/${id}.md`,
-    })),
+    tickets: [],
     review: { verdict: 'pass', cycle: Number(version.split('-').at(-1) ?? 2) },
+    delivery: {
+      title: `${feature} delivery`,
+      summary: `Delivered the ${feature} change and verified it end to end.`,
+    },
   }
 }
 
@@ -183,7 +189,8 @@ test('the policy config defaults match the spec and can be overridden', () => {
   assert.equal(normalizeNotifyConfig().quietHours.enabled, true)
   assert.equal(normalizeNotifyConfig().quietHours.start, '22:00')
   assert.equal(normalizeNotifyConfig().quietHours.end, '08:00')
-  assert.deepEqual(normalizeNotifyConfig().quietHours.allow, ['needs-human'])
+  assert.deepEqual(normalizeNotifyConfig().quietHours.allow, [],
+    'no kind, including needs-human, bypasses quiet hours by default')
   assert.equal(normalizeNotifyConfig().quietHours.timeZone, 'Asia/Shanghai')
 })
 
@@ -220,31 +227,27 @@ test('the Host tick refills an existing bucket even when nothing is pending', as
   }
 })
 
-test('two completed events for one feature inside ten minutes send exactly one message', async () => {
+test('a delivery result is sent immediately as its own three-line message and never coalesced', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    h.setNow(NOW + MINUTE)
-    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['02-second']))
-
-    assert.equal(h.sent.length, 0, 'nothing is sent before the window expires')
-    const waiting = await h.store.read()
-    assert.equal(waiting.pending.length, 2)
-    assert.equal(waiting.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
-    assert.equal(waiting.pending[1].dueAt, new Date(NOW + 10 * MINUTE).toISOString(), 'the window is anchored at the first event')
-
-    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
-    assert.deepEqual(early.sent, [])
-    assert.equal(h.sent.length, 0)
-
-    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.sent.length, 1, 'one coalesced message, not one per event')
+    const first = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(first.outcome, 'sent', 'a delivery result does not wait for the ten-minute window')
+    assert.equal(first.buffered, 0)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /01-first/u)
-    assert.match(h.sent[0].text, /02-second/u)
-    assert.match(h.sent[0].text, /2 event/u)
-    assert.equal((await h.store.read()).pending.length, 0)
+    const lines = h.sent[0].text.split('\n').filter(line => line.trim() !== '')
+    assert.equal(lines.length, 4, 'a heading plus the three result lines')
+    assert.match(h.sent[0].text, /^## demo delivery$/mu)
+    assert.match(h.sent[0].text, /^\*\*What was delivered:\*\* Delivered the demo change/mu)
+    assert.match(h.sent[0].text, /^\*\*The result:\*\* the overall review passed\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*Do you need to do anything:\*\* nothing to do\.$/mu)
+    assert.doesNotMatch(h.sent[0].text, /01-first|\.scratch\/|\/Users\//u,
+      'no ticket id and no local path appears in the delivery message')
+
+    const second = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['02-second']))
+    assert.equal(second.outcome, 'sent')
+    assert.equal(h.sent.length, 2, 'each delivery result is one message of its own')
+    assert.deepEqual((await h.store.read()).pending, [])
   } finally {
     await h.close()
   }
@@ -280,9 +283,11 @@ test('run.orchestrator-failed bypasses the coalescing window and sends immediate
     ))
     assert.equal(result.outcome, 'sent')
     assert.equal(h.sent.length, 1, 'the orchestrator failure does not wait for the window')
-    assert.match(h.sent[0].text, /orchestrator failed \(`model-error`\)/u)
-    assert.match(h.sent[0].text, /model error/u)
-    assert.match(h.sent[0].text, /re-authorize or retry the run/u)
+    assert.match(h.sent[0].text, /^## \[Superagent orchestrator failed\]$/mu, 'a short alert heading')
+    assert.match(h.sent[0].text, /^\*\*What happened:\*\* the orchestrator stopped on a model error\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* open "waiting for you"/mu)
+    assert.doesNotMatch(h.sent[0].text, /feature：|feature:|Reply options|`model-error`/u,
+      'the alert names no feature directory, no raw kind token and has no four-line card')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
@@ -331,14 +336,13 @@ test('reaching the pending-buffer cap flushes the window early as one message', 
   const h = await harness({ config: { coalesce: { maxEvents: 2 } } })
   try {
     await h.subscribe()
-    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    await h.policy.submit(deferredHumanEvent(h.workspace, 2))
     assert.equal(h.sent.length, 0)
-    const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['02-second']))
+    const result = await h.policy.submit(deferredHumanEvent(h.workspace, 3))
 
     assert.equal(result.outcome, 'sent')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /01-first/u)
-    assert.match(h.sent[0].text, /02-second/u)
+    assert.match(h.sent[0].text, /02-draft/u, 'the early flush is one message covering both waiting events')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
@@ -349,7 +353,7 @@ test('a Config-overridden window changes when the coalesced message goes out', a
   const h = await harness({ config: { coalesce: { windowMs: 1_000 } } })
   try {
     await h.subscribe()
-    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    await h.policy.submit(deferredHumanEvent(h.workspace, 2))
     assert.equal((await h.store.read()).pending[0].dueAt, new Date(NOW + 1_000).toISOString())
 
     await h.policy.tick({ now: NOW + 999 })
@@ -404,13 +408,14 @@ test('the policy judges by the workspace switch AND the feature switch, not by a
 
     await h.store.run(state => setWorkspaceSwitch(state, { workspace: h.workspace, enabled: true }))
     const enabled = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    assert.equal(enabled.outcome, 'buffered', 'workspace switch on and the default-on feature switch allow delivery')
-    assert.equal(enabled.buffered, 1)
+    assert.equal(enabled.outcome, 'sent', 'workspace switch on and the default-on feature switch allow delivery')
+    assert.equal(enabled.buffered, 0, 'a delivery result is sent at once, not buffered')
+    assert.equal(h.sent.length, 1)
 
     await h.store.run(state => setFeatureSwitch(state, { workspace: h.workspace, feature: FEATURE, enabled: false }))
     const offFeature = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '02-second', 'needs-human:02-second@blocked#1'))
     assert.equal(offFeature.outcome, 'suppressed', 'a feature switch off suppresses even with the workspace switch on')
-    assert.equal((await h.store.read()).pending.length, 1, 'no new pending entry for the switched-off feature')
+    assert.equal((await h.store.read()).pending.length, 0, 'no new pending entry for the switched-off feature')
   } finally {
     await h.close()
   }
@@ -430,21 +435,18 @@ test('an unsubscribed feature produces no send and no pending entry', async () =
   }
 })
 
-test('the same state version is buffered and sent only once', async () => {
+test('the same delivery state version is sent only once', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const event = completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first'])
-    assert.equal((await h.policy.submit(event)).buffered, 1)
-    const duplicate = await h.policy.submit(event)
-    assert.equal(duplicate.buffered, 0)
-    assert.equal((await h.store.read()).pending.length, 1)
+    assert.equal((await h.policy.submit(event)).outcome, 'sent')
+    assert.equal(h.sent.length, 1)
 
-    await h.policy.tick({ now: NOW + 10 * MINUTE })
+    const duplicate = await h.policy.submit(event)
+    assert.equal(duplicate.outcome, 'suppressed', 'the already-sent version is not sent again')
     assert.equal(h.sent.length, 1)
-    const again = await h.policy.submit(event)
-    assert.equal(again.outcome, 'suppressed')
-    assert.equal(h.sent.length, 1)
+    assert.deepEqual((await h.store.read()).pending, [])
   } finally {
     await h.close()
   }
@@ -452,20 +454,20 @@ test('the same state version is buffered and sent only once', async () => {
 
 test('the coalesced template names every event and the digest caps each feature at two lines', () => {
   const events = [
-    completedEvent('/workspace/demo', FEATURE, 'completed:review-2', ['01-first']),
-    completedEvent('/workspace/demo', FEATURE, 'completed:review-3', ['02-second', '03-third']),
-    completedEvent('/workspace/demo', FEATURE, 'completed:review-4', ['04-fourth']),
+    deferredHumanEvent('/workspace/demo', 2),
+    deferredHumanEvent('/workspace/demo', 3),
+    deferredHumanEvent('/workspace/demo', 4),
   ]
   const coalesced = renderCoalescedNotification(events, 'en')
   assert.match(coalesced, /has 3 event\(s\)/u)
-  assert.match(coalesced, /01-first/u)
-  assert.match(coalesced, /02-second/u)
-  assert.match(coalesced, /04-fourth/u)
+  assert.match(coalesced, /02-draft/u)
 
   const digest = renderDigestNotification(events, 'en')
   assert.match(digest, /3 more event\(s\) were folded into this single digest/u)
   assert.match(digest, /1 more event\(s\) of this feature were folded/u)
-  assert.equal((digest.match(/^- \[\*\*delivery complete\*\*\] /gmu) ?? []).length, 2, 'a feature shows at most two event lines')
+  assert.ok((digest.match(/02-draft/u) ?? []).length <= 2,
+    'a feature shows at most two event lines; the rest is folded')
+  assert.match(digest, /1 more event\(s\) of this feature were folded/u)
 })
 
 /**
@@ -650,7 +652,7 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     await h.subscribe()
     let clock = NOW
     h.setNow(clock)
-    const event = completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first'])
+    const event = deferredHumanEvent(h.workspace, 2)
     assert.equal((await h.policy.submit(event)).outcome, 'buffered')
 
     const throttle = createNotificationPolicyTickThrottle(input => h.policy.tick(input), { now: () => clock })
@@ -672,8 +674,8 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     const flush = await throttle()
     assert.equal(flush?.sent.length, 1)
     assert.equal(h.sent.length, 1, 'the message goes out at the next allowed tick, 30 seconds after dueAt')
-    assert.match(h.sent[0].text, /overall review cycle 2 passed/u)
-    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\//mu, 'the completed template carries no local entry path')
+    assert.match(h.sent[0].text, /02-draft/u)
+    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\//mu, 'the rendered message carries no local entry path')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
