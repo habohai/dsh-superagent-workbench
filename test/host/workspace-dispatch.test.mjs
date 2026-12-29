@@ -129,6 +129,19 @@ function createDispatchAdapter() {
     const messages = options.messages ?? []
     const last = messages.at(-1)
 
+    // A Domain Lead handoff is a Host notification card, not a human
+    // /workspace-dispatch message. Read the pair from the card and authorize
+    // exactly that pair: the card is the authorization evidence.
+    if (last?.role === 'user' && last.source?.kind === 'superagent-session-notification'
+      && last.source?.notification === 'requirement-handoff') {
+      const card = JSON.parse(lastMessageText(last))
+      const items = [{ workspace: card.a.ws, feature: card.a.f }]
+      scenario.authorizedItems = items
+      yield* emitToolCall(PORTFOLIO_TOOL, { action: 'batch_authorize', items }, toolCallId())
+      step = 3
+      return
+    }
+
     // A fresh human /workspace-dispatch invocation (the Host injected the
     // workspace-dispatch skill) starts a new scripted dispatch flow.
     if (last?.role === 'user' && last.source?.kind === 'skill-invocation'
@@ -737,23 +750,26 @@ test('a Domain Lead /workspace-dispatch <feature> hands the requirement to the c
     'the Host returned the handed-to-controller result to the Domain Lead',
   )
 
-  // The queued message the controller received is the normal human
-  // /workspace-dispatch line plus the exact handoff marker.
+  // The controller received one Host-authored requirement handoff card. It
+  // replaces the old human /workspace-dispatch relay text as the authorization
+  // evidence; no skill invocation is injected for it.
   const controllerEvents = controller.session.snapshotEvents()
   const handoffMessages = controllerEvents.filter(event => event.type === 'user/message'
-    && JSON.stringify(event.data.content ?? '').includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'))
-  assert.ok(handoffMessages.length >= 1, 'the controller received the queued /workspace-dispatch handoff')
-  const handoffText = JSON.stringify(handoffMessages.at(-1).data.content ?? '')
-  assert.ok(handoffText.includes('domain lead dispatch workbench.demo'),
-    'the queued line names the bound Workspace title and the feature')
-  assert.ok(handoffText.includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'),
-    'the queued message carries the exact workspace/feature marker')
-  assert.ok(
-    controllerEvents.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-dispatch'),
-    'the controller Session reads the relayed message as a fresh human workspace-dispatch invocation',
-  )
+    && event.data.source?.kind === 'superagent-session-notification'
+    && event.data.source?.notification === 'requirement-handoff')
+  assert.ok(handoffMessages.length >= 1, 'the controller received the requirement handoff card')
+  const handoffMessage = handoffMessages.at(-1)
+  const handoffText = handoffMessage.data.content
+    .filter(block => block?.type === 'text').map(block => block.text).join('')
+  const handoffCard = JSON.parse(handoffText)
+  assert.equal(handoffCard.k, 'requirement-handoff')
+  assert.equal(handoffCard.a.ws, target.workspace, 'the card names the bound Workspace root')
+  assert.equal(handoffCard.a.wt, 'domain lead dispatch workbench', 'the card names the bound Workspace title')
+  assert.equal(handoffCard.a.f, 'demo', 'the card names the feature')
+  assert.equal(handoffCard.a.by, 'domain-lead', 'the card records that the Domain Lead relayed it')
+  assert.match(handoffCard.n, /batch_authorize/u, 'the card states the next action')
+  assert.equal(handoffText.includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'), false,
+    'the old panel relay marker is gone')
 
   // Only the controller wrote the batch: the Domain Lead issued no grant and
   // no batch, so the authorization evidence is consumed in the controller log.
