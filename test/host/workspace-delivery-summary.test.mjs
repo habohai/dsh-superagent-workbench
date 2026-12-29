@@ -12,13 +12,14 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, realpath } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { openRealHost } from './helpers/host.mjs'
 import { callPanel, callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { waitFor } from './helpers/workspace-run-script.mjs'
 
 const TOOL = 'superagent_workspace'
 const FEATURE = 'demo'
@@ -36,6 +37,7 @@ before(async () => {
   modules = {
     delivery: await import(pathToFileURL(join(host.workspace, 'lib', 'delivery-notes.js')).href),
     events: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-events.js')).href),
+    observer: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-observer.js')).href),
     render: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-render.js')).href),
   }
   // import / create bind a fresh Domain Lead and queue its handover prompt; the
@@ -202,4 +204,72 @@ test('a passing review without the written record produces no delivery event; wi
   ].join('\n'))
   assert.equal(text.includes(FEATURE), false, 'the internal feature directory never appears')
   assert.equal(text.includes('01-first'), false, 'no ticket id appears')
+})
+
+test('a successful write triggers exactly one observation of that feature; a refused write triggers none', async () => {
+  const { workspace, lead } = await boundWorkspace('delivery-trigger')
+  // The observer reads the feature's Task projection, so give the fixture a real
+  // (still empty) feature directory instead of its feature-not-found path.
+  await mkdir(join(workspace, '.scratch', FEATURE, 'issues'), { recursive: true })
+  const observer = ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  assert.ok(observer, 'the plugin installs the notification observer')
+  const observations = []
+  const rawObserve = observer.observe
+  observer.observe = function (observedWorkspace, observedFeature) {
+    const result = rawObserve.call(this, observedWorkspace, observedFeature)
+    observations.push({ workspace: observedWorkspace, feature: observedFeature, result })
+    return result
+  }
+  try {
+    // A refused write never reaches the upsert, so it must not observe either.
+    const intruder = await newAgent('delivery-trigger-intruder', workspace)
+    const refused = await callTool(ctx, intruder, TOOL, {
+      action: 'set-delivery-summary',
+      feature: FEATURE,
+      title: TITLE,
+      summary: SUMMARY,
+    })
+    assert.equal(refused.isError, true, 'another Session in the Workspace is still refused')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(observations.length, 0)
+    assert.equal(await storedSummary(workspace), undefined)
+
+    const first = await callTool(ctx, lead, TOOL, {
+      action: 'set-delivery-summary',
+      feature: FEATURE,
+      title: TITLE,
+      summary: SUMMARY,
+    })
+    assert.equal(first.isError, false, first.text)
+    await waitFor(() => observations.length === 1, 'the successful summary write to re-observe its feature')
+    assert.deepEqual(
+      { workspace: observations[0].workspace, feature: observations[0].feature },
+      { workspace, feature: FEATURE },
+      'the observation names the workspace and the feature the summary was written for',
+    )
+    const firstObservation = await observations[0].result
+    assert.equal(firstObservation.error, undefined, 'the installed observer ran its normal path')
+
+    // Every successful write triggers exactly one observation. Re-writing the
+    // same summary is the same state version, so the existing policy dedupe is
+    // the thing that decides not to send it again (covered in
+    // progress-notify.test.mjs against the real sender).
+    const repeated = await callTool(ctx, lead, TOOL, {
+      action: 'set-delivery-summary',
+      feature: FEATURE,
+      title: TITLE,
+      summary: SUMMARY,
+    })
+    assert.equal(repeated.isError, false, repeated.text)
+    await waitFor(() => observations.length === 2, 'the repeated summary write to re-observe its feature once')
+    assert.deepEqual(
+      { workspace: observations[1].workspace, feature: observations[1].feature },
+      { workspace, feature: FEATURE },
+    )
+    assert.equal((await observations[1].result).error, undefined)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(observations.length, 2, 'one observation per successful write, no more')
+  } finally {
+    observer.observe = rawObserve
+  }
 })
