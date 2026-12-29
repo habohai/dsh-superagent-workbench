@@ -738,3 +738,59 @@ test('each escalated decision request is one immediate message, never a merged s
     await h.close()
   }
 })
+
+/** One open major repair request event carrying the controller's written text. */
+function repairEvent(
+  workspace: string,
+  feature: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:repair:${id}@v${version}`,
+    itemKey: `repair:${id}`,
+    tickets: [],
+    majorRepair: {
+      id,
+      version,
+      task: `${feature}/06`,
+      title,
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('a major repair request is an immediate message with its own dedupe slot, never a merged summary', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const repair = repairEvent(h.workspace, FEATURE, 'rr-aaa', 1, 'Allow the extra write scope')
+    const decision = decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope')
+
+    const results = await h.policy.submitAll([repair, decision])
+    assert.deepEqual(results.map(result => result.outcome), ['sent', 'sent'])
+    assert.equal(h.sent.length, 2, 'the repair request and the decision are two messages')
+    assert.match(h.sent[0].text, /^## Allow the extra write scope$/mu)
+    assert.equal(h.sent[0].text.includes('Choose the write scope'), false)
+    assert.deepEqual((await h.store.read()).pending, [], 'a repair request never enters the coalescing window')
+
+    const repairReplay = await h.policy.submit(repair)
+    assert.equal(repairReplay.outcome, 'suppressed', 'the same request version is not re-sent')
+    const decisionReplay = await h.policy.submit(decision)
+    assert.equal(decisionReplay.outcome, 'suppressed', 'the two sources keep separate slots')
+    assert.equal(h.sent.length, 2)
+
+    const rewritten = repairEvent(h.workspace, FEATURE, 'rr-aaa', 2, 'Allow the extra write scope')
+    assert.equal((await h.policy.submit(rewritten)).outcome, 'sent')
+    assert.equal(h.sent.length, 3, 'a rewritten request version is one more message')
+  } finally {
+    await h.close()
+  }
+})

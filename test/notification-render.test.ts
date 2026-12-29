@@ -669,3 +669,80 @@ test('a detail message without readable detail data still names the ticket and t
   assert.match(renderHumanDecisionDetail(facts, 'zh'), /这条请求还没有执行记录/u)
   assert.match(renderHumanDecisionDetail(facts, 'en'), /has no execution record yet/u)
 })
+
+/** One open major repair request carrying the controller's written text. */
+function repairEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/Users/habo.hai/zdtc/code/ai-platform/feat-model-distillation-v2',
+    feature: FEATURE,
+    stateVersion: 'needs-human:repair:rr-aaa@v1',
+    itemKey: 'repair:rr-aaa',
+    tickets: [],
+    majorRepair: {
+      id: 'rr-aaa',
+      version: 1,
+      task: `${FEATURE}/06`,
+      title: '这处改动要不要扩大授权范围',
+      decide: '是否允许把这次修复改到授权边界之外的代码？',
+      whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+      recommendation: '先扩大这一处授权范围，再由领域主责收尾。',
+      howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起',
+    },
+    ...overrides,
+  }
+}
+
+test('a major repair request renders exactly the written title plus four lines', () => {
+  const event = repairEvent()
+  const zh = renderNotification(event, 'zh').trimEnd().split('\n')
+  assert.equal(zh[0], '## 这处改动要不要扩大授权范围')
+  assert.equal(zh[1], '')
+  assert.deepEqual(zh.slice(2), [
+    '**要你决定什么：** 是否允许把这次修复改到授权边界之外的代码？',
+    '**为什么现在需要你：** 不扩大范围，这次修复重跑仍会被拒绝。',
+    '**我的建议：** 先扩大这一处授权范围，再由领域主责收尾。',
+    '**你可以怎么回：** 回复 1 同意扩大 / 2 保持现状 / 3 先挂起',
+  ])
+  const en = renderNotification(event, 'en').trimEnd().split('\n')
+  assert.equal(en.length, 6, 'the same six lines in English')
+  assert.equal(en[0], '## 这处改动要不要扩大授权范围', 'the written title is verbatim')
+})
+
+test('a repair-request message never renders a feature, ticket, Worker, path, error or tool name', () => {
+  const event = repairEvent({
+    tickets: [ticket({ lastExecutionSummary: LONG_SUMMARY, lastExecutionUnresolved: [UNRESOLVED] })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderNotification(event, language)
+    for (const technical of [
+      FEATURE,
+      `${FEATURE}/06`,
+      '.scratch/',
+      '/Users/',
+      'worker-session:',
+      'superagent_task',
+      'Reply options',
+      'Next step',
+    ]) {
+      assert.equal(text.includes(technical), false, `${language}: ${technical} is not in the message`)
+    }
+    assert.equal(hasMarkdownTable(text), false, `${language}: no table`)
+    assert.equal(text.trimEnd().split('\n').length, 6, `${language}: a heading and exactly four lines`)
+  }
+})
+
+test('a repair request survives the quiet-hours digest with its four written lines', () => {
+  const grouped = renderDigestNotification([repairEvent()], 'zh')
+  assert.match(grouped, /这处改动要不要扩大授权范围/u)
+  for (const line of [
+    '是否允许把这次修复改到授权边界之外的代码？',
+    '不扩大范围，这次修复重跑仍会被拒绝。',
+    '先扩大这一处授权范围，再由领域主责收尾。',
+    '回复 1 同意扩大 / 2 保持现状 / 3 先挂起',
+  ]) {
+    assert.ok(grouped.includes(line), `${line} survives the digest`)
+  }
+  assert.equal(grouped.includes('Reply options'), false, 'a written request never adds the generic 1/2/3 block')
+  assert.match(grouped, /回复 1 同意扩大/u, 'the written reply line is the action bullet')
+})

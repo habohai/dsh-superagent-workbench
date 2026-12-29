@@ -47,6 +47,7 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_open'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_revoke'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_advance'))
+  assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('requestRepair'))
   assert.match(prompt, /workspace-dispatch/)
   assert.match(prompt, /batch_authorize/)
   assert.match(prompt, /authority_status/)
@@ -62,6 +63,13 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /batch_advance/u)
   assert.match(prompt, /planRequired/u, 'the controller re-reads the current plan frontier before delegate')
   assert.match(prompt, /plan-stale/u, 'the controller knows the Host refuses a stale plan before granting')
+  assert.match(prompt, /humanTitle/u, 'the controller writes the human title for a major repair request')
+  assert.match(prompt, /humanHowToReply/u, 'the controller writes the fourth line too')
+  assert.match(prompt, /never a directory, ticket id, Worker, UUID, raw error or tool name/u,
+    'the written text must stay human-readable')
+  assert.match(prompt, /routine request never notifies/u, 'a routine request produces no human notification')
+  assert.match(prompt, /Settling or closing the request stops the notification/u)
+  assert.match(prompt, /you may not approve or settle it/u, 'the controller never approves its own request')
 })
 
 function taskForPlan(id: string, execution: string, eligibility: string): TaskView {

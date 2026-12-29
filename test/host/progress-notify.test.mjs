@@ -53,6 +53,7 @@ before(async () => {
     transport: await load('notification-transport.js'),
     lark: await load('notification-lark.js'),
     decisions: await load('human-decisions.js'),
+    repairs: await load('repair-requests.js'),
   }
 })
 
@@ -1608,4 +1609,88 @@ test('the controller whitelist lets the notification transport reach feishu_send
     disposeGateway()
     await controllerHandle.dispose()
   }
+})
+
+test('an open major repair request with the written lines is one delivered message; settling it stops it', async () => {
+  const { workspace } = await createFeatureWorkspace('repair-notify')
+  const ledger = new modules.repairs.RepairRequestStore()
+  const created = await ledger.run(state => modules.repairs.requestRepair(state, {
+    workspace,
+    feature: FEATURE,
+    task: `${FEATURE}/01`,
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: `.scratch/${FEATURE}/issues/01-first.md line 12: TypeError: undefined is not a function`,
+    suggestion: 'Ask the human before changing the boundary; see superagent_task.',
+    human: {
+      title: 'Allow the extra write scope',
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+    actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+  }))
+  assert.equal(created.request.human.version, 1)
+
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observation = await observer.buildObservation(workspace, FEATURE)
+  assert.deepEqual(observation.majorRepairRequests?.map(entry => entry.id), [created.request.id])
+  const events = modules.events.detectNotificationEvents(observation)
+  const repairEvent = events.find(event => event.majorRepair !== undefined)
+  assert.ok(repairEvent, 'an open major repair request with written text is one needs-human event')
+  assert.equal(repairEvent.tickets.length, 0, 'no ticket fact travels with the message')
+  assert.equal(repairEvent.stateVersion, `needs-human:repair:${created.request.id}@v1`)
+
+  // Noon in the quiet-hours time zone: daytime, so the request is sent at once.
+  const daytime = Date.parse('2026-12-22T12:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: daytime })
+  const calls = runtime.calls
+  try {
+    await subscribe(runtime, workspace)
+    const submitted = await runtime.policy.submit(repairEvent)
+    assert.equal(submitted.outcome, 'sent', 'a daytime repair request is sent at once')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].title, 'Allow the extra write scope')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** May this repair touch code outside the ticket write scope?',
+      '**Why this needs you now:** Without it the rerun is refused again.',
+      '**My recommendation:** Widen this one scope, then let the Domain Lead close it.',
+      '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    ], 'the delivered body is exactly the written title plus four lines')
+    for (const technical of [
+      created.request.id,
+      `${FEATURE}/01`,
+      'controller-session',
+      'src/private/scope.ts',
+      'TypeError',
+      'superagent_task',
+    ]) {
+      assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the body`)
+    }
+    assert.equal((await runtime.store.read()).pending.length, 0)
+
+    const replay = await runtime.policy.submit(repairEvent)
+    assert.equal(replay.outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the same request version is not re-sent')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+
+  // Settling the request removes the source: no new event, no new message.
+  await ledger.run(state => modules.repairs.settleRepairRequest(state, {
+    id: created.request.id,
+    status: 'accepted',
+    actor: { role: 'workspace-planning', sessionId: 'repair-notify-planning' },
+    workspaceMainSessionId: 'repair-notify-planning',
+    resolution: 'Approved after the written request.',
+  }))
+  const settled = await observer.buildObservation(workspace, FEATURE)
+  assert.equal(settled.majorRepairRequests, undefined, 'a settled request is not open')
+  assert.equal(
+    modules.events.detectNotificationEvents(settled).some(event => event.majorRepair !== undefined),
+    false,
+    'a settled request produces no event',
+  )
 })

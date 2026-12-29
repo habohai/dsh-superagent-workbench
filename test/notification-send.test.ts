@@ -1870,3 +1870,110 @@ test('the decision message has no technical field even when the event carries on
     await h.close()
   }
 })
+
+/** One open major repair request event carrying the controller's written text. */
+function repairEvent(workspace: string, id: string, version: number, title: string): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:repair:${id}@v${version}`,
+    itemKey: `repair:${id}`,
+    tickets: [],
+    majorRepair: {
+      id,
+      version,
+      task: '06',
+      title,
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('a major repair request is one card plus its four-line text with its own click slot', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = repairEvent(h.workspace, 'rr-aaa', 1, 'Allow the extra write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'a written repair request reuses the decision card')
+    const card = message.card as {
+      config: Record<string, unknown>
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; layout?: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }>
+    }
+    assert.equal(card.header.title.content, 'Allow the extra write scope')
+    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+    const rows = card.elements.filter(element => element.tag === 'action')
+    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'the same phone layout')
+    assert.equal(message.text, renderNotification(event, 'en'))
+    assert.equal(message.text.trimEnd().split('\n').length, 6)
+    const serializedCard = JSON.stringify(card)
+    for (const technical of ['06', 'demo', '.scratch/', 'needs-decision', 'superagent_task']) {
+      assert.equal(serializedCard.includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const records = Object.values((await h.store.read()).cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'repair:rr-aaa', 'the repair source keeps its own dedupe slot')
+    assert.equal(records[0].detail?.requestId, 'rr-aaa')
+    assert.equal(records[0].detail?.task, 'demo/06')
+    assert.equal(
+      await h.operations.needsSend(
+        key(h, { eventKind: 'run.needs-human', itemKey: 'repair:rr-aaa' }),
+        event.stateVersion,
+      ),
+      false,
+      'the delivered version is recorded under the repair slot',
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('a major repair request without a ready consumer is clean four-line text with no dead buttons', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => false },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = repairEvent(h.workspace, 'rr-aaa', 1, 'Allow the extra write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined)
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(transport.sent[0].text.includes(deadButton), false)
+    }
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no fake detail entry is recorded')
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines/u.test(message)),
+      'the warning names the four written lines, not the legacy 1/2/3 block')
+  } finally {
+    await h.close()
+  }
+})

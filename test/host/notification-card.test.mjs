@@ -133,6 +133,28 @@ function decisionEvent(id, version, title, overrides = {}) {
   }
 }
 
+/** One open major repair request with the controller's written title + four lines. */
+function repairEvent(id, version, title) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:repair:${id}@v${version}`,
+    itemKey: `repair:${id}`,
+    tickets: [],
+    majorRepair: {
+      id,
+      version,
+      task: '06',
+      title,
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
 function callbackEvent(actionId, choice = 'act', overrides = {}) {
   return {
     type: 'card.action.trigger',
@@ -505,6 +527,66 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   const stored = (await readState()).cardActions[actionId]
   assert.equal(stored.detail.sends.filter(entry => entry.sent === true).length, 1)
   assert.equal(stored.consumed, undefined, 'a detail click leaves the choice buttons usable')
+})
+
+test('fake lark-cli: a major repair request card is the written four lines and its click only replies', async () => {
+  const before = (await cardSends()).length
+  const event = repairEvent('rr-host-01', 1, 'Allow the extra write scope')
+  const published = await sender.publish(event)
+  assert.equal(published.results[0].outcome, 'sent')
+
+  const sends = await cardSends()
+  assert.equal(sends.length, before + 1, 'the repair request is its own card')
+  const card = JSON.parse(sends.at(-1).stdin)
+  assert.equal(card.header.title.content, 'Allow the extra write scope')
+  assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+  const rows = card.elements.filter(element => element.tag === 'action')
+  assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'the same 2x2 phone layout')
+  const buttons = rows.flatMap(row => row.actions ?? [])
+  assert.equal(buttons.length, 4)
+  assert.deepEqual(buttons.map(button => button.text.content), [
+    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+  ])
+  assert.deepEqual(card.elements[0].content.split('\n'), [
+    '**What you need to decide:** May this repair touch code outside the ticket write scope?',
+    '**Why this needs you now:** Without it the rerun is refused again.',
+    '**My recommendation:** Widen this one scope, then let the Domain Lead close it.',
+    '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  ], 'exactly the written four lines make up the body')
+  for (const technical of ['06', 'demo', '.scratch/', '/Users/', 'rr-host-01', 'needs-decision']) {
+    assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
+  }
+
+  const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+  const action = (await readState()).cardActions[actionId]
+  assert.ok(action, 'the delivered card records its action mapping')
+  assert.equal(action.itemKind, 'human-decision')
+  assert.equal(action.itemKey, 'repair:rr-host-01', 'the repair source keeps its own click slot')
+  assert.equal(action.detail.requestId, 'rr-host-01')
+  assert.equal(action.detail.task, 'demo/06')
+
+  const repairFile = join(host.home, 'data', 'dsh-superagent-workbench', 'repair-requests.json')
+  const ledgerBefore = await readText(repairFile)
+  // No callback token: the click is injected and recorded, the card itself is
+  // not rewritten (this test only needs the reply, not a new card render).
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', {
+    event_id: 'evt-card-host-repair-1',
+    token: undefined,
+  }))}\n`, 'utf8')
+  await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the repair choice message')
+  const [choiceText] = await controllerChoiceMessages(actionId)
+  assert.match(choiceText, /choice=act/u)
+  assert.match(choiceText, /stateVersion=needs-human:repair:rr-host-01@v1/u)
+  assert.match(choiceText, /decision "Allow the extra write scope"/u)
+  assert.ok(choiceText.includes(action.choiceSemantics.act), 'the complete choice semantics reached the controller')
+  assert.equal(choiceText.includes('"status"'), false, 'the click injects a reply, not an approval or a settle')
+  assert.equal(await readText(repairFile), ledgerBefore,
+    'clicking the card never writes the repair-request ledger')
+  assert.equal(
+    (await readState()).cardActions[actionId].consumed?.choice,
+    'act',
+    'the click is recorded on the card only',
+  )
 })
 
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {

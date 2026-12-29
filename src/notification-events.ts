@@ -25,6 +25,14 @@
  * and each one becomes its own `run.needs-human` event. A request whose ticket
  * has left `needs-decision` produces nothing.
  *
+ * An open `major` repair request that carries the Portfolio Controller's
+ * written title and four lines is the second escalation source
+ * (human-friendly-notifications/06). It produces its own `run.needs-human`
+ * event with the same written shape, versioned by the request id and the
+ * written block's `version`; a routine request, a settled request and a major
+ * request without a complete written block produce nothing, and the technical
+ * fields (`phenomenon` / `evidence`) are never rendered.
+ *
  * `run.completed` is a delivery result, not a progress report
  * (human-friendly-notifications/04). It is detected only when the overall
  * review passed, every counted ticket is done, and the Domain Lead has written
@@ -51,6 +59,8 @@
  */
 
 import type { HumanDecisionRequest } from './human-decisions.js'
+import { readRepairRequestHuman } from './repair-requests.js'
+import type { RepairRequest } from './repair-requests.js'
 import type { NotifyEventKind } from './notification-store.js'
 import type { OrchestratorFailureKind } from './orchestrator.js'
 
@@ -144,19 +154,18 @@ export interface NotificationOrchestratorFailureState {
 }
 
 /**
- * One escalated human decision request, as detection sees it.
+ * The written title and four lines every human-facing request renders.
  *
- * Only the fields the notification needs travel here. The stored record also
- * keeps a source reference and detail data (`src/human-decisions.ts`); neither
- * is rendered in the message, so a later "see details" entry never leaks a
- * ticket id, a Worker or a stack trace into the notification body.
+ * A needs-decision escalation and a major repair request carry the same five
+ * values and nothing else, so the Markdown body and the card are rendered from
+ * one shape regardless of who wrote it.
  */
-export interface NotificationHumanDecisionState {
-  /** Stable request id (`hd-…`), also the dedupe item. */
+export interface NotificationWrittenRequest {
+  /** Stable request id, also the dedupe item. */
   id: string
-  /** Explicit record version; a text update bumps it and notifies once more. */
+  /** Explicit version; a written-text update bumps it and notifies once more. */
   version: number
-  /** Feature-qualified Task ticket id the request was escalated for. */
+  /** Feature-qualified Task ticket id the request names; never rendered in the body. */
   task: string
   /** Human-readable title; the message heading. */
   title: string
@@ -164,11 +173,31 @@ export interface NotificationHumanDecisionState {
   decide: string
   /** Line 2: why this needs the person now. */
   whyNow: string
-  /** Line 3: the Domain Lead's recommendation. */
+  /** Line 3: the recommendation of whoever wrote the request. */
   recommendation: string
   /** Line 4: how the person can reply. */
   howToReply: string
 }
+
+/**
+ * One escalated human decision request, as detection sees it.
+ *
+ * Only the fields the notification needs travel here. The stored record also
+ * keeps a source reference and detail data (`src/human-decisions.ts`); neither
+ * is rendered in the message, so a later "see details" entry never leaks a
+ * ticket id, a Worker or a stack trace into the notification body.
+ */
+export interface NotificationHumanDecisionState extends NotificationWrittenRequest {}
+
+/**
+ * One open `major` repair request with the Portfolio Controller's written text,
+ * as detection sees it (human-friendly-notifications/06).
+ *
+ * The request's technical fields stay in the ledger: only the written title and
+ * four lines travel here, so the message can never name a directory, a ticket
+ * id, a Worker, a UUID, a raw error or a tool name.
+ */
+export interface NotificationRepairRequestState extends NotificationWrittenRequest {}
 
 /** One observation of everything the three events depend on. */
 export interface NotificationObservation {
@@ -180,6 +209,12 @@ export interface NotificationObservation {
   tickets: readonly NotificationTicketState[]
   /** The feature's escalated human decision requests; absent means none. */
   humanDecisions?: readonly NotificationHumanDecisionState[]
+  /**
+   * The feature's open `major` repair requests that carry a complete written
+   * title + four lines; absent means none. A request without that block and
+   * every routine request are absent here and never notify.
+   */
+  majorRepairRequests?: readonly NotificationRepairRequestState[]
   /** The feature's run record, when one exists. No current trigger reads it. */
   run?: NotificationRunState
   /** The latest recorded overall review, when one exists. */
@@ -290,6 +325,13 @@ export interface NotifyEvent {
    */
   humanDecision?: NotificationHumanDecisionState
   /**
+   * Present on the `run.needs-human` event of one open `major` repair request
+   * that carries the Portfolio Controller's written title + four lines. It is
+   * the same written shape as `humanDecision`; the renderer and the card read
+   * whichever is present, so both sources stay one message shape.
+   */
+  majorRepair?: NotificationRepairRequestState
+  /**
    * Dedupe item inside one event kind: each human decision request is its own
    * message, so `(chat, workspace, feature, kind)` alone would overwrite the
    * slot of the previous request and re-send it. Absent for every other event,
@@ -384,6 +426,9 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.humanDecisions === undefined
       ? {}
       : { humanDecisions: observation.humanDecisions.map(normalizeHumanDecision) }),
+    ...(observation.majorRepairRequests === undefined
+      ? {}
+      : { majorRepairRequests: observation.majorRepairRequests.map(normalizeRepairRequest) }),
     ...(observation.deliverySummary === undefined
       ? {}
       : { deliverySummary: normalizeDeliverySummary(observation.deliverySummary) }),
@@ -434,39 +479,117 @@ export function notificationHumanDecisionState(
  * update (new version) notifies once more.
  */
 function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
+  const events: NotifyEvent[] = []
   const tickets = new Map(
     observation.tickets
       .filter(ticket => ticket.execution === 'needs-decision')
       .map(ticket => [ticket.id, ticket] as const),
   )
-  if (tickets.size === 0) return []
-  const decisions = [...(observation.humanDecisions ?? [])]
-    .filter(decision => tickets.has(decision.task))
+  if (tickets.size > 0) {
+    const decisions = [...(observation.humanDecisions ?? [])]
+      .filter(decision => tickets.has(decision.task))
+      .sort((left, right) => left.id.localeCompare(right.id))
+    for (const decision of decisions) {
+      events.push({
+        kind: 'run.needs-human',
+        workspace: observation.workspace,
+        feature: observation.feature,
+        stateVersion: `needs-human:${decision.id}@v${decision.version}`,
+        itemKey: `decision:${decision.id}`,
+        // The message is the written title plus the four lines; no ticket fact
+        // is attached, so no technical field can leak into the rendered body and
+        // a legacy interactive card has no ticket item to draw.
+        tickets: [],
+        humanDecision: writtenValues(decision),
+      })
+    }
+  }
+  // An open major repair request is notified because it already carries the
+  // controller's written title + four lines. It never depends on a ticket
+  // state: the request itself is the source, and settling it removes the row.
+  const repairs = [...(observation.majorRepairRequests ?? [])]
     .sort((left, right) => left.id.localeCompare(right.id))
-  return decisions.map((decision) => {
-    const stateVersion = `needs-human:${decision.id}@v${decision.version}`
-    return {
+  for (const request of repairs) {
+    events.push({
       kind: 'run.needs-human',
       workspace: observation.workspace,
       feature: observation.feature,
-      stateVersion,
-      itemKey: `decision:${decision.id}`,
-      // The message is the written title plus the four lines; no ticket fact is
-      // attached, so no technical field can leak into the rendered body and a
-      // legacy interactive card has no ticket item to draw.
+      stateVersion: `needs-human:repair:${request.id}@v${request.version}`,
+      itemKey: `repair:${request.id}`,
       tickets: [],
-      humanDecision: {
-        id: decision.id,
-        version: decision.version,
-        task: decision.task,
-        title: decision.title,
-        decide: decision.decide,
-        whyNow: decision.whyNow,
-        recommendation: decision.recommendation,
-        howToReply: decision.howToReply,
-      },
-    }
-  })
+      majorRepair: writtenValues(request),
+    })
+  }
+  return events
+}
+
+/** The five written values of one request, without any source-specific field. */
+function writtenValues(request: NotificationWrittenRequest): NotificationWrittenRequest {
+  return {
+    id: request.id,
+    version: request.version,
+    task: request.task,
+    title: request.title,
+    decide: request.decide,
+    whyNow: request.whyNow,
+    recommendation: request.recommendation,
+    howToReply: request.howToReply,
+  }
+}
+
+/**
+ * Adapt one stored repair request to the observation shape, or undefined when
+ * it must not notify.
+ *
+ * Only an `open` `major` request with a complete written block qualifies. The
+ * technical fields are never read, so a request without the block cannot leak
+ * a raw excerpt into a message; a status change needs no extra work because the
+ * caller passes only open requests.
+ * @param request - the durable record.
+ * @returns only the fields detection and rendering read, or undefined.
+ */
+export function notificationRepairRequestState(
+  request: RepairRequest,
+): NotificationRepairRequestState | undefined {
+  if (request.risk !== 'major' || request.status !== 'open') return undefined
+  const human = readRepairRequestHuman(request)
+  if (human === undefined) return undefined
+  const workspace = typeof request.workspace === 'string' ? request.workspace.trim() : ''
+  const feature = typeof request.feature === 'string' ? request.feature.trim() : ''
+  if (workspace === '' || feature === '') return undefined
+  return {
+    id: requireText(request.id, 'repair request id'),
+    version: requireDecisionVersion(human.version),
+    task: qualifiedRepairTask(feature, request.task),
+    title: requireText(human.title, 'repair request title'),
+    decide: requireText(human.decide, 'repair request decide line'),
+    whyNow: requireText(human.whyNow, 'repair request why-now line'),
+    recommendation: requireText(human.recommendation, 'repair request recommendation line'),
+    howToReply: requireText(human.howToReply, 'repair request how-to-reply line'),
+  }
+}
+
+/**
+ * The feature-qualified ticket of one repair request.
+ *
+ * `requestRepair` accepts both `<NN>` and `<feature>/<NN>`; the card detail view
+ * names the ticket once, so a value that already carries the feature prefix is
+ * kept as written.
+ */
+function qualifiedRepairTask(feature: string, task: string): string {
+  const text = requireText(task, 'repair request task')
+  return text.startsWith(`${feature}/`) ? text : `${feature}/${text}`
+}
+
+/**
+ * The written request one needs-human event renders, whichever source it came
+ * from. Undefined means a legacy ticket-shaped snapshot, which keeps the 04
+ * template.
+ * @param event - one detected event.
+ * @returns the written title and four lines, or undefined.
+ */
+export function writtenHumanRequest(event: NotifyEvent): NotificationWrittenRequest | undefined {
+  return event.humanDecision ?? event.majorRepair
 }
 
 /**
@@ -579,6 +702,21 @@ function normalizeHumanDecision(
     whyNow: requireText(decision.whyNow, 'human decision why-now line'),
     recommendation: requireText(decision.recommendation, 'human decision recommendation line'),
     howToReply: requireText(decision.howToReply, 'human decision how-to-reply line'),
+  }
+}
+
+function normalizeRepairRequest(
+  request: NotificationRepairRequestState,
+): NotificationRepairRequestState {
+  return {
+    id: requireText(request.id, 'repair request id'),
+    version: requireDecisionVersion(request.version),
+    task: requireText(request.task, 'repair request task'),
+    title: requireText(request.title, 'repair request title'),
+    decide: requireText(request.decide, 'repair request decide line'),
+    whyNow: requireText(request.whyNow, 'repair request why-now line'),
+    recommendation: requireText(request.recommendation, 'repair request recommendation line'),
+    howToReply: requireText(request.howToReply, 'repair request how-to-reply line'),
   }
 }
 

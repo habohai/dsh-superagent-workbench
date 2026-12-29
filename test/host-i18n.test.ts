@@ -7,7 +7,10 @@ import { CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH } from '../src/context-brief-tools.js
 import { CONTEXT_TOOL_DESCRIPTION_ZH } from '../src/context-tools.js'
 import { FINAL_REVIEW_TOOL_DESCRIPTION_ZH } from '../src/final-review-tools.js'
 import { INIT_TOOL_DESCRIPTION_ZH } from '../src/init-tools.js'
-import { PORTFOLIO_TOOL_DESCRIPTION_ZH } from '../src/portfolio-controller-tools.js'
+import {
+  PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH,
+  PORTFOLIO_TOOL_DESCRIPTION_ZH,
+} from '../src/portfolio-controller-tools.js'
 import { REPAIR_SKILL_DESCRIPTION_ZH, REPAIR_TOOL_DESCRIPTION_ZH } from '../src/repair-command.js'
 import { RUN_RECOVERY_TOOL_DESCRIPTION_ZH } from '../src/run-recovery-tools.js'
 import {
@@ -86,6 +89,18 @@ test('the Chinese superagent_workspace description documents the delivery-summar
   assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /set-delivery-summary/u)
   assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /交付消息/u)
   assert.match(WORKSPACE_TOOL_DESCRIPTION_ZH, /人话标题/u)
+})
+
+test('the Chinese superagent_portfolio description documents the major repair human text', () => {
+  const repair = PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH
+  assert.match(repair, /humanTitle/u)
+  assert.match(repair, /humanDecide/u)
+  assert.match(repair, /humanHowToReply/u)
+  assert.match(repair, /四行/u)
+  assert.match(repair, /routine 请求永远不通知/u)
+  assert.match(repair, /结算或关闭后不再通知/u)
+  assert.match(repair, /绝不等于批准/u)
+  assert.match(PORTFOLIO_TOOL_DESCRIPTION_ZH, /delegate/u, 'the base description still documents the scheduling actions')
 })
 
 test('every tool and skill definition file exports its own Chinese text', () => {

@@ -34,6 +34,7 @@
 
 import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
+import { writtenHumanRequest } from './notification-events.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
   renderCoalescedNotification,
@@ -187,7 +188,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
   }
 
   /** What the text-only fallback of one event is, for the warning wording. */
-  const textFallbackShape = (event: NotifyEvent): string => (event.humanDecision === undefined
+  const textFallbackShape = (event: NotifyEvent): string => (writtenHumanRequest(event) === undefined
     ? 'the Markdown text with 1/2/3 options'
     : 'the four written lines')
 
@@ -418,7 +419,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
           warn(
             `superagent-workbench: the interactive card callback consumer is not ready, so the ${needed.length} `
               + `notification(s) for feature ${feature} fall back to `
-              + `${needed.some(event => event.humanDecision !== undefined) ? 'the four written lines' : 'the Markdown text with 1/2/3 options'}.`,
+              + `${needed.some(event => writtenHumanRequest(event) !== undefined) ? 'the four written lines' : 'the Markdown text with 1/2/3 options'}.`,
           )
         }
       }

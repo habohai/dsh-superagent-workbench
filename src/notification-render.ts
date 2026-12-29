@@ -43,6 +43,11 @@
  * table (Feishu `post` cannot render tables). `notification-send.ts` re-exports
  * the three renderers so existing imports keep working.
  *
+ * A major repair request (human-friendly-notifications/06) reuses that exact
+ * shape: `writtenHumanRequest` returns its written title and four lines, so the
+ * Markdown body, the coalesced/digest lines and the card are the same for both
+ * sources and no technical field is ever rendered.
+ *
  * All templates are deterministic in the Host language (`zh` or `en`) and
  * never depend on a model. Facts (ticket titles, feature names, cause text)
  * are rendered verbatim; nothing here decides whether a message should be sent.
@@ -50,8 +55,9 @@
 
 import type { HostLanguage } from './host-language.js'
 import type { HumanDecisionDetailFacts } from './human-decisions.js'
+import { writtenHumanRequest } from './notification-events.js'
 import type {
-  NotificationHumanDecisionState,
+  NotificationWrittenRequest,
   NotifyEvent,
 } from './notification-events.js'
 
@@ -126,19 +132,21 @@ export interface NeedsHumanCardContent {
 }
 
 /**
- * Render one escalated human decision request (human-friendly-notifications/02).
+ * Render one written human request: a needs-decision escalation
+ * (human-friendly-notifications/02) or an open major repair request
+ * (human-friendly-notifications/06).
  *
- * The message is exactly the written title plus the four lines the Domain Lead
- * wrote: what you need to decide, why this needs you now, my recommendation and
- * how you can reply. No ticket id, Worker, UUID, stack trace or tool name is
- * emitted, and the stored source / detail data is not rendered at all. The
- * four labels are fixed copy in the Host language; the four values are verbatim.
- * @param decision - the escalated request facts.
+ * The message is exactly the written title plus four lines: what you need to
+ * decide, why this needs you now, my recommendation and how you can reply. No
+ * ticket id, Worker, UUID, stack trace or tool name is emitted, and the stored
+ * source / detail data is not rendered at all. The four labels are fixed copy in
+ * the Host language; the four values are verbatim.
+ * @param decision - the written request facts.
  * @param language - Host output language.
  * @returns the message body: a heading and four lines.
  */
 export function renderHumanDecisionNotification(
-  decision: NotificationHumanDecisionState,
+  decision: NotificationWrittenRequest,
   language: HostLanguage,
 ): string {
   const labels = humanDecisionLineLabels(language)
@@ -241,12 +249,15 @@ export function renderNotification(
   summary?: string,
 ): string {
   switch (event.kind) {
-    case 'run.needs-human':
-      // An escalated request is the only production needs-human event; a
-      // legacy snapshot without one keeps the 04 ticket template.
-      return event.humanDecision === undefined
+    case 'run.needs-human': {
+      // Every production needs-human event carries a written request (a DL
+      // escalation or an open major repair request); a legacy snapshot without
+      // one keeps the 04 ticket template.
+      const written = writtenHumanRequest(event)
+      return written === undefined
         ? renderNeedsHumanNotification(event, language)
-        : renderHumanDecisionNotification(event.humanDecision, language)
+        : renderHumanDecisionNotification(written, language)
+    }
     case 'run.completed':
       return renderDeliveryNotification(event, language)
     case 'run.orchestrator-failed':
@@ -453,7 +464,7 @@ function markdownReplyOptions(events: readonly NotifyEvent[], language: HostLang
   const zh = language === 'zh'
   // A decision request already carries its own written reply line; the generic
   // 1 / 2 / 3 block belongs to the legacy ticket template only.
-  const human = events.filter(event => isNeedsHuman(event) && event.humanDecision === undefined)
+  const human = events.filter(event => isNeedsHuman(event) && writtenHumanRequest(event) === undefined)
   if (human.length === 0) return []
   const acts: string[] = []
   const declines: string[] = []
@@ -623,8 +634,9 @@ function markdownActionBullets(events: readonly NotifyEvent[], language: HostLan
   for (const event of events) {
     if (event.kind === 'run.completed') continue
     if (event.kind === 'run.needs-human') {
-      if (event.humanDecision !== undefined) {
-        pushUnique(bullets, sentenceEnd(event.humanDecision.howToReply, language))
+      const written = writtenHumanRequest(event)
+      if (written !== undefined) {
+        pushUnique(bullets, sentenceEnd(written.howToReply, language))
         continue
       }
       pushUnique(bullets, sentenceEnd(needsHumanNextStep(event, language), language))
@@ -743,7 +755,7 @@ export function renderDigestNotification(
  */
 function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[] {
   if (event.kind !== 'run.needs-human') return [`- ${eventSummary(event, language)}`]
-  if (event.humanDecision !== undefined) return decisionGroupedLines(event, language)
+  if (writtenHumanRequest(event) !== undefined) return decisionGroupedLines(event, language)
   const rows = needsHumanRows(event, language)
   if (rows.length === 0) {
     return [`- [**${kindLabel(event.kind, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
@@ -753,15 +765,15 @@ function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[]
 }
 
 /**
- * One escalated request inside a coalesced or digest message.
+ * One written request inside a coalesced or digest message.
  *
- * The quiet-hours digest is the only grouped shape a decision can reach (a
- * human configured the allow list to hold needs-human back at night). It still
- * shows the written title and the four lines, never a ticket fact, so the
- * content survives the digest unchanged.
+ * The quiet-hours digest is the only grouped shape a request can reach (a human
+ * configured the allow list to hold needs-human back at night). It still shows
+ * the written title and the four lines, never a ticket fact, so the content
+ * survives the digest unchanged.
  */
 function decisionGroupedLines(event: NotifyEvent, language: HostLanguage): string[] {
-  const decision = event.humanDecision
+  const decision = writtenHumanRequest(event)
   if (decision === undefined) return []
   const labels = humanDecisionLineLabels(language)
   const label = kindLabel(event.kind, language)
