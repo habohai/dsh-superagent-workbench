@@ -120,6 +120,8 @@ import { RunGrantStore, activeRunGrant } from './run-grant.js'
 import type { RunGrantState } from './run-grant.js'
 import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-authority.js'
 import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
+import { HumanDecisionStore, upsertHumanDecision } from './human-decisions.js'
+import type { HumanDecisionRequest } from './human-decisions.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -634,6 +636,44 @@ export interface TaskAnswerInput extends TaskQueryInput {
 }
 
 /**
+ * Input for the Domain Lead's explicit escalation of one `needs-decision`
+ * Ticket to a person (human-friendly-notifications/02).
+ *
+ * The title and the four lines are mandatory: the notification shows exactly
+ * what was written and nothing else. The Task's `**Execution:**` state is never
+ * changed.
+ */
+export interface TaskHumanDecisionInput extends TaskQueryInput {
+  task: string
+  /** Human-readable title; the message heading. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the Domain Lead's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply (at most three options). */
+  howToReply: string
+}
+
+/** Result of writing one human decision request. */
+export interface TaskHumanDecisionResult {
+  workspace: string
+  feature: string
+  /** The unchanged Task view. */
+  task: TaskView
+  /** The durable request that was created or updated. */
+  decision: HumanDecisionRequest
+  /** True only for the first write of this ticket's request. */
+  created: boolean
+  /** True when the human-facing text changed and `version` moved. */
+  versionChanged: boolean
+  /** True when anything was written (a brand-new request or an update). */
+  changed: boolean
+}
+
+/**
  * Input for resolving one `blocked` Task after a person fixed it by hand. The
  * disposition, the resolution note, and the evidence are all mandatory: the
  * resolution is appended to `## Executions` with `Worker: none`, and the Task
@@ -1037,6 +1077,12 @@ export interface TaskOperations {
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   /** Record the human answer and reopen a needs-decision Task to pending. */
   answer(input: TaskAnswerInput): Promise<TaskMutationResult>
+  /**
+   * Escalate one `needs-decision` Task to a person as a durable, four-line
+   * human decision request. Never changes the Task's execution state; only a
+   * bound Domain Lead may call it and only for a `needs-decision` Task.
+   */
+  requestHumanDecision(input: TaskHumanDecisionInput): Promise<TaskHumanDecisionResult>
   /** Record the human resolution of a blocked Task and move it to the disposition. */
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
@@ -1968,6 +2014,8 @@ export interface TaskExperienceDeps {
   timeoutMs?: number
   /** Readable warning sink for a failed lookup; defaults to the Host logger. */
   warn?: (message: string, detail?: unknown) => void
+  /** Durable human decision ledger; defaults to the plugin data file. */
+  decisions?: HumanDecisionStore
 }
 
 /** Resolve injection B's cause and files for one blocked ticket. */
@@ -2064,6 +2112,7 @@ export function createTaskOperations(
   const queues = new Map<string, Promise<void>>()
   const language = hostLanguage(ctx)
   const repairs = experience.repairs ?? new RepairRequestStore()
+  const decisions = experience.decisions ?? new HumanDecisionStore()
   const experienceTimeoutMs = experience.timeoutMs ?? EXPERIENCE_TIMEOUT_MS
   const warnExperience = experience.warn ?? ((message: string, detail?: unknown) => {
     ctx.logger.warn(message, detail)
@@ -2802,6 +2851,92 @@ export function createTaskOperations(
           task: buildTaskView(updated, refreshed, feature),
           changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async requestHumanDecision(input) {
+      const feature = normalizeFeature(input.feature)
+      if (input.task === undefined) {
+        throw new TaskOperationError(
+          'invalid-task-id',
+          'Task id is required for request_human_decision.',
+        )
+      }
+      const text = {
+        title: typeof input.title === 'string' ? input.title.trim() : '',
+        decide: typeof input.decide === 'string' ? input.decide.trim() : '',
+        whyNow: typeof input.whyNow === 'string' ? input.whyNow.trim() : '',
+        recommendation: typeof input.recommendation === 'string'
+          ? input.recommendation.trim()
+          : '',
+        howToReply: typeof input.howToReply === 'string' ? input.howToReply.trim() : '',
+      }
+      for (const [field, value] of Object.entries(text)) {
+        if (value !== '') continue
+        throw new TaskOperationError(
+          'invalid-request',
+          `A non-empty ${field} is required: the human notification is the written title plus `
+            + 'exactly four lines (what to decide / why now / my recommendation / how to reply).',
+          { field },
+        )
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; `
+              + 'fix the ticket before escalating it to a person.',
+          )
+        }
+        if (current !== 'needs-decision') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not needs-decision; a Worker report or a `
+              + 'Domain Lead state write is not a human decision, so only a needs-decision Task can be escalated.',
+            { from: current },
+          )
+        }
+        const view = buildTaskView(ticket, tickets, feature)
+        const latest = latestExecutionEntry(view.executionEntries)
+        const unresolved = latest?.unresolved?.map(item => item.trim()).filter(item => item !== '')
+        const needs = latest?.needs?.map(need => need.trim()).filter(need => need !== '')
+        // Writing the request never rewrites the ticket: `**Execution:**` stays
+        // needs-decision, the Worker stays whatever it was, and only the plugin
+        // data ledger changes.
+        const outcome = await decisions.run(state => upsertHumanDecision(state, {
+          workspace: root,
+          feature,
+          task: view.id,
+          ...text,
+          source: { kind: 'needs-decision', task: view.id, title: view.title },
+          details: {
+            execution: current,
+            ...(latest === undefined ? {} : { lastExecution: latest.execution }),
+            ...(latest?.status === undefined ? {} : { lastExecutionStatus: latest.status }),
+            ...(latest?.summary === undefined ? {} : { summary: latest.summary }),
+            ...(latest?.continuation === undefined ? {} : { continuation: latest.continuation }),
+            ...(unresolved === undefined || unresolved.length === 0 ? {} : { unresolved }),
+            ...(needs === undefined || needs.length === 0 ? {} : { needs }),
+            ...(view.file === undefined ? {} : { file: view.file }),
+          },
+          at: new Date().toISOString(),
+        }))
+        // The escalation is the notification trigger: the observer re-reads the
+        // ticket and the new request. A failed observation must never fail the
+        // successful write (the helper is fire-and-forget).
+        notifyFeatureChanged(root, feature)
+        return {
+          workspace: root,
+          feature,
+          task: view,
+          decision: outcome.request,
+          created: outcome.created,
+          versionChanged: outcome.versionChanged,
+          changed: outcome.changed,
         }
       })
     },

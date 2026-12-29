@@ -686,3 +686,47 @@ test('a malformed cardActions section is a readable state error, not a silent re
     })
   })
 })
+
+test('an optional itemKey splits one event kind into per-item dedupe slots', async () => {
+  const plain = key({ eventKind: 'run.needs-human' })
+  const first = key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' })
+  const second = key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-bbb' })
+  assert.notEqual(dedupeKey(first), dedupeKey(plain),
+    'a per-item slot never collides with the kind-wide slot')
+  assert.notEqual(dedupeKey(first), dedupeKey(second))
+  assert.deepEqual(parseDedupeKey(dedupeKey(first)), {
+    chatId: CHAT,
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.needs-human',
+    itemKey: 'decision:hd-aaa',
+  })
+  const decoded = parseDedupeKey(dedupeKey(plain))
+  assert.equal(decoded?.itemKey, undefined, 'a four-tuple key keeps its old meaning')
+  assert.equal(dedupeKey(first), JSON.stringify([
+    CHAT, WORKSPACE, 'demo', 'run.needs-human', 'decision:hd-aaa',
+  ]))
+
+  await withStateFile(async (_file, store) => {
+    await store.run((state) => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+    })
+    await store.run(state => notificationMarkSent(state, first, 'needs-human:hd-aaa@v1'))
+    const state = await store.read()
+    assert.equal(notificationNeedsSend(state, first, 'needs-human:hd-aaa@v1'), false)
+    assert.equal(notificationNeedsSend(state, second, 'needs-human:hd-bbb@v1'), true,
+      'another request still needs its own send')
+    await store.run(state => notificationMarkSent(state, second, 'needs-human:hd-bbb@v1'))
+    const both = await store.read()
+    assert.equal(notificationNeedsSend(both, first, 'needs-human:hd-aaa@v1'), false,
+      'the second request did not overwrite the first slot')
+    assert.equal(notificationNeedsSend(both, legacyKeyForSameChat(), 'needs-human:any'), true,
+      'the kind-wide slot stays independent and unused')
+  })
+})
+
+/** The kind-wide needs-human slot, which a per-item write must not touch. */
+function legacyKeyForSameChat(): NotificationKey {
+  return key({ eventKind: 'run.needs-human' })
+}

@@ -75,6 +75,13 @@ test('the repository has no central host description translation table', () => {
 
 const CJK = /[\u3400-\u9fff]/
 
+test('the Chinese superagent_task description documents the human escalation entry', () => {
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /request_human_decision/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /要你决定什么/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /不改变票的执行状态/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /Worker 报 needs-decision/u)
+})
+
 test('every tool and skill definition file exports its own Chinese text', () => {
   const texts: Record<string, string> = {
     CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH,

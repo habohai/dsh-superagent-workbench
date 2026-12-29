@@ -5,7 +5,14 @@ import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { TASK_TOOL_DESCRIPTION_ZH, TASK_TOOL_NAME, registerTaskTools } from '../src/task-tools.js'
 import { EXECUTION_STATES } from '../src/task-tickets.js'
-import type { LateDependencyHint, TaskBugReportResult, TaskMutationResult, TaskOperations, TaskView } from '../src/task-operations.js'
+import type {
+  LateDependencyHint,
+  TaskBugReportResult,
+  TaskHumanDecisionResult,
+  TaskMutationResult,
+  TaskOperations,
+  TaskView,
+} from '../src/task-operations.js'
 import type { TaskWorktreeOperations, TaskWorktreeResult } from '../src/task-worktree-operations.js'
 import type { TaskIntegrationOperations } from '../src/task-integration-operations.js'
 import type { ExternalIssueOperations } from '../src/external-issue-operations.js'
@@ -349,4 +356,145 @@ test('report_bug carries the read-only late-dependency hint in its result and me
   assert.equal(silent.message.includes(hint.hint), false)
   assert.ok(silent.message.endsWith('No near-duplicate tickets were found.'))
   assert.deepEqual(validateJsonSchemaValue(withoutHintDefinition.output.schema, silent), [])
+})
+
+function humanDecisionResult(): TaskHumanDecisionResult {
+  return {
+    workspace: '/workspace',
+    feature: 'demo',
+    task: taskView('needs-decision'),
+    decision: {
+      id: 'hd-0123456789abcdef01234567',
+      workspace: '/workspace',
+      feature: 'demo',
+      task: 'demo/10',
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      source: { kind: 'needs-decision', task: 'demo/10' },
+      details: { execution: 'needs-decision' },
+      version: 1,
+      createdAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    },
+    created: true,
+    versionChanged: true,
+    changed: true,
+  }
+}
+
+test('request_human_decision is a documented action with the four required lines', () => {
+  for (const preference of ['en', 'zh'] as const) {
+    const definition = registeredTaskTool(preference)
+    const properties = taskParameters(definition).properties ?? {}
+    assert.ok(properties.action?.enum?.includes('request_human_decision'),
+      `${preference}: the action enum exposes the DL escalation entry`)
+    assert.match(definition.description, /request_human_decision/u)
+    for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply'] as const) {
+      assert.equal(properties[field]?.type, 'string', `${preference}: ${field} is a string parameter`)
+      assert.ok((properties[field]?.description ?? '').trim() !== '', `${preference}: ${field} is documented`)
+    }
+    assert.match(properties.title?.description ?? '', /request_human_decision/u)
+    assert.deepEqual(
+      validateJsonSchemaValue(definition.parameters, {
+        action: 'request_human_decision',
+        feature: 'demo',
+        task: 'demo/10',
+        title: 'Choose the write scope',
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped.',
+        recommendation: 'Widen the scope.',
+        howToReply: 'Reply 1 or 2.',
+      }),
+      [],
+      `${preference}: the public schema accepts the escalation input`,
+    )
+  }
+})
+
+test('the Chinese request_human_decision copy names the four lines and the no-state-change promise', () => {
+  const definition = registeredTaskTool('zh')
+  const properties = taskParameters(definition).properties ?? {}
+  for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply'] as const) {
+    assert.match(properties[field]?.description ?? '', /四行/u, `${field} is described in Chinese`)
+  }
+  assert.match(properties.decide?.description ?? '', /要你决定什么/u)
+  assert.match(properties.whyNow?.description ?? '', /为什么现在需要你/u)
+  assert.match(properties.recommendation?.description ?? '', /我的建议/u)
+  assert.match(properties.howToReply?.description ?? '', /你可以怎么回/u)
+  assert.match(definition.description, /不改变票的执行状态/u)
+  assert.match(definition.description, /Worker 报 needs-decision/u)
+})
+
+test('request_human_decision forwards the written text and returns the record without a ticket change', async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const operations = {
+    async requestHumanDecision(input: Record<string, unknown>) {
+      calls.push(input)
+      return humanDecisionResult()
+    },
+  } as unknown as TaskOperations
+  const definition = registeredTaskDefinition(operations, {} as TaskWorktreeOperations)
+  const value = await definition.execute({
+    action: 'request_human_decision',
+    feature: 'demo',
+    task: 'demo/10',
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }, toolExec()) as {
+    message: string
+    changed: boolean
+    task: TaskView
+    humanDecision: Record<string, unknown>
+  }
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.feature, 'demo')
+  assert.equal(calls[0]?.task, 'demo/10')
+  assert.equal(calls[0]?.decide, 'Allow src/outside-scope.ts?')
+  assert.equal(calls[0]?.whyNow, 'The ticket stopped because the write scope is too narrow.')
+  assert.equal(calls[0]?.recommendation, 'Widen the write scope and rerun the ticket.')
+  assert.equal(calls[0]?.howToReply, 'Reply 1 to widen it / 2 to keep it / 3 to hold.')
+  assert.equal(value.changed, true)
+  assert.equal(value.task.execution, 'needs-decision')
+  assert.deepEqual(value.humanDecision, {
+    id: 'hd-0123456789abcdef01234567',
+    version: 1,
+    task: 'demo/10',
+    title: 'Choose the write scope',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    created: true,
+    versionChanged: true,
+  })
+  assert.match(value.message, /Created human decision request/u)
+  assert.match(value.message, /execution stays needs-decision/u)
+  assert.deepEqual(validateJsonSchemaValue(definition.output.schema, value), [])
+})
+
+test('request_human_decision refuses to run without its written text', async () => {
+  const definition = registeredTaskDefinition(
+    { requestHumanDecision: async () => humanDecisionResult() } as unknown as TaskOperations,
+    {} as TaskWorktreeOperations,
+  )
+  await assert.rejects(
+    () => definition.execute({ action: 'request_human_decision', feature: 'demo', task: 'demo/10' }, toolExec()),
+    /title is required for request_human_decision/u,
+  )
+  await assert.rejects(
+    () => definition.execute({
+      action: 'request_human_decision',
+      feature: 'demo',
+      task: 'demo/10',
+      title: 'Choose',
+    }, toolExec()),
+    /decide is required for request_human_decision/u,
+  )
 })

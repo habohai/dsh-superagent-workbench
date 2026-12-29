@@ -6,6 +6,8 @@ import { test } from 'node:test'
 import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
 import { finalReviewStateKey } from '../src/final-review.js'
 import type { FinalReviewRecord } from '../src/final-review.js'
+import { HumanDecisionStore, upsertHumanDecision } from '../src/human-decisions.js'
+import type { HumanDecisionRequest } from '../src/human-decisions.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotificationTicketViewLike } from '../src/notification-events.js'
 import {
@@ -80,6 +82,9 @@ interface Harness {
   root: string
   workspace: string
   store: NotificationStore
+  decisions: HumanDecisionStore
+  /** Write one escalated human decision request for the current ticket. */
+  escalate: (overrides?: Partial<HumanDecisionRequest>) => Promise<HumanDecisionRequest>
   observer: NotificationObserver
   /** Build a fresh observer over the same durable state (a simulated Host restart). */
   restart: () => NotificationObserver
@@ -104,6 +109,7 @@ async function harness(): Promise<Harness> {
     sessionId: SESSION,
   }])
   const store = new NotificationStore(join(root, 'notifications.json'))
+  const decisions = new HumanDecisionStore(join(root, 'human-decisions.json'))
   let clock = NOW
   const sent: NotifyTransportMessage[] = []
   const warnings: string[] = []
@@ -134,6 +140,24 @@ async function harness(): Promise<Harness> {
     root,
     workspace,
     store,
+    decisions,
+    escalate: async (overrides = {}) => {
+      const task = overrides.task ?? '01-first'
+      const outcome = await decisions.run(state => upsertHumanDecision(state, {
+        workspace,
+        feature: FEATURE,
+        task,
+        title: overrides.title ?? 'Choose the write scope',
+        decide: overrides.decide ?? 'Allow src/outside-scope.ts?',
+        whyNow: overrides.whyNow ?? 'The ticket stopped because the write scope is too narrow.',
+        recommendation: overrides.recommendation ?? 'Widen the write scope and rerun the ticket.',
+        howToReply: overrides.howToReply ?? 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        source: { kind: 'needs-decision', task },
+        details: { execution: 'needs-decision' },
+        at: new Date(NOW).toISOString(),
+      }))
+      return outcome.request
+    },
     observer: undefined as unknown as NotificationObserver,
     restart: () => undefined as unknown as NotificationObserver,
     tickets: [ticketView()],
@@ -191,6 +215,7 @@ async function harness(): Promise<Harness> {
       },
     },
     notifications: store,
+    decisions,
     policy,
     failures: async () => h.failures,
     warn: message => warnings.push(message),
@@ -448,7 +473,7 @@ test('the installed observer is what the state-transition helpers call, and the 
   assert.equal(batchCalls.length, 1)
 })
 
-test('a needs-decision observation is submitted immediately, and the same state is suppressed', async () => {
+test('an escalated needs-decision request is sent immediately, and the same version is suppressed', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -457,16 +482,27 @@ test('a needs-decision observation is submitted immediately, and the same state 
       executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
     })]
     h.reviews = {}
+
+    // The Worker-reported needs-decision ticket alone is silent.
+    const silent = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(silent.events, [], 'a needs-decision report the DL handles itself is not a human message')
+    assert.equal(h.sent.length, 0)
+
+    const request = await h.escalate()
     const first = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
-    assert.equal(first.events[0].deferred, undefined, 'needs-decision is the immediate needs-human path')
+    assert.equal(first.events[0].deferred, undefined, 'an escalated request takes the immediate path')
+    assert.equal(first.events[0].stateVersion, `needs-human:${request.id}@v1`)
     assert.equal(first.results[0].outcome, 'sent')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /the change needs src\/outside-scope\.ts/u)
+    assert.match(h.sent[0].text, /Choose the write scope/u)
+    assert.match(h.sent[0].text, /Allow src\/outside-scope\.ts\?/u)
+    assert.equal(h.sent[0].text.includes('the change needs src/outside-scope.ts'), false,
+      'the Worker summary is not part of the human message')
 
     const second = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(second.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the same needs-decision state is not re-sent')
+    assert.equal(h.sent.length, 1, 'the same request version is not re-sent')
   } finally {
     await h.close()
   }
@@ -554,7 +590,7 @@ test('an observer observation of 44 blocked plus 51 failed sends nothing', async
   }
 })
 
-test('a needs-decision reminder is not re-sent when its draft set changes', async () => {
+test('a decision reminder is not re-sent when its draft set changes; a new version is sent once', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -566,6 +602,7 @@ test('a needs-decision reminder is not re-sent when its draft set changes', asyn
       executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
     })
     h.tickets = [needsDecision, ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })]
+    const request = await h.escalate()
     const first = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
     assert.equal(first.results[0].outcome, 'sent')
@@ -574,7 +611,7 @@ test('a needs-decision reminder is not re-sent when its draft set changes', asyn
     h.tickets = [needsDecision]
     const finalised = await h.observer.observe(h.workspace, FEATURE)
     assert.equal(finalised.events[0].stateVersion, first.events[0].stateVersion,
-      'finalising the draft replays the same needs-decision state version')
+      'finalising an unrelated draft replays the same request version')
     assert.deepEqual(finalised.results.map(result => result.outcome), ['suppressed'])
     assert.equal(h.sent.length, 1)
 
@@ -584,6 +621,8 @@ test('a needs-decision reminder is not re-sent when its draft set changes', asyn
     assert.deepEqual(added.results.map(result => result.outcome), ['suppressed'])
     assert.equal(h.sent.length, 1)
 
+    // The Domain Lead did not rewrite its own request: a new execution entry on
+    // the ticket alone must not notify again.
     h.tickets = [{
       ...needsDecision,
       executionEntries: [
@@ -591,11 +630,20 @@ test('a needs-decision reminder is not re-sent when its draft set changes', asyn
         { execution: 5, status: 'needs-decision', summary: 'still waiting for the scope decision' },
       ],
     }]
+    const unchanged = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(unchanged.events[0].stateVersion, first.events[0].stateVersion,
+      'the version is the written request, not the ticket execution history')
+    assert.deepEqual(unchanged.results.map(result => result.outcome), ['suppressed'])
+
+    const updated = await h.escalate({
+      recommendation: 'Widen the write scope to src/outside-scope.ts and rerun this ticket.',
+    })
+    assert.equal(updated.id, request.id, 'the record id stays stable across an update')
+    assert.equal(updated.version, 2, 'a rewritten human-facing line is a new version')
     const changed = await h.observer.observe(h.workspace, FEATURE)
-    assert.notEqual(changed.events[0].stateVersion, first.events[0].stateVersion,
-      'a new execution entry is a different needs-decision state')
+    assert.equal(changed.events[0].stateVersion, `needs-human:${request.id}@v2`)
     assert.deepEqual(changed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent.length, 2, 'a new version notifies exactly once more')
   } finally {
     await h.close()
   }
@@ -681,6 +729,7 @@ test('a needs-decision reminder is still delivered immediately during quiet hour
       execution: 'needs-decision',
       executionEntries: [{ execution: 3, status: 'needs-decision', summary: 'choose the write scope' }],
     })]
+    await h.escalate()
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.events.map(event => event.kind), ['run.needs-human'])

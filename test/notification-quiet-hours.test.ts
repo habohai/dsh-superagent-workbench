@@ -1010,3 +1010,77 @@ test('the panel quiet-hours command is controller-only and persists the plugin-d
     await f.cleanup()
   }
 })
+
+/** One escalated human decision request event. */
+function decisionEvent(
+  workspace: string,
+  feature: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      task: `${feature}/03-decide`,
+      title,
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('an escalated decision request is let through at night by the default allow list', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT)
+    const sent = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
+    assert.equal(sent.outcome, 'sent', 'needs-human is in the default quiet-hours allow list')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## Choose the write scope$/mu)
+    assert.match(h.sent[0].text, /Allow src\/outside-scope\.ts\?/u)
+    assert.match(h.sent[0].text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
+    assert.equal(h.sent[0].text.includes('03-decide'), false)
+    assert.deepEqual(await h.pending(), [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision request held back by an empty allow list waits for the morning digest with its four lines', async () => {
+  const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
+  try {
+    await h.subscribe(CHAT)
+    const sent = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
+    assert.equal(sent.outcome, 'buffered', 'quiet hours hold the decision when the allow list excludes needs-human')
+    assert.equal(h.sent.length, 0)
+    const pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+    assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
+
+    h.setNow(AT_0800)
+    const ticked = await h.policy.tick({ now: AT_0800 })
+    assert.equal(ticked.sent.length + ticked.digests.length, 1,
+      'the morning digest carries exactly one message')
+    const text = h.sent[0].text
+    assert.match(text, /Choose the write scope/u)
+    assert.match(text, /Allow src\/outside-scope\.ts\?/u)
+    assert.match(text, /The ticket stopped because the write scope is too narrow\./u)
+    assert.match(text, /Widen the write scope and rerun the ticket\./u)
+    assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
+    assert.equal(text.includes('03-decide'), false, 'the digest still keeps ticket facts out')
+    assert.deepEqual(await h.pending(), [])
+  } finally {
+    await h.close()
+  }
+})

@@ -119,6 +119,17 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.match(task.parameters.properties.evidence.description, /验证分层/, 'the Chinese evidence description carries the verification layers')
     assert.match(task.parameters.properties.evidence.description, /不要重复跑该仓库的全量验证/)
     assert.match(task.parameters.properties.evidence.description, /verify\.timing 为 closeout 时/)
+    assert.ok(task.parameters.properties.action.enum.includes('request_human_decision'),
+      'the Chinese task action enum exposes the DL human escalation')
+    for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply']) {
+      assert.match(task.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(task.parameters.properties.decide.description, /要你决定什么/)
+    assert.match(task.parameters.properties.howToReply.description, /你可以怎么回/)
+    assert.match(task.description, /request_human_decision/, 'the Chinese task description names the escalation')
+    assert.match(task.description, /不改变票的执行状态/, 'the Chinese description promises no execution-state change')
+    assert.match(task.description, /Worker 报 needs-decision/, 'the Chinese description says a Worker report alone does not notify')
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
@@ -217,6 +228,15 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(task.parameters.properties.evidence.description, /Verification layers/, 'the English evidence description carries the verification layers')
     assert.match(task.parameters.properties.evidence.description, /do not repeat that repository's full verification/)
     assert.match(task.parameters.properties.evidence.description, /closeout/)
+    assert.ok(task.parameters.properties.action.enum.includes('request_human_decision'),
+      'the English task action enum exposes the DL human escalation')
+    for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply']) {
+      assert.equal(CJK.test(task.parameters.properties[field].description), false,
+        `the English ${field} description stays English`)
+    }
+    assert.match(task.description, /request_human_decision/)
+    assert.match(task.description, /exactly four lines/)
+    assert.match(task.description, /not a Worker reporting needs-decision/u)
     const notify = host.ctx.tools.get('superagent_notify')
     assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
     assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)

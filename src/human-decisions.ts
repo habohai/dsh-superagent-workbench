@@ -1,0 +1,602 @@
+/**
+ * Durable "human decision request" model (human-friendly-notifications/02).
+ *
+ * A Worker reporting `needs-decision` is the Domain Lead's cue to answer the
+ * question itself; it is not a human notification. Only when the Domain Lead
+ * cannot decide does it escalate through `superagent_task`'s
+ * `request_human_decision` action and write this record: one human-readable
+ * title plus exactly four lines
+ *
+ * 1. what you need to decide,
+ * 2. why this needs you now,
+ * 3. my recommendation,
+ * 4. how you can reply,
+ *
+ * a source reference back to the `needs-decision` ticket, and detail data for a
+ * later "see details" view. The notification is rendered from this record
+ * alone: the ticket id, the Worker, UUIDs, stack traces and tool names are
+ * never part of the message. Writing or updating the record never changes the
+ * ticket's `**Execution:**` state; only the Domain Lead can escalate, and only
+ * for a ticket that is already `needs-decision`.
+ *
+ * Storage is its own plugin data file (`human-decisions.json`) with the same
+ * `version: 1` shape and serialized read-modify-write + temporary-file-rename
+ * convention as `notifications.json`. The id is derived from
+ * `(workspace, feature, task)`, so an update keeps the id and bumps `version`;
+ * the notification dedupe keys on `id@version`, so re-observing one record is
+ * sent once and a real text update is sent once more.
+ */
+
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
+
+/** Shape version of `human-decisions.json`. */
+export const HUMAN_DECISION_STATE_VERSION = 1
+
+/** Longest human-readable title accepted for one request. */
+export const HUMAN_DECISION_TITLE_LIMIT = 120
+
+/** Longest single line accepted for each of the four body lines. */
+export const HUMAN_DECISION_LINE_LIMIT = 600
+
+/**
+ * The only source this ticket delivers: a `needs-decision` Task ticket the
+ * Domain Lead escalated. Authorization / major-repair sources belong to later
+ * tickets and are deliberately absent.
+ */
+export const HUMAN_DECISION_SOURCE_KIND = 'needs-decision' as const
+
+/** Where a human decision request came from. */
+export interface HumanDecisionSource {
+  /** The escalation source; this ticket only delivers `needs-decision`. */
+  kind: typeof HUMAN_DECISION_SOURCE_KIND
+  /** Feature-qualified Task ticket id (`<feature>/<NN>`). */
+  task: string
+  /** Ticket title at escalation time, for the later detail view. */
+  title?: string
+}
+
+/**
+ * Detail data captured when the Domain Lead escalated.
+ *
+ * Nothing here is rendered in the notification body; it exists so a later
+ * "see details" entry can explain the ticket without re-reading it. It
+ * deliberately carries no Worker id, session id or stack trace.
+ */
+export interface HumanDecisionDetails {
+  /** Execution state at escalation time; always `needs-decision`. */
+  execution: string
+  /** Number of the ticket's latest execution entry at escalation time. */
+  lastExecution?: number
+  /** Status of that entry. */
+  lastExecutionStatus?: string
+  /** One-sentence summary of that entry. */
+  summary?: string
+  /** Continuation guidance of that entry. */
+  continuation?: string
+  /** Unresolved items of that entry. */
+  unresolved?: readonly string[]
+  /** Structured human needs of that entry (`answer` / `review` / `blocked`). */
+  needs?: readonly string[]
+  /** Workspace-relative ticket file, for the later detail view. */
+  file?: string
+}
+
+/** One durable human decision request. */
+export interface HumanDecisionRequest {
+  /** Stable id derived from `(workspace, feature, task)`. */
+  id: string
+  /** Absolute Workspace root the request belongs to. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Feature-qualified Task ticket id. */
+  task: string
+  /** Human-readable title; the notification heading. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the Domain Lead's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply (at most three options). */
+  howToReply: string
+  /** Source reference back to the ticket. */
+  source: HumanDecisionSource
+  /** Detail data for the later details view; never rendered in the message. */
+  details: HumanDecisionDetails
+  /** Starts at 1 and increments only when the human-facing text changes. */
+  version: number
+  /** ISO time the record was created. */
+  createdAt: string
+  /** ISO time the record was last updated. */
+  updatedAt: string
+}
+
+/** The whole `human-decisions.json` shape. */
+export interface HumanDecisionState {
+  version: typeof HUMAN_DECISION_STATE_VERSION
+  /** Requests keyed by their stable id. */
+  requests: Record<string, HumanDecisionRequest>
+}
+
+/** Stable machine codes for human-decision refusals. */
+export type HumanDecisionErrorCode = 'invalid-request' | 'state-invalid'
+
+/** A readable human-decision refusal. */
+export class HumanDecisionError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable reason.
+   * @param details - optional structured facts.
+   */
+  constructor(
+    readonly code: HumanDecisionErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'HumanDecisionError'
+  }
+}
+
+/** Absolute path of this plugin's human-decision ledger. */
+export function humanDecisionStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'human-decisions.json')
+}
+
+/** A fresh ledger with no requests. */
+export function emptyHumanDecisionState(): HumanDecisionState {
+  return { version: HUMAN_DECISION_STATE_VERSION, requests: {} }
+}
+
+/** Identity of one request; all three parts are required. */
+export interface HumanDecisionKey {
+  workspace: string
+  feature: string
+  task: string
+}
+
+/**
+ * Derive the stable id of one request from its ticket identity.
+ *
+ * The id never depends on the text, so updating the title or the four lines
+ * keeps the id (and therefore the later detail link) stable while `version`
+ * moves.
+ * @param key - Workspace, feature and feature-qualified task id.
+ * @returns the stable, file-safe request id.
+ */
+export function humanDecisionId(key: HumanDecisionKey): string {
+  const workspace = requireSingleLine(key.workspace, 'workspace', 4096)
+  const feature = requireSingleLine(key.feature, 'feature', 200)
+  const task = requireSingleLine(key.task, 'task', 200)
+  const digest = createHash('sha256')
+    .update(`${workspace}\u0000${feature}\u0000${task}`)
+    .digest('hex')
+  return `hd-${digest.slice(0, 24)}`
+}
+
+/** Find one request by its ticket identity. */
+export function findHumanDecision(
+  state: HumanDecisionState,
+  key: HumanDecisionKey,
+): HumanDecisionRequest | undefined {
+  return state.requests[humanDecisionId(key)]
+}
+
+/**
+ * Every request of one `(workspace, feature)`, sorted by task id.
+ *
+ * Sorted output keeps detection (and therefore the notification order)
+ * deterministic across observations and Host restarts.
+ * @param state - loaded ledger.
+ * @param workspace - absolute Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the matching requests.
+ */
+export function humanDecisionsForFeature(
+  state: HumanDecisionState,
+  workspace: string,
+  feature: string,
+): HumanDecisionRequest[] {
+  return Object.values(state.requests)
+    .filter(request => request.workspace === workspace && request.feature === feature)
+    .sort((left, right) => left.task.localeCompare(right.task) || left.id.localeCompare(right.id))
+}
+
+/** Input for creating or updating one human decision request. */
+export interface HumanDecisionWriteInput {
+  workspace: string
+  feature: string
+  task: string
+  title: string
+  decide: string
+  whyNow: string
+  recommendation: string
+  howToReply: string
+  source: HumanDecisionSource
+  details: HumanDecisionDetails
+  /** ISO time; the caller's clock keeps tests deterministic. */
+  at?: string
+}
+
+/** Outcome of one create / update. */
+export interface HumanDecisionWriteResult {
+  request: HumanDecisionRequest
+  created: boolean
+  /** True when this write moved `version` (the human-facing text changed). */
+  versionChanged: boolean
+  /** True when anything stored on the record changed. */
+  changed: boolean
+}
+
+/**
+ * Validate and upsert one request on an already-loaded ledger.
+ *
+ * A repeat call with identical human-facing text keeps the version, so the
+ * observer's dedupe suppresses it; a changed title or line bumps the version
+ * so the new text is sent once. Detail data may be refreshed without a version
+ * bump (it is never part of the message).
+ * @param state - loaded ledger, mutated in place.
+ * @param input - the text, source, details and optional clock.
+ * @returns the stored request and what changed.
+ */
+export function upsertHumanDecision(
+  state: HumanDecisionState,
+  input: HumanDecisionWriteInput,
+): HumanDecisionWriteResult {
+  const workspace = requireSingleLine(input.workspace, 'workspace', 4096)
+  const feature = requireSingleLine(input.feature, 'feature', 200)
+  const task = requireSingleLine(input.task, 'task', 200)
+  const title = requireSingleLine(input.title, 'title', HUMAN_DECISION_TITLE_LIMIT)
+  const decide = requireSingleLine(input.decide, 'decide', HUMAN_DECISION_LINE_LIMIT)
+  const whyNow = requireSingleLine(input.whyNow, 'whyNow', HUMAN_DECISION_LINE_LIMIT)
+  const recommendation = requireSingleLine(
+    input.recommendation,
+    'recommendation',
+    HUMAN_DECISION_LINE_LIMIT,
+  )
+  const howToReply = requireSingleLine(input.howToReply, 'howToReply', HUMAN_DECISION_LINE_LIMIT)
+  const source = normalizeSource(input.source, task)
+  const details = normalizeDetails(input.details)
+  const at = input.at === undefined
+    ? new Date().toISOString()
+    : requireSingleLine(input.at, 'at', 100)
+
+  const id = humanDecisionId({ workspace, feature, task })
+  const existing = state.requests[id]
+  const text = { title, decide, whyNow, recommendation, howToReply }
+  if (existing === undefined) {
+    const request: HumanDecisionRequest = {
+      id,
+      workspace,
+      feature,
+      task,
+      ...text,
+      source,
+      details,
+      version: 1,
+      createdAt: at,
+      updatedAt: at,
+    }
+    state.requests[id] = request
+    return { request, created: true, versionChanged: true, changed: true }
+  }
+
+  const textChanged = existing.title !== title
+    || existing.decide !== decide
+    || existing.whyNow !== whyNow
+    || existing.recommendation !== recommendation
+    || existing.howToReply !== howToReply
+  const sourceChanged = !sameJson(existing.source, source)
+  const detailsChanged = !sameJson(existing.details, details)
+  const changed = textChanged || sourceChanged || detailsChanged
+  const request: HumanDecisionRequest = {
+    ...existing,
+    ...text,
+    source,
+    details,
+    version: textChanged ? existing.version + 1 : existing.version,
+    updatedAt: changed ? at : existing.updatedAt,
+  }
+  state.requests[id] = request
+  return { request, created: false, versionChanged: textChanged, changed }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to `human-decisions.json`.
+ *
+ * The write queue is shared by every store instance of the same file in this
+ * process (the Task operations are constructed by more than one domain), so
+ * two escalations cannot interleave a read-modify-write and lose a record. The
+ * file path is injectable so unit tests can use a temporary file.
+ */
+export class HumanDecisionStore {
+  /**
+   * @param file - absolute ledger path; defaults to the plugin data file.
+   */
+  constructor(private readonly file: string = humanDecisionStatePath()) {}
+
+  /** Absolute path this store reads and writes. */
+  path(): string {
+    return this.file
+  }
+
+  /**
+   * Read the ledger without creating the file. A missing file is the normal
+   * "no request yet" state; a malformed file is a readable error, never a
+   * silent reset (which would re-send every request).
+   * @returns a fresh copy of the ledger.
+   */
+  async read(): Promise<HumanDecisionState> {
+    let raw: string
+    try {
+      raw = await readFile(this.file, 'utf8')
+    } catch (error) {
+      if (isEnoent(error)) return emptyHumanDecisionState()
+      throw error
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch {
+      throw stateInvalid(this.file, 'the root is not valid JSON')
+    }
+    return parseState(parsed, this.file)
+  }
+
+  /**
+   * Run one ledger mutation exclusively and persist it when the callback
+   * settles. A callback that throws leaves the file unchanged.
+   * @param mutate - callback that mutates the freshly loaded ledger.
+   * @returns the callback's result.
+   */
+  run<T>(mutate: (state: HumanDecisionState) => Promise<T> | T): Promise<T> {
+    const task = async (): Promise<T> => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const previous = writeQueues.get(this.file) ?? Promise.resolve()
+    const next = previous.then(task, task)
+    writeQueues.set(this.file, next.then(() => undefined, () => undefined))
+    return next
+  }
+
+  /** Write the ledger atomically through a temporary file and a rename. */
+  private async write(state: HumanDecisionState): Promise<void> {
+    const target = this.file
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+/** Per-file write queue shared by every store instance in this process. */
+const writeQueues = new Map<string, Promise<unknown>>()
+
+function parseState(parsed: unknown, file: string): HumanDecisionState {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw stateInvalid(file, 'the root must be an object')
+  }
+  const record = parsed as Record<string, unknown>
+  if (record.version !== HUMAN_DECISION_STATE_VERSION) {
+    throw stateInvalid(file, `unsupported version ${JSON.stringify(record.version)}`)
+  }
+  const rawRequests = record.requests
+  if (rawRequests === null || typeof rawRequests !== 'object' || Array.isArray(rawRequests)) {
+    throw stateInvalid(file, 'requests must be an object keyed by id')
+  }
+  const requests: Record<string, HumanDecisionRequest> = {}
+  for (const [id, entry] of Object.entries(rawRequests)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw stateInvalid(file, `requests[${JSON.stringify(id)}] must be an object`)
+    }
+    const request = entry as Record<string, unknown>
+    if (request.id !== id) {
+      throw stateInvalid(file, `requests[${JSON.stringify(id)}].id must match its key`)
+    }
+    const version = request.version
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+      throw stateInvalid(file, `requests[${JSON.stringify(id)}].version must be a positive integer`)
+    }
+    const stored: HumanDecisionRequest = {
+      id,
+      workspace: readText(request.workspace, file, `requests[${JSON.stringify(id)}].workspace`),
+      feature: readText(request.feature, file, `requests[${JSON.stringify(id)}].feature`),
+      task: readText(request.task, file, `requests[${JSON.stringify(id)}].task`),
+      title: readText(request.title, file, `requests[${JSON.stringify(id)}].title`),
+      decide: readText(request.decide, file, `requests[${JSON.stringify(id)}].decide`),
+      whyNow: readText(request.whyNow, file, `requests[${JSON.stringify(id)}].whyNow`),
+      recommendation: readText(
+        request.recommendation,
+        file,
+        `requests[${JSON.stringify(id)}].recommendation`,
+      ),
+      howToReply: readText(request.howToReply, file, `requests[${JSON.stringify(id)}].howToReply`),
+      source: readSource(request.source, file, id),
+      details: readDetails(request.details, file, id),
+      version,
+      createdAt: readText(request.createdAt, file, `requests[${JSON.stringify(id)}].createdAt`),
+      updatedAt: readText(request.updatedAt, file, `requests[${JSON.stringify(id)}].updatedAt`),
+    }
+    requests[id] = stored
+  }
+  return { version: HUMAN_DECISION_STATE_VERSION, requests }
+}
+
+function readSource(value: unknown, file: string, id: string): HumanDecisionSource {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw stateInvalid(file, `requests[${JSON.stringify(id)}].source must be an object`)
+  }
+  const record = value as Record<string, unknown>
+  if (record.kind !== HUMAN_DECISION_SOURCE_KIND) {
+    throw stateInvalid(
+      file,
+      `requests[${JSON.stringify(id)}].source.kind must be ${JSON.stringify(HUMAN_DECISION_SOURCE_KIND)}`,
+    )
+  }
+  const task = readText(record.task, file, `requests[${JSON.stringify(id)}].source.task`)
+  const title = record.title === undefined
+    ? undefined
+    : readText(record.title, file, `requests[${JSON.stringify(id)}].source.title`)
+  return {
+    kind: HUMAN_DECISION_SOURCE_KIND,
+    task,
+    ...(title === undefined ? {} : { title }),
+  }
+}
+
+function readDetails(value: unknown, file: string, id: string): HumanDecisionDetails {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw stateInvalid(file, `requests[${JSON.stringify(id)}].details must be an object`)
+  }
+  const record = value as Record<string, unknown>
+  const execution = readText(record.execution, file, `requests[${JSON.stringify(id)}].details.execution`)
+  const lastExecution = record.lastExecution
+  if (lastExecution !== undefined
+    && (typeof lastExecution !== 'number' || !Number.isInteger(lastExecution) || lastExecution < 1)) {
+    throw stateInvalid(
+      file,
+      `requests[${JSON.stringify(id)}].details.lastExecution must be a positive integer`,
+    )
+  }
+  return {
+    execution,
+    ...(lastExecution === undefined ? {} : { lastExecution }),
+    ...optionalText(record.lastExecutionStatus, file, `requests[${JSON.stringify(id)}].details.lastExecutionStatus`),
+    ...optionalText(record.summary, file, `requests[${JSON.stringify(id)}].details.summary`),
+    ...optionalText(record.continuation, file, `requests[${JSON.stringify(id)}].details.continuation`),
+    ...optionalList(record.unresolved, file, `requests[${JSON.stringify(id)}].details.unresolved`),
+    ...optionalList(record.needs, file, `requests[${JSON.stringify(id)}].details.needs`),
+    ...optionalText(record.file, file, `requests[${JSON.stringify(id)}].details.file`),
+  }
+}
+
+function normalizeSource(value: HumanDecisionSource, task: string): HumanDecisionSource {
+  if (value === null || typeof value !== 'object' || value.kind !== HUMAN_DECISION_SOURCE_KIND) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `A human decision request can only come from a ${JSON.stringify(HUMAN_DECISION_SOURCE_KIND)} ticket.`,
+      { source: value?.kind },
+    )
+  }
+  const sourceTask = requireSingleLine(value.task, 'source.task', 200)
+  if (sourceTask !== task) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `The human decision source names ticket ${JSON.stringify(sourceTask)} but the request is for `
+        + `${JSON.stringify(task)}.`,
+      { task, sourceTask },
+    )
+  }
+  const title = value.title === undefined
+    ? undefined
+    : requireSingleLine(value.title, 'source.title', 200)
+  return {
+    kind: HUMAN_DECISION_SOURCE_KIND,
+    task,
+    ...(title === undefined ? {} : { title }),
+  }
+}
+
+function normalizeDetails(value: HumanDecisionDetails): HumanDecisionDetails {
+  if (value === null || typeof value !== 'object') {
+    throw new HumanDecisionError('invalid-request', 'A human decision request requires detail data.')
+  }
+  const execution = requireSingleLine(value.execution, 'details.execution', 100)
+  const lastExecution = value.lastExecution
+  if (lastExecution !== undefined
+    && (typeof lastExecution !== 'number' || !Number.isInteger(lastExecution) || lastExecution < 1)) {
+    throw new HumanDecisionError('invalid-request', 'details.lastExecution must be a positive integer.')
+  }
+  return {
+    execution,
+    ...(lastExecution === undefined ? {} : { lastExecution }),
+    ...optionalField(value.lastExecutionStatus, 'details.lastExecutionStatus'),
+    ...optionalField(value.summary, 'details.summary'),
+    ...optionalField(value.continuation, 'details.continuation'),
+    ...optionalArray(value.unresolved, 'details.unresolved'),
+    ...optionalArray(value.needs, 'details.needs'),
+    ...optionalField(value.file, 'details.file'),
+  }
+}
+
+function optionalField(value: string | undefined, label: string): Record<string, string> {
+  if (value === undefined) return {}
+  return { [label.slice('details.'.length)]: requireSingleLine(value, label, HUMAN_DECISION_LINE_LIMIT) }
+}
+
+function optionalArray(value: readonly string[] | undefined, label: string): Record<string, string[]> {
+  if (value === undefined) return {}
+  if (!Array.isArray(value)) {
+    throw new HumanDecisionError('invalid-request', `${label} must be an array of strings.`)
+  }
+  const items = value.map(item => requireSingleLine(item, label, HUMAN_DECISION_LINE_LIMIT))
+  return { [label.slice('details.'.length)]: items }
+}
+
+function requireSingleLine(value: string, label: string, limit: number): string {
+  if (typeof value !== 'string') {
+    throw new HumanDecisionError('invalid-request', `A human decision request requires a ${label} string.`)
+  }
+  const text = value.trim()
+  if (text === '') {
+    throw new HumanDecisionError('invalid-request', `A human decision request requires a non-empty ${label}.`)
+  }
+  if (/[\r\n]/u.test(text)) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `The ${label} of a human decision request must be one line; the notification is a title plus four lines.`,
+    )
+  }
+  if (Array.from(text).length > limit) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `The ${label} of a human decision request is longer than ${limit} characters.`,
+      { label, limit },
+    )
+  }
+  return text
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function readText(value: unknown, file: string, label: string): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw stateInvalid(file, `${label} must be a non-empty string`)
+  }
+  return value.trim()
+}
+
+function optionalText(value: unknown, file: string, label: string): Record<string, string> {
+  if (value === undefined) return {}
+  return { [label.slice(label.lastIndexOf('.') + 1)]: readText(value, file, label) }
+}
+
+function optionalList(value: unknown, file: string, label: string): Record<string, string[]> {
+  if (value === undefined) return {}
+  if (!Array.isArray(value)) throw stateInvalid(file, `${label} must be an array`)
+  const items = value.map((item, index) => readText(item, file, `${label}[${index}]`))
+  return { [label.slice(label.lastIndexOf('.') + 1)]: items }
+}
+
+function stateInvalid(file: string, reason: string): HumanDecisionError {
+  return new HumanDecisionError(
+    'state-invalid',
+    `superagent-workbench: human-decision state at ${file} has an unsupported shape: ${reason}.`,
+    { path: file, reason },
+  )
+}
+
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
