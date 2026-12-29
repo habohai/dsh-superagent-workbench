@@ -5,12 +5,12 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import {
-  PLANNING_WAKEUP_ITEMS_PREFIX,
-  PLANNING_WAKEUP_MARKER,
-  PLANNING_WAKEUP_STATE_PREFIX,
-  buildPlanningWakeupPrompt,
+  PLANNING_WAKEUP_ACTION,
+  PLANNING_WAKEUP_FEATURE,
+  PLANNING_WAKEUP_LANE_PREFIX,
+  PLANNING_WAKEUP_NOTIFICATION_KIND,
+  buildPlanningWakeupNotification,
   createPlanningWakeup,
   planningWakeupScanAgent,
   planningWakeupStateVersion,
@@ -23,6 +23,8 @@ import type {
   PlanningWakeupLiveTicket,
   PlanningWakeupTaskRow,
 } from '../src/planning-wakeup.js'
+import { buildSessionNotificationCard } from '../src/session-notifications.js'
+import type { SessionNotificationCard, SessionNotificationDelivery } from '../src/session-notifications.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskPlanningSignal } from '../src/task-operations.js'
 import type { NeedYouOwner } from '../src/task-stage.js'
@@ -31,6 +33,7 @@ import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const WORKSPACE = '/workspace/demo'
 const SESSION = 'planning-session-1'
+const NOW = new Date('2026-12-29T00:00:00.000Z')
 
 const TICKET = `# 01: Build the widget
 
@@ -45,22 +48,33 @@ const TICKET = `# 01: Build the widget
 - [ ] Build it
 `
 
-function promptText(request: SessionPromptRequest): string {
-  return request.content
-    .map(block => (block.type === 'text' ? block.text : ''))
-    .join('')
+interface CardTicket {
+  i: string
+  f: string
+  e: string
+  w?: string
 }
 
-function promptItems(request: SessionPromptRequest): PlanningWakeupItem[] {
-  const line = promptText(request).split('\n').find(row => row.startsWith(PLANNING_WAKEUP_ITEMS_PREFIX))
-  assert.ok(line, 'the wake carries the machine-readable item line')
-  return JSON.parse(line.slice(PLANNING_WAKEUP_ITEMS_PREFIX.length)) as PlanningWakeupItem[]
+interface CardRequest {
+  i: string
+  f: string
+  t: string
+  k: string
+  r: string
 }
 
-function promptState(request: SessionPromptRequest): { version: string; capturedAt?: string } {
-  const line = promptText(request).split('\n').find(row => row.startsWith(PLANNING_WAKEUP_STATE_PREFIX))
-  assert.ok(line, 'the wake carries the machine-readable state line')
-  return JSON.parse(line.slice(PLANNING_WAKEUP_STATE_PREFIX.length)) as { version: string; capturedAt?: string }
+function deliveryCard(delivery: SessionNotificationDelivery): SessionNotificationCard {
+  const card = JSON.parse(delivery.text) as SessionNotificationCard
+  assert.deepEqual(card, delivery.card, 'the delivered text is exactly the built card')
+  return card
+}
+
+function cardTickets(card: SessionNotificationCard): CardTicket[] {
+  return card.a.tx as unknown as CardTicket[]
+}
+
+function cardRequests(card: SessionNotificationCard): CardRequest[] {
+  return card.a.rq as unknown as CardRequest[]
 }
 
 function ticketRow(id: string, execution: string, extra: Partial<PlanningWakeupTaskRow> = {}): PlanningWakeupTaskRow {
@@ -106,11 +120,12 @@ interface HarnessOptions {
   debounceMs?: number
   /** Optional owner filter handed to createPlanningWakeup. */
   owner?: NeedYouOwner
+  now?: () => Date
 }
 
 interface Harness {
   wakeup: ReturnType<typeof createPlanningWakeup>
-  prompts: SessionPromptRequest[]
+  deliveries: SessionNotificationDelivery[]
   warnings: string[]
   rows: PlanningWakeupTaskRow[]
   requests: RepairRequest[]
@@ -123,13 +138,13 @@ interface Harness {
 }
 
 function harness(options: HarnessOptions = {}): Harness {
-  const prompts: SessionPromptRequest[] = []
+  const deliveries: SessionNotificationDelivery[] = []
   const warnings: string[] = []
   const rows = options.rows ?? []
   const requests = options.requests ?? []
   const liveTicketReads: Harness['liveTicketReads'] = []
   const liveRunReads: Harness['liveRunReads'] = []
-  const needYouOwners: Harness['needYouOwners'] = []
+  const needYouOwners: (NeedYouOwner | undefined)[] = []
   const records = options.records ?? [{ root: WORKSPACE, planningSessionId: SESSION }]
   const agent = { id: SESSION, status: options.busy === true ? 'running' : 'idle' } as unknown as Agent
   const deps: PlanningWakeupDeps = {
@@ -179,19 +194,23 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     runtime: {
       agent: sessionId => (options.cold === true ? undefined : (sessionId === SESSION ? agent : undefined)),
-      async prompt(request) {
-        prompts.push(request)
+      async deliver(delivery) {
+        // The shared card layer builds the card; this harness stands in for
+        // the Host's resolveAgent + Agent.followup seam.
+        assert.equal(delivery.target.kind, 'agent')
+        deliveries.push(delivery)
       },
       warn(message) {
         warnings.push(message)
       },
     },
     debounceMs: options.debounceMs ?? 20,
+    now: options.now ?? (() => NOW),
     ...(options.owner === undefined ? {} : { owner: options.owner }),
   }
   return {
     wakeup: createPlanningWakeup(deps),
-    prompts,
+    deliveries,
     warnings,
     rows,
     requests,
@@ -333,22 +352,43 @@ test('append_report with a blocked or needs-decision status signals after the wr
   assert.equal(signals.length, 1, 'a done Report never wakes the planner')
 })
 
-test('a change in the computed need_you set is delivered once and an unchanged set never repeats', async () => {
-  const { wakeup, prompts, rows } = harness()
+test('a change in the computed need_you set is delivered once as a compact Host notification card', async () => {
+  const { wakeup, deliveries, rows } = harness()
   const first = await wakeup.scan()
   assert.deepEqual(first.delivered, [], 'an empty inventory never produces a wake')
-  assert.equal(prompts.length, 0)
+  assert.equal(deliveries.length, 0)
 
   rows.push(ticketRow('demo/01', 'blocked'))
   const second = await wakeup.scan()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
   assert.equal(second.delivered.length, 1)
   assert.equal(second.delivered[0]?.planningSessionId, SESSION)
 
-  const text = promptText(prompts[0]!)
-  assert.equal(text.split('\n')[0], PLANNING_WAKEUP_MARKER)
-  const items = promptItems(prompts[0]!)
-  assert.deepEqual(items, [{
+  const delivery = deliveries[0]!
+  assert.equal(delivery.target.sessionId, SESSION)
+  assert.equal(delivery.target.kind, 'agent')
+  const card = deliveryCard(delivery)
+  assert.equal(card.v, 1)
+  assert.equal(card.k, PLANNING_WAKEUP_NOTIFICATION_KIND)
+  assert.equal(card.l, `${PLANNING_WAKEUP_LANE_PREFIX}${WORKSPACE}`)
+  assert.equal(card.f, PLANNING_WAKEUP_FEATURE)
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.equal(card.at, NOW.toISOString())
+  assert.equal(card.p.length <= 160, true)
+  assert.ok(card.c >= card.p.length)
+  assert.match(card.p, /demo\/01 \(blocked, waiting for blocked\)/u)
+  assert.match(card.n, /superagent_repair/u)
+  assert.equal(card.r.t, 'superagent_repair')
+  assert.equal(card.r.a, 'read')
+  assert.equal(card.r.w, WORKSPACE)
+  assert.deepEqual(cardTickets(card), [{ i: 'demo/01', f: 'demo', e: 'blocked', w: 'blocked' }])
+  assert.deepEqual(cardRequests(card), [])
+  assert.equal(JSON.stringify(card).includes('SUPERAGENT_REPAIR'), false,
+    'the old protocol marker is gone from the model-facing text')
+  assert.equal(JSON.stringify(card).includes('phenomenon'), false,
+    'long request detail stays behind the read pointer')
+
+  assert.deepEqual(second.delivered[0]?.items, [{
     kind: 'ticket',
     workspace: WORKSPACE,
     feature: 'demo',
@@ -356,21 +396,23 @@ test('a change in the computed need_you set is delivered once and an unchanged s
     execution: 'blocked',
     waitsFor: 'blocked',
   }])
-  assert.match(text, /1 need_you ticket\(s\)/u)
-  assert.match(text, /demo\/01 \(blocked, waiting for blocked\)/u)
+  assert.equal(second.delivered[0]?.version, planningWakeupStateVersion(second.delivered[0]!.items))
+  assert.equal(second.delivered[0]?.version, card.ver)
+  assert.equal(second.delivered[0]?.capturedAt, card.at)
+  assert.deepEqual(second.delivered[0]?.card, card)
 
-  // The same inventory is not a change: no repeated call.
+  // The same inventory is not a change: no repeated delivery.
   await wakeup.scan()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 
   rows.push(ticketRow('demo/02', 'needs-decision'))
   await wakeup.scan()
-  assert.equal(prompts.length, 2, 'a genuinely changed set is delivered again')
-  assert.equal(promptItems(prompts[1]!).length, 2)
+  assert.equal(deliveries.length, 2, 'a genuinely changed set is delivered again')
+  assert.equal(cardTickets(deliveryCard(deliveries[1]!)).length, 2)
 })
 
-test('several events inside the debounce window merge into exactly one summarised wake', async () => {
-  const { wakeup, prompts } = harness({
+test('several events inside the debounce window merge into exactly one notification card', async () => {
+  const { wakeup, deliveries } = harness({
     rows: [
       ticketRow('demo/01', 'blocked'),
       ticketRow('demo/02', 'needs-decision'),
@@ -382,17 +424,18 @@ test('several events inside the debounce window merge into exactly one summarise
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'needs-decision' })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/03', execution: 'blocked' })
 
-  await waitFor(() => prompts.length === 1, 'one merged wake')
+  await waitFor(() => deliveries.length === 1, 'one merged wake')
   await sleep(80)
-  assert.equal(prompts.length, 1, 'the whole batch produces one wake, not one per Task')
-  assert.deepEqual(
-    promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
-    ['demo/01', 'demo/02', 'demo/03'],
-  )
+  assert.equal(deliveries.length, 1, 'the whole batch produces one card, not one per Task')
+  assert.deepEqual(cardTickets(deliveryCard(deliveries[0]!)).map(ticket => ticket.i), [
+    'demo/01',
+    'demo/02',
+    'demo/03',
+  ])
 })
 
-test('a wake reports the state read at message-generation time, not the state captured when the event fired', async () => {
-  const { wakeup, prompts, rows, requests } = harness({
+test('a card reports the state read at card-generation time, not the state captured when the event fired', async () => {
+  const { wakeup, deliveries, rows, requests } = harness({
     rows: [ticketRow('demo/01', 'blocked')],
     requests: [requestRecord()],
     // Long enough that only the explicit flush() below delivers the batch.
@@ -409,41 +452,34 @@ test('a wake reports the state read at message-generation time, not the state ca
   requests[0] = requestRecord({ status: 'accepted' })
 
   const result = await wakeup.flush()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
   assert.equal(result.delivered.length, 1)
 
-  const items = promptItems(prompts[0]!)
-  assert.deepEqual(items, [{
-    kind: 'ticket',
-    workspace: WORKSPACE,
-    feature: 'demo',
-    task: 'demo/01',
-    execution: 'needs-decision',
-    waitsFor: 'answer',
-  }], 'the message carries the post-change value and the settled request is gone')
-  assert.match(promptText(prompts[0]!), /demo\/01 \(needs-decision, waiting for answer\)/u)
-  assert.match(promptText(prompts[0]!), /0 open repair request\(s\)/u)
+  const delivery = deliveries[0]!
+  const card = deliveryCard(delivery)
+  assert.deepEqual(cardTickets(card), [{ i: 'demo/01', f: 'demo', e: 'needs-decision', w: 'answer' }])
+  assert.deepEqual(cardRequests(card), [])
+  assert.match(card.p, /demo\/01 \(needs-decision, waiting for answer\)/u)
+  assert.match(card.p, /0 open repair request\(s\)/u)
 
-  // The message carries the content version of exactly this live snapshot, so
-  // it is comparable with a projection recomputed from the current state.
-  const state = promptState(prompts[0]!)
-  assert.equal(state.version, planningWakeupStateVersion(items))
-  assert.match(state.version, /^[0-9a-f]{64}$/u)
-  assert.equal(result.delivered[0]?.version, state.version)
-  assert.equal(result.delivered[0]?.capturedAt, state.capturedAt)
-  assert.equal(typeof state.capturedAt, 'string')
-  assert.ok(Number.isFinite(Date.parse(state.capturedAt!)), 'the state line says when the values were read')
+  // The card carries the content version of exactly this live snapshot, so it
+  // is comparable with a projection recomputed from the current state.
+  assert.equal(card.ver, planningWakeupStateVersion(result.delivered[0]!.items))
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.equal(result.delivered[0]?.version, card.ver)
+  assert.equal(result.delivered[0]?.capturedAt, card.at)
+  assert.equal(Number.isFinite(Date.parse(card.at)), true, 'the card says when the values were read')
 
   // Re-delivering the same wake stays idempotent: a repeated event and an
-  // unchanged scan neither send another prompt nor change the version.
+  // unchanged scan neither send another card nor change the version.
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const repeated = await wakeup.flush()
   assert.deepEqual(repeated.delivered, [])
   assert.deepEqual((await wakeup.scan()).delivered, [])
-  assert.equal(prompts.length, 1, 'the same unchanged wake is never delivered twice')
+  assert.equal(deliveries.length, 1, 'the same unchanged wake is never delivered twice')
 
-  // When the state moves again, the message's version no longer matches the
-  // current projection: a recipient can tell the earlier wake is stale.
+  // When the state moves again, the card's version no longer matches the
+  // current projection: a recipient can tell the earlier card is stale.
   rows[0] = ticketRow('demo/01', 'blocked')
   const currentItems: PlanningWakeupItem[] = [{
     kind: 'ticket',
@@ -453,17 +489,17 @@ test('a wake reports the state read at message-generation time, not the state ca
     execution: 'blocked',
     waitsFor: 'blocked',
   }]
-  assert.notEqual(planningWakeupStateVersion(currentItems), state.version)
+  assert.notEqual(planningWakeupStateVersion(currentItems), card.ver)
 
   // The next event again carries a stale payload (needs-decision); the new
-  // message still reports the live blocked state and a fresh version.
+  // card still reports the live blocked state and a fresh version.
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'needs-decision' })
   await wakeup.flush()
-  assert.equal(prompts.length, 2)
-  const next = promptState(prompts[1]!)
-  assert.equal(next.version, planningWakeupStateVersion(currentItems))
-  assert.notEqual(next.version, state.version)
-  assert.deepEqual(promptItems(prompts[1]!), currentItems)
+  assert.equal(deliveries.length, 2)
+  const next = deliveryCard(deliveries[1]!)
+  assert.equal(next.ver, planningWakeupStateVersion(currentItems))
+  assert.notEqual(next.ver, card.ver)
+  assert.deepEqual(cardTickets(next), [{ i: 'demo/01', f: 'demo', e: 'blocked', w: 'blocked' }])
 })
 
 test('the wake state version is a deterministic content fingerprint of the live state values', () => {
@@ -504,24 +540,24 @@ test('the wake state version is a deterministic content fingerprint of the live 
   )
 })
 
-test('an empty inventory never produces a wake even when an event fired', async () => {
-  const { wakeup, prompts } = harness()
+test('an empty inventory never produces a card even when an event fired', async () => {
+  const { wakeup, deliveries } = harness()
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const result = await wakeup.flush()
   await sleep(60)
   assert.deepEqual(result.delivered, [])
-  assert.deepEqual(prompts, [])
+  assert.deepEqual(deliveries, [])
 })
 
 test('a wake drops a ticket that already terminated even when the scan still lists it', async () => {
-  const { wakeup, prompts, liveTicketReads } = harness({
+  const { wakeup, deliveries, liveTicketReads } = harness({
     rows: [ticketRow('demo/01', 'blocked')],
     liveTickets: { 'demo/01': { execution: 'done', stage: 'ended' } },
   })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const result = await wakeup.flush()
   assert.deepEqual(result.delivered, [])
-  assert.deepEqual(prompts, [], 'an all-stale inventory sends no message at all')
+  assert.deepEqual(deliveries, [], 'an all-stale inventory sends no message at all')
   assert.deepEqual(
     liveTicketReads,
     [{ workspace: WORKSPACE, feature: 'demo', task: 'demo/01' }],
@@ -530,7 +566,7 @@ test('a wake drops a ticket that already terminated even when the scan still lis
 })
 
 test('a wake keeps only the entries that still need a person and carries their live values', async () => {
-  const { wakeup, prompts } = harness({
+  const { wakeup, deliveries } = harness({
     rows: [ticketRow('demo/01', 'blocked'), ticketRow('demo/02', 'blocked')],
     liveTickets: {
       'demo/01': { execution: 'done', stage: 'ended' },
@@ -539,35 +575,32 @@ test('a wake keeps only the entries that still need a person and carries their l
   })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const result = await wakeup.flush()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
   assert.equal(result.delivered.length, 1)
-  assert.deepEqual(promptItems(prompts[0]!), [{
-    kind: 'ticket',
-    workspace: WORKSPACE,
-    feature: 'demo',
-    task: 'demo/02',
-    execution: 'needs-decision',
-    waitsFor: 'answer',
-  }], 'the terminated ticket is gone and the live needs-decision value is delivered')
-  assert.match(promptText(prompts[0]!), /demo\/02 \(needs-decision, waiting for answer\)/u)
-  assert.doesNotMatch(promptText(prompts[0]!), /demo\/01/u)
+  const card = deliveryCard(deliveries[0]!)
+  assert.deepEqual(cardTickets(card), [{ i: 'demo/02', f: 'demo', e: 'needs-decision', w: 'answer' }],
+    'the terminated ticket is gone and the live needs-decision value is delivered')
+  assert.match(card.p, /demo\/02 \(needs-decision, waiting for answer\)/u)
+  assert.doesNotMatch(card.p, /demo\/01/u)
 })
 
 test('settling the delivered entries sends nothing, and a newly blocked ticket is still delivered', async () => {
-  const { wakeup, prompts, rows, requests } = harness({
+  const { wakeup, deliveries, rows, requests } = harness({
     rows: [ticketRow('demo/01', 'blocked')],
     requests: [requestRecord()],
   })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
   await wakeup.flush()
-  assert.equal(prompts.length, 1)
-  assert.deepEqual(
-    promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
-    ['demo/01', 'request-1'],
-  )
+  assert.equal(deliveries.length, 1)
+  assert.deepEqual(cardTickets(deliveryCard(deliveries[0]!)), [
+    { i: 'demo/01', f: 'demo', e: 'blocked', w: 'blocked' },
+  ])
+  assert.deepEqual(cardRequests(deliveryCard(deliveries[0]!)), [
+    { i: 'request-1', f: 'demo', t: 'demo/01', k: 'ticket', r: 'routine' },
+  ])
 
-  // Everything the first wake named is terminal now: the ticket is done and the
+  // Everything the first card named is terminal now: the ticket is done and the
   // request is accepted. A new scan over the same stale snapshot must stay
   // silent instead of re-delivering the old inventory.
   rows[0] = ticketRow('demo/01', 'done')
@@ -575,21 +608,23 @@ test('settling the delivered entries sends nothing, and a newly blocked ticket i
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const stale = await wakeup.flush()
   assert.deepEqual(stale.delivered, [])
-  assert.equal(prompts.length, 1, 'an all-stale wake is never delivered')
+  assert.equal(deliveries.length, 1, 'an all-stale wake is never delivered')
 
   // A genuinely new blocked ticket is a new inventory and is delivered alone.
   rows.push(ticketRow('demo/02', 'blocked'))
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'blocked' })
   const fresh = await wakeup.flush()
-  assert.equal(prompts.length, 2)
+  assert.equal(deliveries.length, 2)
   assert.equal(fresh.delivered.length, 1)
-  assert.deepEqual(promptItems(prompts[1]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), ['demo/02'])
-  assert.match(promptText(prompts[1]!), /0 open repair request\(s\)/u)
+  assert.deepEqual(cardTickets(deliveryCard(deliveries[1]!)), [
+    { i: 'demo/02', f: 'demo', e: 'blocked', w: 'blocked' },
+  ])
+  assert.deepEqual(cardRequests(deliveryCard(deliveries[1]!)), [], 'the settled request is gone from the card')
 })
 
 test('a run-derived row is delivered only while its run still needs a person', async () => {
   const runs: Record<string, PlanningWakeupLiveRun> = { demo: { status: 'running' } }
-  const { wakeup, prompts, liveRunReads } = harness({
+  const { wakeup, deliveries, liveRunReads } = harness({
     rows: [{
       id: 'run-dispatch-failed:demo',
       feature: 'demo',
@@ -602,35 +637,35 @@ test('a run-derived row is delivered only while its run still needs a person', a
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'failed' })
   const stale = await wakeup.flush()
   assert.deepEqual(stale.delivered, [])
-  assert.deepEqual(prompts, [], 'a run that moved on does not derive a wake row')
+  assert.deepEqual(deliveries, [], 'a run that moved on does not derive a wake row')
   assert.deepEqual(liveRunReads, [{ workspace: WORKSPACE, feature: 'demo' }])
 
   runs.demo = { status: 'stopped', stopReason: 'dispatch-failed' }
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'failed' })
   const fresh = await wakeup.flush()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
   assert.equal(fresh.delivered.length, 1)
-  assert.deepEqual(promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), [
+  assert.deepEqual(cardTickets(deliveryCard(deliveries[0]!)).map(ticket => ticket.i), [
     'run-dispatch-failed:demo',
   ])
 })
 
 test('a stale entry beside a live one keeps the wake idempotent across unchanged scans', async () => {
-  const { wakeup, prompts } = harness({
+  const { wakeup, deliveries } = harness({
     rows: [ticketRow('demo/01', 'blocked'), ticketRow('demo/02', 'blocked')],
     liveTickets: { 'demo/01': { execution: 'done', stage: 'ended' } },
   })
   const first = await wakeup.scan()
   assert.equal(first.delivered.length, 1)
-  assert.deepEqual(promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), ['demo/02'])
+  assert.deepEqual(cardTickets(deliveryCard(deliveries[0]!)).map(ticket => ticket.i), ['demo/02'])
 
   const second = await wakeup.scan()
   assert.deepEqual(second.delivered, [], 'the same filtered inventory is not delivered twice')
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 })
 
-test('a busy Domain Lead still receives the message in queue mode', async () => {
-  const { wakeup, prompts } = harness({
+test('a busy Domain Lead still receives the notification without interrupting the turn', async () => {
+  const { wakeup, deliveries } = harness({
     rows: [ticketRow('demo/01', 'blocked')],
     busy: true,
   })
@@ -638,82 +673,81 @@ test('a busy Domain Lead still receives the message in queue mode', async () => 
   const result = await wakeup.flush()
   assert.equal(result.delivered.length, 1)
   assert.equal(result.delivered[0]?.busy, true)
-  assert.equal(prompts.length, 1)
-  assert.equal(prompts[0]?.mode, 'queue', 'a busy turn is never interrupted and the wake is not dropped')
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0]?.target.kind, 'agent',
+    'the shared layer queues a followup; it never steers the current turn')
 })
 
 test('an open repair request wakes the Domain Lead and a changed request count wakes it again', async () => {
-  const { wakeup, prompts, requests } = harness()
+  const { wakeup, deliveries, requests } = harness()
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
   await wakeup.flush()
-  assert.equal(prompts.length, 0, 'a request that is not in the ledger is an empty inventory')
+  assert.equal(deliveries.length, 0, 'a request that is not in the ledger is an empty inventory')
 
   requests.push(requestRecord())
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
   await wakeup.flush()
-  assert.equal(prompts.length, 1)
-  const items = promptItems(prompts[0]!)
-  assert.deepEqual(items, [{
-    kind: 'request',
-    workspace: WORKSPACE,
-    feature: 'demo',
-    task: 'demo/01',
-    requestId: 'request-1',
-    requestKind: 'ticket',
-    risk: 'routine',
-    status: 'open',
-  }])
-  assert.match(promptText(prompts[0]!), /0 need_you ticket\(s\) and 1 open repair request\(s\)/u)
-  assert.match(promptText(prompts[0]!), /1 open \(0 major, 1 routine\)/u)
+  assert.equal(deliveries.length, 1)
+  const card = deliveryCard(deliveries[0]!)
+  assert.deepEqual(cardRequests(card), [
+    { i: 'request-1', f: 'demo', t: 'demo/01', k: 'ticket', r: 'routine' },
+  ])
+  assert.deepEqual(cardTickets(card), [])
+  assert.match(card.p, /0 need_you ticket\(s\) and 1 open repair request\(s\)/u)
+  assert.match(card.p, /1 open \(0 major, 1 routine\)/u)
 
   // Refreshing the same open request is not a new inventory.
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
   await wakeup.flush()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 
   requests.push(requestRecord({ id: 'request-2', task: 'demo/02', risk: 'major', kind: 'authorization' }))
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-2' })
   await wakeup.flush()
-  assert.equal(prompts.length, 2, 'a new open request changes the request count and wakes again')
-  assert.match(promptText(prompts[1]!), /2 open repair request\(s\)/u)
-  assert.match(promptText(prompts[1]!), /1 major, 1 routine/u)
+  assert.equal(deliveries.length, 2, 'a new open request changes the request count and wakes again')
+  const next = deliveryCard(deliveries[1]!)
+  assert.match(next.p, /2 open repair request\(s\)/u)
+  assert.match(next.p, /1 major, 1 routine/u)
+  assert.deepEqual(cardRequests(next).map(request => request.i), ['request-1', 'request-2'])
 })
 
 test('the startup scan re-delivers a Task that turned blocked while the Host was down', async () => {
-  const { wakeup, prompts } = harness({ rows: [ticketRow('demo/07', 'blocked')] })
+  const { wakeup, deliveries } = harness({ rows: [ticketRow('demo/07', 'blocked')] })
   const result = await wakeup.scan()
   assert.equal(result.delivered.length, 1)
-  assert.equal(prompts.length, 1)
-  assert.match(promptText(prompts[0]!), /demo\/07/u)
+  assert.equal(deliveries.length, 1)
+  assert.match(deliveryCard(deliveries[0]!).p, /demo\/07/u)
 
   // A second boot-style scan over the unchanged inventory must not repeat it.
   await wakeup.scan()
-  assert.equal(prompts.length, 1)
+  assert.equal(deliveries.length, 1)
 })
 
-test('a cold Domain Lead is still prompted so the Host resumes it', async () => {
-  const { wakeup, prompts } = harness({ rows: [ticketRow('demo/01', 'blocked')], cold: true })
+test('a cold Domain Lead is still resolved by the Host notification delivery', async () => {
+  const { wakeup, deliveries } = harness({ rows: [ticketRow('demo/01', 'blocked')], cold: true })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const result = await wakeup.flush()
-  assert.equal(prompts.length, 1, 'a cold Session is resumed by the prompt, not skipped')
-  assert.equal(prompts[0]?.sessionId, SESSION)
-  assert.equal(prompts[0]?.mode, 'queue')
+  assert.equal(deliveries.length, 1, 'a cold Session is resumed by the delivery, not skipped')
+  assert.equal(deliveries[0]?.target.sessionId, SESSION)
   assert.equal(result.delivered[0]?.busy, false)
 })
 
-test('a workspace without a Domain Lead is skipped instead of prompting nobody', async () => {
-  const { wakeup, prompts } = harness({
+test('a workspace without a Domain Lead is skipped instead of delivering to nobody', async () => {
+  const { wakeup, deliveries } = harness({
     records: [{ root: WORKSPACE }],
     rows: [ticketRow('demo/01', 'blocked')],
   })
   const result = await wakeup.scan()
   assert.deepEqual(result.delivered, [])
   assert.deepEqual(result.skipped, [{ workspace: WORKSPACE, reason: 'no-planning-session' }])
-  assert.deepEqual(prompts, [])
+  assert.deepEqual(deliveries, [])
 })
 
-test('the prompt builder refuses an empty inventory and keeps the marker first', () => {
-  assert.throws(() => buildPlanningWakeupPrompt({ workspace: WORKSPACE, items: [] }), /empty planning wake-up/u)
+test('the notification builder refuses an empty inventory and keeps only necessary action fields', () => {
+  assert.throws(
+    () => buildPlanningWakeupNotification({ workspace: WORKSPACE, items: [] }),
+    /empty planning wake-up notification/u,
+  )
   const items: PlanningWakeupItem[] = [
     {
       kind: 'ticket',
@@ -734,19 +768,30 @@ test('the prompt builder refuses an empty inventory and keeps the marker first',
       status: 'open',
     },
   ]
-  const text = buildPlanningWakeupPrompt({ workspace: WORKSPACE, items })
-  assert.equal(text.split('\n')[0], PLANNING_WAKEUP_MARKER)
-  assert.match(text, /demo\/01 \(blocked, waiting for blocked\)/u)
-  assert.match(text, /1 need_you ticket\(s\) and 1 open repair request\(s\)/u)
+  const notification = buildPlanningWakeupNotification({
+    workspace: WORKSPACE,
+    items,
+    capturedAt: NOW.toISOString(),
+  })
+  assert.equal(notification.kind, PLANNING_WAKEUP_NOTIFICATION_KIND)
+  assert.equal(notification.lane, `${PLANNING_WAKEUP_LANE_PREFIX}${WORKSPACE}`)
+  assert.equal(notification.feature, PLANNING_WAKEUP_FEATURE)
+  assert.equal(notification.action, PLANNING_WAKEUP_ACTION)
+  assert.equal(notification.disposition, 'actionable')
+  assert.equal(notification.version, planningWakeupStateVersion(items))
+  assert.deepEqual(notification.read, { t: 'superagent_repair', a: 'read', w: WORKSPACE })
+  assert.match(notification.preview, /demo\/01 \(blocked, waiting for blocked\)/u)
+  assert.match(notification.preview, /1 need_you ticket\(s\) and 1 open repair request\(s\)/u)
+  assert.deepEqual(notification.actions?.tx, [{ i: 'demo/01', f: 'demo', e: 'blocked', w: 'blocked' }])
+  assert.deepEqual(notification.actions?.rq, [
+    { i: 'request-2', f: 'demo', t: 'demo/02', k: 'ticket', r: 'routine' },
+  ])
+  assert.equal(JSON.stringify(notification).includes('phenomenon'), false,
+    'the builder never copies the long request text into the card')
 
-  const stateLine = text.split('\n')[2]
-  assert.ok(stateLine?.startsWith(PLANNING_WAKEUP_STATE_PREFIX), 'the state version line is the third line')
-  const state = JSON.parse(stateLine.slice(PLANNING_WAKEUP_STATE_PREFIX.length)) as {
-    version: string
-    capturedAt?: string
-  }
-  assert.equal(state.version, planningWakeupStateVersion(items))
-  assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
+  const card = buildSessionNotificationCard(notification, NOW)
+  assert.equal(card.at, NOW.toISOString())
+  assert.equal(card.c, notification.preview.replace(/\s+/gu, ' ').trim().length)
 })
 
 test('the scan binding accepts only the wake-up scan Agent for the matching Domain Lead', async () => {
@@ -780,24 +825,20 @@ test('the scan binding accepts only the wake-up scan Agent for the matching Doma
   )
 })
 
-test('an optional owner filter narrows the wake and leaves the unfiltered message shape unchanged', async () => {
+test('an optional owner filter narrows the wake and the unfiltered card shape stays the same', async () => {
   const makeRows = (): PlanningWakeupTaskRow[] => [
     ticketRow('demo/01', 'blocked', { owner: 'domain-lead' }),
     ticketRow('demo/02', 'needs-decision', { owner: 'human' }),
   ]
 
-  // No filter: every row still wakes, and the item JSON carries no owner field
-  // (the delivered message is byte-for-byte the pre-filter shape).
+  // No filter: every row still wakes, and the action fields carry no owner.
   const unfiltered = harness({ rows: makeRows(), debounceMs: 10_000 })
   unfiltered.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const all = await unfiltered.wakeup.flush()
   assert.equal(all.delivered.length, 1)
-  const allItems = promptItems(unfiltered.prompts[0]!)
-  assert.deepEqual(
-    allItems.map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
-    ['demo/01', 'demo/02'],
-  )
-  assert.equal(allItems.every(item => !('owner' in item)), true, 'the owner filter adds no field to the message')
+  const allCard = deliveryCard(unfiltered.deliveries[0]!)
+  assert.deepEqual(cardTickets(allCard).map(ticket => ticket.i), ['demo/01', 'demo/02'])
+  assert.equal(JSON.stringify(allCard).includes('owner'), false, 'the owner filter adds no field to the card')
   assert.equal(unfiltered.needYouOwners[0], undefined, 'no filter is passed to the scan when none is configured')
 
   // `domain-lead`: only the blocked (domain-lead) row is delivered.
@@ -806,10 +847,7 @@ test('an optional owner filter narrows the wake and leaves the unfiltered messag
   const onlyLead = await domainLead.wakeup.flush()
   assert.equal(onlyLead.delivered.length, 1)
   assert.equal(domainLead.needYouOwners[0], 'domain-lead', 'the filter is forwarded to TaskOperations.needYou')
-  assert.deepEqual(
-    promptItems(domainLead.prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
-    ['demo/01'],
-  )
+  assert.deepEqual(cardTickets(deliveryCard(domainLead.deliveries[0]!)).map(ticket => ticket.i), ['demo/01'])
 
   // `human`: only the needs-decision (human) row is delivered.
   const human = harness({ rows: makeRows(), owner: 'human', debounceMs: 10_000 })
@@ -817,17 +855,14 @@ test('an optional owner filter narrows the wake and leaves the unfiltered messag
   const onlyHuman = await human.wakeup.flush()
   assert.equal(onlyHuman.delivered.length, 1)
   assert.equal(human.needYouOwners[0], 'human')
-  assert.deepEqual(
-    promptItems(human.prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
-    ['demo/02'],
-  )
+  assert.deepEqual(cardTickets(deliveryCard(human.deliveries[0]!)).map(ticket => ticket.i), ['demo/02'])
 
-  // A filter that matches nothing sends no wake at all (no empty message).
+  // A filter that matches nothing sends no wake at all (no empty card).
   const none = harness({ rows: makeRows(), owner: 'domain-lead', debounceMs: 10_000 })
   none.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'needs-decision' })
   // Make the only matching row stale so the filtered scan is empty.
   none.rows.length = 0
   const empty = await none.wakeup.flush()
   assert.deepEqual(empty.delivered, [])
-  assert.deepEqual(none.prompts, [])
+  assert.deepEqual(none.deliveries, [])
 })

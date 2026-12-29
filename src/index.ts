@@ -107,6 +107,7 @@ export * from './notification-transport.js'
 export * from './notification-lark.js'
 export * from './notification-card.js'
 export * from './notification-card-callback.js'
+export * from './session-notifications.js'
 export * from './delivery-notes.js'
 
 /** Cordis plugin name. */

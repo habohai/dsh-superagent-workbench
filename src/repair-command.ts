@@ -47,8 +47,6 @@ import type {
   RepairRequestSettledStatus,
   RepairRequestState,
 } from './repair-requests.js'
-import { PortfolioControllerStore } from './portfolio-controller.js'
-import { createRepairSettlementNotifier } from './planning-wakeup.js'
 import { stripSkillFrontmatter } from './skills.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -184,13 +182,14 @@ export interface WorkspaceRepairDeps extends RepairReportDeps {
     run<T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T>
   }
   /**
-   * Reverse notification called after a settle has been written. It must not
-   * throw; even when it does, the settle still succeeds and only a readable
-   * warning is logged. When omitted, `registerWorkspaceRepairTools` wires the
-   * Host notifier (controller Session prompt + durable notification journal).
+   * Optional test-only hook called after a settle has been written. It must
+   * not throw; even when it does, the settle still succeeds and only a
+   * readable warning is logged. Production installs no notifier at all:
+   * `SUPERAGENT_REPAIR_SETTLED` is pure information and is never sent, never
+   * wakes an Agent and never enters the model context.
    */
   notifySettled?: (request: RepairRequest) => Promise<unknown>
-  /** Readable logger for a notification failure that escaped the notifier. */
+  /** Readable logger for a notification failure that escaped the test hook. */
   warn?: (message: string, detail?: unknown) => void
 }
 
@@ -438,10 +437,10 @@ async function settleWorkspaceRepairRequestAs(
       ...(input.now === undefined ? {} : { now: input.now }),
     })
   })
-  // The terminal ledger write above is the settle. The reverse notification is
-  // best effort: a failed or missing controller never turns the settled write
-  // into a failed tool call, and the notifier records a readable failure for
-  // its own retry instead of dropping it.
+  // The terminal ledger write above is the settle. Production installs no
+  // notification hook: settling is pure information the Host has already
+  // handled (no send, no wake, no context). An injected test hook stays best
+  // effort and never turns the settled write into a failed tool call.
   if (deps.notifySettled !== undefined) {
     try {
       await deps.notifySettled(settled)
@@ -725,29 +724,11 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
  * @param deps - the Workspace binding, the `need_you` scan and the ledger.
  */
 export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): WorkspaceRepairDeps {
-  // The settle path gets the Host reverse notifier by default: the settle is
-  // already written, so every notification failure is caught and logged in the
-  // durable journal. Tests may inject their own `notifySettled` seam.
-  let notifySettled = deps.notifySettled
-  let warn = deps.warn
-  if (notifySettled === undefined) {
-    const notifier = createRepairSettlementNotifier({
-      controller: new PortfolioControllerStore(),
-      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
-      warn: (message, detail) => ctx.logger.warn(message, detail),
-    })
-    notifySettled = request => notifier.notifySettled(request)
-    warn = warn ?? ((message, detail) => ctx.logger.warn(message, detail))
-    ctx.effect(() => {
-      void notifier.retryPending()
-      return () => notifier.stop()
-    }, 'superagent: repair settlement notifications')
-  }
-  const settleDeps: WorkspaceRepairDeps = {
-    ...deps,
-    ...(notifySettled === undefined ? {} : { notifySettled }),
-    ...(warn === undefined ? {} : { warn }),
-  }
+  // Settling is a pure informational change: the Host has already handled it,
+  // so production installs no notifier. Nothing is sent, no Agent is woken and
+  // nothing enters the model context; the settled ledger stays queryable. The
+  // optional `notifySettled` seam remains only as an injected test hook.
+  const settleDeps: WorkspaceRepairDeps = { ...deps }
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_REPAIR_TOOL_NAME,
     description: localizeHostText(ctx, REPAIR_TOOL_DESCRIPTION, REPAIR_TOOL_DESCRIPTION_ZH),

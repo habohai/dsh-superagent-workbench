@@ -15,6 +15,7 @@ import { TaskOperationError, createTaskOperations } from '../task-operations.js'
 import type { TaskOperations } from '../task-operations.js'
 import { createPlanningWakeup } from '../planning-wakeup.js'
 import type { PlanningWakeup } from '../planning-wakeup.js'
+import { createAgentSessionNotificationDeliverer } from '../session-notifications.js'
 import {
   registerWorkspaceRepairSkill,
   registerWorkspaceRepairTools,
@@ -473,7 +474,12 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     },
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
-      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      // Non-user Host notification card through the ordinary Agent inbox:
+      // resolveAgent resumes a cold Domain Lead and followup keeps queue
+      // semantics (the current turn is never steered).
+      deliver: createAgentSessionNotificationDeliverer({
+        resolveAgent: sessionId => ctx.sessionController.resolveAgent(sessionId),
+      }),
       warn: (message, detail) => ctx.logger.warn(message, detail),
     },
   })
