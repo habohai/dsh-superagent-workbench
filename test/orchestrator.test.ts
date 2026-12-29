@@ -15,10 +15,12 @@ import {
   ORCHESTRATOR_TOOL_ALLOWLIST,
   assistantOutputText,
   createOrchestratorReportMessage,
+  fixedOrchestratorActivationPrompt,
   fixedOrchestratorKey,
   fixedOrchestratorStandbyPrompt,
   mutateFixedOrchestratorState,
   orchestratorPrompt,
+  orchestratorRoleContract,
   orchestratorScopeFromGrant,
   orchestratorScopes,
   orchestratorSessionName,
@@ -127,6 +129,13 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
     taskCount: 2,
   })
   assert.match(prompt, /Superagent Run Orchestrator/u)
+  // The fallback materialisation path delivers the SAME role contract as the
+  // first-finalisation path, exactly once, ahead of this run's grant facts.
+  const contract = orchestratorRoleContract({ feature: 'demo', workspace: '/workspace' })
+  assert.equal(prompt.split(contract).length - 1, 1, 'the contract is delivered exactly once')
+  assert.equal(prompt.startsWith(contract), true, 'the activation opens with the contract')
+  assert.match(prompt.slice(contract.length), /authorized one run under run grant grant-1/u,
+    'the grant facts follow the contract')
   assert.match(prompt, /grant-1/u)
   assert.match(prompt, /"action": "start"/u)
   assert.match(prompt, /Do not call action "issue"/u)
@@ -244,12 +253,73 @@ test('the orchestrator chain turns each message into one compact Host notificati
   assert.ok(standbyCard.c >= standbyCard.p.length)
   assert.match(standbyCard.ver, /^[0-9a-f]{64}$/u)
   assert.equal(standbyCard.at, at.toISOString())
-  // The spawn prompt is that same card, not the old multi-sentence prompt.
-  const prompt = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
-  assert.equal(JSON.parse(prompt).k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
-  assert.equal(JSON.parse(prompt).p, standbyCard.p)
-  assert.equal(JSON.parse(prompt).n, standbyCard.n)
+  // The standby card itself stays one compact JSON object: the role contract
+  // never moves into it.
+  const standbyPrompt = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
+  assert.equal(standbyPrompt.startsWith('{'), true, 'the standby prompt starts with the card')
+  assert.equal(standbyPrompt.includes('\n'), false, 'the standby prompt is one compact JSON line')
+  assert.equal(JSON.parse(standbyPrompt).k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+  assert.equal(JSON.parse(standbyPrompt).p, standbyCard.p)
+  assert.equal(JSON.parse(standbyPrompt).n, standbyCard.n)
+  assert.equal(standbyPrompt.includes('SUPERAGENT_REPORT'), false, 'the card carries no report contract')
+  assert.equal(standbyPrompt.includes('You are the run orchestrator'), false, 'the card carries no role contract')
   assert.equal(standby.disposition, 'actionable')
+})
+
+test('the first-finalisation activation delivers the role and report contract once, then the compact standby card', () => {
+  const contract = orchestratorRoleContract({ workspace: '/ws', feature: 'demo' })
+  // The contract is grant-independent: the Session has no grant at first
+  // finalisation, yet it must already know its tools, review entry and report.
+  assert.equal(contract.includes('grant-1'), false)
+  assert.match(contract, /Superagent Run Orchestrator/u)
+  assert.match(contract, /You are the run orchestrator for Superagent feature "demo" in the Workspace at \/ws\./u)
+  assert.match(contract, /Session working directory is the feature directory "\/ws\/\.scratch\/demo"/u)
+  assert.match(contract, /You may call superagent_run, superagent_task,/u)
+  assert.match(contract, /superagent_task_packet, superagent_worker, superagent_review and read-only tools/u)
+  assert.match(contract, /You cannot create tickets, change acceptance criteria/u)
+  assert.match(contract, /own this feature's overall review/u)
+  assert.match(contract, /Scheduling belongs to the Portfolio Controller/u)
+  assert.match(contract, /call superagent_review action "status"/u)
+  assert.match(contract, /findingTasks/u)
+  assert.match(contract, /close_issues/u)
+  assert.equal(contract.includes('send_message'), false)
+  for (const state of ORCHESTRATOR_REPORT_STATES) {
+    assert.ok(contract.includes(`SUPERAGENT_REPORT ${state}`), `the contract offers the ${state} report state`)
+  }
+  assert.match(contract, /recorded as a missing/u)
+  assert.match(contract, /surfaced to a person as need-you/u)
+  assert.match(contract, /After the report, stop and wait/u)
+
+  const card = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
+  const activation = fixedOrchestratorActivationPrompt({ workspace: '/ws', feature: 'demo' })
+  assert.equal(activation, `${contract}\n\n${card}`)
+  assert.equal(activation.split(contract).length - 1, 1, 'the contract is delivered exactly once')
+  assert.equal(activation.trimEnd().endsWith(card), true, 'the compact standby card closes the activation')
+  assert.equal(JSON.parse(activation.slice(activation.indexOf('{"v":1'))).k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+})
+
+test('no later orchestrator wake card repeats the role and report contract', () => {
+  const contract = orchestratorRoleContract({ workspace: '/ws', feature: 'demo' })
+  const cards = [
+    orchestratorStandbyNotification({ workspace: '/ws', feature: 'demo' }),
+    orchestratorStartNotification({ workspace: '/ws', feature: 'demo', grantId: 'grant-1', taskCount: 2 }),
+    orchestratorIntegrationWakeNotification({
+      workspace: '/ws',
+      feature: 'demo',
+      grantId: 'grant-1',
+      reason: 'terminal',
+      request: { id: 'req-1', task: 'demo/01', kind: 'task', status: 'done', outcome: 'integrated' },
+      version: 'v1',
+    }),
+    orchestratorReviewNotification({ workspace: '/ws', feature: 'demo', grantId: 'grant-1', taskIds: ['demo/01'] }),
+  ].map(facts => sessionNotificationText(buildSessionNotificationCard(facts, new Date('2026-12-29T12:00:00.000Z'))))
+  for (const cardText of cards) {
+    assert.equal(cardText.includes('\n'), false, 'a wake card stays one compact JSON line')
+    assert.equal(cardText.includes(contract), false, 'a wake card never carries the role contract')
+    assert.equal(cardText.includes('You are the run orchestrator'), false)
+    assert.equal(cardText.includes('You may call superagent_run'), false)
+    assert.ok(cardText.length <= 900, `a wake card stays compact (${cardText.length} chars)`)
+  }
 })
 
 test('the delegate start card carries only the grant facts and names the one loop action', () => {

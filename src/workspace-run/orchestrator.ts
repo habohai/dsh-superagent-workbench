@@ -1233,6 +1233,12 @@ export function createOrchestratorOperations(
       startedAt: new Date().toISOString(),
       started: false,
     }
+    // This prompt is this Session's FIRST activation when the on-demand
+    // fallback materialises it below, so it carries the whole role and report
+    // contract once, followed by this run's grant facts and the one loop action
+    // (`orchestratorPrompt`). A reused Session never receives it again: the
+    // delegate wakes it with the compact start card instead, so the contract is
+    // delivered exactly once on every first-start path.
     const prompt = [{
       type: 'text',
       text: orchestratorPrompt({

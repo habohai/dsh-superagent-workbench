@@ -330,10 +330,12 @@ export function orchestratorStandbyNotification(input: {
 }
 
 /**
- * The compact standby text the fixed orchestrator Session is spawned with.
+ * The compact standby card of the fixed orchestrator Session, as card text.
  *
- * It replaces the former multi-sentence prompt: the Session starts from one
- * Host notification card whose next step is the whole pre-grant instruction.
+ * It replaces the former multi-sentence standby prompt: the pre-grant
+ * instruction is one Host notification card whose next step is the whole
+ * matter of the turn. The role and report contract travels separately, ahead
+ * of this card, in `fixedOrchestratorActivationPrompt`.
  * @param input - Workspace and feature identity.
  * @returns the compact card as JSON text.
  */
@@ -345,12 +347,33 @@ export function fixedOrchestratorStandbyPrompt(input: {
 }
 
 /**
+ * The whole initial matter of the fixed orchestrator Session created at the
+ * feature's first finalisation.
+ *
+ * The Session is created before any run grant exists, so it cannot start a
+ * run yet — but that is exactly where the role and report contract must
+ * already be delivered, because no delegate has woken the Session and no later
+ * card repeats the contract. The matter is therefore the contract once,
+ * followed by the compact standby card that says what to do now: wait, call
+ * nothing.
+ * @param input - Workspace and feature identity.
+ * @returns the initial activation text: the contract, then the standby card.
+ */
+export function fixedOrchestratorActivationPrompt(input: {
+  workspace: string
+  feature: string
+}): string {
+  return [orchestratorRoleContract(input), '', fixedOrchestratorStandbyPrompt(input)].join('\n')
+}
+
+/**
  * Build the start card sent to an existing fixed orchestrator Session.
  *
- * The role contract itself is delivered once, by the activation that created
- * the Session; every later delegate only needs the new grant and the one loop
- * action to call, so the wake is a compact card instead of the whole role
- * prompt again.
+ * The role contract itself is delivered once, as the initial activation
+ * instruction that created the Session (`fixedOrchestratorActivationPrompt` or
+ * `orchestratorPrompt`); every later delegate only needs the new grant and the
+ * one loop action to call, so the wake is a compact card instead of the whole
+ * role contract again.
  * @param input - Workspace, feature and the fresh grant the Session must use.
  * @returns the actionable start notification facts.
  */
@@ -984,17 +1007,21 @@ export function orchestratorWorkingDirectory(workspace: string, feature: string)
 }
 
 /**
- * The initial prompt of one orchestrator Session. It names the grant and the
- * one loop action to call; the plan stays Host-side so the orchestrator can
- * never rewrite acceptance criteria or permissions.
- * @param input - feature, grant and label facts.
- * @returns the orchestrator's initial matter text.
+ * The role and report contract every run orchestrator receives, exactly once.
+ *
+ * It is deliberately grant-independent. The FIRST activation of a feature's
+ * fixed orchestrator Session delivers it on both first-start paths — the spawn
+ * at the feature's first finalisation and the delegate's on-demand fallback —
+ * as the non-protocol initial activation instruction. Every later wake (the
+ * standby card, the delegate start card, the integration wake, the review
+ * prompt and the report card) stays a compact Host notification card and never
+ * repeats this text.
+ * @param input - feature and Workspace identity.
+ * @returns the role and report contract text.
  */
-export function orchestratorPrompt(input: {
+export function orchestratorRoleContract(input: {
   feature: string
-  grantId: string
   workspace: string
-  taskCount: number
 }): string {
   return [
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
@@ -1002,13 +1029,6 @@ export function orchestratorPrompt(input: {
     `You are the run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
     `Your Session working directory is the feature directory ${JSON.stringify(orchestratorWorkingDirectory(input.workspace, input.feature))}: `
       + `DSH's AGENTS.md chain loads the feature-level instructions from here. Your Workspace tools still resolve the Workspace from the grant root, not from this cwd.`,
-    `The Portfolio Controller authorized one run under run grant ${input.grantId}.`,
-    `The Portfolio Controller delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
-    '',
-    `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(input.grantId)}}.`,
-    'Do not pass a plan: the Host already holds the plan delegated by the Portfolio Controller. Do not call action "issue".',
-    'The call runs the same deterministic Host loop: it computes the ready frontier,',
-    'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
     'You dispatch Workers, integrate their results and own this feature\'s overall review. Scheduling belongs to the Portfolio Controller.',
     'You may call superagent_run, superagent_task,',
@@ -1045,6 +1065,37 @@ export function orchestratorPrompt(input: {
     'A duplicate report is harmless: the Host and the controller treat the same state for the same feature as a no-op.',
     '',
     'After the report, stop and wait. Do not start another run and do not call superagent_portfolio.',
+  ].join('\n')
+}
+
+/**
+ * The initial matter of an orchestrator Session materialised on demand by the
+ * first `delegate` of a legacy feature (the fallback path).
+ *
+ * It is the role and report contract followed by this run's grant facts and the
+ * one loop action: this Session is created with a grant already issued, so the
+ * start instruction is part of its activation instead of a later card. The
+ * plan stays Host-side so the orchestrator can never rewrite acceptance
+ * criteria or permissions.
+ * @param input - feature, grant and label facts.
+ * @returns the orchestrator's initial matter text.
+ */
+export function orchestratorPrompt(input: {
+  feature: string
+  grantId: string
+  workspace: string
+  taskCount: number
+}): string {
+  return [
+    orchestratorRoleContract(input),
+    '',
+    `The Portfolio Controller authorized one run under run grant ${input.grantId}.`,
+    `The Portfolio Controller delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
+    '',
+    `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(input.grantId)}}.`,
+    'Do not pass a plan: the Host already holds the plan delegated by the Portfolio Controller. Do not call action "issue".',
+    'The call runs the same deterministic Host loop: it computes the ready frontier,',
+    'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
   ].join('\n')
 }
 
@@ -1553,10 +1604,12 @@ export interface MaterialiseFixedOrchestratorInput {
  * The Session is spawned through the official `spawn` subagent provider as a
  * named child of the Portfolio Controller, with the feature directory as its
  * cwd. It is therefore observable in the controller catalog from now on.
- * No run grant exists at this point: the prompt asks the new Session to wait,
- * and a pre-grant orchestrator scope keeps its role/tool whitelist until the
- * first delegate replaces that scope with the grant-bearing one and sends the
- * normal `orchestratorPrompt` through `ctx.subagents.sendMessage`.
+ * No run grant exists at this point, so the initial activation carries the
+ * whole role and report contract (`fixedOrchestratorActivationPrompt`: the
+ * contract once, then the compact standby card) and a pre-grant orchestrator
+ * scope keeps its role/tool whitelist until the first delegate replaces that
+ * scope with the grant-bearing one and wakes the Session with the compact
+ * start card through `ctx.subagents.sendMessage`.
  *
  * The call is idempotent: once `spawnedAt` is recorded, or a live scope
  * already exists for the Session, it does nothing. When the Session has never
@@ -1612,9 +1665,11 @@ export async function materialiseFixedOrchestratorAtFinalisation(
   // The orchestrator role (tool whitelist) is decided at agent/created from
   // the scope registry. At finalisation no grant exists yet, so the scope is a
   // pre-grant placeholder: its empty grantId cannot start a run, and the
-  // standby prompt tells the Session not to call any tool. The first delegate
-  // registers the real grant-bearing scope for the same Session before it
-  // sends the grant prompt by sendMessage.
+  // standby card that closes the activation prompt tells the Session not to
+  // call any tool. The role and report contract is delivered by that same
+  // activation, ahead of the card. The first delegate registers the
+  // grant-bearing scope for the same Session and wakes it with the compact
+  // start card by sendMessage.
   orchestratorScopes.register({
     sessionId: record.sessionId,
     workspace,
@@ -1637,7 +1692,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
       parent,
       signal: input.signal ?? new AbortController().signal,
       cwd: orchestratorWorkingDirectory(workspace, feature),
-      prompt: [{ type: 'text', text: fixedOrchestratorStandbyPrompt({ workspace, feature }) }],
+      prompt: [{ type: 'text', text: fixedOrchestratorActivationPrompt({ workspace, feature }) }],
       delivery: 'caller',
       ...(modelOptions === undefined ? {} : { agentOptions: modelOptions }),
       ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
