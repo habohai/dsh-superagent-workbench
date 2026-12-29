@@ -416,7 +416,7 @@ function markdownActionBullets(events: readonly NotifyEvent[], language: HostLan
   const zh = language === 'zh'
   const bullets: string[] = []
   for (const event of events) {
-    if (event.kind === 'run.completed' || event.kind === 'batch.advanced') continue
+    if (event.kind === 'run.completed') continue
     if (event.kind === 'run.needs-human') {
       pushUnique(bullets, sentenceEnd(needsHumanNextStep(event, language), language))
       continue
@@ -597,8 +597,6 @@ function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
   switch (kind) {
     case 'run.needs-human': return zh ? '需要人处理' : 'needs a human'
     case 'run.completed': return zh ? '交付完成' : 'delivery complete'
-    case 'batch.advanced': return zh ? '批次推进' : 'batch advanced'
-    case 'run.failed': return zh ? '连续验证失败' : 'verification failed twice'
     case 'run.orchestrator-failed': return zh ? '编排者失败' : 'orchestrator failed'
   }
 }
@@ -607,8 +605,6 @@ function zhTitle(event: NotifyEvent): string {
   switch (event.kind) {
     case 'run.needs-human': return `[Superagent 需要人处理] ${event.feature}`
     case 'run.completed': return `[Superagent 交付完成] ${event.feature}`
-    case 'batch.advanced': return `[Superagent 批次推进] ${event.feature}`
-    case 'run.failed': return `[Superagent 连续验证失败] ${event.feature}`
     case 'run.orchestrator-failed': return `[Superagent 编排者失败] ${event.feature}`
   }
 }
@@ -617,8 +613,6 @@ function enTitle(event: NotifyEvent): string {
   switch (event.kind) {
     case 'run.needs-human': return `[Superagent needs a human] ${event.feature}`
     case 'run.completed': return `[Superagent delivery complete] ${event.feature}`
-    case 'batch.advanced': return `[Superagent batch advanced] ${event.feature}`
-    case 'run.failed': return `[Superagent verification failed twice] ${event.feature}`
     case 'run.orchestrator-failed': return `[Superagent orchestrator failed] ${event.feature}`
   }
 }
@@ -796,12 +790,6 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
       ? `all ${total} tickets of this feature are done and the overall review passed.`
       : `all ${total} tickets of this feature are done and overall review cycle ${cycle} passed.`
   }
-  if (event.kind === 'batch.advanced') {
-    const batchId = event.batch?.batchId ?? '(unknown batch)'
-    return zh
-      ? `批次 \`${batchId}\` 中的该 feature 已通过整体验收（review pass），批次继续推进。`
-      : `the feature passed its overall review (review pass) in batch \`${batchId}\`; the batch continues.`
-  }
   if (event.kind === 'run.orchestrator-failed') {
     const failure = event.orchestratorFailure
     const failureKind = failure?.kind ?? 'unknown'
@@ -810,12 +798,7 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
       ? `编排者失败（\`${failureKind}\`）${detail === '' ? '' : `：${detail}`}。`
       : `the orchestrator failed (\`${failureKind}\`)${detail === '' ? '' : `: ${detail}`}.`
   }
-  const ticket = event.tickets[0]
-  const failures = event.verificationFailures ?? 2
-  const label = ticket === undefined ? '\`(unknown)\`' : ticketLabel(ticket)
-  return zh
-    ? `票 ${label} 已连续 ${failures} 次集成后验证失败。`
-    : `ticket ${label} failed post-integration verification ${failures} times in a row.`
+  throw unknownKind(event.kind)
 }
 
 function whatToDo(event: NotifyEvent, language: HostLanguage): string {
@@ -828,19 +811,26 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
       ? '无需处理；这次交付已经收尾。'
       : 'nothing to do; this delivery is complete.'
   }
-  if (event.kind === 'batch.advanced') {
-    return zh
-      ? '无需处理；总控会继续开工批次里的下一个待办条目。'
-      : 'nothing to do; the Portfolio Controller continues with the next pending item of the batch.'
-  }
   if (event.kind === 'run.orchestrator-failed') {
     return zh
       ? '请到「待你处理」查看这次失败，确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。'
       : 'open "waiting for you" for this failure, then re-authorize or retry the run; you can also reply in this chat with your decision.'
   }
-  return zh
-    ? '请查看失败证据，决定是修代码还是只重跑验证；在这个对话里回一句你的决定即可。'
-    : 'review the failure evidence and decide whether to fix the code or only re-run verification; reply in this chat with your decision.'
+  throw unknownKind(event.kind)
+}
+
+/**
+ * A readable failure for an event kind this build cannot render.
+ *
+ * Detection only produces the three current kinds, and the notification store
+ * drops queued snapshots of retired kinds on read, so this is a defensive
+ * guard: a poisoned event fails its send with a warning instead of rendering
+ * an "undefined" message.
+ */
+function unknownKind(kind: string): TypeError {
+  return new TypeError(
+    `superagent-workbench: cannot render the unknown notification event kind ${JSON.stringify(kind)}.`,
+  )
 }
 
 /** Collapse a possibly multi-line fact to one trimmed line. */

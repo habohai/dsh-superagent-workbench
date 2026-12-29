@@ -5,16 +5,15 @@
  * Sending every detected event would be noise, so this layer owns the two
  * anti-noise rules from the spec:
  *
- * 1. **Coalescing window** — `run.completed` and `batch.advanced` events for
- *    one feature enter `pending` with `dueAt = now + windowMs` (ten minutes by
- *    default). When the window expires, or the buffer reaches its safety cap,
- *    the events are rendered as one message that still names every event.
- *    `run.needs-human`, `run.failed` and `run.orchestrator-failed` bypass the
- *    window and are sent immediately: a person is waiting on them. A
- *    `run.needs-human` event marked `deferred` is the exception: overall review
- *    findings and draft tickets awaiting finalisation still need a person, but
- *    they take the same coalescing window / quiet-hours pending path as the
- *    other non-urgent kinds.
+ * 1. **Coalescing window** — `run.completed` events for one feature enter
+ *    `pending` with `dueAt = now + windowMs` (ten minutes by default). When the
+ *    window expires, or the buffer reaches its safety cap, the events are
+ *    rendered as one message that still names every event. `run.needs-human`
+ *    and `run.orchestrator-failed` bypass the window and are sent immediately:
+ *    a person is waiting on them. A `run.needs-human` event marked `deferred`
+ *    would still take the coalescing-window / quiet-hours pending path; no
+ *    observation sets that flag since human-friendly-notifications/01 retired
+ *    the deferred triggers (drafts and overall-review findings).
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -211,17 +210,17 @@ export interface NotificationPolicyDeps {
 /** Event kinds that skip the coalescing window because a person is waiting. */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
   'run.needs-human',
-  'run.failed',
   'run.orchestrator-failed',
 ]
 
 /**
  * Whether an event kind is in the immediate set.
  *
- * A `run.needs-human` event marked `deferred` covers the human-waiting states
- * that are not blockers (overall review findings, draft tickets awaiting
- * finalisation): it stays on the coalescing-window / quiet-hours pending path
- * instead of bypassing the window.
+ * A `run.needs-human` event marked `deferred` stays on the coalescing-window /
+ * quiet-hours pending path instead of bypassing the window. The flag is part of
+ * the event shape but no observation sets it any more (the deferred states —
+ * drafts and overall-review findings — were retired by
+ * human-friendly-notifications/01).
  */
 function kindIsImmediate(kind: NotifyEventKind, deferred: boolean | undefined): boolean {
   return deferred !== true && IMMEDIATE_KINDS.includes(kind)
@@ -363,9 +362,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * Submit one event, splitting its target chats by their effective quiet
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
-   * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
-   * window otherwise). A `deferred` `run.needs-human` event is windowed even
-   * though its kind is normally immediate.
+   * `run.needs-human` / `run.orchestrator-failed`, a coalescing window
+   * otherwise). A `deferred` `run.needs-human` event is windowed even though
+   * its kind is normally immediate.
    */
   async function submitOne(
     event: NotifyEvent,
@@ -447,9 +446,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   }
 
   /**
-   * Send a needs-human / failed / orchestrator-failed event immediately, subject
-   * to the same per-chat bucket. An empty bucket does not drop the event: it
-   * folds into the next digest so the person still learns about it.
+   * Send a needs-human / orchestrator-failed event immediately, subject to the
+   * same per-chat bucket. An empty bucket does not drop the event: it folds
+   * into the next digest so the person still learns about it.
    */
   async function deliverImmediate(
     event: NotifyEvent,

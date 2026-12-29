@@ -92,7 +92,14 @@ export const DEFAULT_NOTIFY_LARK_CLI_PROFILE = ''
  */
 export const DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS = false
 
-/** Accepted spellings of `notify.quietHours.allow`: short labels and event kinds. */
+/**
+ * Accepted spellings of `notify.quietHours.allow`: short labels and event kinds.
+ *
+ * `batch-advanced` / `batch.advanced` / `failed` / `run.failed` stay accepted so
+ * an existing Config still validates after human-friendly-notifications/01
+ * retired those event kinds. They name no sendable event any more, so they can
+ * never let a message through: the retired kinds are gone, not switched off.
+ */
 export const QUIET_HOURS_ALLOW_VALUES = [
   'needs-human',
   'run.needs-human',

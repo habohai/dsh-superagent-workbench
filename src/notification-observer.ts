@@ -13,9 +13,11 @@
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
  *   buckets, quiet hours and the `lastSent` state-version dedupe.
- * - `observeBatchAdvance(batchId, newlyPassed)` carries the transient
- *   `newlyPassed` fact from the `batch_advance` call site; it deliberately is
- *   not re-derived by any scan.
+ * - `observeBatchAdvance(batchId, newlyPassed)` is the `batch_advance` call
+ *   site's entry point. A batch advancing is no longer a human notification
+ *   (human-friendly-notifications/01), but the call site still announces which
+ *   features it just passed, and the observer re-observes those features so a
+ *   delivery completion (`run.completed`) is detected on the same transition.
  * - `reconcile()` runs once at Host startup. The very first run after the
  *   wiring ships is a **silent seed**: every currently detected state version
  *   is recorded in `lastSent` as already seen, so the 24 completed runs and 37
@@ -40,8 +42,6 @@ import {
   notificationTicketState,
 } from './notification-events.js'
 import type {
-  NotificationBatchAdvanceItem,
-  NotificationBatchAdvanceState,
   NotificationObservation,
   NotificationOrchestratorFailureState,
   NotificationReviewState,
@@ -102,10 +102,12 @@ export interface NotificationObserverDeps {
   warn?: (message: string, detail?: unknown) => void
 }
 
-/** Optional transient facts supplied only by the call that observed them. */
-export interface NotificationObservationOptions {
-  /** Present only for the observation that follows a `batch_advance`. */
-  batchAdvance?: NotificationBatchAdvanceState
+/** One item a `batch_advance` call just recorded as passed. */
+export interface NotificationBatchAdvanceItem {
+  workspace: string
+  feature: string
+  /** ISO time the item recorded its overall-review pass. */
+  reviewPassedAt?: string
 }
 
 /** Outcome of one `observe` call. It never throws: an error is reported, the transition is not. */
@@ -140,12 +142,10 @@ export interface NotificationObserver {
    * Assemble one feature's observation from the durable Host state.
    * @param workspace - absolute Workspace root.
    * @param feature - feature directory name under `.scratch/`.
-   * @param options - transient facts (only `batch_advance` supplies any).
    */
   buildObservation(
     workspace: string,
     feature: string,
-    options?: NotificationObservationOptions,
   ): Promise<NotificationObservation>
   /**
    * Observe one feature, detect its events and submit them to the policy.
@@ -154,9 +154,13 @@ export interface NotificationObserver {
   observe(
     workspace: string,
     feature: string,
-    options?: NotificationObservationOptions,
   ): Promise<NotificationObserveResult>
-  /** Submit the transient `batch.advanced` facts recorded by one `batch_advance` call. */
+  /**
+   * Re-observe the features one `batch_advance` call just passed.
+   *
+   * The batch advance itself is no longer a notification; the re-observation
+   * is what still lets a `run.completed` be detected on that transition.
+   */
   observeBatchAdvance(input: {
     batchId: string
     newlyPassed: readonly NotificationBatchAdvanceItem[]
@@ -197,7 +201,6 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   async function buildObservation(
     workspace: string,
     feature: string,
-    options: NotificationObservationOptions = {},
   ): Promise<NotificationObservation> {
     const [listed, runState, reviewState, failureRows] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
@@ -221,7 +224,6 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       tickets: listed.tasks.map(view => notificationTicketState(view)),
       ...(run === undefined ? {} : { run }),
       ...(reviewFact === undefined ? {} : { review: reviewFact }),
-      ...(options.batchAdvance === undefined ? {} : { batchAdvance: options.batchAdvance }),
       ...(failure === undefined
         ? {}
         : {
@@ -260,16 +262,15 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   async function observe(
     workspace: string,
     feature: string,
-    options: NotificationObservationOptions = {},
   ): Promise<NotificationObserveResult> {
     let observation: NotificationObservation
     try {
-      observation = await buildObservation(workspace, feature, options)
+      observation = await buildObservation(workspace, feature)
     } catch (error) {
       const reason = `observing the notification state of feature ${feature} failed: ${errorText(error)}`
       warn(`superagent-workbench: ${reason}.`)
       return {
-        observation: { workspace, feature, tickets: [], ...(options.batchAdvance === undefined ? {} : { batchAdvance: options.batchAdvance }) },
+        observation: { workspace, feature, tickets: [] },
         events: [],
         results: [],
         error: reason,
@@ -305,9 +306,10 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       const key = `${item.workspace}\u0000${item.feature}`
       if (seen.has(key)) continue
       seen.add(key)
-      outcomes.push(await observe(item.workspace, item.feature, {
-        batchAdvance: { batchId: input.batchId, newlyPassed: input.newlyPassed },
-      }))
+      // The passed item is not an event: the advance is progress the Domain
+      // Lead owns. Re-observing the feature keeps `run.completed` detection on
+      // the same transition without any `batch.advanced` message.
+      outcomes.push(await observe(item.workspace, item.feature))
     }
     return outcomes
   }
@@ -491,10 +493,12 @@ export function notifyFeatureChanged(workspace: string, feature: string): void {
 }
 
 /**
- * Submit the transient `newlyPassed` facts recorded by one `batch_advance`.
+ * Announce the `newlyPassed` facts recorded by one `batch_advance`.
  *
- * The `batch_advance` call site awaits this so the batch.advanced event is
- * buffered before the tool returns. An absent observer resolves immediately.
+ * A batch advancing is not a human notification any more
+ * (human-friendly-notifications/01); the observer still re-observes the passed
+ * features so a delivery completion can be detected on the same transition.
+ * An absent observer resolves immediately.
  */
 export async function notifyBatchAdvanced(input: {
   batchId: string

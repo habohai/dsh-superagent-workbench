@@ -249,7 +249,7 @@ function needsHumanEvent(workspace, version) {
     tickets: [{
       id: '01-first',
       title: 'First ticket',
-      execution: 'blocked',
+      execution: 'needs-decision',
       file: `.scratch/${FEATURE}/issues/01-first.md`,
     }],
   }
@@ -300,7 +300,7 @@ test('an empty lark-cli allowlist fails closed without spawning the CLI and chan
   const runtime = await createRuntime(workspace, { chatAllowlist: [] })
   try {
     await subscribe(runtime, workspace)
-    const result = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#2'))
+    const result = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#2'))
     assert.equal(result.results.length, 1)
     assert.equal(result.results[0].outcome, 'failed')
     assert.equal(result.results[0].code, 'chat-not-allowed', 'the failure carries the fail-closed transport code')
@@ -326,7 +326,7 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
   const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
-    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#2')
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#2')
 
     const first = await runtime.sender.publish(event)
     assert.deepEqual(
@@ -353,13 +353,13 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
     assert.equal(calls[0].title, '[Superagent needs a human] demo', 'the needs-human heading is the real post title')
     assert.equal(calls[0].mdTag, 'md')
     assert.doesNotMatch(calls[0].markdown, /^## /mu, 'the heading is not repeated in the body')
-    assert.match(calls[0].markdown, /^- `01-first` · First ticket — blocked: waiting for a human$/mu, 'one concise ticket line')
+    assert.match(calls[0].markdown, /^- `01-first` · First ticket — needs-decision: waiting for your decision$/mu, 'one concise ticket line')
     assert.match(calls[0].markdown, /^\*\*Next step:\*\* /mu)
     assert.match(calls[0].markdown, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
     assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.match(calls[0].markdown, /^2\. \*\*Decline\*\*/mu)
     assert.match(calls[0].markdown, /^3\. \*\*Hold\*\*/mu)
-    assert.match(calls[0].markdown, /`superagent_task`/u, 'the options use inline code and a concrete tool name')
+    assert.match(calls[0].markdown, /`answer`/u, 'the options use inline code and the concrete next action')
     assert.match(calls[0].markdown, /01-first/u)
     assert.equal((calls[0].markdown.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once')
     assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
@@ -372,7 +372,7 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
     assert.equal(calls.length, 1, 'the same state version is not sent twice')
 
     // A new state version is a new event and is delivered.
-    const third = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#3'))
+    const third = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#3'))
     assert.equal(third.results[0].outcome, 'sent')
     assert.equal(calls.length, 2)
     assert.notEqual(calls[1].idempotencyKey, calls[0].idempotencyKey, 'a new version gets a new idempotency key')
@@ -384,7 +384,7 @@ test('a fake lark-cli delivers the rendered template once and dedupes it without
       workspace,
       feature: FEATURE,
     }))
-    const fourth = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#4'))
+    const fourth = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#4'))
     assert.deepEqual(fourth.results, [])
     assert.equal(calls.length, 2)
   } finally {
@@ -398,7 +398,7 @@ test('a lark-cli failure warns once, leaves the version retryable and retries wi
   const runtime = await createRuntime(workspace)
   try {
     await subscribe(runtime, workspace)
-    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#8')
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#8')
     runtime.fakeLark.sendFailure = { exitCode: 1, stderr: 'Error: not logged in. Run lark-cli auth login.' }
     const failed = await runtime.sender.publish(event)
     assert.equal(failed.results[0].outcome, 'failed')
@@ -481,7 +481,7 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
     const providedSender = secondHost.ctx.get(modules.send.NOTIFY_SENDER_SERVICE_NAME)
     assert.ok(providedSender, 'the plugin sender is provided')
 
-    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#9')
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#9')
     const result = await providedSender.publish(event)
     assert.equal(result.results.length, 1, 'the workspace-switch target was found without a gateway binding')
     assert.equal(result.results[0].outcome, 'sent')
@@ -663,11 +663,11 @@ test('the token bucket folds the seventh message into one digest delivered on th
         kind: 'run.needs-human',
         workspace,
         feature,
-        stateVersion: `needs-human:${feature}-ticket@blocked#1`,
+        stateVersion: `needs-human:${feature}-ticket@needs-decision#1`,
         tickets: [{
           id: `${feature}-ticket`,
           title: `${feature} ticket`,
-          execution: 'blocked',
+          execution: 'needs-decision',
           file: `.scratch/${feature}/issues/${feature}-ticket.md`,
         }],
       })
@@ -697,23 +697,22 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
   const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
-    const human = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@blocked#5'))
+    const human = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#5'))
     assert.equal(human.outcome, 'sent', 'needs-human is still immediate at night')
     assert.equal(calls.length, 1)
 
     await runtime.policy.submit(completedEvent(workspace, 'completed:review-2'))
     await runtime.policy.submit({
-      kind: 'batch.advanced',
+      kind: 'run.orchestrator-failed',
       workspace,
       feature: FEATURE,
-      stateVersion: 'batch:batch-1:pass',
-      tickets: [{
-        id: '02-second',
-        title: 'Second ticket',
-        execution: 'done',
-        file: `.scratch/${FEATURE}/issues/02-second.md`,
-      }],
-      batch: { batchId: 'batch-1' },
+      stateVersion: 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z',
+      tickets: [],
+      orchestratorFailure: {
+        kind: 'model-error',
+        message: 'the orchestrator stopped on a model error',
+        at: '2026-12-21T15:30:00.000Z',
+      },
     })
     assert.equal(calls.length, 1, 'the other kinds wait at night')
 
@@ -732,7 +731,7 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
     assert.equal(calls.length, 2)
     assert.match(calls[1].title, /^\[Superagent event digest\] /u, 'the digest heading is the real post title')
     assert.match(calls[1].markdown, /^- \[\*\*delivery complete\*\*\] /mu)
-    assert.match(calls[1].markdown, /^- \[\*\*batch advanced\*\*\] /mu)
+    assert.match(calls[1].markdown, /^- \[\*\*orchestrator failed\*\*\] /mu)
     assert.match(calls[1].markdown, /^\*\*What you need to do:\*\*$/mu)
     assert.match(calls[1].markdown, /folded into this single digest/u)
     assert.match(calls[1].markdown, /feature demo/u)
@@ -1334,59 +1333,19 @@ async function findingsWorkspace(label) {
   return { workspace, events: modules.events.detectNotificationEvents(observation) }
 }
 
-test('review findings and draft tickets are observed as one deferred needs-human event, windowed and deduped', async () => {
-  const { workspace, events } = await findingsWorkspace('findings-window')
-  const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
-  const calls = runtime.calls
-  try {
-    assert.equal(events.length, 1)
-    assert.equal(events[0].kind, 'run.needs-human')
-    assert.equal(events[0].deferred, true)
-    assert.equal(events[0].review?.verdict, 'findings')
-    assert.equal(events[0].review?.cycle, 3)
-    assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/02'])
-    assert.deepEqual(events[0].tickets.map(ticket => ticket.execution), ['draft'])
-    assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
-    assert.doesNotMatch(events[0].stateVersion, /demo\/02@draft#0/u,
-      'the draft set is context on the findings reminder, not its state version')
+test('review findings and draft tickets produce no human notification on the real Host', async () => {
+  const { workspace, events } = await findingsWorkspace('findings-silent')
+  assert.deepEqual(events, [],
+    'the overall-review findings and the unfinalised draft are Domain-Lead-owned')
 
-    await subscribe(runtime, workspace)
-    const submitted = await runtime.policy.submit(events[0])
-    assert.equal(submitted.outcome, 'buffered')
-    assert.equal(calls.length, 0, 'the deferred needs-human state is not sent immediately by day')
-
-    const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 1)
-    assert.equal(waiting.pending[0].eventKind, 'run.needs-human')
-    assert.equal(waiting.pending[0].stateVersion, events[0].stateVersion)
-    assert.equal(waiting.pending[0].dueAt, new Date(Date.parse(NOW) + 10 * 60_000).toISOString())
-
-    const repeated = await runtime.policy.submit(events[0])
-    assert.equal(repeated.buffered, 0, 'the same deferred needs-human state does not buffer twice')
-    assert.equal((await runtime.store.read()).pending.length, 1)
-
-    const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
-    assert.equal(due.sent.length, 1)
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, '[Superagent needs a human] demo')
-    assert.match(calls[0].markdown, /demo\/02/u)
-    assert.match(calls[0].markdown, /draft follow-up/u)
-    assert.match(calls[0].markdown, /^- overall review findings \(cycle 3\)$/mu)
-    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
-    assert.match(calls[0].markdown, /The overall review findings \(cycle 3\)/u, 'the options name this review cycle')
-    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
-    assert.equal((await runtime.store.read()).pending.length, 0)
-
-    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
-    assert.equal(calls.length, 1, 'the sent state version is not re-sent')
-  } finally {
-    await rm(runtime.root, { recursive: true, force: true })
-  }
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const observed = await observer.observe(workspace, FEATURE)
+  assert.deepEqual(observed.events, [])
+  assert.deepEqual(observed.results, [])
 })
 
-test('a blocked reminder ignores draft churn and still notifies for a different blocked state on the Host', async () => {
-  const { workspace } = await createFeatureWorkspace('blocked-draft-dedupe')
+test('a blocked ticket and draft churn produce no human notification on the real Host', async () => {
+  const { workspace } = await createFeatureWorkspace('blocked-draft-silent')
   const issues = join(workspace, '.scratch', FEATURE, 'issues')
   const blockedBody = ticketBody('01', 'first ticket')
     .replace('**Execution:** pending', '**Execution:** blocked')
@@ -1407,118 +1366,74 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
 
   const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
   const observation = await observer.buildObservation(workspace, FEATURE)
-  const events = modules.events.detectNotificationEvents(observation)
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-  assert.equal(events[0].deferred, undefined, 'a blocked ticket stays on the immediate needs-human path')
-  assert.deepEqual(events[0].tickets.map(ticket => ticket.id), ['demo/01', 'demo/02'])
-  assert.equal(events[0].tickets[0].blockedCause, 'integration-conflict')
-  assert.equal(events[0].tickets[0].lastExecutionSummary, 'the merge of task/01 conflicted in src/a.ts')
-  assert.match(events[0].stateVersion, /demo\/01@blocked#1/u)
-  assert.doesNotMatch(events[0].stateVersion, /draft/u, 'the draft set does not version a blocked reminder')
+  assert.deepEqual(observation.tickets.map(ticket => ticket.execution), ['blocked', 'draft'])
+  assert.deepEqual(modules.events.detectNotificationEvents(observation), [],
+    'a blocked ticket plus a draft is not a human decision')
 
-  const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
-  const calls = runtime.calls
-  try {
-    await subscribe(runtime, workspace)
-    const first = await runtime.policy.submit(events[0])
-    assert.equal(first.outcome, 'sent')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, '[Superagent needs a human] demo')
-    assert.match(calls[0].markdown, /merge conflict \(integration-conflict\)/u)
-    assert.match(calls[0].markdown, /the merge of task\/01 conflicted in src\/a\.ts/u)
-    assert.match(calls[0].markdown, /requeue_integration/u)
-    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
-    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*: Resolve the conflict and `requeue_integration`; the ticket returns to `review`/mu)
-    assert.match(calls[0].markdown, /^2\. \*\*Decline\*\*: Do not act on the suggestion;.*`cancel`/mu)
-    assert.doesNotMatch(calls[0].markdown, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+  // A new execution entry and a changed draft set still stay silent.
+  await writeFile(
+    join(issues, '01-first.md'),
+    blockedBody
+      + '\n### Execution 2\n\n'
+      + '- **Status:** blocked\n'
+      + '- **Worker:** worker-1\n'
+      + '- **Reference:** integration-conflict:demo/01\n'
+      + '- **Summary:** the conflict is still unresolved in src/a.ts\n',
+    'utf8',
+  )
+  await writeFile(
+    join(issues, '03-draft.md'),
+    ticketBody('03', 'another draft').replace('**Execution:** pending', '**Execution:** draft'),
+    'utf8',
+  )
+  const changed = await observer.buildObservation(workspace, FEATURE)
+  assert.deepEqual(modules.events.detectNotificationEvents(changed), [])
 
-    // Finalising the draft keeps the same blocked state version: no second send.
-    await writeFile(
-      join(issues, '02-draft.md'),
-      ticketBody('02', 'draft follow-up').replace('**Execution:** pending', '**Execution:** pending'),
-      'utf8',
-    )
-    const finalised = modules.events.detectNotificationEvents(
-      await observer.buildObservation(workspace, FEATURE),
-    )
-    assert.equal(finalised[0].stateVersion, events[0].stateVersion)
-    assert.equal((await runtime.policy.submit(finalised[0])).outcome, 'suppressed')
-    assert.equal(calls.length, 1)
-
-    // A different draft set is still context on the same blocked reminder.
-    await writeFile(
-      join(issues, '03-draft.md'),
-      ticketBody('03', 'another draft').replace('**Execution:** pending', '**Execution:** draft'),
-      'utf8',
-    )
-    const withAnother = modules.events.detectNotificationEvents(
-      await observer.buildObservation(workspace, FEATURE),
-    )
-    assert.equal(withAnother[0].stateVersion, events[0].stateVersion)
-    assert.equal((await runtime.policy.submit(withAnother[0])).outcome, 'suppressed')
-    assert.equal(calls.length, 1)
-
-    // A new execution entry is a different blocked state and notifies again.
-    await writeFile(
-      join(issues, '01-first.md'),
-      blockedBody
-        + '\n### Execution 2\n\n'
-        + '- **Status:** blocked\n'
-        + '- **Worker:** worker-1\n'
-        + '- **Reference:** integration-conflict:demo/01\n'
-        + '- **Summary:** the conflict is still unresolved in src/a.ts\n'
-        + '- **Unresolved:** resolve the conflict in src/a.ts\n'
-        + '- **Continuation:** resolve the conflict, then requeue the integration\n',
-      'utf8',
-    )
-    const changed = modules.events.detectNotificationEvents(
-      await observer.buildObservation(workspace, FEATURE),
-    )
-    assert.notEqual(changed[0].stateVersion, events[0].stateVersion)
-    assert.equal((await runtime.policy.submit(changed[0])).outcome, 'sent')
-    assert.equal(calls.length, 2)
-    assert.match(calls[1].markdown, /still unresolved/u)
-  } finally {
-    await rm(runtime.root, { recursive: true, force: true })
-  }
+  const observed = await observer.observe(workspace, FEATURE)
+  assert.deepEqual(observed.events, [])
+  assert.deepEqual(observed.results, [])
 })
 
-test('review findings and draft tickets wait for the morning digest in quiet hours on the Host', async () => {
-  const { workspace, events } = await findingsWorkspace('findings-quiet-hours')
+test('a needs-decision ticket is delivered immediately at night on the real Host', async () => {
+  const { workspace } = await createFeatureWorkspace('needs-decision-night')
+  const issues = join(workspace, '.scratch', FEATURE, 'issues')
+  await writeFile(
+    join(issues, '01-first.md'),
+    ticketBody('01', 'first ticket')
+      .replace('**Execution:** pending', '**Execution:** needs-decision')
+      + '\n## Executions\n\n<!-- Execution reports append below this line. -->\n\n'
+      + '### Execution 1\n\n'
+      + '- **Status:** needs-decision\n'
+      + '- **Worker:** worker-1\n'
+      + '- **Summary:** the change needs src/outside-scope.ts\n'
+      + '- **Needs:** answer\n',
+    'utf8',
+  )
+
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const events = modules.events.detectNotificationEvents(
+    await observer.buildObservation(workspace, FEATURE),
+  )
+  assert.deepEqual(events.map(event => event.kind), ['run.needs-human'])
+  assert.equal(events[0].deferred, undefined, 'needs-decision keeps the immediate path')
+
   const night = Date.parse('2026-12-22T23:30:00+08:00')
-  const morning = Date.parse('2026-12-23T08:00:00+08:00')
   const runtime = await createRuntime(workspace, { now: night })
   const calls = runtime.calls
   try {
-    assert.equal(events.length, 1)
-    assert.equal(events[0].kind, 'run.needs-human')
-    assert.equal(events[0].deferred, true)
     await subscribe(runtime, workspace)
-    assert.equal((await runtime.policy.submit(events[0])).outcome, 'buffered')
-    assert.equal(calls.length, 0, 'nothing is sent immediately during quiet hours')
-
-    const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 1)
-    assert.equal(waiting.pending[0].reason, 'quiet-hours')
-    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
-
-    const early = await runtime.policy.tick({ now: morning - 60_000 })
-    assert.equal(early.sent.length + early.digests.length, 0, 'nothing goes out before digestAt')
-    assert.equal(calls.length, 0)
-
-    const due = await runtime.policy.tick({ now: morning })
-    assert.equal(due.digests.length, 1, 'exactly one morning digest covers the waiting state')
+    const submitted = await runtime.policy.submit(events[0])
+    assert.equal(submitted.outcome, 'sent', 'needs-human is in the default quiet-hours allow list')
     assert.equal(calls.length, 1)
-    assert.match(calls[0].title, /^\[Superagent event digest\] /u)
-    assert.match(calls[0].markdown, /folded into this single digest/u)
-    assert.match(calls[0].markdown, /demo\/02/u)
-    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu, 'the quiet-hours digest still ends with reply options')
-    assert.match(calls[0].markdown, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.equal(calls[0].title, '[Superagent needs a human] demo')
+    assert.match(calls[0].markdown, /demo\/01/u)
+    assert.match(calls[0].markdown, /the change needs src\/outside-scope\.ts/u)
+    assert.match(calls[0].markdown, /^\*\*Reply options\*\*/mu)
     assert.equal((await runtime.store.read()).pending.length, 0)
 
-    assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
-    assert.equal(calls.length, 1, 'the morning digest state version is not re-sent')
+    const replay = await runtime.policy.submit(events[0])
+    assert.equal(replay.outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the same needs-decision state is not re-sent')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }

@@ -207,25 +207,18 @@ function needsHumanEvent(
   }
 }
 
-function failedEvent(workspace: string, feature: string, id: string, version: string): NotifyEvent {
+function orchestratorFailedEvent(workspace: string, feature: string, version: string): NotifyEvent {
   return {
-    kind: 'run.failed',
+    kind: 'run.orchestrator-failed',
     workspace,
     feature,
     stateVersion: version,
-    tickets: [ticket(feature, id, 'blocked')],
-    verificationFailures: 2,
-  }
-}
-
-function batchEvent(workspace: string, feature: string, version: string): NotifyEvent {
-  return {
-    kind: 'batch.advanced',
-    workspace,
-    feature,
-    stateVersion: version,
-    tickets: [ticket(feature, `batch-${feature}`)],
-    batch: { batchId: 'batch-1', reviewPassedAt: new Date(AT_2300).toISOString() },
+    tickets: [],
+    orchestratorFailure: {
+      kind: 'model-error',
+      message: 'the orchestrator stopped on a model error',
+      at: new Date(AT_2300).toISOString(),
+    },
   }
 }
 
@@ -299,18 +292,26 @@ test('the digest time defaults to the end of the window and can be overridden', 
   assert.equal(normalizeQuietHoursConfig({ timeZone: 'not/a-zone' }).timeZone, 'Asia/Shanghai')
 })
 
-test('allow lists accept short labels and full event kinds, and an empty list stays empty', () => {
+test('allow lists accept short labels and full event kinds, and drop the retired spellings', () => {
   assert.deepEqual(normalizeQuietHoursConfig({ allow: [] }).allow, [])
-  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['needs-human', 'failed'] }).allow,
-    ['needs-human', 'failed'])
-  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['run.needs-human', 'batch.advanced'] }).allow,
-    ['run.needs-human', 'batch.advanced'])
-  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['nonsense' as never, 'failed', 'failed'] }).allow, ['failed'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['needs-human', 'completed'] }).allow,
+    ['needs-human', 'completed'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['run.needs-human', 'run.completed'] }).allow,
+    ['run.needs-human', 'run.completed'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['nonsense' as never, 'completed', 'completed'] }).allow,
+    ['completed'])
 
-  const kinds = normalizeQuietHoursConfig({ allow: ['needs-human', 'failed'] }).allow
+  // `failed` / `batch.advanced` retired with their event kinds: Config still
+  // accepts the spelling (so an older Config validates) but normalisation
+  // drops it, because it can never name a sendable event again.
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['needs-human', 'failed'] }).allow, ['needs-human'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['run.needs-human', 'batch.advanced'] }).allow,
+    ['run.needs-human'])
+
+  const kinds = normalizeQuietHoursConfig({ allow: ['needs-human', 'completed'] }).allow
   assert.equal(quietHoursAllowsKind(kinds, 'run.needs-human'), true)
-  assert.equal(quietHoursAllowsKind(kinds, 'run.failed'), true)
-  assert.equal(quietHoursAllowsKind(kinds, 'run.completed'), false)
+  assert.equal(quietHoursAllowsKind(kinds, 'run.completed'), true)
+  assert.equal(quietHoursAllowsKind(['failed'], 'run.needs-human'), false)
   assert.equal(quietHoursAllowsKind([], 'run.needs-human'), false)
 })
 
@@ -349,30 +350,28 @@ test('per-chat overrides change only the named chat and inherit omitted fields',
     'the global switch cannot be re-enabled per chat')
 })
 
-test('at night needs-human sends immediately while the other three kinds wait for pending', async () => {
+test('at night only needs-human is delivered; the other kinds wait for pending', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
-    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     assert.equal(human.outcome, 'sent')
-    assert.equal(h.sent.length, 1, 'needs-human bypasses quiet hours')
+    assert.equal(h.sent.length, 1, 'needs-human is the one kind in the default allow list')
 
+    const failed = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    assert.equal(failed.outcome, 'buffered', 'orchestrator-failed is immediate by day but not allowed at night')
     const completed = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    const batch = await h.policy.submit(batchEvent(h.workspace, FEATURE, 'batch:batch-1:pass'))
-    const failed = await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
     assert.equal(completed.outcome, 'buffered')
-    assert.equal(batch.outcome, 'buffered')
-    assert.equal(failed.outcome, 'buffered')
-    assert.equal(h.sent.length, 1, 'the three non-allowed kinds are not sent at night')
+    assert.equal(h.sent.length, 1, 'only needs-human went out at night')
 
     const pending = await h.pending()
-    assert.equal(pending.length, 3)
+    assert.equal(pending.length, 2)
     for (const entry of pending) {
       assert.equal(entry.reason, 'quiet-hours')
       assert.equal(entry.dueAt, new Date(AT_0800).toISOString())
     }
     assert.deepEqual(pending.map(entry => entry.eventKind).sort(),
-      ['batch.advanced', 'run.completed', 'run.failed'])
+      ['run.completed', 'run.orchestrator-failed'])
   } finally {
     await h.close()
   }
@@ -387,14 +386,14 @@ test('at 08:00 exactly one digest goes out, grouped by feature with at most two 
     const events: NotifyEvent[] = [
       completedEvent(h.workspace, 'feature-a', 'completed:review-2', ['a1']),
       completedEvent(h.workspace, 'feature-a', 'completed:review-3', ['a2']),
-      batchEvent(h.workspace, 'feature-a', 'batch:batch-1:pass'),
-      failedEvent(h.workspace, 'feature-a', 'a3', 'failed:a3:2'),
+      completedEvent(h.workspace, 'feature-a', 'completed:review-4', ['a3']),
+      completedEvent(h.workspace, 'feature-a', 'completed:review-5', ['a4']),
       completedEvent(h.workspace, 'feature-b', 'completed:review-2', ['b1']),
-      batchEvent(h.workspace, 'feature-b', 'batch:batch-1:pass'),
+      completedEvent(h.workspace, 'feature-b', 'completed:review-3', ['b2']),
       completedEvent(h.workspace, 'feature-c', 'completed:review-2', ['c1']),
       completedEvent(h.workspace, 'feature-d', 'completed:review-2', ['d1']),
-      batchEvent(h.workspace, 'feature-d', 'batch:batch-1:pass'),
-      failedEvent(h.workspace, 'feature-d', 'd2', 'failed:d2:2'),
+      completedEvent(h.workspace, 'feature-d', 'completed:review-3', ['d2']),
+      completedEvent(h.workspace, 'feature-d', 'completed:review-4', ['d3']),
     ]
     for (const event of events) await h.policy.submit(event)
     assert.equal(h.sent.length, 0, 'ten night events produce no message')
@@ -423,7 +422,8 @@ test('at 08:00 exactly one digest goes out, grouped by feature with at most two 
 
     assert.equal((await h.pending()).length, 0)
     const state = await h.store.read()
-    assert.equal(Object.keys(state.lastSent).length, 9, 'each feature/kind dedupe slot is recorded')
+    assert.equal(Object.keys(state.lastSent).length, 4,
+      'one run.completed dedupe slot per feature is recorded')
   } finally {
     await h.close()
   }
@@ -488,9 +488,9 @@ test('allow: [] suppresses every kind at night and still emits one digest in the
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
     assert.equal(h.sent.length, 0, 'an empty allow list lets nothing through')
     assert.equal((await h.pending()).length, 3)
 
@@ -506,24 +506,25 @@ test('allow: [] suppresses every kind at night and still emits one digest in the
   }
 })
 
-test('allow with needs-human and failed lets exactly those two through', async () => {
+test('the retired failed allow spelling lets nothing through', async () => {
   const h = await harness({
     clock: AT_2330,
     config: { quietHours: { allow: ['needs-human', 'failed'] } },
   })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
-    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    assert.equal(h.sent.length, 2, 'both allowed kinds are delivered immediately')
+    assert.equal(h.sent.length, 1, 'only needs-human is allowed now; failed names no event any more')
     const pending = await h.pending()
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0].eventKind, 'run.completed')
-    assert.equal(pending[0].reason, 'quiet-hours')
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.deepEqual(pending.map(entry => entry.eventKind).sort(),
+      ['run.completed', 'run.orchestrator-failed'])
 
     await h.policy.tick({ now: AT_0800 })
-    assert.equal(h.sent.length, 3, 'the completed event leaves in the morning digest')
+    assert.equal(h.sent.length, 2, 'the two waiting events leave in the morning digest')
   } finally {
     await h.close()
   }
@@ -591,13 +592,13 @@ test('enabled: false uses the daytime rules and creates no quiet-hours pending',
   const h = await harness({ clock: AT_2330, config: { quietHours: { enabled: false } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
-    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    await h.policy.submit(batchEvent(h.workspace, FEATURE, 'batch:batch-1:pass'))
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['01-first']))
     assert.equal(h.sent.length, 2, 'the two urgent kinds still bypass the coalescing window')
     const pending = await h.pending()
-    assert.equal(pending.length, 2, 'only the two windowed kinds wait, exactly as in daytime')
+    assert.equal(pending.length, 2, 'only the windowed completions wait, exactly as in daytime')
     assert.ok(pending.every(entry => entry.reason === 'coalesce-window'))
     assert.ok(pending.every(entry => entry.reason !== 'quiet-hours'))
   } finally {

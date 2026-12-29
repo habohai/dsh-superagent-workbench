@@ -54,16 +54,22 @@ import {
 } from './notification-quiet-hours.js'
 import type { NotificationQuietHoursSettings } from './notification-quiet-hours.js'
 
-/** The five event kinds the notification feature may ever send. */
+/**
+ * The three event kinds the notification feature may ever send.
+ *
+ * `batch.advanced` and `run.failed` were retired by
+ * human-friendly-notifications/01: a batch advancing is progress the Domain
+ * Lead owns, and a verification-failure streak is retried or requeued by the
+ * Domain Lead, so neither is a human decision. Their vocabularies are gone
+ * rather than switched off, so no caller can re-enable them by configuration.
+ */
 export const NOTIFY_EVENT_KINDS = [
   'run.needs-human',
   'run.completed',
-  'batch.advanced',
-  'run.failed',
   'run.orchestrator-failed',
 ] as const
 
-/** One of the five sendable notification event kinds. */
+/** One of the three sendable notification event kinds. */
 export type NotifyEventKind = (typeof NOTIFY_EVENT_KINDS)[number]
 
 /**
@@ -1082,7 +1088,12 @@ function parseBucket(value: unknown, file: string): Record<string, NotificationB
 function parsePending(value: unknown, file: string): PendingNotification[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw invalidState(file, 'pending must be an array')
-  return value as PendingNotification[]
+  // A snapshot of a retired kind (`batch.advanced` / `run.failed`) may still
+  // sit in an older Host's buffer. Drop it on read: those kinds no longer have
+  // a template, and keeping it would make the tick render an empty message.
+  return (value as PendingNotification[]).filter(entry => entry !== null
+    && typeof entry === 'object'
+    && (NOTIFY_EVENT_KINDS as readonly string[]).includes(entry.eventKind as string))
 }
 
 /**
