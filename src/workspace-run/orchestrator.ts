@@ -301,9 +301,20 @@ export function createOrchestratorOperations(
       try {
         for (const op of pending) {
           const request = await integration.queueRequest(op.requestId)
-          if (request !== undefined && !isIntegrationQueueTerminal(request.status)) {
-            stillPending = true
-            break
+          if (request === undefined || isIntegrationQueueTerminal(request.status)) continue
+          stillPending = true
+          // This scan runs without an in-process blocked waiter (Host restart /
+          // Session re-creation), so it is a self-heal path of its own: re-arm
+          // the request's lane consumer instead of relying on a wait-loop tick
+          // that is no longer running. Idempotent when the pump is alive.
+          try {
+            await integration.ensureQueueScheduled(op.requestId)
+          } catch (error) {
+            ctx.logger.warn(
+              'superagent: re-arming the integration queue consumer for request %s during the waiting-integration scan failed: %o',
+              op.requestId,
+              error,
+            )
           }
         }
       } catch (error) {

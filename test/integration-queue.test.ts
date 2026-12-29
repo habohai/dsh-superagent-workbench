@@ -25,7 +25,7 @@ import {
   appendRunProgressActivity,
   emptyRunProgress,
 } from '../src/workspace-run/plan.js'
-import { createIntegrationQueue } from '../src/workspace-run/integration-queue.js'
+import { createIntegrationQueue, isUnclaimedWorktreeRequest } from '../src/workspace-run/integration-queue.js'
 import { createRunStateHelpers } from '../src/workspace-run/run-state.js'
 import type { WorkspaceRunExecution } from '../src/workspace-run/run-state.js'
 import type {
@@ -532,6 +532,209 @@ test('no new ticket means no extra dispatch, no extra queue submission and no bu
   assert.equal(await queueOperations.applyPendingResults(), true)
   assert.deepEqual(run.completedTaskIds, ['demo/01'])
   assert.equal(run.stop, undefined)
+})
+
+/** One pending worktree / queue-request run fixture used by the stop-path tests. */
+function pendingQueueRun(options: {
+  request?: Partial<IntegrationQueueRequest>
+  purpose?: 'worktree' | 'integrate' | 'verify'
+} = {}) {
+  const key = 'ws\u0000demo'
+  const grantId = 'grant-1'
+  const task = blockedTask('pending')
+  const requestId = 'req-unclaimed'
+  const state: IntegrationQueueRequest = {
+    id: requestId,
+    kind: 'worktree',
+    workspace: '/ws',
+    feature: 'demo',
+    task: task.id,
+    submitter: 's1',
+    status: 'queued',
+    attempts: 0,
+    result: null,
+    createdAt: '2026-12-22T10:00:00.000Z',
+    updatedAt: '2026-12-22T10:00:00.000Z',
+    ...options.request,
+  }
+  const waiters: Array<() => void> = []
+  const ensured: string[] = []
+  let waitCalls = 0
+  const integration = {
+    async queueRequest(id: string): Promise<IntegrationQueueRequest | undefined> {
+      return id === requestId ? { ...state } : undefined
+    },
+    async waitQueueRequest(_id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest> {
+      waitCalls += 1
+      if (isIntegrationQueueTerminal(state.status)) return { ...state }
+      return await new Promise<IntegrationQueueRequest>((resolve, reject) => {
+        waiters.push(() => resolve({ ...state }))
+        signal?.addEventListener('abort', () => reject(new Error('the queue wait was aborted')), { once: true })
+      })
+    },
+    onQueueProgress(): () => void {
+      return () => undefined
+    },
+    async ensureQueueScheduled(id: string): Promise<void> {
+      ensured.push(id)
+    },
+  }
+  const runControl: ActiveRunControl = {
+    workspace: '/ws',
+    feature: 'demo',
+    ownerSessionId: 's1',
+    grantId,
+    hardStop: new AbortController(),
+    stopInterrupt: new AbortController(),
+    runningWorkers: new Set<string>(),
+    taskStops: new Map<string, AbortController>(),
+    taskWorkers: new Map<string, string>(),
+  }
+  const progress = emptyRunProgress()
+  progress.pending = [{ requestId, purpose: options.purpose ?? 'worktree', taskId: task.id }]
+  const store = fakeStore(key, grantId)
+  const run = {
+    rt: {
+      ctx: { logger: { warn: () => undefined } },
+      tasks: {
+        async readiness() {
+          return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
+        },
+        async read() {
+          return { workspace: '/ws', feature: 'demo', task }
+        },
+      },
+      store,
+      integration,
+      context: { async append() { return { id: 'ctx-1' } } },
+      verifyTiming: 'each',
+      heartbeatIntervalMs: 1_000,
+      blockedIntegrationWaits: new Set<string>(),
+    },
+    input: { agent: { id: 's1' }, plan: [], signal: undefined as AbortSignal | undefined },
+    agent: { id: 's1' },
+    sessionId: 's1',
+    root: '/ws',
+    feature: 'demo',
+    key,
+    runGrantId: grantId,
+    invocationSeq: 0,
+    maxConcurrent: 3,
+    orchestratorScope: undefined,
+    lease: { release: async () => undefined },
+    runControl,
+    progress,
+    taskResults: new Map<string, WorkspaceRunTaskResult>(),
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    attempts: new Map<string, number>([[task.id, 1]]),
+    launched: new Set<string>(),
+    inFlight: new Map<string, Promise<void>>(),
+    settled: [] as SettledDispatch[],
+    plans: new Map<string, WorkspaceRunTaskPlan>(),
+    closeoutRepos: new Map<string, { repo: string; requirementPath: string; taskId: string }>(),
+    pendingOps: progress.pending,
+    integrationDue: new Set<string>(),
+    warnings: [] as string[],
+    verificationTaskIds: [],
+    closeoutVerifiedRepos: [] as string[],
+    capacityWaits: new Map<string, string>(),
+    stop: undefined as StopState | undefined,
+  }
+  const helpers = createRunStateHelpers(run as unknown as WorkspaceRunExecution)
+  const queueOperations = createIntegrationQueue(
+    run as unknown as WorkspaceRunExecution,
+    helpers,
+    { applyWorktreeRequest: async () => undefined } as never,
+  )
+  const complete = (status: IntegrationQueueStatus): void => {
+    state.status = status
+    for (const wake of waiters.splice(0)) wake()
+  }
+  return { run, queueOperations, state, ensured, complete, waitCalls: () => waitCalls }
+}
+
+test('isUnclaimedWorktreeRequest matches only a queued attempts-0 worktree request', () => {
+  assert.equal(isUnclaimedWorktreeRequest({ purpose: 'worktree' }, { status: 'queued', attempts: 0 }), true)
+  assert.equal(isUnclaimedWorktreeRequest({ purpose: 'worktree' }, { status: 'queued', attempts: 1 }), false,
+    'a claimed worktree request is integration work the stop still waits for')
+  assert.equal(isUnclaimedWorktreeRequest({ purpose: 'worktree' }, { status: 'running', attempts: 1 }), false)
+  assert.equal(isUnclaimedWorktreeRequest({ purpose: 'integrate' }, { status: 'queued', attempts: 0 }), false,
+    'a queued integrate request keeps its normal waiting semantics')
+  assert.equal(isUnclaimedWorktreeRequest({ purpose: 'worktree' }, undefined), false)
+})
+
+test('a worker-timeout stop releases an unclaimed worktree wait instead of blocking in waiting-integration', async () => {
+  const { run, queueOperations, ensured, waitCalls } = pendingQueueRun()
+  run.stop = { reason: 'worker-timeout', taskId: 'demo/01', message: 'Worker timed out.' }
+
+  const outcome = await queueOperations.suspendOrWait({
+    clock: new FakeClock(),
+    async pollWake() { return false },
+  })
+  assert.equal(outcome, 'continue', 'the stopped run does not enter the blocked wait; the loop breaks and finalizes')
+  assert.equal(run.pendingOps.length, 0, 'the unclaimed worktree request is released from this run')
+  assert.equal(waitCalls(), 0, 'the run does not wait for the unclaimed request terminal')
+  assert.deepEqual(ensured, ['req-unclaimed'],
+    'the lane consumer is re-armed without relying on the stopped run wait loop')
+  assert.match(run.warnings.join(' '), /was still queued and unclaimed when the run stopped/u)
+  assert.match(run.warnings.join(' '), /worker-timeout/u)
+  assert.match(run.warnings.join(' '), /preserved/u)
+  const record = (await run.rt.store.read()).runs['ws\u0000demo'] as { status?: string; progress?: { pending?: unknown[] } }
+  assert.deepEqual(record.progress?.pending ?? [], [], 'the released request is not persisted as pending')
+  assert.notEqual(record.status, 'waiting-integration', 'the stopped run never persists waiting-integration')
+})
+
+test('a running run still waits for a normal queued unclaimed worktree request and its wait tick self-heals the pump', async () => {
+  const { run, queueOperations, ensured, complete, waitCalls } = pendingQueueRun()
+  const clock = new FakeClock()
+  const waiting = queueOperations.suspendOrWait({ clock, async pollWake() { return false } })
+  await settle()
+  assert.equal(run.pendingOps.length, 1, 'a normal queued worktree request is not released while the run is active')
+  assert.equal(waitCalls(), 1, 'the run still waits for the queued worktree request')
+  assert.deepEqual(ensured, [], 'nothing is re-armed before the first wait tick')
+  await clock.advance(1_000)
+  assert.deepEqual(ensured, ['req-unclaimed'],
+    'the wait tick self-heals the lost pump for a normal queued worktree request')
+  assert.equal(run.pendingOps.length, 1, 'the normal request was not released by the self-heal tick')
+  complete('done')
+  assert.equal(await waiting, 'continue', 'the terminal worktree request continues the ordinary run loop')
+})
+
+test('a stopped run still waits for a claimed worktree request and a queued integrate request', async () => {
+  {
+    const { run, queueOperations, ensured, complete } = pendingQueueRun({
+      request: { status: 'running', attempts: 1 },
+    })
+    run.stop = { reason: 'worker-timeout', taskId: 'demo/01', message: 'Worker timed out.' }
+    const clock = new FakeClock()
+    const waiting = queueOperations.suspendOrWait({ clock, async pollWake() { return false } })
+    await settle()
+    assert.equal(run.pendingOps.length, 1, 'a claimed worktree request is kept')
+    assert.deepEqual(ensured, [], 'no request was released')
+    complete('done')
+    assert.equal(await waiting, 'continue')
+    assert.equal(run.pendingOps.length, 1, 'the terminal request is applied by the loop, not released early')
+  }
+  {
+    const { run, queueOperations, ensured, waitCalls } = pendingQueueRun({
+      purpose: 'integrate',
+      request: { kind: 'integrate' },
+    })
+    run.stop = { reason: 'soft-stop', message: 'A human requested a soft stop.' }
+    const abort = new AbortController()
+    run.input.signal = abort.signal
+    const clock = new FakeClock()
+    const waiting = queueOperations.suspendOrWait({ clock, async pollWake() { return false } })
+    await settle()
+    assert.equal(run.pendingOps.length, 1, 'a queued integrate request is never released by the stop')
+    assert.equal(waitCalls(), 1, 'the run keeps waiting for the integrate request')
+    assert.deepEqual(ensured, [], 'the integrate request was not treated as an unclaimed worktree request')
+    abort.abort()
+    assert.equal(await waiting, 'suspended', 'the caller abort still returns the recoverable suspended state')
+  }
 })
 
 test('a stop interrupts the wait but leaves the in-flight verification running to its result', async () => {

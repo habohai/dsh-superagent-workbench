@@ -66,6 +66,31 @@ export function takeReviewedIntegration(
 }
 
 /**
+ * Whether one pending op is a worktree request no queue consumer has claimed
+ * yet: the persisted request is still `queued` and its `attempts` is 0.
+ *
+ * A stopped or timed-out run must not keep waiting for such a request. The
+ * request itself stays in the queue (nothing is cancelled, deleted or rolled
+ * back); the stopped run simply stops treating it as integration work it has
+ * to wait for, finalizes, and lets the queue consumer finish the work later.
+ * A claimed worktree request (`attempts > 0`) and every integrate / verify /
+ * closeout request are NOT matched: those keep the existing waiting semantics.
+ *
+ * @param op - the run's pending op.
+ * @param request - the persisted queue request, when it still exists.
+ * @returns true for an unclaimed worktree request.
+ */
+export function isUnclaimedWorktreeRequest(
+  op: Pick<WorkspaceRunPendingRequest, 'purpose'>,
+  request: Pick<IntegrationQueueRequest, 'status' | 'attempts'> | undefined,
+): boolean {
+  return op.purpose === 'worktree'
+    && request !== undefined
+    && request.status === 'queued'
+    && request.attempts === 0
+}
+
+/**
  * Optional scheduling-wake seams of the blocked wait.
  *
  * `pollWake` re-reads the derived graph for a ticket finalised while the run
@@ -596,6 +621,68 @@ export function createIntegrationQueue(
   }
 
   /**
+   * Release the pending waits of a stopped run for worktree requests that no
+   * queue consumer has claimed yet (`queued`, `attempts === 0`).
+   *
+   * The run already observed a stop (worker timeout, soft / hard stop, or any
+   * other `run.stop`). A new ticket's worktree request that is still unclaimed
+   * at that moment is not integration work the stopped run has to wait for:
+   * the op is removed from this run's pending list, the queue request itself
+   * is left untouched (not cancelled, deleted or rolled back), and its lane
+   * consumer is re-armed so the queued work can still be drained without the
+   * stopped run's wait loop. The run then finalizes `stopped` and releases its
+   * feature lease instead of sitting in `waiting-integration`.
+   *
+   * A claimed worktree request and every integrate / verify / closeout request
+   * are never released here: the existing waiting semantics stay unchanged.
+   *
+   * @returns whether at least one pending wait was released.
+   */
+  const releaseUnclaimedWorktreeWaits = async (): Promise<boolean> => {
+    const stop = run.stop
+    if (stop === undefined) return false
+    let released = false
+    for (const op of [...pendingOps]) {
+      if (op.purpose !== 'worktree') continue
+      let request: IntegrationQueueRequest | undefined
+      try {
+        request = await integration.queueRequest(op.requestId)
+      } catch (error) {
+        rt.ctx.logger.warn(
+          'superagent: reading the integration queue request %s for Task %s failed: %o',
+          op.requestId,
+          op.taskId,
+          error,
+        )
+        continue
+      }
+      if (!isUnclaimedWorktreeRequest(op, request)) continue
+      const index = pendingOps.indexOf(op)
+      if (index !== -1) pendingOps.splice(index, 1)
+      released = true
+      warnings.push(
+        `Task ${op.taskId} worktree queue request ${op.requestId} was still queued and unclaimed when the run stopped `
+          + `(${stop.reason}); the run no longer waits for it. The request stays in the queue and the Task worktree, `
+          + 'branch and scene are preserved; this stopped run dispatches no Worker for it.',
+      )
+      // Re-arm the lane consumer here, without waiting for another wait-loop
+      // tick: after this release the stopped run finalizes and its wait loop
+      // is gone. Idempotent when a live pump already exists.
+      try {
+        await integration.ensureQueueScheduled?.(op.requestId)
+      } catch (error) {
+        rt.ctx.logger.warn(
+          'superagent: re-arming the integration queue consumer for request %s failed: %o',
+          op.requestId,
+          error,
+        )
+      }
+    }
+    if (released) await persistProgress()
+    return released
+  }
+
+  /**
    * Wait until one pending integration queue request reaches a terminal
    * status, or until a stop / abort interrupts the wait.
    *
@@ -778,6 +865,11 @@ export function createIntegrationQueue(
   const suspendOrWait = async (
     options?: SchedulingWaitOptions,
   ): Promise<'suspended' | 'continue' | 'stopped'> => {
+    // A stopped run does not treat an unclaimed worktree request as
+    // integration work it must wait for: release it and finalize `stopped`
+    // (the caller breaks out of the loop when no pending op remains).
+    await releaseUnclaimedWorktreeWaits()
+    if (pendingOps.length === 0) return 'continue'
     await persistProgress()
     // The marker is in place before the record is persisted as
     // waiting-integration: a terminal notification arriving between the two
@@ -796,7 +888,12 @@ export function createIntegrationQueue(
         record.status = 'waiting-integration'
         record.updatedAt = new Date().toISOString()
       })
-      if (input.signal?.aborted === true) return 'suspended'
+      if (input.signal?.aborted === true) {
+        // The wait loop is gone: make sure the lane consumer is still armed
+        // so the pending request can finish and wake the suspended run.
+        await ensurePendingScheduled()
+        return 'suspended'
+      }
       // Close the race with a request that terminated between the previous
       // poll and the persisted suspended state: observe it without waiting.
       const settledNow = await Promise.all(
@@ -836,7 +933,12 @@ export function createIntegrationQueue(
       // before, then finalizes stopped.
       const outcome = await waitForPendingTerminal(run.stop === undefined, waitOptions)
       await recorder.flush()
-      if (outcome === 'aborted') return 'suspended'
+      if (outcome === 'aborted') {
+        // The caller's abort ended the wait loop; re-arm the lane consumer so
+        // the suspended run is woken by the request's terminal notification.
+        await ensurePendingScheduled()
+        return 'suspended'
+      }
       if (outcome === 'stopped' && run.stop === undefined) return 'stopped'
       // `wake` means the poll absorbed a ticket finalised mid-run; the queued
       // request is still pending and stays so. Continue the loop with it.
@@ -890,5 +992,7 @@ export function createIntegrationQueue(
     scheduleCloseout,
     suspendOrWait,
     suspendedResult,
+    ensurePendingScheduled,
+    releaseUnclaimedWorktreeWaits,
   }
 }

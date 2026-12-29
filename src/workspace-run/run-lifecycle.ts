@@ -478,6 +478,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           scheduleCloseout,
           suspendOrWait,
           suspendedResult,
+          ensurePendingScheduled,
+          releaseUnclaimedWorktreeWaits,
         } = integrationQueue
 
         /* ------------------------------------------------------------------ *
@@ -602,7 +604,13 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             intervalMs: rt.heartbeatIntervalMs > 0
               ? rt.heartbeatIntervalMs
               : DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
-            poll: observeSchedulingChanges,
+            poll: async () => {
+              // A pending queue request whose pump was lost must heal while a
+              // Worker is in flight too, not only inside the blocked
+              // waiting-integration wait.
+              await ensurePendingScheduled()
+              return await observeSchedulingChanges()
+            },
           })
           try {
             await Promise.race([
@@ -956,6 +964,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             })
           })
           grantRevoked = true
+          // The terminal run no longer runs a wait loop. Any queue request it
+          // still leaves pending (for example an unclaimed worktree request of
+          // a stopped run) must still be drained: re-arm its lane consumer so
+          // a lost pump self-heals without relying on a blocked waiter.
+          await ensurePendingScheduled()
           // A completed or reviewed-needs-decision run is proof that the
           // feature's orchestrator did start and finish its granted run: drop
           // any older run-start-failed / model-error row for the feature.
@@ -1040,6 +1053,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           await observeSchedulingChanges()
           while (true) {
             observeStop()
+            // A stopped run no longer treats an unclaimed worktree request as
+            // integration work it must wait for (for example after a Worker
+            // timeout); release it before any result application could
+            // dispatch its Worker, then finalize `stopped`.
+            if (run.stop !== undefined) await releaseUnclaimedWorktreeWaits()
             // Every round re-reads the derived graph, so a ticket edited outside
             // the tools (a hand-edited Blocked by / Depends on, a deleted ticket)
             // records its wake and a ticket held for a new plan is retried as
@@ -1106,6 +1124,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                   // terminal queue results observed so far, then end the run
                   // as stopped without waiting for the remaining requests.
                   observeStop()
+                  await releaseUnclaimedWorktreeWaits()
                   await applyPendingResults()
                   break
                 }

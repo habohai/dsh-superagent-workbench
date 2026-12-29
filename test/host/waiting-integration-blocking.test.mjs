@@ -1095,6 +1095,87 @@ test('the waiting-integration tick self-heals a queued integrate request whose p
   realQueue.stop()
 })
 
+test('the waiting-integration recovery scan re-arms a queued request without an active waiter or pump', async () => {
+  const workspace = join(host.home, `recovery-scan-self-heal-${Date.now()}`)
+  const feature = 'demo'
+  const runKey = runModule.workspaceRunStateKey(workspace, feature)
+  const requestId = `req-recovery-scan-${Date.now()}`
+  const at = new Date().toISOString()
+  await new queueModule.IntegrationQueueStore().run((state) => {
+    state.workspaces[workspace] = {
+      requests: [{
+        id: requestId,
+        kind: 'verify',
+        workspace,
+        feature,
+        task: 'demo/01',
+        submitter: 's-recovery-seed',
+        status: 'queued',
+        attempts: 0,
+        result: null,
+        createdAt: at,
+        updatedAt: at,
+      }],
+    }
+  })
+  await new runModule.WorkspaceRunStore().run((state) => {
+    state.runs[runKey] = {
+      workspace,
+      feature,
+      planningSessionId: 'recovery-scan-planner',
+      owner: 'recovery-scan-orchestrator',
+      grantId: 'grant-recovery-scan',
+      status: 'waiting-integration',
+      startedAt: at,
+      updatedAt: at,
+      heartbeatAt: at,
+      heartbeatCount: 0,
+      maxConcurrent: 1,
+      tasks: {},
+      plan: [],
+      progress: {
+        dispatchedTaskIds: [],
+        completedTaskIds: [],
+        stoppedTaskIds: [],
+        contextRecordIds: [],
+        warnings: [],
+        tasks: {},
+        attempts: {},
+        launched: [],
+        closeoutRepos: [],
+        pending: [{ requestId, purpose: 'verify', taskId: 'demo/01' }],
+        verificationTaskIds: [],
+        closeoutVerifiedRepos: [],
+        wokenRequestIds: [],
+      },
+    }
+  })
+  let dummy
+  try {
+    // The persisted request has no in-memory pump and no blocked waiter owns
+    // the run (as after a Host restart): creating any Session fires the
+    // global agent/created recovery scan.
+    dummy = await ctx.agents.create({
+      sessionId: `recovery-scan-dummy-${Date.now()}`,
+      meta: { cwd: host.home },
+      agentOptions: { provider: 'recovery-scan-unused', model: 'fake-model' },
+    })
+    await waitUntil(async () => {
+      const request = ((await new queueModule.IntegrationQueueStore().read())
+        .workspaces[workspace]?.requests ?? []).find(candidate => candidate.id === requestId)
+      return request !== undefined && ['done', 'blocked', 'failed'].includes(request.status)
+    }, 'the recovery scan to re-arm the queued request consumer')
+    const settled = ((await new queueModule.IntegrationQueueStore().read())
+      .workspaces[workspace]?.requests ?? []).find(candidate => candidate.id === requestId)
+    assert.equal(settled?.attempts, 1, 'the scan re-armed the lane consumer and the request was claimed exactly once')
+  } finally {
+    await dummy?.dispose()
+    await new runModule.WorkspaceRunStore().run((state) => {
+      delete state.runs[runKey]
+    })
+  }
+})
+
 test('a failed integrate stops the run after one request and does not requeue the review ticket', async () => {
   const state = { handledWakes: 0, starts: [], acks: 0, reviewAcks: 0, reviewRecorded: false, stoppedResult: '' }
   const worker = scriptedWorker({
