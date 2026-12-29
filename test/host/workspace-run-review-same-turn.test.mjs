@@ -89,7 +89,13 @@ test('the waiting-review prompt lands in the same turn and a pass review complet
       sawLegacyWake ||= legacyReviewWakes(options) > 0
       if (step === 0) {
         step = 1
-        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        // The first activation delivers the role and report contract once, so
+        // the same-turn review prompt below only has to ask for the review.
+        const activation = messageText(options)
+        const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+        assert.equal(activation.split(contract).length - 1, 1, 'the first activation delivers the contract exactly once')
+        assert.equal(activation.includes('SUPERAGENT_REPORT completed'), true)
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(activation)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -110,6 +116,10 @@ test('the waiting-review prompt lands in the same turn and a pass review complet
         assert.match(card.n, /Perform the overall review now, in this same turn/u)
         assert.match(card.n, /Call superagent_review action "status"/u)
         assert.match(card.p, /no current pass overall review/u)
+        assert.equal(JSON.stringify(card).includes('You are the run orchestrator'), false,
+          'the review card does not repeat the role contract')
+        assert.equal(JSON.stringify(card).includes('SUPERAGENT_REPORT completed'), false,
+          'the review card does not repeat the report contract')
         turnStartsAtReview = turnStarts(orchestratorId)
         promptsAtReview = sameTurnReviewPrompts(options)
         assert.equal(turnStartsAtReview, 1, 'the review prompt is consumed in the same Session turn')

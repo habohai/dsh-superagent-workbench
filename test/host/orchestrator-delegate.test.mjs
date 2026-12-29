@@ -70,6 +70,27 @@ function notificationCardOf(options) {
   }
 }
 
+/** The single user message that carries the role and report contract, if any. */
+function activationMessageText(options, contract) {
+  return (options.messages ?? [])
+    .filter(message => message.role === 'user')
+    .map(message => messageText({ messages: [message] }))
+    .find(text => text.includes(contract)) ?? ''
+}
+
+/** Concatenated text of one Session's durable user messages. */
+function userMessageText(events) {
+  return events
+    .filter(event => event.type === 'user/message')
+    .map(event => {
+      const content = event.data?.content
+      if (typeof content === 'string') return content
+      if (!Array.isArray(content)) return ''
+      return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+    })
+    .join('\n')
+}
+
 /** Every compact Host notification card sent to one Session, oldest first. */
 function notificationCardsOf(options) {
   return (options.messages ?? [])
@@ -120,7 +141,24 @@ test('delegate returns immediately with the orchestrator and grant identity; the
       }
       if (orchestratorStep === 0) {
         orchestratorStep = 1
-        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        // The on-demand materialisation is this Session's first activation: it
+        // must deliver the same role and report contract as the first
+        // finalisation, ahead of the grant facts, so the run can be owned,
+        // reviewed and reported by a Session that never saw the old prompt.
+        const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+        assert.equal(messageText(options).split(contract).length - 1, 1,
+          'the fallback activation delivers the contract exactly once')
+        const activation = activationMessageText(options, contract)
+        const contractAt = activation.indexOf(contract)
+        assert.ok(contractAt > -1 && contractAt <= 120,
+          `the fallback activation opens with the contract: ${activation.slice(0, 120)}`)
+        assert.match(activation.slice(contractAt + contract.length),
+          /authorized one run under run grant [A-Za-z0-9-]+\./u,
+          'the grant facts follow the contract in the same initial activation')
+        assert.equal(activation.includes('SUPERAGENT_REPORT completed'), true)
+        assert.equal(activation.includes('call superagent_review action "status"'), true)
+        assert.equal(activation.includes('cannot create tickets, change acceptance criteria'), true)
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(activation)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -300,12 +338,26 @@ test('the first finalised draft creates the named fixed orchestrator Session and
       const promptGrantId = startCard?.a?.g ?? /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
       if (promptGrantId === undefined && standbyCard !== undefined) {
         // The Session was created at the feature's first finalisation, before
-        // any run grant existed; it must stand by without calling a tool. The
-        // standby prompt itself is one compact Host notification card.
+        // any run grant existed; it must stand by without calling a tool. Its
+        // whole matter is the role and report contract followed by one compact
+        // standby card, so a later delegate only has to send the start card.
+        const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+        assert.equal(messageText(options).split(contract).length - 1, 1,
+          'the finalisation activation delivers the contract exactly once')
+        const activation = activationMessageText(options, contract)
+        const contractAt = activation.indexOf(contract)
+        assert.ok(contractAt > -1 && contractAt <= 120,
+          `the finalisation activation opens with the contract: ${activation.slice(0, 120)}`)
+        assert.match(activation.slice(contractAt + contract.length), /"k":"orchestrator-standby"/u,
+          'the compact standby card closes the initial activation')
+        assert.equal(activation.includes('SUPERAGENT_REPORT completed'), true, 'the report contract arrives before any delegate')
+        assert.equal(activation.includes('call superagent_review action "status"'), true)
         assert.equal(standbyCard.a.ws !== undefined, true)
         assert.equal(standbyCard.a.f, 'demo')
         assert.ok(standbyCard.n.includes('Do not call any tool'))
         assert.ok(standbyCard.p.includes('Superagent Run Orchestrator'))
+        assert.equal(JSON.stringify(standbyCard).includes('You are the run orchestrator'), false,
+          'the standby card itself stays compact')
         await standbyGate.promise
         yield* emitText('standing by for a run grant')
         return
@@ -313,6 +365,11 @@ test('the first finalised draft creates the named fixed orchestrator Session and
       if (promptGrantId !== undefined && !startedGrants.has(promptGrantId)) {
         startedGrants.add(promptGrantId)
         activeGrantId = promptGrantId
+        assert.ok(startCard, 'the reused Session is woken with the compact start card')
+        assert.equal(JSON.stringify(startCard).includes('You are the run orchestrator'), false,
+          'the start card does not repeat the role contract')
+        assert.equal(JSON.stringify(startCard).includes('SUPERAGENT_REPORT'), false,
+          'the start card does not repeat the report contract')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: promptGrantId })
         return
       }
@@ -1044,4 +1101,154 @@ test('a reused fixed orchestrator follows the controller current model, its Work
   await waitRunCompleted(third.result.value.grantId)
   assert.equal(workerCalls.length, 3)
   assert.equal(workerCalls[2].model, 'fake-model-next')
+})
+
+test('a fixed orchestrator that only receives the new first-finalisation and start deliveries completes the run with a valid report', async () => {
+  const provider = nextProvider('first-start-contract')
+  const standbyGate = deferred()
+  let orchestratorId
+  let finalisationMatter = ''
+  let startCardAtDelegate
+  let reviewRecorded = false
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const startCard = startCardOf(options)
+      if (startCard === undefined) {
+        // The feature's first finalisation created this Session, before any
+        // delegate and any run grant: the ONLY delivery it has received so far
+        // must already carry the whole role and report contract.
+        assert.equal(finalisationMatter, '', 'the finalisation standby turn is the first activation')
+        const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+        finalisationMatter = activationMessageText(options, contract)
+        assert.ok(finalisationMatter.indexOf(contract) > -1
+          && finalisationMatter.indexOf(contract) <= 120,
+        'the first-finalisation activation opens with the role contract')
+        assert.equal(messageText(options).split(contract).length - 1, 1,
+          'the first-finalisation activation delivers the contract exactly once')
+        assert.match(finalisationMatter, /You are the run orchestrator for Superagent feature "demo"/u)
+        assert.match(finalisationMatter, /own this feature's overall review/u)
+        assert.match(finalisationMatter, /call superagent_review action "status"/u)
+        assert.match(finalisationMatter, /cannot create tickets, change acceptance criteria/u)
+        for (const state of ['completed', 'need-human', 'waiting', 'failed']) {
+          assert.ok(finalisationMatter.includes(`SUPERAGENT_REPORT ${state}`),
+            `the first-finalisation delivery already offers the ${state} report state`)
+        }
+        // It closes with the compact standby card: the contract is not stuffed
+        // into the card and the card is not replaced by the old long prompt.
+        const lastUser = (options.messages ?? []).filter(message => message.role === 'user').at(-1)
+        const card = notificationCardOf({ messages: [lastUser] })
+        assert.equal(card?.k, 'orchestrator-standby')
+        assert.equal(JSON.stringify(card).includes('SUPERAGENT_REPORT'), false,
+          'the standby card itself stays compact')
+        assert.equal(JSON.stringify(card).includes('You are the run orchestrator'), false)
+        await standbyGate.promise
+        yield* emitText('standing by for a run grant')
+        return
+      }
+      // Every later wake is one compact start card, and it is the only thing
+      // that tells the reused Session which grant this run works under.
+      startCardAtDelegate = startCard
+      assert.equal(startCard.k, 'orchestrator-start')
+      assert.equal(JSON.stringify(startCard).includes('You are the run orchestrator'), false,
+        'the start card does not repeat the role contract')
+      assert.equal(JSON.stringify(startCard).includes('SUPERAGENT_REPORT'), false,
+        'the start card does not repeat the report contract')
+      if (!reviewRecorded && lastToolMessageText(options).includes('waiting-review')) {
+        reviewRecorded = true
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The first-start orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      if (reviewRecorded) {
+        yield* emitText('SUPERAGENT_REPORT completed\nThe overall review verdict is pass.')
+        return
+      }
+      yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: startCard.a.g })
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-first-start-contract', ['repo-a'], provider)
+  const draft = ticketBody('01', 'Build widget').replace('**Execution:** pending', '**Execution:** draft')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', draft)
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed?.sessionId, 'the first finalisation created the fixed orchestrator')
+  orchestratorId = fixed.sessionId
+  await waitUntil(() => finalisationMatter !== '', 'the first-finalisation activation to deliver the role contract')
+  const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+  assert.equal(finalisationMatter.split(contract).length - 1, 1, 'the contract is delivered exactly once')
+  assert.equal(
+    Object.values((await new grantModule.RunGrantStore().read()).grants)
+      .filter(grant => grant.orchestrator === orchestratorId).length,
+    0,
+    'the contract reaches the Session before any delegate and any run grant',
+  )
+
+  standbyGate.resolve()
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the finalisation standby turn to settle')
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.equal(value.orchestrator, orchestratorId, 'the delegate reuses the Session created at finalisation')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed' && record?.grantId === value.grantId
+  }, 'the run of the first-start orchestrator to complete')
+  await waitUntil(() => hostReportsOf(controller).some(report => report.source.grantId === value.grantId),
+    'the Host report to reach the authorizing controller')
+  await waitUntil(() => ctx.agents.get(orchestratorId) === undefined, 'the orchestrator to settle after its report')
+
+  assert.ok(startCardAtDelegate, 'the reused Session was woken with a start card')
+  assert.equal(startCardAtDelegate.k, 'orchestrator-start')
+  assert.equal(startCardAtDelegate.a.g, value.grantId, 'the start card names this run grant')
+
+  // The whole Session history carries the role contract exactly once: the
+  // first-finalisation activation delivered it and the start card did not.
+  const log = await ctx.sessionQuery.readSession(orchestratorId)
+  assert.equal(userMessageText(log.events).split(contract).length - 1, 1,
+    'the role contract is delivered exactly once across the Session history')
+
+  const report = hostReportsOf(controller).find(entry => entry.source.grantId === value.grantId)
+  assert.equal(report?.source.state, 'completed', 'the Host parsed the valid SUPERAGENT_REPORT line')
+  assert.match(report.text, /"k":"orchestrator-report"/u, 'the report row is a compact Host notification card')
+
+  // The regression: a Session that never received the old prompt must not be
+  // recorded as a missing report.
+  const failures = await orchestratorModule.readOrchestratorFailures(workspace)
+  assert.deepEqual(failures.filter(row => row.feature === 'demo'), [],
+    'the Host recorded no orchestrator failure for the feature')
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('orchestrator-report-missing:')),
+    false,
+    'the Host produced no orchestrator-report-missing need_you row',
+  )
 })

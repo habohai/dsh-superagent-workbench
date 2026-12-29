@@ -25,6 +25,7 @@ import {
   followupUser,
   lastToolMessageText,
   nextProvider,
+  orchestratorModule,
   pathExists,
   registerAdapter,
   runModule,
@@ -41,6 +42,19 @@ function instructionText(events) {
       .filter(block => block.type === 'text')
       .map(block => block.text)
       .join(''))
+    .join('\n')
+}
+
+/** Concatenated text of one Session's durable user messages. */
+function userMessageText(events) {
+  return events
+    .filter(event => event.type === 'user/message')
+    .map(event => {
+      const content = event.data?.content
+      if (typeof content === 'string') return content
+      if (!Array.isArray(content)) return ''
+      return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+    })
     .join('\n')
 }
 
@@ -146,6 +160,15 @@ const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     const instructions = instructionText(log.events)
     assert.match(instructions, /Fixture entry file\./u, 'the workspace-level AGENTS.md is in the chain')
     assert.match(instructions, new RegExp(featureMarker, 'u'), 'the feature-level AGENTS.md is in the chain')
+
+    // The role and report contract travels as the Session's initial activation
+    // instruction, exactly once, and is NOT duplicated into the AGENTS.md
+    // instruction chain: the feature/workspace instructions stay prose.
+    const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+    assert.equal(userMessageText(log.events).split(contract).length - 1, 1,
+      'the initial activation delivers the role contract exactly once')
+    assert.equal(instructions.includes('You are the run orchestrator'), false,
+      'the role contract is not duplicated into the instruction chain')
 
     // `superagent_task list` succeeds without any Workspace argument: the
     // orchestrator resolved the Workspace from its delegation scope root, not
