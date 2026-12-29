@@ -488,7 +488,8 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
     const key = hostFlagValue(log[0].args, '--idempotency-key')
     assert.ok(key !== undefined && key.length <= 50)
     assert.match(log[0].stdin, /\[Superagent needs a human\] demo/u)
-    assert.match(log[0].stdin, /^\*\*What happened:\*\*$/mu)
+    assert.match(log[0].stdin, /^\*\*Next step:\*\*/mu)
+    assert.match(log[0].stdin, /^\*\*Reply options\*\*: reply `1`/mu)
 
     const saved = JSON.parse(await readFile(notificationFile, 'utf8'))
     assert.equal(Object.values(saved.lastSent)[0], event.stateVersion, 'the delivered version is recorded')
