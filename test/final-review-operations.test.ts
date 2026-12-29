@@ -30,6 +30,19 @@ import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '.
 import { workspaceRunStateKey } from '../src/workspace-run.js'
 import type { RetroLedger } from '../src/retro-ledger.js'
 import { noReadyTasksStopMessage } from '../src/workspace-run/plan.js'
+import {
+  DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX,
+  DELIVERY_SUMMARY_WAKE_MARKER,
+  DELIVERY_SUMMARY_WAKE_SOURCE_KIND,
+  DeliverySummaryWakeStore,
+  buildDeliverySummaryWakePrompt,
+  createDeliverySummaryWake,
+} from '../src/planning-wakeup.js'
+import type { DeliverySummaryWakeTarget } from '../src/planning-wakeup.js'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { emptyDeliverySummaryState, upsertDeliverySummary } from '../src/delivery-notes.js'
+import type { DeliverySummaryState, DeliverySummaryStore } from '../src/delivery-notes.js'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 
 const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
 
@@ -170,6 +183,10 @@ interface Harness {
   runState: WorkspaceRunState
   reviewState: FinalReviewState
   grantState: RunGrantState
+  /** Every delivery-summary wake prompt the review write path delivered. */
+  wakes: SessionPromptRequest[]
+  /** The delivery-summary state the wake reads (a test may seed a record). */
+  summaryState: DeliverySummaryState
 }
 
 async function harness(options: {
@@ -180,6 +197,8 @@ async function harness(options: {
   retroLedger?: RetroLedger
   /** Create `.scratch/demo/spec.md` so the shared Workspace projection sees demo. */
   scratch?: boolean
+  /** Seed the Domain Lead's written delivery summary before the review runs. */
+  deliverySummary?: boolean
 }): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'superagent-final-review-'))
   if (options.scratch === true) {
@@ -243,6 +262,17 @@ async function harness(options: {
       return await mutate(grantState)
     },
   } as unknown as RunGrantStore
+  const wakes: SessionPromptRequest[] = []
+  const summaryState = emptyDeliverySummaryState()
+  if (options.deliverySummary === true) {
+    upsertDeliverySummary(summaryState, {
+      workspace: root,
+      feature: 'demo',
+      title: 'The demo feature is delivered',
+      summary: 'The demo feature now works end to end.',
+      by: 'main',
+    })
+  }
   const operations = createFinalReviewOperations(
     { get: () => undefined, logger: { warn() {} } } as unknown as Context,
     {
@@ -267,9 +297,35 @@ async function harness(options: {
           throw new Error('the review settlement tests never close external issues')
         },
       } as unknown as Pick<ExternalIssueCloseOperations, 'close'>,
+      // The real delivery-summary wake over a temporary journal and a fake
+      // prompt seam: a unit test can assert the exact message and its at-most-
+      // once behaviour without touching the plugin data directory.
+      deliveryWake: createDeliverySummaryWake({
+        workspaces: {
+          async list() {
+            return { workspaces: [{ root, planningSessionId: 'main' }] }
+          },
+        },
+        summaries: {
+          async read() {
+            return summaryState
+          },
+        },
+        runtime: {
+          // The unit harness models a cold Domain Lead: the wake falls back to
+          // the ordinary queued prompt, whose request this test records.
+          followup: () => false,
+          async prompt(request) {
+            wakes.push(request)
+            return {}
+          },
+          warn() {},
+        },
+        store: new DeliverySummaryWakeStore(join(root, 'delivery-summary-wakes.json')),
+      }),
     },
   )
-  return { operations, tasks, root, runState, reviewState, grantState }
+  return { operations, tasks, root, runState, reviewState, grantState, wakes, summaryState }
 }
 
 function agent(): Agent {
@@ -1287,4 +1343,302 @@ test('the read-only auxiliary review prompt does not accept all-skipped verifica
   assert.match(prompt, /verdict "findings"/)
   assert.match(prompt, /missing environment or condition/)
   assert.match(prompt, /demo\/01/, 'the prompt still lists the Tasks under review')
+})
+
+function wakeText(request: SessionPromptRequest): string {
+  const block = request.content[0]
+  return block !== undefined && block.type === 'text' ? block.text : ''
+}
+
+test('a pass review asks the bound Domain Lead once for the missing delivery summary', async () => {
+  const h = await harness({ tasks: [doneTask('01'), doneTask('02')] })
+  try {
+    const first = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(first.alreadyRecorded, false)
+    assert.equal(first.review?.verdict, 'pass')
+    assert.equal(h.wakes.length, 1, 'the recorded pass asks the Domain Lead for the delivery text')
+
+    const request = h.wakes[0]!
+    assert.equal(request.sessionId, 'main', 'only the Workspace-bound Domain Lead is prompted')
+    assert.equal(request.mode, 'queue')
+    const text = wakeText(request)
+    assert.equal(text.split('\n')[0], DELIVERY_SUMMARY_WAKE_MARKER)
+    assert.match(text, /superagent_workspace action set-delivery-summary/u)
+    assert.match(text, /feature demo/u)
+    const featureLine = text.split('\n')[1] ?? ''
+    assert.ok(featureLine.startsWith(DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX))
+    assert.deepEqual(JSON.parse(featureLine.slice(DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX.length)), {
+      workspace: h.root,
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    })
+
+    // A repeated review record reaches the wake again, but its durable journal
+    // keeps the same feature / review cycle silent: never a second message.
+    const retry = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(retry.alreadyRecorded, true)
+    assert.equal(h.wakes.length, 1, 'a repeated review record does not wake the Domain Lead again')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('findings, an unfinished Task and an existing delivery summary never ask for delivery text', async () => {
+  const findings = await harness({ tasks: [doneTask('01')] })
+  try {
+    const result = await findings.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'The overall review recorded one gap.',
+      findings: ['The header validation is missing.'],
+    })
+    assert.equal(result.review?.verdict, 'findings')
+    assert.deepEqual(findings.wakes, [], 'a findings verdict is not a delivery completion')
+  } finally {
+    await rm(findings.root, { recursive: true, force: true })
+  }
+
+  const summarised = await harness({ tasks: [doneTask('01')], deliverySummary: true })
+  try {
+    const result = await summarised.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+    assert.deepEqual(summarised.wakes, [], 'a feature that already has a delivery summary is not asked again')
+  } finally {
+    await rm(summarised.root, { recursive: true, force: true })
+  }
+
+  const unfinished = await harness({
+    tasks: [doneTask('01'), task({ number: '02', execution: 'review' })],
+  })
+  try {
+    await assert.rejects(
+      unfinished.operations.record({
+        agent: agent(),
+        feature: 'demo',
+        reviewer: 'code-review',
+        verdict: 'pass',
+        summary: PASS_SUMMARY,
+        findings: [],
+      }),
+      (error: unknown) => error instanceof FinalReviewError && error.code === 'tasks-not-done',
+    )
+    assert.deepEqual(unfinished.wakes, [], 'a review that cannot be recorded asks for nothing')
+  } finally {
+    await rm(unfinished.root, { recursive: true, force: true })
+  }
+})
+
+test('the delivery-summary wake prompts only the Workspace-bound Domain Lead and never repeats after a restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-'))
+  try {
+    const journal = join(root, 'delivery-summary-wakes.json')
+    const summaries = emptyDeliverySummaryState()
+    const prompts: SessionPromptRequest[] = []
+    const workspaces = {
+      async list() {
+        return {
+          workspaces: [
+            { root: '/work/a', planningSessionId: 'dl-a' },
+            { root: '/work/b', planningSessionId: 'dl-b' },
+            { root: '/work/unbound' },
+          ],
+        }
+      },
+    }
+    const build = () => createDeliverySummaryWake({
+      workspaces,
+      summaries: { async read() { return summaries } },
+      runtime: {
+        followup: () => false,
+        async prompt(request: SessionPromptRequest) {
+          prompts.push(request)
+          return {}
+        },
+        warn() {},
+      },
+      store: new DeliverySummaryWakeStore(journal),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+
+    assert.deepEqual(await build().notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0]?.sessionId, 'dl-a', 'the other Workspace Domain Lead is never prompted')
+    assert.equal(wakeText(prompts[0]!), buildDeliverySummaryWakePrompt(target))
+
+    assert.deepEqual(await build().notice(target), { kind: 'duplicate' })
+    // A fresh service instance on the same journal is a Host restart: the same
+    // feature / review cycle is never woken twice, even across processes.
+    assert.deepEqual(await build().notice(target), { kind: 'duplicate' })
+    assert.equal(prompts.length, 1)
+
+    assert.deepEqual(
+      await build().notice({ ...target, cycle: 2 }),
+      { kind: 'delivered', planningSessionId: 'dl-a' },
+    )
+    assert.equal(prompts.length, 2, 'a new review cycle may wake once more')
+
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/b' }),
+      { kind: 'delivered', planningSessionId: 'dl-b' },
+    )
+    assert.equal(prompts.length, 3)
+    assert.equal(prompts[2]?.sessionId, 'dl-b', 'each Workspace wakes its own Domain Lead')
+
+    upsertDeliverySummary(summaries, {
+      workspace: '/work/b',
+      feature: 'demo',
+      title: 'The other feature is delivered',
+      summary: 'The other feature is done.',
+      by: 'dl-b',
+    })
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/b', cycle: 2 }),
+      { kind: 'summary-recorded' },
+    )
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/unbound', cycle: 1 }),
+      { kind: 'skipped', reason: 'no-planning-session' },
+    )
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/missing', cycle: 1 }),
+      { kind: 'skipped', reason: 'workspace-not-found' },
+    )
+    assert.equal(prompts.length, 3, 'a recorded summary and an unbound Workspace add no message')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed delivery-summary wake is logged and retried instead of being recorded as delivered', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-fail-'))
+  try {
+    const journal = join(root, 'delivery-summary-wakes.json')
+    const prompts: SessionPromptRequest[] = []
+    const warnings: string[] = []
+    let fail = true
+    const wake = createDeliverySummaryWake({
+      workspaces: {
+        async list() {
+          return { workspaces: [{ root: '/work/a', planningSessionId: 'dl-a' }] }
+        },
+      },
+      summaries: { async read() { return emptyDeliverySummaryState() } },
+      runtime: {
+        followup: () => false,
+        async prompt(request: SessionPromptRequest) {
+          if (fail) throw new Error('the Domain Lead Session could not be resumed')
+          prompts.push(request)
+          return {}
+        },
+        warn(message: string) {
+          warnings.push(message)
+        },
+      },
+      store: new DeliverySummaryWakeStore(journal),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+    assert.deepEqual(await wake.notice(target), { kind: 'skipped', reason: 'prompt-failed' })
+    assert.equal(prompts.length, 0)
+    assert.equal(warnings.length, 1, 'the failure is readable, never silent')
+
+    fail = false
+    assert.deepEqual(await wake.notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 1, 'the undelivered wake is retried by the next attempt')
+    assert.deepEqual(await wake.notice(target), { kind: 'duplicate' })
+    assert.equal(prompts.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+function hostMessageText(message: UserMessage): string {
+  return message.content
+    .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+    .map(block => block.text)
+    .join('')
+}
+
+test('a live Domain Lead receives the wake as a Host-authored follow-up turn, not a human prompt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-live-'))
+  try {
+    const messages: Array<{ sessionId: string; message: UserMessage }> = []
+    const prompts: SessionPromptRequest[] = []
+    const wake = createDeliverySummaryWake({
+      workspaces: {
+        async list() {
+          return { workspaces: [{ root: '/work/a', planningSessionId: 'dl-a' }] }
+        },
+      },
+      summaries: { async read() { return emptyDeliverySummaryState() } },
+      runtime: {
+        followup(sessionId: string, message: UserMessage) {
+          messages.push({ sessionId, message })
+          return true
+        },
+        async prompt(request: SessionPromptRequest) {
+          prompts.push(request)
+          return {}
+        },
+        warn() {},
+      },
+      store: new DeliverySummaryWakeStore(join(root, 'delivery-summary-wakes.json')),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+    assert.deepEqual(await wake.notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 0, 'a live Domain Lead needs no cold-resume prompt')
+    assert.equal(messages.length, 1)
+    assert.equal(messages[0]?.sessionId, 'dl-a')
+    assert.equal(messages[0]?.message.role, 'user')
+    assert.deepEqual(messages[0]?.message.source, {
+      kind: DELIVERY_SUMMARY_WAKE_SOURCE_KIND,
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+    }, 'the wake is the plugin source, never a human-issued message')
+    assert.equal(hostMessageText(messages[0]!.message), buildDeliverySummaryWakePrompt(target))
+
+    assert.deepEqual(await wake.notice(target), { kind: 'duplicate' })
+    assert.equal(messages.length, 1, 'a live delivery is journaled exactly once too')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
