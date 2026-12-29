@@ -1,17 +1,20 @@
 /**
- * Real Host acceptance for progress-notify/02: the plugin provides the Host
- * notification sender, and implementation A delivers through the Feishu
- * gateway's `feishu_send_to_chat` tool when it exists. With no gateway the
- * send degrades quietly (warning, no throw, no delivery, no run/ticket
- * change); with a fake gateway the exact message the template rendered is
- * delivered once and deduplicated by ticket 01's state version.
+ * Real Host acceptance for progress-notify/02 plus needs-human-notifications/05:
+ * the plugin provides the Host notification sender, and its default transport
+ * is the official `lark-cli` over DSH's `ctx.subprocess` (fail closed on the
+ * configured chat allowlist). With the allowlist empty the send degrades
+ * quietly (warning, no throw, no delivery, no run/ticket change); with a fake
+ * lark-cli subprocess the exact message the template rendered is delivered
+ * once and deduplicated by ticket 01's state version.
  *
- * The test boots the real DSH Host and uses the real `ctx.tools.execute`
- * pipeline for the tool call; only the Feishu gateway tool itself is fake.
+ * The Host test also keeps the old Feishu-gateway `feishu_send_to_chat` path
+ * as an explicit opt-in (`notify.larkCli.transport: 'tool'`): one test builds
+ * that transport directly and exercises the real `ctx.tools.execute` pipeline,
+ * while the default-path tests assert the gateway is never called.
  */
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -20,7 +23,7 @@ import { callPanel, callTool, createWorkbenchWorkspace } from './helpers/workspa
 import { ticketBody, waitFor } from './helpers/workspace-run-script.mjs'
 
 const CHAT = 'oc_progress_notify'
-const THREAD = 'om_progress_notify'
+const THREAD = 'omt_progress_notify'
 const WEBSERVER_PATCH = `- insert:
     - id: webserver
       name: '@deepseek-ai/dsh-host-webserver'
@@ -48,12 +51,73 @@ before(async () => {
     send: await load('notification-send.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
+    lark: await load('notification-lark.js'),
   }
 })
 
 after(async () => {
   await host?.close()
 })
+
+function hostFlagValue(argv, flag) {
+  const index = argv.indexOf(flag)
+  return index === -1 ? undefined : argv[index + 1]
+}
+
+/**
+ * Fake ctx.subprocess for the default lark-cli transport in the Host tests.
+ *
+ * It answers the thread lookup with a latest message id and records every
+ * message send/reply (argv + stdin) the transport makes. `messages` is the
+ * one-entry-per-delivered-message view the old host tests used to call `calls`.
+ */
+class FakeLarkCliProcess {
+  constructor() {
+    this.spawns = []
+    this.messages = []
+    this.sendFailure = undefined
+    this.threadCounter = 0
+  }
+
+  spawn(spec) {
+    this.spawns.push(spec)
+    const argv = spec.argv
+    const shortcut = argv.find(argument => argument.startsWith('+'))
+    let stdout = ''
+    let stderr = ''
+    let exitCode = 0
+    if (shortcut === '+threads-messages-list') {
+      this.threadCounter += 1
+      stdout = JSON.stringify({ items: [{ message_id: `om_host_latest_${this.threadCounter}` }] })
+    } else if (shortcut === '+messages-send' || shortcut === '+messages-reply') {
+      const stdin = spec.stdio.stdin
+      const text = typeof stdin === 'object' ? stdin.data : ''
+      this.messages.push({
+        argv: [...argv],
+        shortcut,
+        text,
+        chatId: hostFlagValue(argv, '--chat-id'),
+        threadId: hostFlagValue(argv, '--thread'),
+        messageId: hostFlagValue(argv, '--message-id'),
+        idempotencyKey: hostFlagValue(argv, '--idempotency-key'),
+        replyInThread: argv.includes('--reply-in-thread'),
+        as: hostFlagValue(argv, '--as'),
+        profile: hostFlagValue(argv, '--profile'),
+      })
+      if (this.sendFailure !== undefined) {
+        exitCode = this.sendFailure.exitCode ?? 1
+        stderr = this.sendFailure.stderr ?? ''
+      }
+    }
+    const stdoutReader = { readFrom: () => ({ text: stdout }) }
+    const stderrReader = { readFrom: () => ({ text: stderr }) }
+    return {
+      collected: { stdout: stdoutReader, stderr: stderrReader },
+      done: Promise.resolve({ exitCode, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
 
 async function createRuntime(workspace, options = {}) {
   const root = await mkdtemp(join(host.home, 'progress-notify-'))
@@ -70,9 +134,13 @@ async function createRuntime(workspace, options = {}) {
     now: () => clock.now,
   })
   const warnings = []
-  const transport = modules.transport.createToolNotifyTransport({
-    tools: host.ctx.tools,
-    warn: message => warnings.push(message),
+  const fakeLark = new FakeLarkCliProcess()
+  const transport = modules.lark.createLarkCliNotifyTransport({
+    subprocess: fakeLark,
+    command: 'lark-cli',
+    profile: options.profile ?? '',
+    chatAllowlist: options.chatAllowlist ?? [CHAT],
+    timeoutMs: 2_000,
   })
   const sender = modules.send.createNotificationSender({
     store,
@@ -89,7 +157,21 @@ async function createRuntime(workspace, options = {}) {
     now: () => clock.now,
     warn: message => warnings.push(message),
   })
-  return { root, file, directory, store, operations, transport, sender, policy, warnings, clock }
+  return {
+    root,
+    file,
+    directory,
+    store,
+    operations,
+    transport,
+    sender,
+    policy,
+    warnings,
+    clock,
+    fakeLark,
+    spawns: fakeLark.spawns,
+    calls: fakeLark.messages,
+  }
 }
 
 async function createFeatureWorkspace(label) {
@@ -200,22 +282,25 @@ test('the plugin provides one Host notification sender under superagentNotify', 
   assert.equal(typeof provided.send, 'function')
 })
 
-test('without a Feishu gateway the send warns, sends nothing and changes no run or ticket state', async () => {
+test('an empty lark-cli allowlist fails closed without spawning the CLI and changes no run or ticket state', async () => {
   assert.equal(
     host.ctx.tools.get(modules.transport.FEISHU_SEND_TOOL_NAME),
     undefined,
     'the real Feishu gateway tool is not installed in this host',
   )
-  const { workspace, ticketPath, ticket } = await createFeatureWorkspace('missing-gateway')
-  const runtime = await createRuntime(workspace)
+  const { workspace, ticketPath, ticket } = await createFeatureWorkspace('missing-lark-allowlist')
+  const runtime = await createRuntime(workspace, { chatAllowlist: [] })
   try {
     await subscribe(runtime, workspace)
     const result = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#2'))
     assert.equal(result.results.length, 1)
     assert.equal(result.results[0].outcome, 'failed')
-    assert.ok(result.results[0].code, 'the failure carries a stable transport code')
+    assert.equal(result.results[0].code, 'chat-not-allowed', 'the failure carries the fail-closed transport code')
+    assert.equal(runtime.spawns.length, 0, 'an empty allowlist never spawns lark-cli')
+    assert.equal(runtime.calls.length, 0)
     assert.equal(runtime.warnings.length, 1)
-    assert.match(runtime.warnings[0], /not sent|not delivered|refused/u)
+    assert.match(runtime.warnings[0], /chat-not-allowed/u)
+    assert.match(runtime.warnings[0], /chatAllowlist is empty/u)
 
     const state = await runtime.store.read()
     assert.deepEqual(state.lastSent, {}, 'a failed send records no dedupe version')
@@ -225,37 +310,12 @@ test('without a Feishu gateway the send warns, sends nothing and changes no run 
   }
 })
 
-test('a fake feishu_send_to_chat delivers the rendered template once and dedupes it', async () => {
-  const calls = []
-  const tool = modules.transport.FEISHU_SEND_TOOL_NAME
-  const { defineTool } = await import('@deepseek-ai/dsh-tools')
-  const dispose = host.ctx.tools.register(defineTool({
-    name: tool,
-    description: 'Fake Feishu gateway used by the progress-notify host test.',
-    parameters: {
-      chat: { type: 'string', required: true },
-      text: { type: 'string', required: true },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          ok: { type: 'boolean', required: true },
-          chat: { type: 'string' },
-          messageId: { type: 'string' },
-        },
-      },
-      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
-    },
-    async execute(args) {
-      calls.push(args)
-      return { ok: true, chat: args.chat, messageId: 'om_fake_message' }
-    },
-  }))
-
-  const { workspace } = await createFeatureWorkspace('fake-gateway')
+test('a fake lark-cli delivers the rendered template once and dedupes it without feishu_send_to_chat', async () => {
+  const gatewayCalls = []
+  const disposeGateway = await fakeGateway(gatewayCalls)
+  const { workspace } = await createFeatureWorkspace('fake-lark-cli')
   const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#2')
@@ -266,8 +326,20 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
       [[CHAT, 'sent']],
       'the subscribed chat receives the event',
     )
-    assert.equal(calls.length, 1, 'the gateway tool ran exactly once')
-    assert.equal(calls[0].chat, THREAD, 'a thread-targeted send names the topic id, as the gateway contract documents')
+    assert.equal(gatewayCalls.length, 0, 'the default path never calls feishu_send_to_chat')
+    assert.equal(calls.length, 1, 'lark-cli received exactly one message')
+    assert.equal(runtime.spawns.length, 2, 'the thread lookup then the thread reply')
+    assert.equal(runtime.spawns[0].argv.includes('+threads-messages-list'), true)
+    assert.equal(hostFlagValue(runtime.spawns[0].argv, '--thread'), THREAD)
+    assert.equal(runtime.spawns[0].argv.includes('--as'), true)
+    assert.equal(hostFlagValue(runtime.spawns[0].argv, '--as'), 'bot')
+    assert.equal(calls[0].shortcut, '+messages-reply')
+    assert.equal(calls[0].messageId, 'om_host_latest_1', 'the reply targets the thread latest message')
+    assert.equal(calls[0].replyInThread, true)
+    assert.equal(calls[0].as, 'bot')
+    assert.equal(calls[0].profile, undefined, 'an empty profile adds no flag')
+    assert.equal(hostFlagValue(calls[0].argv, '--markdown'), '-')
+    assert.ok(calls[0].idempotencyKey !== undefined && calls[0].idempotencyKey.length <= 50)
     assert.match(calls[0].text, /^## \[Superagent needs a human\] demo$/mu, 'the needs-human message is Feishu Markdown')
     assert.match(calls[0].text, /^\*\*What happened:\*\*$/mu)
     assert.match(calls[0].text, /^\*\*What you need to do:\*\*$/mu)
@@ -290,6 +362,7 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
     const third = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#3'))
     assert.equal(third.results[0].outcome, 'sent')
     assert.equal(calls.length, 2)
+    assert.notEqual(calls[1].idempotencyKey, calls[0].idempotencyKey, 'a new version gets a new idempotency key')
 
     // Once unsubscribed, nothing is sent.
     await runtime.store.run(state => modules.store.unsubscribe(state, {
@@ -302,16 +375,131 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
     assert.deepEqual(fourth.results, [])
     assert.equal(calls.length, 2)
   } finally {
-    dispose()
+    disposeGateway()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
+test('a lark-cli failure warns once, leaves the version retryable and retries with the same idempotency key', async () => {
+  const { workspace } = await createFeatureWorkspace('lark-cli-failure')
+  const runtime = await createRuntime(workspace)
+  try {
+    await subscribe(runtime, workspace)
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#8')
+    runtime.fakeLark.sendFailure = { exitCode: 1, stderr: 'Error: not logged in. Run lark-cli auth login.' }
+    const failed = await runtime.sender.publish(event)
+    assert.equal(failed.results[0].outcome, 'failed')
+    assert.equal(failed.results[0].code, 'not-authenticated')
+    assert.equal(runtime.warnings.length, 1, 'one warning for the failed attempt')
+    assert.match(runtime.warnings[0], /not-authenticated/u)
+    assert.deepEqual((await runtime.store.read()).lastSent, {}, 'the failed version stays unsent')
+    assert.equal(runtime.calls.length, 1)
+
+    runtime.fakeLark.sendFailure = undefined
+    const retried = await runtime.sender.publish(event)
+    assert.equal(retried.results[0].outcome, 'sent')
+    assert.equal(runtime.calls.length, 2)
+    assert.equal(runtime.calls[0].idempotencyKey, runtime.calls[1].idempotencyKey,
+      'the retry of the same state version reuses the stable idempotency key')
+    assert.ok(runtime.calls[1].idempotencyKey.length <= 50)
+    assert.equal(Object.keys((await runtime.store.read()).lastSent).length, 1)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('the default Host lark-cli path needs no habo-assistant binding and really runs through ctx.subprocess', async () => {
+  const home = await mkdtemp(join(host.home, 'lark-cli-e2e-home-'))
+  const workspace = join(home, 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const dataDir = join(home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const notificationFile = join(dataDir, 'notifications.json')
+  const at = '2026-12-22T00:00:00.000Z'
+  await writeFile(notificationFile, JSON.stringify({
+    version: 1,
+    subscriptions: [],
+    workspaceSwitches: [{ workspace, enabled: true, chatId: CHAT }],
+    featureSwitches: [],
+    lastSent: {},
+    bucket: {},
+    pending: [],
+  }), 'utf8')
+
+  const scriptDir = await mkdtemp(join(home, 'fake-lark-'))
+  const logPath = join(scriptDir, 'invocations.jsonl')
+  const scriptPath = join(scriptDir, 'lark-cli.mjs')
+  await writeFile(scriptPath, [
+    '#!/usr/bin/env node',
+    "import { appendFileSync, readFileSync } from 'node:fs'",
+    `const logPath = ${JSON.stringify(logPath)}`,
+    'const args = process.argv.slice(2)',
+    "let stdin = ''",
+    "if (args.includes('--markdown')) stdin = readFileSync(0, 'utf8')",
+    'appendFileSync(logPath, JSON.stringify({ args, stdin }) + "\\n")',
+    "if (args.includes('+threads-messages-list')) { process.stdout.write(JSON.stringify({ items: [{ message_id: 'om_host_e2e_latest' }] })); process.exit(0) }",
+    "process.stdout.write(JSON.stringify({ ok: true }))",
+  ].join('\n') + '\n', 'utf8')
+  await chmod(scriptPath, 0o755)
+
+  // No habo-assistant entry, no feishu-bot binding state and no gateway tool
+  // exist in this home: the send must depend only on ctx.subprocess + the
+  // locally configured lark-cli command and the explicit chat allowlist.
+  const secondHost = await openRealHost({
+    bundle: true,
+    home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(scriptPath)}
+        profile: ''
+        chatAllowlist:
+          - ${CHAT}
+`,
+  })
+  try {
+    assert.equal(
+      secondHost.ctx.tools.get(modules.transport.FEISHU_SEND_TOOL_NAME),
+      undefined,
+      'this Host has no feishu_send_to_chat gateway tool',
+    )
+    const providedSender = secondHost.ctx.get(modules.send.NOTIFY_SENDER_SERVICE_NAME)
+    assert.ok(providedSender, 'the plugin sender is provided')
+
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#9')
+    const result = await providedSender.publish(event)
+    assert.equal(result.results.length, 1, 'the workspace-switch target was found without a gateway binding')
+    assert.equal(result.results[0].outcome, 'sent')
+    assert.equal(result.results[0].code, undefined)
+
+    const log = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+    assert.equal(log.length, 1, 'the fake lark-cli really ran once through ctx.subprocess')
+    assert.equal(log[0].args.includes('+messages-send'), true)
+    assert.equal(hostFlagValue(log[0].args, '--as'), 'bot')
+    assert.equal(hostFlagValue(log[0].args, '--chat-id'), CHAT)
+    assert.equal(hostFlagValue(log[0].args, '--markdown'), '-')
+    const key = hostFlagValue(log[0].args, '--idempotency-key')
+    assert.ok(key !== undefined && key.length <= 50)
+    assert.match(log[0].stdin, /\[Superagent needs a human\] demo/u)
+    assert.match(log[0].stdin, /^\*\*What happened:\*\*$/mu)
+
+    const saved = JSON.parse(await readFile(notificationFile, 'utf8'))
+    assert.equal(Object.values(saved.lastSent)[0], event.stateVersion, 'the delivered version is recorded')
+  } finally {
+    await secondHost.close()
+  }
+})
+
 test('a completed message is delivered as the fixed template with no model step', async () => {
-  const calls = []
-  const dispose = await fakeGateway(calls)
   const { workspace } = await createFeatureWorkspace('completed-template')
   const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const event = completedEvent(workspace, 'completed:review-1')
@@ -322,7 +510,6 @@ test('a completed message is delivered as the fixed template with no model step'
     assert.match(calls[0].text, /all 1 tickets of this feature are done/u)
     assert.match(calls[0].text, /overall review cycle 1 passed/u)
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
@@ -362,11 +549,10 @@ async function registerFakeGateway(calls) {
   }))
 }
 
-test('a detected orchestrator failure reaches the gateway urgently as a plain template for all five kinds', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
+test('a detected orchestrator failure reaches lark-cli urgently as a plain template for all five kinds', async () => {
   const { workspace } = await createFeatureWorkspace('orchestrator-failed')
   const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const kinds = ['launch-failed', 'run-start-failed', 'model-error', 'report-missing', 'contract-tag-missing']
@@ -403,17 +589,15 @@ test('a detected orchestrator failure reaches the gateway urgently as a plain te
     assert.equal(duplicate.outcome, 'suppressed')
     assert.equal(calls.length, kinds.length, 'the same orchestrator-failure record is not sent twice')
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
 test('the coalescing window sends one message containing every event of one feature', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace } = await createFeatureWorkspace('policy-coalesce')
   await addTicket(workspace, '02-second')
   const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     await runtime.policy.submit(completedEvent(workspace, 'completed:review-2', ['01-first']))
@@ -434,16 +618,14 @@ test('the coalescing window sends one message containing every event of one feat
     assert.equal(state.pending.length, 0)
     assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
 test('the token bucket folds the seventh message into one digest delivered on the Host tick', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace } = await createFeatureWorkspace('policy-bucket')
   const runtime = await createRuntime(workspace)
+  const calls = runtime.calls
   try {
     const features = Array.from({ length: 7 }, (_, index) => `bucket-${index}`)
     for (const feature of features) await subscribe(runtime, workspace, feature)
@@ -474,18 +656,16 @@ test('the token bucket folds the seventh message into one digest delivered on th
     assert.match(calls[6].text, /bucket-6-ticket/u)
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
 test('quiet hours deliver needs-human at night and exactly one digest on the 08:00 tick', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace } = await createFeatureWorkspace('policy-quiet-hours')
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
   const runtime = await createRuntime(workspace, { now: night })
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const human = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@blocked#5'))
@@ -525,7 +705,6 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
     assert.match(calls[1].text, /feature demo/u)
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
@@ -1123,10 +1302,9 @@ async function findingsWorkspace(label) {
 }
 
 test('review findings and draft tickets are observed as one deferred needs-human event, windowed and deduped', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace, events } = await findingsWorkspace('findings-window')
   const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
+  const calls = runtime.calls
   try {
     assert.equal(events.length, 1)
     assert.equal(events[0].kind, 'run.needs-human')
@@ -1167,14 +1345,11 @@ test('review findings and draft tickets are observed as one deferred needs-human
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
     assert.equal(calls.length, 1, 'the sent state version is not re-sent')
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
 test('a blocked reminder ignores draft churn and still notifies for a different blocked state on the Host', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace } = await createFeatureWorkspace('blocked-draft-dedupe')
   const issues = join(workspace, '.scratch', FEATURE, 'issues')
   const blockedBody = ticketBody('01', 'first ticket')
@@ -1207,6 +1382,7 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
   assert.doesNotMatch(events[0].stateVersion, /draft/u, 'the draft set does not version a blocked reminder')
 
   const runtime = await createRuntime(workspace, { now: Date.parse(NOW) })
+  const calls = runtime.calls
   try {
     await subscribe(runtime, workspace)
     const first = await runtime.policy.submit(events[0])
@@ -1266,18 +1442,16 @@ test('a blocked reminder ignores draft churn and still notifies for a different 
     assert.equal(calls.length, 2)
     assert.match(calls[1].text, /still unresolved/u)
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
 test('review findings and draft tickets wait for the morning digest in quiet hours on the Host', async () => {
-  const calls = []
-  const dispose = await registerFakeGateway(calls)
   const { workspace, events } = await findingsWorkspace('findings-quiet-hours')
   const night = Date.parse('2026-12-22T23:30:00+08:00')
   const morning = Date.parse('2026-12-23T08:00:00+08:00')
   const runtime = await createRuntime(workspace, { now: night })
+  const calls = runtime.calls
   try {
     assert.equal(events.length, 1)
     assert.equal(events[0].kind, 'run.needs-human')
@@ -1307,7 +1481,6 @@ test('review findings and draft tickets wait for the morning digest in quiet hou
     assert.equal((await runtime.policy.submit(events[0])).outcome, 'suppressed')
     assert.equal(calls.length, 1, 'the morning digest state version is not re-sent')
   } finally {
-    dispose()
     await rm(runtime.root, { recursive: true, force: true })
   }
 })

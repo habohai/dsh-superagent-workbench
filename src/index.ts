@@ -54,15 +54,17 @@ import { createFeatureStateReader, registerFeatureStateTools } from './feature-s
 import { registerWorkspaceRetroSkill } from './skills.js'
 import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
-import { NotificationQuietHoursStore, NotificationStore } from './notification-store.js'
+import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend } from './notification-store.js'
 import {
   configuredFeishuGateway,
   createFeishuConversationDirectory,
 } from './conversation-directory.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
+import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
+import { createLarkCliNotifyTransport } from './notification-lark.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
 import { createNotificationPolicy, createNotificationPolicyTickThrottle, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 import {
@@ -87,6 +89,7 @@ export * from './notification-policy.js'
 export * from './notification-render.js'
 export * from './notification-send.js'
 export * from './notification-transport.js'
+export * from './notification-lark.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -99,6 +102,7 @@ export const inject = [
   'sessionQuery',
   'skills',
   'subagents',
+  'subprocess',
   'tools',
   'tokenMeter',
   'userQuestions',
@@ -196,27 +200,38 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
 
   // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
-  // ticket 02's event sender and the Feishu gateway transport (implementation
-  // A), and ticket 04's model-written sentence for the delivery-complete
-  // kinds. Coalescing (03) and quiet hours (05) live in the policy provided
-  // below; they publish through this sender.
+  // ticket 02's event sender, needs-human-notifications/05's lark-cli transport
+  // (the default) and the explicit-opt-in gateway tool fallback, and ticket
+  // 04's model-written sentence for the delivery-complete kinds. Coalescing
+  // (03) and quiet hours (05) live in the policy provided below; they publish
+  // through this sender.
   //
-  // The conversation directory is the read-only Feishu gateway adapter: only
-  // the Portfolio Controller Session's active p2p grant for the gateway's
-  // current bot (habo-assistant's botOpenId) is notifiable. Groups, other
+  // The default transport calls the official lark-cli through the Host's
+  // `ctx.subprocess` as the locally logged-in bot. It needs no habo-assistant
+  // gateway entry, tool registration or Session binding; only a target chat
+  // explicitly listed in `notify.larkCli.chatAllowlist` is sent to (an empty
+  // list fails closed). `notify.larkCli.transport: 'tool'` keeps the old
+  // `feishu_send_to_chat` path as an explicit opt-in fallback.
+  //
+  // The conversation directory below is still the read-only Feishu gateway
+  // adapter used to resolve subscription targets and the legacy tool
+  // transport's owning Agent: only the Portfolio Controller Session's active
+  // p2p grant for the gateway's current bot is notifiable. Groups, other
   // Sessions and other bots stay unbound, and an unreadable gateway state
   // degrades to unbound instead of throwing. The gateway config is looked up
   // lazily because the gateway entry may become active after this plugin
-  // applies. The sender never throws: with no `feishu_send_to_chat` tool (or
-  // no owning Agent) it logs one warning, records no state version and leaves
-  // run/ticket state untouched, so a later attempt can still deliver.
+  // applies. The sender never throws: a missing lark-cli / login, a non-zero
+  // exit or a timeout (or, for the opt-in tool transport, a missing tool or
+  // Agent) logs one warning, records no state version and leaves run/ticket
+  // state untouched, so a later attempt can still deliver.
   const language = hostLanguage(ctx)
   const conversationDirectory = createFeishuConversationDirectory({
     gatewayConfig: () => configuredFeishuGateway(ctx),
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
   const notificationStore = new NotificationStore()
-  const notificationOperations = createNotifyOperations({
+  const larkCliConfig = effective.notify.larkCli
+  const baseNotificationOperations = createNotifyOperations({
     store: notificationStore,
     directory: conversationDirectory,
     language,
@@ -226,6 +241,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // this one reader.
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
+  // For the default lark-cli transport the gateway binding must not gate a
+  // send: the transport decides sendability from chatAllowlist and the local
+  // CLI, exactly as the spec's "no habo-assistant / no Session binding"
+  // requirement says. Keep the gateway directory for subscription resolution
+  // (`status` / `on` still resolve the controller's p2p binding), but derive
+  // needsSend from the notification state alone, so an already-recorded target
+  // can send even when habo-assistant is not loaded or its binding is gone.
+  // The explicit-opt-in tool transport keeps the directory's canSend check.
+  const notificationOperations: NotifyOperations = larkCliConfig.transport === 'tool'
+    ? baseNotificationOperations
+    : {
+        ...baseNotificationOperations,
+        async needsSend(key, version) {
+          return notificationNeedsSend(await notificationStore.read(), key, version)
+        },
+      }
   // The panel's `superagent-workspace` command runs in the workspace domain,
   // which is registered before this notification runtime; publishing the
   // operations as a Host service lets the command handler read / write the
@@ -236,23 +267,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     workspace: requireWorkspaceRegistration(shared).workspaceOperations,
     language,
   })
-  const notificationTransport = createToolNotifyTransport({
-    tools: ctx.tools,
-    agent: async (message: NotifyTransportMessage) => {
-      const binding = await conversationDirectory.resolve(message)
-      if (binding !== undefined) {
-        const bound = ctx.agents.get(SessionId(binding.sessionId))
-        if (bound !== undefined) return bound
-      }
-      // The controller is the Host's fallback sender identity; the gateway
-      // still refuses a chat it has not bound to that Session.
-      const controller = await shared.portfolioControllerStore.read()
-      const controllerSessionId = controller.controller?.sessionId
-      return controllerSessionId === undefined
-        ? undefined
-        : ctx.agents.get(SessionId(controllerSessionId))
-    },
-  })
+  const notificationTransport = larkCliConfig.transport === 'tool'
+    ? createToolNotifyTransport({
+        tools: ctx.tools,
+        agent: async (message: NotifyTransportMessage) => {
+          const binding = await conversationDirectory.resolve(message)
+          if (binding !== undefined) {
+            const bound = ctx.agents.get(SessionId(binding.sessionId))
+            if (bound !== undefined) return bound
+          }
+          // The controller is the Host's fallback sender identity; the gateway
+          // still refuses a chat it has not bound to that Session.
+          const controller = await shared.portfolioControllerStore.read()
+          const controllerSessionId = controller.controller?.sessionId
+          return controllerSessionId === undefined
+            ? undefined
+            : ctx.agents.get(SessionId(controllerSessionId))
+        },
+      })
+    : createLarkCliNotifyTransport({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+        chatAllowlist: larkCliConfig.chatAllowlist,
+      })
   const notificationSender = createNotificationSender({
     store: notificationStore,
     operations: notificationOperations,

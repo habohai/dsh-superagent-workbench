@@ -17,19 +17,22 @@
  *
  * The sender never throws and never changes run or ticket state. A transport
  * failure logs one warning and leaves the version unsent, so a later attempt
- * (for example after the Feishu gateway is installed) can deliver it. The
- * coalescing window and the per-chat token bucket live in
- * `src/notification-policy.ts`; quiet hours belong to ticket 05. This module
- * sends whatever the policy asks for.
+ * (for example after lark-cli login is restored) can deliver it. Each send
+ * carries a stable delivery idempotency key derived from the notification
+ * dedupe key plus its state version, so the retry cannot duplicate a message
+ * that lark-cli already accepted. The coalescing window and the per-chat token
+ * bucket live in `src/notification-policy.ts`; quiet hours belong to ticket 05.
+ * This module sends whatever the policy asks for.
  *
  * Every message is a fixed template from `notification-render.ts`: the send
  * path never calls a model. A `run.needs-human` template is Feishu Markdown
- * (heading / bold / list / inline code), so the gateway's `decideReply` sends
- * it as a `post` rich-text message; the send path passes the text unchanged
- * and never calls `lark-cli` itself. `progress-notify/11` removed the ticket-04
- * model summary after confirming that the production send path never invoked it.
+ * (heading / bold / list / inline code); the default lark-cli transport sends
+ * the text unchanged as a `--markdown -` post. `progress-notify/11` removed the
+ * ticket-04 model summary after confirming that the production send path never
+ * invoked it.
  */
 
+import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
@@ -37,7 +40,7 @@ import {
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
-import { notificationTargets } from './notification-store.js'
+import { dedupeKey, notificationTargets } from './notification-store.js'
 import type {
   NotificationDeliveryTarget,
   NotificationKey,
@@ -202,6 +205,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         chatId: key.chatId,
         ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
         text,
+        idempotencyKey: notificationIdempotencyKey(event, target),
       })
     } catch (error) {
       const reason = `the notification transport threw: ${errorText(error)}`
@@ -287,6 +291,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         chatId: target.chatId,
         ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
         text,
+        idempotencyKey: notificationBatchIdempotencyKey(needed, target),
       })
     } catch (error) {
       const reason = `the notification transport threw: ${errorText(error)}`
@@ -397,6 +402,47 @@ export function eventKey(event: NotifyEvent, target: NotificationTarget): Notifi
     feature: event.feature,
     eventKind: event.kind,
   }
+}
+
+/**
+ * Derive the stable delivery idempotency key of one notification version.
+ *
+ * The material is the notification dedupe key (chat, workspace, feature,
+ * eventKind) plus the event's `stateVersion`, so an unchanged version retried
+ * after a transport failure gets the same key while a new state version gets
+ * a new one. The key is always 50 characters or fewer for lark-cli.
+ * @param event - the rendered event.
+ * @param target - its delivery conversation.
+ * @returns a stable key of at most 50 characters.
+ */
+export function notificationIdempotencyKey(event: NotifyEvent, target: NotificationTarget): string {
+  return notificationDeliveryKey([`${dedupeKey(eventKey(event, target))}\u0000${event.stateVersion}`])
+}
+
+/**
+ * Derive one stable idempotency key for a coalesced / digest message.
+ *
+ * The material covers every event version the single transport call carries
+ * (sorted, so the order of the events does not change the key). A batch of one
+ * event gets the same key as {@link notificationIdempotencyKey}.
+ * @param events - events covered by the grouped message.
+ * @param target - its delivery conversation.
+ * @returns a stable key of at most 50 characters.
+ */
+export function notificationBatchIdempotencyKey(
+  events: readonly NotifyEvent[],
+  target: NotificationTarget,
+): string {
+  const parts = events
+    .map(event => `${dedupeKey(eventKey(event, target))}\u0000${event.stateVersion}`)
+    .sort()
+  return notificationDeliveryKey(parts)
+}
+
+function notificationDeliveryKey(parts: readonly string[]): string {
+  const material = ['superagent-workbench:notification:v1', ...parts].join('\u0001')
+  const digest = createHash('sha256').update(material).digest('hex')
+  return `sa-${digest.slice(0, 47)}`
 }
 
 function errorText(error: unknown): string {

@@ -2,18 +2,23 @@
  * The outbound transport seam for progress notifications.
  *
  * The Workbench decides *when* and *what* to send; it never owns Feishu
- * authentication, chat bindings or the send API. Ticket 02 implements the
- * primary path (implementation A): a `NotifyTransport` that hands one message
- * to the Feishu gateway's already-registered `feishu_send_to_chat` tool through
- * `ctx.tools.execute`. The gateway keeps its own "you may only send to a
- * conversation bound to this Session" check, so the Workbench neither imports
- * a `habo-assistant` symbol nor bypasses that check.
+ * authentication, chat bindings or the send API. The default transport is the
+ * official `lark-cli` adapter in `notification-lark.ts`, which runs through
+ * the Host's `ctx.subprocess` and needs no `habo-assistant` gateway, tool or
+ * Session binding.
+ *
+ * This module keeps the older tool-backed implementation (implementation A):
+ * a `NotifyTransport` that hands one message to the Feishu gateway's
+ * already-registered `feishu_send_to_chat` tool through `ctx.tools.execute`.
+ * It is an explicit opt-in fallback (`notify.larkCli.transport: 'tool'`), not
+ * the default and not a prerequisite. The gateway keeps its own "you may only
+ * send to a conversation bound to this Session" check, so the Workbench
+ * neither imports a `habo-assistant` symbol nor bypasses that check.
  *
  * Every failure path degrades quietly, as the spec requires: no send, one
  * warning through the injected logger, and no thrown error. Callers (the
  * sender in `notification-send.ts`) therefore never let a notification failure
- * affect a run or a ticket state. Ticket 06 may add a `lark-cli` transport
- * behind the same interface; nothing here assumes it is the only backend.
+ * affect a run or a ticket state.
  */
 
 /** Tool the Feishu gateway registers for one outbound message. */
@@ -27,6 +32,16 @@ export interface NotifyTransportMessage {
   threadId?: string
   /** Plain-text body, already rendered in the Host language. */
   text: string
+  /**
+   * Stable delivery idempotency key for this notification version.
+   *
+   * The sender derives it from the notification dedupe key plus the
+   * `stateVersion`, so retrying the same version uses the same key and a new
+   * version uses a new one. The `lark-cli` transport passes it through as
+   * `--idempotency-key` (it exceeds neither 50 characters nor the provider's
+   * limit). Transports that have no such concept may ignore it.
+   */
+  idempotencyKey?: string
 }
 
 /** Why a transport could not deliver a message. */
@@ -35,14 +50,22 @@ export type NotifyTransportFailureCode =
   | 'tool-unavailable'
   | 'tool-failed'
   | 'invalid-message'
+  | 'chat-not-allowed'
+  | 'command-not-found'
+  | 'not-authenticated'
+  | 'command-failed'
+  | 'command-timeout'
 
 /** Outcome of one transport attempt; it never throws. */
 export interface NotifyTransportResult {
   delivered: boolean
   /**
-   * Stable failure code. `transport-unavailable` means no executor was
-   * injected, `tool-unavailable` means the gateway tool is not registered, and
-   * `tool-failed` means the registered tool refused or threw.
+   * Stable failure code. `transport-unavailable` means the transport backend
+   * was not injected, `tool-unavailable` means the gateway tool is not
+   * registered, `tool-failed` means the registered tool refused or threw.
+   * The lark-cli codes are `chat-not-allowed` (fail-closed allowlist),
+   * `command-not-found`, `not-authenticated`, `command-failed` and
+   * `command-timeout`.
    */
   code?: NotifyTransportFailureCode
   /** Readable failure detail for logs and tests. */
@@ -171,7 +194,7 @@ export class ToolNotifyTransport implements NotifyTransport {
    * @returns the delivery outcome; a failure is reported, never thrown.
    */
   async send(message: NotifyTransportMessage): Promise<NotifyTransportResult> {
-    const invalid = validateMessage(message)
+    const invalid = validateNotifyTransportMessage(message)
     if (invalid !== undefined) {
       return { delivered: false, code: 'invalid-message', detail: invalid }
     }
@@ -243,7 +266,12 @@ export function createToolNotifyTransport(options: ToolNotifyTransportOptions = 
   return new ToolNotifyTransport(options)
 }
 
-function validateMessage(message: NotifyTransportMessage): string | undefined {
+/**
+ * Validate the one message shape every transport accepts.
+ * @param message - candidate message.
+ * @returns a readable reason, or `undefined` when the message is usable.
+ */
+export function validateNotifyTransportMessage(message: NotifyTransportMessage): string | undefined {
   if (message === null || typeof message !== 'object') return 'the message must be an object'
   if (typeof message.chatId !== 'string' || message.chatId.trim() === '') return 'chatId must be non-empty'
   if (typeof message.text !== 'string' || message.text.trim() === '') return 'text must be non-empty'

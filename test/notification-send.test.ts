@@ -11,6 +11,8 @@ import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationSender,
   NOTIFY_SENDER_SERVICE_NAME,
+  notificationBatchIdempotencyKey,
+  notificationIdempotencyKey,
   renderCoalescedNotification,
   renderDigestNotification,
   renderNotification,
@@ -29,6 +31,16 @@ import type {
   NotifyTransport,
   NotifyTransportMessage,
 } from '../src/notification-transport.js'
+import {
+  createLarkCliNotifyTransport,
+  LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+} from '../src/notification-lark.js'
+import type {
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from '../src/notification-lark.js'
+import { Config as ConfigSchema } from '../src/config.js'
 
 const SESSION = 'main-session'
 const CHAT = 'oc_demo_chat'
@@ -1075,4 +1087,246 @@ test('the sender renders and delivers through the tool transport end to end', as
   } finally {
     await h.close()
   }
+})
+
+/** Fake DSH subprocess for the lark-cli transport in the sender tests. */
+class RecordingLarkSubprocess implements NotifySubprocessRuntime {
+  readonly calls: NotifySubprocessSpawnSpec[] = []
+
+  spawn(spec: NotifySubprocessSpawnSpec): NotifySubprocessHandle {
+    this.calls.push(spec)
+    const reader = { readFrom: () => ({ text: '' }) }
+    return {
+      collected: { stdout: reader, stderr: reader },
+      done: Promise.resolve({ exitCode: 0, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
+
+function larkBody(spec: NotifySubprocessSpawnSpec): string {
+  return typeof spec.stdio.stdin === 'object' ? spec.stdio.stdin.data : ''
+}
+
+function larkFlag(argv: readonly string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag)
+  return index === -1 ? undefined : argv[index + 1]
+}
+
+function simpleOperations(): Pick<NotifyOperations, 'needsSend' | 'markSent'> {
+  return {
+    async needsSend() {
+      return true
+    },
+    async markSent() {
+      return true
+    },
+  }
+}
+
+function simpleSender(
+  transport: NotifyTransport,
+  language: 'en' | 'zh' = 'en',
+  warnings: string[] = [],
+): NotificationSender {
+  return createNotificationSender({
+    store: {} as NotificationStore,
+    operations: simpleOperations(),
+    transport,
+    language,
+    warn: (message) => {
+      warnings.push(message)
+    },
+  })
+}
+
+test('the sender attaches a stable, bounded idempotency key derived from the dedupe key and stateVersion', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = sender(h, transport.transport)
+    const first = needsHumanEvent(h.workspace)
+    const target = { chatId: CHAT, threadId: THREAD }
+    const result = await notifications.send(first, target)
+    assert.equal(result.outcome, 'sent')
+    const key = transport.sent[0].idempotencyKey
+    assert.ok(key !== undefined)
+    assert.equal(key, notificationIdempotencyKey(first, target))
+    assert.ok(key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+
+    const another = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
+    assert.notEqual(notificationIdempotencyKey(another, target), key,
+      'a new state version gets a new key')
+    assert.notEqual(notificationIdempotencyKey(first, { chatId: 'oc_other_chat', threadId: THREAD }), key,
+      'a different target chat gets a different key')
+    assert.equal(notificationIdempotencyKey(first, target), key, 'the same event and target are stable')
+
+    const repeated = await notifications.send(first, target)
+    assert.equal(repeated.outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1, 'the sender still dedupes a delivered state version')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a coalesced or digest send carries one stable key covering every contained state version', () => {
+  const target = { chatId: CHAT, threadId: THREAD }
+  const a = completedEvent('/workspace/demo', { stateVersion: 'completed:review-2' })
+  const b = completedEvent('/workspace/demo', { stateVersion: 'completed:review-3' })
+  const key = notificationBatchIdempotencyKey([a, b], target)
+  assert.ok(key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  assert.equal(notificationBatchIdempotencyKey([b, a], target), key, 'event order does not change the key')
+  assert.notEqual(notificationBatchIdempotencyKey([a], target), key,
+    'a grouped message differs from a single-event message')
+  assert.equal(notificationBatchIdempotencyKey([a], target), notificationIdempotencyKey(a, target),
+    'a batch of one event uses the single-event key')
+})
+
+test('the default notify config is lark-cli and delivers without any feishu_send_to_chat tool', async () => {
+  const validate = ConfigSchema as unknown as (value: unknown) => {
+    notify: { larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[] } }
+  }
+  const config = validate({})
+  assert.equal(config.notify.larkCli.transport, 'lark-cli')
+  assert.deepEqual(config.notify.larkCli, {
+    transport: 'lark-cli',
+    command: 'lark-cli',
+    profile: '',
+    chatAllowlist: [],
+  })
+
+  let gatewayCalls = 0
+  const gateway: NotifyToolExecutor = {
+    async execute() {
+      gatewayCalls += 1
+      return { results: [{ result: { isError: false } }] }
+    },
+  }
+  // The gateway transport still exists, but the default path never receives it.
+  createToolNotifyTransport({ tools: gateway })
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: '',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const result = await notifications.send(completedEvent('/workspace/demo'), { chatId: CHAT })
+  assert.equal(result.outcome, 'sent')
+  assert.equal(gatewayCalls, 0, 'the default path never calls feishu_send_to_chat')
+  assert.equal(fake.calls.length, 1)
+  assert.equal(fake.calls[0].argv.includes('+messages-send'), true)
+})
+
+test('all five event kinds are delivered as Markdown through the lark-cli transport', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const workspace = '/workspace/demo'
+  const events: NotifyEvent[] = [
+    needsHumanEvent(workspace),
+    completedEvent(workspace),
+    completedEvent(workspace, {
+      kind: 'batch.advanced',
+      stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
+      tickets: [],
+      review: undefined,
+      batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
+    }),
+    needsHumanEvent(workspace, {
+      kind: 'run.failed',
+      stateVersion: 'failed:01-first:4',
+      verificationFailures: 2,
+    }),
+    orchestratorFailedEvent(workspace),
+  ]
+  assert.deepEqual(events.map(event => event.kind), [
+    'run.needs-human',
+    'run.completed',
+    'batch.advanced',
+    'run.failed',
+    'run.orchestrator-failed',
+  ])
+
+  for (const event of events) {
+    const result = await notifications.send(event, { chatId: CHAT })
+    assert.equal(result.outcome, 'sent', event.kind)
+  }
+  assert.equal(fake.calls.length, events.length)
+  for (const [index, event] of events.entries()) {
+    const spec = fake.calls[index]
+    assert.equal(spec.argv.includes('+messages-send'), true)
+    assert.equal(larkFlag(spec.argv, '--as'), 'bot')
+    assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
+    assert.equal(larkFlag(spec.argv, '--markdown'), '-')
+    const key = larkFlag(spec.argv, '--idempotency-key')
+    assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+    const body = larkBody(spec)
+    assert.equal(body, renderNotification(event, 'en'), `${event.kind}: rendered text is passed unchanged`)
+    assert.ok(body.trim().length > 0)
+  }
+  const needsHumanBody = larkBody(fake.calls[0])
+  assert.match(needsHumanBody, /^## \[Superagent needs a human\] demo$/mu)
+  assert.match(needsHumanBody, /^\*\*What happened:\*\*$/mu)
+  assert.match(needsHumanBody, /`superagent_task`/u)
+  assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
+})
+
+test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {
+  const workspace = '/workspace/demo'
+  const first = needsHumanEvent(workspace)
+  const second = completedEvent(workspace, {
+    stateVersion: 'completed:review-3',
+    tickets: [
+      { id: '01-first', title: 'First ticket', execution: 'done', file: '.scratch/demo/issues/01-first.md' },
+      { id: '02-second', title: 'Second ticket', execution: 'done', file: '.scratch/demo/issues/02-second.md' },
+    ],
+    review: { verdict: 'pass', cycle: 3 },
+  })
+
+  const coalescedFake = new RecordingLarkSubprocess()
+  const coalesced = simpleSender(createLarkCliNotifyTransport({
+    subprocess: coalescedFake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  }))
+  const coalescedResult = await coalesced.sendMany([first, second], { chatId: CHAT }, { mode: 'coalesced' })
+  assert.equal(coalescedResult.outcome, 'sent')
+  assert.equal(coalescedFake.calls.length, 1)
+  const coalescedSpec = coalescedFake.calls[0]
+  assert.equal(larkFlag(coalescedSpec.argv, '--markdown'), '-')
+  const coalescedKey = larkFlag(coalescedSpec.argv, '--idempotency-key')
+  assert.ok(coalescedKey !== undefined && coalescedKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  const coalescedBody = larkBody(coalescedSpec)
+  assert.equal(
+    coalescedBody,
+    renderCoalescedNotification([first, second], 'en'),
+    'the exact coalesced text is on stdin',
+  )
+  assert.match(coalescedBody, /has 2 event\(s\)|2 event/u)
+  assert.match(coalescedBody, /`superagent_task`/u, 'the needs-human Markdown options survive')
+  assert.match(coalescedBody, /^\*\*Reply options\*\*/mu)
+
+  const digestFake = new RecordingLarkSubprocess()
+  const digest = simpleSender(createLarkCliNotifyTransport({
+    subprocess: digestFake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  }))
+  const digestResult = await digest.sendMany([second, first], { chatId: CHAT }, { mode: 'digest' })
+  assert.equal(digestResult.outcome, 'sent')
+  assert.equal(digestFake.calls.length, 1)
+  const digestSpec = digestFake.calls[0]
+  const digestKey = larkFlag(digestSpec.argv, '--idempotency-key')
+  assert.ok(digestKey !== undefined && digestKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  const digestBody = larkBody(digestSpec)
+  assert.equal(digestBody, renderDigestNotification([second, first], 'en'))
+  assert.match(digestBody, /folded into this single digest/u)
+  assert.match(digestBody, /`superagent_task`/u)
 })
