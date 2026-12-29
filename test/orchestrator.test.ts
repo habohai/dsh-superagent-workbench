@@ -292,10 +292,20 @@ test('the first-finalisation activation delivers the role and report contract on
 
   const card = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
   const activation = fixedOrchestratorActivationPrompt({ workspace: '/ws', feature: 'demo' })
-  assert.equal(activation, `${contract}\n\n${card}`)
+  // Each builder stamps the card with the current time, so compare the JSON
+  // without `at`; the two calls may land in different milliseconds under the
+  // full test suite.
+  assert.equal(activation.startsWith(`${contract}\n\n`), true, 'the contract opens the activation')
   assert.equal(activation.split(contract).length - 1, 1, 'the contract is delivered exactly once')
-  assert.equal(activation.trimEnd().endsWith(card), true, 'the compact standby card closes the activation')
-  assert.equal(JSON.parse(activation.slice(activation.indexOf('{"v":1'))).k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+  const activationCard = JSON.parse(activation.slice(activation.indexOf('{"v":1')))
+  const standaloneCard = JSON.parse(card)
+  const { at: activationAt, ...activationCardRest } = activationCard
+  const { at: standaloneAt, ...standaloneCardRest } = standaloneCard
+  assert.ok(activationAt.length > 0)
+  assert.ok(standaloneAt.length > 0)
+  assert.deepEqual(activationCardRest, standaloneCardRest,
+    'the compact standby card closes the activation with the same fields')
+  assert.equal(activationCard.k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
 })
 
 test('no later orchestrator wake card repeats the role and report contract', () => {
