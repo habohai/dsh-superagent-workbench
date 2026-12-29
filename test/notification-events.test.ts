@@ -928,9 +928,10 @@ test('the detected needs-human facts drive the per-event reply options', () => {
   }))[0]
   assert.equal(blocked.kind, 'run.needs-human')
   const blockedText = renderNotification(blocked, 'en')
-  assert.match(blockedText, /^1\. \*\*Act on the suggestion\*\*: Ticket `02-event`.*requeue_integration/mu)
+  assert.match(blockedText, /^- `02-event` · Detect events — blocked: merge conflict \(integration-conflict\)$/mu)
+  assert.match(blockedText, /^1\. \*\*Act on the suggestion\*\*: Resolve the conflict and `requeue_integration`.*returns to `review`/mu)
   assert.match(blockedText, /integration-conflict/u)
-  assert.match(blockedText, /^2\. \*\*Decline\*\*: Ticket `02-event`.*`cancel`/mu)
+  assert.match(blockedText, /^2\. \*\*Decline\*\*: Do not act on the suggestion;.*`cancel`/mu)
 
   const findings = detectNotificationEvents(observation({
     tickets: [ticket({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' })],
@@ -940,8 +941,9 @@ test('the detected needs-human facts drive the per-event reply options', () => {
   assert.equal(findings.kind, 'run.needs-human')
   assert.equal(findings.deferred, true)
   const findingsText = renderNotification(findings, 'zh')
-  assert.match(findingsText, /整体评审 findings（第 5 轮）：按 findings 改票或补票/u)
-  assert.match(findingsText, /draft 定稿后才算数/u)
+  assert.match(findingsText, /^- 整体评审 findings（第 5 轮）$/mu)
+  assert.match(findingsText, /^\*\*下一步：\*\* .*按整体评审的 findings 改票或补票（新 draft 定稿才算数）/mu)
+  assert.match(findingsText, /^1\. \*\*按建议处理\*\*：.*`superagent_review`/mu)
   assert.notEqual(findingsText, blockedText, 'a different event gets different options')
   assert.notEqual(findings.stateVersion, blocked.stateVersion, 'the options change without touching the state version')
 })

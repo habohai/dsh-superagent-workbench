@@ -275,9 +275,12 @@ test('run.needs-human and run.failed bypass the coalescing window and send immed
     assert.equal(human.outcome, 'sent')
     assert.equal(h.sent.length, 1, 'needs-human does not wait for the window')
     assert.match(h.sent[0].text, /^## \[Superagent needs a human\]/mu, 'the immediate message is Feishu Markdown')
-    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(h.sent[0].text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion/mu)
     assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.match(h.sent[0].text, /^3\. \*\*Hold\*\*/mu)
+    assert.match(h.sent[0].text, /^- `01-first` · .* — blocked: /mu, 'one compact ticket line')
+    assert.equal((h.sent[0].text.match(/01-first title/gu) ?? []).length, 1, 'the ticket title appears once')
+    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
 
     const failed = await h.policy.submit(failedEvent(h.workspace, '01-first'))
     assert.equal(failed.outcome, 'sent')
@@ -585,8 +588,11 @@ test('changing the draft set does not re-send a blocked reminder; a new blocked 
     assert.match(h.sent[0].text, /merge conflict \(integration-conflict\)/u)
     assert.match(h.sent[0].text, /the merge of task\/01 conflicted in src\/a\.ts/u)
     assert.match(h.sent[0].text, /requeue_integration/u)
-    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.match(h.sent[0].text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion/mu)
     assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
+    assert.equal((h.sent[0].text.match(/^1\. \*\*Act on the suggestion\*\*: .*01-first/u) ?? []).length, 0,
+      'the reply options do not repeat the ticket title')
 
     const finalised = detectNotificationEvents({
       workspace: h.workspace,
@@ -749,7 +755,8 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     const flush = await throttle()
     assert.equal(flush?.sent.length, 1)
     assert.equal(h.sent.length, 1, 'the message goes out at the next allowed tick, 30 seconds after dueAt')
-    assert.match(h.sent[0].text, /01-first/u)
+    assert.match(h.sent[0].text, /overall review cycle 2 passed/u)
+    assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\//mu, 'the completed template carries no local entry path')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()

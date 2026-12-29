@@ -243,43 +243,36 @@ test('the sender is provided under a stable Host service name', () => {
   assert.equal(NOTIFY_SENDER_SERVICE_NAME, 'superagentNotify')
 })
 
-test('the Chinese template states the feature, what happened, the human action and an entry', () => {
+test('the Chinese template is a concise one-screen summary without local paths or an entry field', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'zh')
   assert.match(text, /^## \[Superagent 需要人处理\] demo$/mu)
-  assert.match(text, /^\*\*feature：\*\* `demo`$/mu)
-  assert.match(text, /^\*\*发生了什么：\*\*$/mu)
-  assert.match(text, /^\*\*需要你做什么：\*\*$/mu)
-  assert.match(text, /01-first/u)
-  assert.match(text, /被阻塞（blocked）/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /按最新执行摘要里的阻塞原因处置/u)
-  assert.match(text, /superagent_task/u)
-  assert.match(text, /^\*\*回复选项\*\*/mu)
+  assert.match(text, /^- `01-first` · First ticket — 被阻塞（blocked）：等待人工处置$/mu)
+  assert.match(text, /^\*\*下一步：\*\* ./mu)
+  assert.match(text, /^\*\*回复选项\*\*：回复 `1` 按建议 \/ `2` 拒绝 \/ `3` 挂起$/mu)
   assert.match(text, /^1\. \*\*按建议处理\*\*/mu)
   assert.match(text, /^2\. \*\*拒绝\*\*/mu)
   assert.match(text, /^3\. \*\*挂起\*\*/mu)
-  assert.doesNotMatch(text, /在这个对话里回一句你的处置意见/u)
+  assert.doesNotMatch(text, /\/Users\/|\.scratch\/|worker-session:/u)
+  assert.doesNotMatch(text, /^入口：|^Entry: /mu)
   assert.doesNotMatch(text, /What happened/u)
+  assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears only once')
 })
 
-test('the English template states the feature, what happened, the human action and an entry', () => {
+test('the English template is a concise one-screen summary without local paths or an entry field', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'en')
   assert.match(text, /^## \[Superagent needs a human\] demo$/mu)
-  assert.match(text, /^\*\*feature:\*\* `demo`$/mu)
-  assert.match(text, /^\*\*What happened:\*\*$/mu)
-  assert.match(text, /^\*\*What you need to do:\*\*$/mu)
-  assert.match(text, /01-first/u)
-  assert.match(text, /blocked/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /act on the blocking cause in the latest execution summary/u)
-  assert.match(text, /in this chat/u)
-  assert.match(text, /^\*\*Reply options\*\*/mu)
+  assert.match(text, /^- `01-first` · First ticket — blocked: waiting for a human$/mu)
+  assert.match(text, /^\*\*Next step:\*\* ./mu)
+  assert.match(text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
   assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
   assert.match(text, /^2\. \*\*Decline\*\*/mu)
   assert.match(text, /^3\. \*\*Hold\*\*/mu)
+  assert.doesNotMatch(text, /\/Users\/|\.scratch\/|worker-session:/u)
+  assert.doesNotMatch(text, /^Entry: /mu)
   assert.doesNotMatch(text, /需要你做什么/u)
+  assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears only once')
 })
 
 test('needs-human notifications are Feishu post Markdown: heading, bold, list and inline code, with no table', () => {
@@ -328,7 +321,7 @@ test('needs-human notifications are Feishu post Markdown: heading, bold, list an
   }
 })
 
-test('the reply options are specific to this event and explain consequences in zh and en', () => {
+test('the reply options stay specific to this event and explain one short consequence per choice', () => {
   const blocked = renderNotification(needsHumanEvent('/workspace/demo', {
     tickets: [{
       id: '01-first',
@@ -338,9 +331,12 @@ test('the reply options are specific to this event and explain consequences in z
       file: `.scratch/${FEATURE}/issues/01-first.md`,
     }],
   }), 'zh')
-  assert.match(blocked, /^1\. \*\*按建议处理\*\*：票 `01-first`（First ticket）：先解决合并冲突.*requeue_integration.*票回到 `review`.*回复 `1`。/mu)
-  assert.match(blocked, /^2\. \*\*拒绝\*\*：票 `01-first`.*`cancel` 取消它（进入 `dropped`.*回复 `2`。/mu)
-  assert.match(blocked, /^3\. \*\*挂起\*\*：.*不会重复提醒.*回复 `3`。/mu)
+  assert.match(blocked, /^1\. \*\*按建议处理\*\*：解冲突后 `requeue_integration`.*票回到 `review`/mu)
+  assert.match(blocked, /^2\. \*\*拒绝\*\*：不按建议处理.*`cancel`.*`dropped`/mu)
+  assert.match(blocked, /^3\. \*\*挂起\*\*：.*不会重复提醒/mu)
+  const blockedOptions = blocked.split('\n').filter(line => /^\d\. \*\*/.test(line)).join('\n')
+  assert.doesNotMatch(blockedOptions, /01-first|First ticket/u, 'reply options do not repeat the ticket title')
+  assert.doesNotMatch(blockedOptions, /^.*票 `01-first`/mu)
   assert.doesNotMatch(blocked, /回一句处置意见/u)
 
   const review = renderNotification(needsHumanEvent('/workspace/demo', {
@@ -353,25 +349,29 @@ test('the reply options are specific to this event and explain consequences in z
   assert.match(review, /^1\. \*\*Act on the suggestion\*\*: .*The overall review findings \(cycle 3\): edit or add tickets/mu)
   assert.match(review, /^2\. \*\*Decline\*\*: .*The overall review findings \(cycle 3\): do not adopt them/mu)
   assert.match(review, /`superagent_review`/u)
+  const reviewOne = review.split('\n').find(line => line.startsWith('1. ')) ?? ''
+  assert.doesNotMatch(reviewOne, /Draft follow-up|02-draft/u, 'option 1 does not repeat the draft ticket title')
 
   const dispatch = renderNotification(needsHumanEvent('/workspace/demo', {
     stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
     tickets: [],
     run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
   }), 'en')
-  assert.match(dispatch, /^1\. \*\*Act on the suggestion\*\*: Fix the failure above.*re-authorizes or retries this run/mu)
-  assert.match(dispatch, /^2\. \*\*Decline\*\*: Do not retry this run/mu)
+  assert.match(dispatch, /^1\. \*\*Act on the suggestion\*\*: Fix the failure.*re-authorizes or retries the run/mu)
+  assert.match(dispatch, /^2\. \*\*Decline\*\*: Do not retry; the run stays stopped/mu)
 
   const draft = renderNotification(needsHumanEvent('/workspace/demo', {
     stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
     deferred: true,
     tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
   }), 'zh')
-  assert.match(draft, /^1\. \*\*按建议处理\*\*：票 `02-draft`.*`set_execution` 把它定稿为 `pending`.*可调度/mu)
-  assert.match(draft, /^2\. \*\*拒绝\*\*：票 `02-draft`.*`cancel`/mu)
+  assert.match(draft, /^1\. \*\*按建议处理\*\*：审阅后用.*`set_execution` 把它定稿为 `pending`.*可调度/mu)
+  assert.match(draft, /^2\. \*\*拒绝\*\*：不定稿.*`cancel`/mu)
+  const draftOptions = draft.split('\n').filter(line => /^\d\. \*\*/.test(line)).join('\n')
+  assert.doesNotMatch(draftOptions, /02-draft|Draft follow-up/u, 'reply options do not repeat the draft ticket title')
 })
 
-test('the needs-human template names each ticket’s blocked cause, latest execution summary and next step', () => {
+test('the needs-human template shows one short ticket line, a single next step and no raw execution sections', () => {
   const event = needsHumanEvent('/workspace/demo', {
     tickets: [
       {
@@ -382,7 +382,7 @@ test('the needs-human template names each ticket’s blocked cause, latest execu
         file: `.scratch/${FEATURE}/issues/01-first.md`,
         lastExecution: 4,
         lastExecutionStatus: 'blocked',
-        lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+        lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts. This second sentence is not shown.',
         lastExecutionUnresolved: ['resolve the conflict in src/a.ts'],
         lastExecutionContinuation: 'resolve the conflict, then requeue the integration',
       },
@@ -399,31 +399,33 @@ test('the needs-human template names each ticket’s blocked cause, latest execu
   })
 
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /blocked 原因：合并冲突（integration-conflict）/u)
-  assert.match(zh, /最新执行摘要 #4（blocked）：the merge of task\/01 conflicted in src\/a\.ts/u)
-  assert.match(zh, /未决：resolve the conflict in src\/a\.ts/u)
-  assert.match(zh, /后续建议：resolve the conflict, then requeue the integration/u)
-  assert.match(zh, /最新执行摘要 #3（needs-decision）：needs a wider write scope: src\/outside\.ts/u)
-  assert.match(zh, /^\*\*需要你做什么：\*\*$/mu)
-  assert.match(zh, /^- 票 01-first（First ticket）：先解决合并冲突/mu)
+  assert.match(zh, /^- `01-first` · First ticket — 被阻塞（blocked）：合并冲突（integration-conflict）；the merge of task\/01 conflicted in src\/a\.ts\.$/mu)
+  assert.match(zh, /^- `02-second` · Second ticket — 等待决策（needs-decision）：needs a wider write scope: src\/outside\.ts$/mu)
+  assert.match(zh, /^\*\*下一步：\*\* resolve the conflict, then requeue the integration；在对话里回答待决问题，由领域主责用 `superagent_task` 的 `answer` 写进票并回到 `pending` 重跑。$/mu)
   assert.match(zh, /requeue_integration/u)
-  assert.match(zh, /扩大写范围并 requeue/u)
-  assert.equal((zh.match(/^入口：/gmu) ?? []).length, 1, 'exactly one entry link is kept')
+  assert.match(zh, /`answer`/u)
+  assert.doesNotMatch(zh, /未决|后续建议|最新执行摘要/u)
+  assert.doesNotMatch(zh, /resolve the conflict in src\/a\.ts/u, 'the unresolved item stays in the ticket')
+  assert.doesNotMatch(zh, /This second sentence is not shown/u, 'only the summary first sentence is quoted')
+  assert.doesNotMatch(zh, /^入口：/mu)
+  assert.equal((zh.match(/First ticket/gu) ?? []).length, 1, 'the first ticket title appears once')
+  assert.equal((zh.match(/Second ticket/gu) ?? []).length, 1, 'the second ticket title appears once')
   assert.doesNotMatch(zh, /回一句你的处置意见/u)
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /blocked cause: merge conflict \(integration-conflict\)/u)
-  assert.match(en, /latest execution summary #4 \(blocked\): the merge of task\/01 conflicted in src\/a\.ts/u)
-  assert.match(en, /unresolved: resolve the conflict in src\/a\.ts/u)
-  assert.match(en, /suggested continuation: resolve the conflict, then requeue the integration/u)
-  assert.match(en, /latest execution summary #3 \(needs-decision\): needs a wider write scope: src\/outside\.ts/u)
-  assert.match(en, /ticket 01-first（First ticket）: resolve the merge conflict first/u)
-  assert.match(en, /requeue_integration/u)
-  assert.match(en, /widening the write scope and requeueing/u)
-  assert.equal((en.match(/^Entry: /gmu) ?? []).length, 1, 'exactly one entry link is kept')
+  assert.match(en, /^- `01-first` · First ticket — blocked: merge conflict \(integration-conflict\); the merge of task\/01 conflicted in src\/a\.ts\.$/mu)
+  assert.match(en, /^- `02-second` · Second ticket — needs-decision: needs a wider write scope: src\/outside\.ts$/mu)
+  assert.match(en, /^\*\*Next step:\*\* resolve the conflict, then requeue the integration; answer the open question/mu)
+  assert.match(en, /`answer`/u)
+  assert.doesNotMatch(en, /unresolved|suggested continuation|latest execution summary/iu)
+  assert.doesNotMatch(en, /resolve the conflict in src\/a\.ts/u, 'the unresolved item stays in the ticket')
+  assert.doesNotMatch(en, /This second sentence is not shown/u, 'only the summary first sentence is quoted')
+  assert.doesNotMatch(en, /^Entry: /mu)
+  assert.equal((en.match(/First ticket/gu) ?? []).length, 1, 'the first ticket title appears once')
+  assert.equal((en.match(/Second ticket/gu) ?? []).length, 1, 'the second ticket title appears once')
 })
 
-test('coalesced and digest templates carry the per-ticket cause, summary and next step', () => {
+test('coalesced and digest templates reuse the concise ticket line, next step and reply block', () => {
   const event = needsHumanEvent('/workspace/demo', {
     tickets: [{
       id: '01-first',
@@ -442,13 +444,15 @@ test('coalesced and digest templates carry the per-ticket cause, summary and nex
   ]) {
     assert.match(text, /merge conflict \(integration-conflict\)/u)
     assert.match(text, /the merge of task\/01 conflicted in src\/a\.ts/u)
-    assert.match(text, /resolve the merge conflict first/u)
-    assert.match(text, /requeue_integration/u)
+    assert.match(text, /resolve the merge conflict, then have the Domain Lead `requeue_integration`; the ticket returns to `review`/u)
     assert.match(text, /^\*\*What you need to do:\*\*$/mu)
     assert.match(text, /^\*\*Reply options\*\*/mu)
     assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.match(text, /^3\. \*\*Hold\*\*/mu)
-    assert.equal((text.match(/^Entry: /gmu) ?? []).length, 1, 'one entry link only')
+    assert.match(text, /`01-first` · First ticket/u)
+    assert.doesNotMatch(text, /^Entry: /mu)
+    assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u)
+    assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once in the grouped message')
   }
 })
 
@@ -516,7 +520,7 @@ test('the orchestrator-failed template names the failure kind and message and as
   assert.match(zh, /编排者失败（contract-tag-missing）：repository "repo" has no contract tag。/u)
   assert.match(zh, /待你处理/u)
   assert.match(zh, /重新授权或重试 run/u)
-  assert.match(zh, /\/workspace\/demo\/\.scratch\/demo（也可直接回复这里）/u)
+  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：/mu)
 
   const en = renderNotification(event, 'en')
   assert.match(en, /\[Superagent orchestrator failed\] demo/u)
@@ -525,7 +529,7 @@ test('the orchestrator-failed template names the failure kind and message and as
   assert.match(en, /reply in this chat/u)
 })
 
-test('the dispatch-failed template renders the stop reason and the feature entry', () => {
+test('the dispatch-failed template renders the stop reason without a local entry', () => {
   const event = needsHumanEvent('/workspace/demo', {
     kind: 'run.needs-human',
     stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
@@ -537,11 +541,10 @@ test('the dispatch-failed template renders the stop reason and the feature entry
     },
   })
   const text = renderNotification(event, 'en')
-  assert.match(text, /dispatch-failed/u)
-  assert.match(text, /src\/a\.ts/u)
-  assert.match(text, /Entry: `/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo` \(or just reply/u)
-  assert.match(text, /no ticket needs to change/u)
+  assert.match(text, /^- run stopped before dispatching a Worker \(`dispatch-failed`\): the requirement worktree is dirty: src\/a\.ts$/mu)
+  assert.match(text, /^\*\*Next step:\*\* fix the failure/mu)
+  assert.match(text, /no ticket change needed/u)
+  assert.doesNotMatch(text, /Entry: |\/workspace\/demo|\.scratch\/|worker-session:/u)
 })
 
 test('the orchestrator-failed template is the fixed template and dedupes by state version', async () => {
@@ -1069,7 +1072,7 @@ test('the sender renders and delivers through the tool transport end to end', as
     const body = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
     assert.equal(body.chat, THREAD, 'the thread-targeted event names the topic id')
     assert.match(body.text, /\[Superagent 需要人处理\] demo/u)
-    assert.match(body.text, /需要你做什么/u)
+    assert.match(body.text, /^\*\*下一步：\*\*/mu)
     assert.match(body.text, /01-first/u)
     assert.equal(await h.operations.needsSend(key(h, { eventKind: 'run.needs-human' }), 'needs-human:01-first@blocked#2'), false)
   } finally {
