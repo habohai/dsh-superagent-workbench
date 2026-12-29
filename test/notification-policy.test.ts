@@ -302,7 +302,7 @@ test('run.orchestrator-failed bypasses the coalescing window and sends immediate
     ))
     assert.equal(result.outcome, 'sent')
     assert.equal(h.sent.length, 1, 'the orchestrator failure does not wait for the window')
-    assert.match(h.sent[0].text, /orchestrator failed \(model-error\)/u)
+    assert.match(h.sent[0].text, /orchestrator failed \(`model-error`\)/u)
     assert.match(h.sent[0].text, /model error/u)
     assert.match(h.sent[0].text, /re-authorize or retry the run/u)
     assert.equal((await h.store.read()).pending.length, 0)
@@ -487,7 +487,7 @@ test('the coalesced template names every event and the digest caps each feature 
   const digest = renderDigestNotification(events, 'en')
   assert.match(digest, /3 more event\(s\) were folded into this single digest/u)
   assert.match(digest, /1 more event\(s\) of this feature were folded/u)
-  assert.equal((digest.match(/^- \[/gmu) ?? []).length, 2, 'a feature shows at most two event lines')
+  assert.equal((digest.match(/^- \[\*\*delivery complete\*\*\] /gmu) ?? []).length, 2, 'a feature shows at most two event lines')
 })
 
 function deferredHumanEvent(workspace: string, cycle: number): NotifyEvent {

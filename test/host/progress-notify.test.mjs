@@ -509,8 +509,10 @@ test('a completed message is delivered as the fixed template with no model step'
     assert.equal(result.results[0].outcome, 'sent')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'), 'the message is exactly the fixed template')
-    assert.match(calls[0].text, /all 1 tickets of this feature are done/u)
-    assert.match(calls[0].text, /overall review cycle 1 passed/u)
+    assert.match(calls[0].text, /^## \[Superagent delivery complete\] demo$/mu, 'the completed message is Feishu Markdown')
+    assert.match(calls[0].text, /^- \*\*feature:\*\* `demo`$/mu)
+    assert.match(calls[0].text, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 1 passed\.$/mu)
+    assert.match(calls[0].text, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -572,9 +574,10 @@ test('a detected orchestrator failure reaches lark-cli urgently as a plain templ
     }
     assert.equal(calls.length, kinds.length)
     for (const [index, kind] of kinds.entries()) {
-      assert.match(calls[index].text, /\[Superagent orchestrator failed\] demo/u)
-      assert.match(calls[index].text, new RegExp(`orchestrator failed \\(${kind}\\)`))
+      assert.match(calls[index].text, /^## \[Superagent orchestrator failed\] demo$/mu)
+      assert.match(calls[index].text, new RegExp(`orchestrator failed \\(\`${kind}\`\\)`))
       assert.match(calls[index].text, new RegExp(`the orchestrator failed with ${kind}`))
+      assert.match(calls[index].text, /^- \*\*What happened:\*\* /mu)
       assert.match(calls[index].text, /re-authorize or retry the run/u)
     }
     const replay = modules.events.detectNotificationEvents({
@@ -612,6 +615,9 @@ test('the coalescing window sends one message containing every event of one feat
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
     assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /^## \[Superagent progress summary\] demo has 2 event\(s\)$/mu, 'the coalesced message is Feishu Markdown')
+    assert.match(calls[0].text, /^- \[\*\*delivery complete\*\*\] /mu, 'the event kind is a bold label')
+    assert.match(calls[0].text, /^\*\*What you need to do:\*\*$/mu)
     assert.match(calls[0].text, /has 2 event\(s\)/u)
     assert.match(calls[0].text, /01-first/u)
     assert.match(calls[0].text, /02-second/u)
@@ -703,6 +709,10 @@ test('quiet hours deliver needs-human at night and exactly one digest on the 08:
     const tick = await runtime.policy.tick({ now: morning })
     assert.equal(tick.digests.length, 1, 'one digest covers both night events')
     assert.equal(calls.length, 2)
+    assert.match(calls[1].text, /^## \[Superagent event digest\] /mu, 'the digest message is Feishu Markdown')
+    assert.match(calls[1].text, /^- \[\*\*delivery complete\*\*\] /mu)
+    assert.match(calls[1].text, /^- \[\*\*batch advanced\*\*\] /mu)
+    assert.match(calls[1].text, /^\*\*What you need to do:\*\*$/mu)
     assert.match(calls[1].text, /folded into this single digest/u)
     assert.match(calls[1].text, /feature demo/u)
     assert.equal((await runtime.store.read()).pending.length, 0)

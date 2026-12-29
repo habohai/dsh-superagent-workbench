@@ -333,6 +333,57 @@ test('needs-human notifications are Feishu post Markdown: heading, bold, list an
   }
 })
 
+test('the four non-needs-human single notifications also route to Feishu post Markdown', () => {
+  const workspace = '/workspace/demo'
+  const completed = completedEvent(workspace)
+  const batch = completedEvent(workspace, {
+    kind: 'batch.advanced',
+    stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    review: undefined,
+    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
+  })
+  const failed = needsHumanEvent(workspace, {
+    kind: 'run.failed',
+    stateVersion: 'failed:01-first:4',
+    verificationFailures: 2,
+  })
+  const orchestrator = orchestratorFailedEvent(workspace)
+  const events: NotifyEvent[] = [completed, batch, failed, orchestrator]
+
+  for (const event of events) {
+    for (const language of ['zh', 'en'] as const) {
+      const label = `${event.kind}/${language}`
+      const text = renderNotification(event, language)
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
+      assert.ok(markers.includes('list'), `${label}: a list marker is present`)
+      assert.ok(markers.includes('inline-code'), `${label}: an inline-code marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
+      assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
+    }
+  }
+
+  for (const language of ['zh', 'en'] as const) {
+    for (const text of [
+      renderCoalescedNotification([completed, batch], language),
+      renderDigestNotification([completed, batch], language),
+    ]) {
+      const label = `grouped/${language}`
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
+      assert.ok(markers.includes('list'), `${label}: a list marker is present`)
+      assert.ok(markers.includes('inline-code'), `${label}: an inline-code marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
+      assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
+    }
+  }
+})
+
 test('the reply options stay specific to this event and explain one short consequence per choice', () => {
   const blocked = renderNotification(needsHumanEvent('/workspace/demo', {
     tickets: [{
@@ -470,17 +521,17 @@ test('coalesced and digest templates reuse the concise ticket line, next step an
 
 test('the completed template says nothing is required', () => {
   const zh = renderNotification(completedEvent('/workspace/demo'), 'zh')
-  assert.match(zh, /交付完成/u)
-  assert.match(zh, /1 张票全部为 done/u)
-  assert.match(zh, /第 2 轮整体评审为 pass/u)
-  assert.match(zh, /无需处理/u)
+  assert.match(zh, /^## \[Superagent 交付完成\] demo$/mu)
+  assert.match(zh, /^- \*\*feature：\*\* `demo`$/mu)
+  assert.match(zh, /^- \*\*发生了什么：\*\* 该 feature 的 1 张票全部为 done，第 2 轮整体评审为 pass。$/mu)
+  assert.match(zh, /^- \*\*需要你做什么：\*\* 无需处理；这次交付已经收尾。$/mu)
   assert.doesNotMatch(zh, /回复选项|Reply options/u, 'only needs-human messages carry reply options')
 
   const en = renderNotification(completedEvent('/workspace/demo'), 'en')
-  assert.match(en, /delivery complete/u)
-  assert.match(en, /all 1 tickets of this feature are done/u)
-  assert.match(en, /overall review cycle 2 passed/u)
-  assert.match(en, /nothing to do/u)
+  assert.match(en, /^## \[Superagent delivery complete\] demo$/mu)
+  assert.match(en, /^- \*\*feature:\*\* `demo`$/mu)
+  assert.match(en, /^- \*\*What happened:\*\* all 1 tickets of this feature are done and overall review cycle 2 passed\.$/mu)
+  assert.match(en, /^- \*\*What you need to do:\*\* nothing to do; this delivery is complete\.$/mu)
 })
 
 test('the batch-advanced template names the batch and says the controller continues', () => {
@@ -492,12 +543,14 @@ test('the batch-advanced template names the batch and says the controller contin
     batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
   })
   const zh = renderNotification(event, 'zh')
+  assert.match(zh, /^## \[Superagent 批次推进\] demo$/mu)
   assert.match(zh, /批次推进/u)
-  assert.match(zh, /batch-9/u)
+  assert.match(zh, /^- \*\*发生了什么：\*\* 批次 `batch-9` 中的该 feature 已通过整体验收（review pass），批次继续推进。$/mu)
   assert.match(zh, /无需处理/u)
   const en = renderNotification(event, 'en')
+  assert.match(en, /^## \[Superagent batch advanced\] demo$/mu)
   assert.match(en, /batch advanced/u)
-  assert.match(en, /batch-9/u)
+  assert.match(en, /`batch-9`/u)
   assert.match(en, /nothing to do/u)
 })
 
@@ -509,12 +562,14 @@ test('the failed template names the streak and asks for a decision', () => {
     verificationFailures: 2,
   })
   const zh = renderNotification(event, 'zh')
+  assert.match(zh, /^## \[Superagent 连续验证失败\] demo$/mu)
   assert.match(zh, /连续验证失败/u)
-  assert.match(zh, /连续 2 次集成后验证失败/u)
+  assert.match(zh, /^- \*\*发生了什么：\*\* 票 `01-first`（First ticket） 已连续 2 次集成后验证失败。$/mu)
   assert.match(zh, /修代码还是只重跑验证/u)
   const en = renderNotification(event, 'en')
+  assert.match(en, /^## \[Superagent verification failed twice\] demo$/mu)
   assert.match(en, /verification failed twice/u)
-  assert.match(en, /failed post-integration verification 2 times in a row/u)
+  assert.match(en, /^- \*\*What happened:\*\* ticket `01-first`（First ticket） failed post-integration verification 2 times in a row\.$/mu)
   assert.match(en, /fix the code or only re-run verification/u)
 })
 
@@ -528,15 +583,15 @@ test('the orchestrator-failed template names the failure kind and message and as
     },
   })
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /\[Superagent 编排者失败\] demo/u)
-  assert.match(zh, /编排者失败（contract-tag-missing）：repository "repo" has no contract tag。/u)
+  assert.match(zh, /^## \[Superagent 编排者失败\] demo$/mu)
+  assert.match(zh, /^- \*\*发生了什么：\*\* 编排者失败（`contract-tag-missing`）：repository "repo" has no contract tag。$/mu)
   assert.match(zh, /待你处理/u)
   assert.match(zh, /重新授权或重试 run/u)
   assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：/mu)
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /\[Superagent orchestrator failed\] demo/u)
-  assert.match(en, /the orchestrator failed \(contract-tag-missing\): repository "repo" has no contract tag\./u)
+  assert.match(en, /^## \[Superagent orchestrator failed\] demo$/mu)
+  assert.match(en, /^- \*\*What happened:\*\* the orchestrator failed \(`contract-tag-missing`\): repository "repo" has no contract tag\.$/mu)
   assert.match(en, /re-authorize or retry the run/u)
   assert.match(en, /reply in this chat/u)
 })
@@ -569,7 +624,7 @@ test('the orchestrator-failed template is the fixed template and dedupes by stat
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
     assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
-    assert.match(transport.sent[0].text, /orchestrator failed \(model-error\)/u)
+    assert.match(transport.sent[0].text, /orchestrator failed \(`model-error`\)/u)
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
@@ -620,7 +675,7 @@ test('a subscribed event is sent once and recorded in the dedupe table', async (
     assert.equal(transport.sent.length, 1)
     assert.equal(transport.sent[0].chatId, CHAT)
     assert.equal(transport.sent[0].threadId, THREAD)
-    assert.match(transport.sent[0].text, /feature: demo/u)
+    assert.match(transport.sent[0].text, /^- \*\*feature:\*\* `demo`$/mu)
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
   } finally {
     await h.close()
