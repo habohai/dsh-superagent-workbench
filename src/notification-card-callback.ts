@@ -392,7 +392,7 @@ export function createNeedsHumanCardCallbackHandler(
     const facts = decision.latest === undefined
       ? {
           title: detail.title,
-          task: detail.task,
+          ...(detail.task === undefined ? {} : { task: detail.task }),
           whyNow: detail.whyNow,
           recommendation: detail.recommendation,
           howToReply: detail.howToReply,
@@ -633,8 +633,10 @@ export function buildNeedsHumanCardChoiceMessage(
 ): string {
   const zh = record.language === 'zh'
   const label = record.choiceLabels[event.choice]
-  const decisionTask = record.detail === undefined ? '' : `（票号 ${record.detail.task}）`
-  const decisionTaskEn = record.detail === undefined ? '' : ` (ticket ${record.detail.task})`
+  // A conversation question has no ticket number to add; a needs-decision card
+  // still names it so the Domain Lead knows which ticket the answer belongs to.
+  const decisionTask = record.detail?.task === undefined ? '' : `（票号 ${record.detail.task}）`
+  const decisionTaskEn = record.detail?.task === undefined ? '' : ` (ticket ${record.detail.task})`
   const semantics = record.choiceSemantics[event.choice]
   const audit = [
     `operator_id=${event.operatorId}`,

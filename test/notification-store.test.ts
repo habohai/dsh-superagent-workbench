@@ -710,6 +710,48 @@ test('the "see details" payload of a decision card round-trips and survives a re
   })
 })
 
+test('a ticket-less conversation detail payload round-trips without inventing a ticket', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-conv',
+      itemLabel: 'Open a separate repair ticket?',
+      title: 'Open a separate repair ticket?',
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-conv',
+        version: 1,
+        title: 'Open a separate repair ticket?',
+        whyNow: 'The repair would touch the integration script.',
+        recommendation: 'Open one repair ticket.',
+        howToReply: 'Reply 1 to open it / 2 to skip it.',
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+    assert.equal(reloaded.cardActions[record.actionId].detail?.task, undefined)
+
+    // A ticket number that is present must still be a non-empty string.
+    await assert.rejects(async () => {
+      await store.run((state) => {
+        recordNotificationCardActions(state, [{
+          ...record,
+          actionId: 'nh_ticketless_bad_task',
+          detail: { ...record.detail!, task: '' },
+        }])
+      })
+      await new NotificationStore(file).read()
+    }, (error: unknown) => error instanceof NotificationError
+      && error.code === 'notify-state-invalid'
+      && /detail\.task/u.test(error.message))
+  })
+})
+
 test('a malformed detail payload is a readable state error, not a silent drop', async () => {
   await withStateFile(async (file, store) => {
     const record = cardRecord({

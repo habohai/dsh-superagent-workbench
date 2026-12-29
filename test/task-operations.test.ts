@@ -1497,9 +1497,10 @@ test('request_human_decision records the four lines, keeps the execution state a
     assert.equal(result.decision.version, 1)
     assert.equal(result.decision.source.kind, 'needs-decision')
     assert.equal(result.decision.source.task, 'demo/03')
-    assert.equal(result.decision.details.execution, 'needs-decision')
-    assert.equal(result.decision.details.file, '.scratch/demo/issues/03-task.md')
-    assert.equal(result.task.execution, 'needs-decision', 'the returned Task view is unchanged')
+    assert.equal(result.sourceKind, 'needs-decision')
+    assert.equal(result.decision.details?.execution, 'needs-decision')
+    assert.equal(result.decision.details?.file, '.scratch/demo/issues/03-task.md')
+    assert.equal(result.task?.execution, 'needs-decision', 'the returned Task view is unchanged')
 
     const after = await readFile(ticketPath, 'utf8')
     assert.equal(after, before, 'the escalation never rewrites the ticket file')
@@ -1534,7 +1535,7 @@ test('request_human_decision records the four lines, keeps the execution state a
     assert.equal(updated.decision.id, result.decision.id, 'the stable id survives an update')
     assert.equal(updated.decision.version, 2)
     assert.equal(updated.versionChanged, true)
-    assert.equal(updated.task.execution, 'needs-decision')
+    assert.equal(updated.task?.execution, 'needs-decision')
   })
 })
 
@@ -1584,7 +1585,111 @@ test('request_human_decision refuses a caller that is not the bound Domain Lead'
       }),
       /not-main-session/u,
     )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        topic: 'open-repair-ticket',
+        title: 'A decision',
+        decide: 'Decide this.',
+        whyNow: 'It is needed now.',
+        recommendation: 'Do the safe thing.',
+        howToReply: 'Reply 1 or 2.',
+      }),
+      /not-main-session/u,
+      'a conversation question is refused for a caller that is not the bound Domain Lead, too',
+    )
   }, { bindingError: 'not-main-session: Workspace is bound to Domain Lead session-other, not this session.' })
+})
+
+test('request_human_decision records a conversation question without a ticket and survives a restart', async () => {
+  await withHome('task-human-decision-conversation', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done', title: 'Delivered work' }])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const before = await readFile(ticketPath, 'utf8')
+    const text = {
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      detail: 'The repair touches the integration script.',
+    }
+    const result = await tasks.requestHumanDecision({ agent, feature: 'demo', ...text })
+    assert.equal(result.sourceKind, 'conversation')
+    assert.equal(result.task, undefined, 'a conversation question returns no Task view')
+    assert.equal(result.created, true)
+    assert.equal(result.decision.task, undefined, 'no ticket is attached')
+    assert.equal(result.decision.topic, 'open-repair-ticket')
+    assert.deepEqual(result.decision.source, { kind: 'conversation', topic: 'open-repair-ticket' })
+    assert.equal(result.decision.details?.note, text.detail)
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'the existing ticket file is untouched')
+
+    // A new store instance reads the same ledger: the question survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[result.decision.id]
+    assert.ok(stored)
+    assert.equal(stored.topic, 'open-repair-ticket')
+    assert.equal(stored.title, text.title)
+    assert.equal(stored.details?.note, text.detail)
+
+    const again = await tasks.requestHumanDecision({ agent, feature: 'demo', ...text })
+    assert.equal(again.created, false)
+    assert.equal(again.decision.version, 1, 'identical text does not notify again')
+
+    const updated = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      recommendation: 'Open two repair tickets, one per failing check.',
+    })
+    assert.equal(updated.decision.id, result.decision.id, 'the same topic updates the same request')
+    assert.equal(updated.decision.version, 2)
+    assert.equal(updated.sourceKind, 'conversation')
+  })
+})
+
+test('request_human_decision needs exactly one identity and a real feature for a conversation question', async () => {
+  await withHome('task-human-decision-identity', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const text = {
+      title: 'A decision',
+      decide: 'Decide this.',
+      whyNow: 'It is needed now.',
+      recommendation: 'Do the safe thing.',
+      howToReply: 'Reply 1 or 2.',
+    }
+    await assert.rejects(
+      () => tasks.requestHumanDecision({ agent, feature: 'demo', ...text }),
+      (error: unknown) => error instanceof TaskOperationError
+        && error.code === 'invalid-request'
+        && /or a conversation topic/u.test(error.message),
+    )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        task: 'demo/01',
+        topic: 'open-repair-ticket',
+        ...text,
+      }),
+      (error: unknown) => error instanceof TaskOperationError
+        && error.code === 'invalid-request'
+        && /not both/u.test(error.message),
+    )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'missing-feature',
+        topic: 'open-repair-ticket',
+        ...text,
+      }),
+      (error: unknown) => error instanceof TaskOperationError && error.code === 'feature-not-found',
+      'a question under a feature the observer never walks would never reach Feishu',
+    )
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
+  })
 })
 
 test('request_human_decision requires a title and all four non-empty lines', async () => {
@@ -1644,7 +1749,7 @@ test('a ready feature without authorization yields the system-written decision a
     assert.ok(request, 'a needed authorization carries the system-written request')
     assert.equal(request.source.kind, 'authorization')
     assert.equal(request.task, 'authorization')
-    assert.deepEqual(request.details.scope, ['demo/01'])
+    assert.deepEqual(request.details?.scope, ['demo/01'])
     assert.deepEqual(
       [request.id.startsWith('hd-'), request.version],
       [true, 1],

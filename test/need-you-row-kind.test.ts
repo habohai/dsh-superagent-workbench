@@ -600,7 +600,7 @@ test('the authorization row and the notification decision are the same gate (hum
     const open = await f.operations.authorizationDecision({ workspace: f.root, feature: 'demo' })
     assert.equal(open.needed, true)
     assert.equal(open.request?.source.kind, 'authorization')
-    assert.equal(open.request?.details.execution, row.execution,
+    assert.equal(open.request?.details?.execution, row.execution,
       'the synthetic request repeats the row state instead of inventing a ticket')
 
     // An effective authorization removes the row and silences the source.

@@ -412,9 +412,12 @@ export function humanDecisionCardAction(
       requestId: decision.id,
       version: decision.version,
       // An authorization request is about the feature's run scope, not one
-      // ticket: the recorded fallback names the feature instead of inventing a
-      // `feature/authorization` ticket number.
-      task: decision.source === 'authorization' ? source.feature : detailTicketNumber(source.feature, decision.task),
+      // ticket; a conversation question belongs to no ticket at all.
+      ...(decision.source === 'authorization'
+        ? { task: source.feature }
+        : decision.task === undefined
+          ? {}
+          : { task: detailTicketNumber(source.feature, decision.task) }),
       title: decision.title,
       whyNow: decision.whyNow,
       recommendation: decision.recommendation,

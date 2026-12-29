@@ -125,7 +125,7 @@ import {
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from './human-decisions.js'
-import type { HumanDecisionRequest } from './human-decisions.js'
+import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -677,15 +677,27 @@ export interface TaskAnswerInput extends TaskQueryInput {
 }
 
 /**
- * Input for the Domain Lead's explicit escalation of one `needs-decision`
- * Ticket to a person (human-friendly-notifications/02).
+ * Input for the Domain Lead's explicit human decision request
+ * (human-friendly-notifications/02 and /07).
  *
- * The title and the four lines are mandatory: the notification shows exactly
- * what was written and nothing else. The Task's `**Execution:**` state is never
- * changed.
+ * There are exactly two forms:
+ *
+ * - with `task`: an escalation of a `needs-decision` Ticket;
+ * - with `topic` (and no `task`): a question the Domain Lead asks a person
+ *   directly in the session, such as whether to open a repair ticket or change
+ *   the scope. It belongs to no ticket and changes no ticket, run or grant;
+ *   `topic` is the stable handle that makes a later call update the same
+ *   request instead of creating a second one.
+ *
+ * The title and the four lines are mandatory in both forms: the notification
+ * shows exactly what was written and nothing else. `detail` is an optional
+ * one-line note for the "see details" view only.
  */
 export interface TaskHumanDecisionInput extends TaskQueryInput {
-  task: string
+  /** Feature-qualified `needs-decision` Ticket id; omitted for a conversation question. */
+  task?: string
+  /** Stable conversation handle; required when `task` is omitted. */
+  topic?: string
   /** Human-readable title; the message heading. */
   title: string
   /** Line 1: what the person must decide. */
@@ -696,14 +708,18 @@ export interface TaskHumanDecisionInput extends TaskQueryInput {
   recommendation: string
   /** Line 4: how the person can reply (at most three options). */
   howToReply: string
+  /** Optional one-line supplementary note, shown only in the details view. */
+  detail?: string
 }
 
 /** Result of writing one human decision request. */
 export interface TaskHumanDecisionResult {
   workspace: string
   feature: string
-  /** The unchanged Task view. */
-  task: TaskView
+  /** The unchanged Task view; absent for a conversation question. */
+  task?: TaskView
+  /** The source the request was written from. */
+  sourceKind: HumanDecisionSourceKind
   /** The durable request that was created or updated. */
   decision: HumanDecisionRequest
   /** True only for the first write of this ticket's request. */
@@ -3010,10 +3026,24 @@ export function createTaskOperations(
 
     async requestHumanDecision(input) {
       const feature = normalizeFeature(input.feature)
-      if (input.task === undefined) {
+      const task = typeof input.task === 'string' && input.task.trim() !== ''
+        ? input.task.trim()
+        : undefined
+      const topic = typeof input.topic === 'string' && input.topic.trim() !== ''
+        ? input.topic.trim()
+        : undefined
+      if (task !== undefined && topic !== undefined) {
         throw new TaskOperationError(
-          'invalid-task-id',
-          'Task id is required for request_human_decision.',
+          'invalid-request',
+          'request_human_decision takes either a needs-decision Task id or a conversation topic, '
+            + 'not both: a conversation question belongs to no ticket.',
+        )
+      }
+      if (task === undefined && topic === undefined) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A Task id (for a needs-decision ticket) or a conversation topic (for a question you ask a '
+            + 'person directly in the session) is required for request_human_decision.',
         )
       }
       const text = {
@@ -3034,9 +3064,43 @@ export function createTaskOperations(
           { field },
         )
       }
+      const detail = typeof input.detail === 'string' ? input.detail.trim() : ''
       return await locked(input, async (root) => {
+        if (task === undefined) {
+          const conversationTopic = topic
+          if (conversationTopic === undefined) {
+            throw new TaskOperationError(
+              'invalid-request',
+              'A conversation topic is required when no needs-decision Task id is given.',
+            )
+          }
+          // A conversation question belongs to no ticket, so nothing about a
+          // ticket, run or grant is read or written. The feature must still
+          // exist: the observer only walks real features, so a request under a
+          // missing feature could never reach the person's Feishu.
+          await loadTickets(root, feature)
+          const outcome = await decisions.run(state => upsertHumanDecision(state, {
+            workspace: root,
+            feature,
+            topic: conversationTopic,
+            ...text,
+            source: { kind: 'conversation', topic: conversationTopic },
+            ...(detail === '' ? {} : { details: { note: detail } }),
+            at: new Date().toISOString(),
+          }))
+          notifyFeatureChanged(root, feature)
+          return {
+            workspace: root,
+            feature,
+            sourceKind: 'conversation' as const,
+            decision: outcome.request,
+            created: outcome.created,
+            versionChanged: outcome.versionChanged,
+            changed: outcome.changed,
+          }
+        }
         const tickets = await loadTickets(root, feature)
-        const ticket = resolveTicket(tickets, feature, input.task)
+        const ticket = resolveTicket(tickets, feature, task)
         const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         if (!validStates.includes(current)) {
           throw new TaskOperationError(
@@ -3068,6 +3132,7 @@ export function createTaskOperations(
           source: { kind: 'needs-decision', task: view.id, title: view.title },
           details: {
             execution: current,
+            ...(detail === '' ? {} : { note: detail }),
             ...(latest === undefined ? {} : { lastExecution: latest.execution }),
             ...(latest?.status === undefined ? {} : { lastExecutionStatus: latest.status }),
             ...(latest?.summary === undefined ? {} : { summary: latest.summary }),
@@ -3086,6 +3151,7 @@ export function createTaskOperations(
           workspace: root,
           feature,
           task: view,
+          sourceKind: 'needs-decision' as const,
           decision: outcome.request,
           created: outcome.created,
           versionChanged: outcome.versionChanged,

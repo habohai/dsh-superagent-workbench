@@ -179,8 +179,12 @@ export interface NotificationWrittenRequest {
    * authorization request carry it; a major repair request does not.
    */
   source?: HumanDecisionSourceKind
+  /** Same value under the 07 name, kept for callers that read it. */
+  sourceKind?: HumanDecisionSourceKind
   /** Feature-qualified Task ticket id the request names; never rendered in the body. */
-  task: string
+  task?: string
+  /** Stable conversation handle; present only for a conversation question. */
+  topic?: string
   /** Human-readable title; the message heading. */
   title: string
   /** Line 1: what the person must decide. */
@@ -208,7 +212,8 @@ export interface NotificationHumanDecisionState extends NotificationWrittenReque
    * (human-friendly-notifications/05) is gated on the observation's
    * `authorization` fact instead.
    */
-  source: HumanDecisionSourceKind
+  source?: HumanDecisionSourceKind
+  sourceKind?: HumanDecisionSourceKind
 }
 
 /**
@@ -232,7 +237,9 @@ export interface NotificationAuthorizationState {
  * four lines travel here, so the message can never name a directory, a ticket
  * id, a Worker, a UUID, a raw error or a tool name.
  */
-export interface NotificationRepairRequestState extends NotificationWrittenRequest {}
+export interface NotificationRepairRequestState extends NotificationWrittenRequest {
+  task: string
+}
 
 /** One observation of everything the three events depend on. */
 export interface NotificationObservation {
@@ -499,7 +506,9 @@ export function notificationHumanDecisionState(
     id: requireText(request.id, 'human decision id'),
     version: requireDecisionVersion(request.version),
     source: requireSource(request.source.kind),
-    task: requireText(request.task, 'human decision task'),
+    sourceKind: requireSource(request.source.kind),
+    ...(request.task === undefined ? {} : { task: requireText(request.task, 'human decision task') }),
+    ...(request.topic === undefined ? {} : { topic: requireText(request.topic, 'human decision topic') }),
     title: requireText(request.title, 'human decision title'),
     decide: requireText(request.decide, 'human decision decide line'),
     whyNow: requireText(request.whyNow, 'human decision why-now line'),
@@ -536,9 +545,11 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
   // unauthorized. `needed: false` and an absent fact both suppress it.
   const authorizationNeeded = observation.authorization?.needed === true
   const decisions = [...(observation.humanDecisions ?? [])]
-    .filter(decision => (decision.source === 'authorization'
+    .filter(decision => (decision.source === 'authorization' || decision.sourceKind === 'authorization'
       ? authorizationNeeded
-      : tickets.has(decision.task)))
+      : decision.source === 'conversation' || decision.sourceKind === 'conversation'
+        ? true
+        : decision.task !== undefined && tickets.has(decision.task)))
     .sort((left, right) => left.id.localeCompare(right.id))
   for (const decision of decisions) {
     events.push({
@@ -551,7 +562,11 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       // is attached, so no technical field can leak into the rendered body and
       // a legacy interactive card has no ticket item to draw.
       tickets: [],
-      humanDecision: { ...writtenValues(decision), source: decision.source },
+      humanDecision: {
+        ...writtenValues(decision),
+        source: decision.source ?? decision.sourceKind ?? 'needs-decision',
+        sourceKind: decision.source ?? decision.sourceKind ?? 'needs-decision',
+      },
     })
   }
   // An open major repair request is notified because it already carries the
@@ -567,7 +582,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       stateVersion: `needs-human:repair:${request.id}@v${request.version}`,
       itemKey: `repair:${request.id}`,
       tickets: [],
-      majorRepair: writtenValues(request),
+      majorRepair: { ...writtenValues(request), task: request.task },
     })
   }
   return events
@@ -578,7 +593,8 @@ function writtenValues(request: NotificationWrittenRequest): NotificationWritten
   return {
     id: request.id,
     version: request.version,
-    task: request.task,
+    ...(request.task === undefined ? {} : { task: request.task }),
+    ...(request.topic === undefined ? {} : { topic: request.topic }),
     title: request.title,
     decide: request.decide,
     whyNow: request.whyNow,
@@ -743,11 +759,14 @@ function normalizeDeliverySummary(
 function normalizeHumanDecision(
   decision: NotificationHumanDecisionState,
 ): NotificationHumanDecisionState {
+  const source = requireSource(decision.sourceKind ?? decision.source ?? 'needs-decision')
   return {
     id: requireText(decision.id, 'human decision id'),
     version: requireDecisionVersion(decision.version),
-    source: requireSource(decision.source),
-    task: requireText(decision.task, 'human decision task'),
+    source,
+    sourceKind: source,
+    ...(decision.task === undefined ? {} : { task: requireText(decision.task, 'human decision task') }),
+    ...(decision.topic === undefined ? {} : { topic: requireText(decision.topic, 'human decision topic') }),
     title: requireText(decision.title, 'human decision title'),
     decide: requireText(decision.decide, 'human decision decide line'),
     whyNow: requireText(decision.whyNow, 'human decision why-now line'),

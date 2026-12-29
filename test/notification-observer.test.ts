@@ -92,6 +92,8 @@ interface Harness {
   decisions: HumanDecisionStore
   /** Write one escalated human decision request for the current ticket. */
   escalate: (overrides?: Partial<HumanDecisionRequest>) => Promise<HumanDecisionRequest>
+  /** Write one conversation question; it belongs to no ticket. */
+  converse: (overrides?: Partial<HumanDecisionRequest>) => Promise<HumanDecisionRequest>
   observer: NotificationObserver
   /** Build a fresh observer over the same durable state (a simulated Host restart). */
   restart: () => NotificationObserver
@@ -180,6 +182,26 @@ async function harness(): Promise<Harness> {
         howToReply: overrides.howToReply ?? 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
         source: { kind: 'needs-decision', task },
         details: { execution: 'needs-decision' },
+        at: new Date(NOW).toISOString(),
+      }))
+      return outcome.request
+    },
+    converse: async (overrides = {}) => {
+      const topic = overrides.topic ?? 'open-repair-ticket'
+      const outcome = await decisions.run(state => upsertHumanDecision(state, {
+        workspace,
+        feature: FEATURE,
+        topic,
+        title: overrides.title ?? 'Open a separate repair ticket?',
+        decide: overrides.decide
+          ?? 'Should this acceptance fix become its own repair ticket?',
+        whyNow: overrides.whyNow
+          ?? 'The repair would touch the integration script, outside this feature.',
+        recommendation: overrides.recommendation
+          ?? 'Open one repair ticket and keep this feature closed.',
+        howToReply: overrides.howToReply ?? 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+        source: { kind: 'conversation', topic },
+        ...(overrides.details === undefined ? {} : { details: overrides.details }),
         at: new Date(NOW).toISOString(),
       }))
       return outcome.request
@@ -567,6 +589,52 @@ test('an escalated needs-decision request is sent immediately, and the same vers
     const second = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(second.results.map(result => result.outcome), ['suppressed'])
     assert.equal(h.sent.length, 1, 'the same request version is not re-sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a conversation question is sent once without any needs-decision ticket', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {}
+    const ticketsBefore = h.tickets
+
+    // A plain conversation question without the explicit entry is invisible:
+    // only the written request can notify.
+    const silent = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(silent.events, [])
+    assert.equal(h.sent.length, 0)
+
+    const request = await h.converse()
+    assert.equal(request.task, undefined)
+    assert.equal(request.source.kind, 'conversation')
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0].stateVersion, `needs-human:${request.id}@v1`)
+    assert.equal(first.events[0].humanDecision?.sourceKind, 'conversation')
+    assert.equal(first.events[0].humanDecision?.task, undefined)
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /Open a separate repair ticket\?/u)
+    assert.equal(h.sent[0].text.includes('01-first'), false, 'no ticket id appears in the question body')
+
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the same request version is not re-sent')
+
+    const updated = await h.converse({
+      recommendation: 'Open two repair tickets, one per failing check.',
+    })
+    assert.equal(updated.id, request.id, 'the same topic keeps the request id')
+    assert.equal(updated.version, 2)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0].stateVersion, `needs-human:${request.id}@v2`)
+    assert.deepEqual(next.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2, 'a new written version notifies exactly once more')
+    assert.deepEqual(h.tickets, ticketsBefore, 'no ticket state was changed by the question')
   } finally {
     await h.close()
   }
@@ -1013,7 +1081,7 @@ test('an unauthorized feature that needs a run sends one authorization decision 
     const record = Object.values(stored.requests)[0]
     assert.ok(record, 'the authorization request is a durable human decision record')
     assert.equal(record.source.kind, 'authorization')
-    assert.deepEqual(record.details.scope, ['01-first'])
+    assert.deepEqual(record.details?.scope, ['01-first'])
 
     // Re-observing the same need is suppressed, and observing an authorized
     // feature produces no event at all.

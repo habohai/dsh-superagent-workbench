@@ -136,6 +136,14 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.match(task.description, /request_human_decision/, 'the Chinese task description names the escalation')
     assert.match(task.description, /不改变票的执行状态/, 'the Chinese description promises no execution-state change')
     assert.match(task.description, /Worker 报 needs-decision/, 'the Chinese description says a Worker report alone does not notify')
+    for (const field of ['topic', 'detail']) {
+      assert.match(task.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(task.parameters.properties.topic.description, /会话提问/)
+    assert.match(task.description, /会话里拍板/, 'the Chinese description covers conversation decisions')
+    assert.match(task.description, /只在对话里说一遍不会发飞书/,
+      'the Chinese description says prose alone never reaches Feishu')
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
@@ -253,6 +261,12 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(task.description, /request_human_decision/)
     assert.match(task.description, /exactly four lines/)
     assert.match(task.description, /not a Worker reporting needs-decision/u)
+    assert.equal(CJK.test(task.parameters.properties.topic.description), false)
+    assert.equal(CJK.test(task.parameters.properties.detail.description), false)
+    assert.match(task.description, /question that needs a person.s call in the session/u,
+      'the English description covers conversation decisions')
+    assert.match(task.description, /prose alone only reaches the session and never Feishu/,
+      'the English description says prose alone never reaches Feishu')
     const notify = host.ctx.tools.get('superagent_notify')
     assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
     assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)
