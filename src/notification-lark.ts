@@ -6,14 +6,22 @@
  * transport does not need `habo-assistant`, a Feishu gateway tool or any
  * Session binding: only the Host subprocess service and the CLI's own login.
  *
- * Normal sends use the shortcut
+ * Normal sends build the exact Feishu post JSON and pass it through
  *
  *   lark-cli [--profile <p>] im +messages-send --as bot \
- *     --chat-id <chatId> --markdown - --idempotency-key <key>
+ *     --chat-id <chatId> --msg-type post --content - --idempotency-key <key>
  *
- * with the rendered Markdown on stdin. A thread target first asks
- * `im +threads-messages-list` for the thread's latest message and replies with
- * `im +messages-reply --message-id <id> --reply-in-thread`; when the thread
+ * with `{"zh_cn":{"title":"…","content":[[{"tag":"md","text":"…"}]]}}` on
+ * stdin. The title is the first Markdown heading of the rendered text; that
+ * heading line and the blank lines after it are removed from the Markdown
+ * body, so the title is not repeated. A message without a heading keeps its
+ * text unchanged as the body and sends an empty title. `--markdown -` is not
+ * used: it leaves the post title empty and only puts the heading in the `md`
+ * text.
+ *
+ * A thread target first asks `im +threads-messages-list` for the thread's
+ * latest message and replies with `im +messages-reply --message-id <id>
+ * --reply-in-thread --msg-type post --content -`; when the thread
  * cannot be resolved the same notice is sent to `chatId` instead, with the
  * thread id appended to the body. The thread fallback is deliberately visible
  * in the message, because it then appears in the main chat rather than under
@@ -53,6 +61,22 @@ const LARK_CLI_TERMINATION_GRACE_MS = 2_000
 
 /** Longest error detail kept on a failed result. */
 const LARK_CLI_DETAIL_LIMIT = 2_000
+
+/** One rendered Markdown notification split into a Feishu post title and body. */
+export interface LarkPostParts {
+  /** Text of the first Markdown heading, or '' when the message has none. */
+  title: string
+  /** The Markdown body with that heading line and the blank lines after it removed. */
+  body: string
+}
+
+/** The exact Feishu post payload accepted by `lark-cli --msg-type post --content -`. */
+export interface LarkPostPayload {
+  zh_cn: {
+    title: string
+    content: Array<Array<{ tag: 'md'; text: string }>>
+  }
+}
 
 /**
  * The structural subset of one DSH subprocess outcome this transport reads.
@@ -235,17 +259,20 @@ export class LarkCliNotifyTransport implements NotifyTransport {
             '--message-id',
             latestMessageId,
             '--reply-in-thread',
-            '--markdown',
+            '--msg-type',
+            'post',
+            '--content',
             '-',
             '--idempotency-key',
             idempotencyKey,
           ),
-          stdin: message.text,
+          stdin: JSON.stringify(buildLarkPostPayload(message.text)),
           label: 'lark-cli im +messages-reply',
         })
       }
       // No thread message could be resolved: post the same content to the chat
       // and make the fallback (and its thread) visible in the message itself.
+      const fallbackText = annotateThreadFallback(message.text, threadId)
       return await this.invoke({
         argv: this.commandArgs(
           'im',
@@ -254,12 +281,14 @@ export class LarkCliNotifyTransport implements NotifyTransport {
           'bot',
           '--chat-id',
           chatId,
-          '--markdown',
+          '--msg-type',
+          'post',
+          '--content',
           '-',
           '--idempotency-key',
           idempotencyKey,
         ),
-        stdin: annotateThreadFallback(message.text, threadId),
+        stdin: JSON.stringify(buildLarkPostPayload(fallbackText)),
         label: 'lark-cli im +messages-send',
       })
     }
@@ -272,12 +301,14 @@ export class LarkCliNotifyTransport implements NotifyTransport {
         'bot',
         '--chat-id',
         chatId,
-        '--markdown',
+        '--msg-type',
+        'post',
+        '--content',
         '-',
         '--idempotency-key',
         idempotencyKey,
       ),
-      stdin: message.text,
+      stdin: JSON.stringify(buildLarkPostPayload(message.text)),
       label: 'lark-cli im +messages-send',
     })
   }
@@ -469,6 +500,56 @@ export function larkCliIdempotencyKey(message: NotifyTransportMessage): string {
     ? supplied
     : [message.chatId, message.threadId ?? '', message.text].join('\u0000')
   return `sa-${createHash('sha256').update(material).digest('hex').slice(0, LARK_CLI_IDEMPOTENCY_KEY_LIMIT - 3)}`
+}
+
+/**
+ * Split rendered Markdown into the Feishu post title and the Markdown body.
+ *
+ * The first ATX heading (`#` … `######`) becomes the title. Its marker,
+ * optional closing hashes and the blank lines after it are removed from the
+ * body; everything else (bold labels, lists, inline code) stays verbatim.
+ * Headings inside fenced code blocks are ignored. A message without a heading
+ * has an empty title and its text is the body unchanged.
+ * @param text - rendered notification Markdown.
+ * @returns the title and the remaining Markdown body.
+ */
+export function splitPostMarkdown(text: string): LarkPostParts {
+  const lines = text.split('\n')
+  let fence: string | undefined
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/u.exec(line)
+    if (fenceMatch !== null) {
+      const marker = fenceMatch[1] ?? ''
+      const kind = marker.charAt(0)
+      if (fence === undefined) fence = kind
+      else if (fence === kind) fence = undefined
+      continue
+    }
+    if (fence !== undefined) continue
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/u.exec(line)
+    if (heading === null) continue
+    const rawTitle = heading[2] ?? ''
+    const title = rawTitle.replace(/[ \t]+#+[ \t]*$/u, '').trim()
+    let bodyStart = index + 1
+    while (bodyStart < lines.length && (lines[bodyStart] ?? '').trim() === '') bodyStart += 1
+    const body = [...lines.slice(0, index), ...lines.slice(bodyStart)].join('\n')
+    return { title, body }
+  }
+  return { title: '', body: text }
+}
+
+/**
+ * Build the exact Feishu post payload for one rendered notification.
+ *
+ * `--markdown -` only fills the `md` content and leaves the post's `title`
+ * empty, so the transport builds the payload itself instead.
+ * @param text - rendered notification Markdown.
+ * @returns the `zh_cn` post payload with the extracted title and md content.
+ */
+export function buildLarkPostPayload(text: string): LarkPostPayload {
+  const { title, body } = splitPostMarkdown(text)
+  return { zh_cn: { title, content: [[{ tag: 'md', text: body }]] } }
 }
 
 /**

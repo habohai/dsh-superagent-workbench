@@ -2,15 +2,18 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   annotateThreadFallback,
+  buildLarkPostPayload,
   createLarkCliNotifyTransport,
   DEFAULT_LARK_CLI_COMMAND,
   DEFAULT_LARK_CLI_TIMEOUT_MS,
   larkCliIdempotencyKey,
   latestThreadMessageId,
   LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+  splitPostMarkdown,
 } from '../src/notification-lark.js'
 import type {
   LarkCliNotifyTransportOptions,
+  LarkPostPayload,
   NotifySubprocessHandle,
   NotifySubprocessOutcome,
   NotifySubprocessOutputReader,
@@ -28,7 +31,15 @@ const OTHER_CHAT = 'oc_not_allowlisted_chat'
 const THREAD = 'omt_thread_123'
 const COMMAND = '/opt/homebrew/bin/lark-cli'
 const LATEST = 'om_latest_in_thread'
-const MARKDOWN = '## [Superagent needs a human] demo\n\n**What happened:**\n- one\n\n`superagent_task`'
+const POST_TITLE = '[Superagent needs a human] demo'
+const MARKDOWN_BODY = '**What happened:**\n- one\n\n`superagent_task`'
+const MARKDOWN = `## ${POST_TITLE}\n\n${MARKDOWN_BODY}`
+const EXPECTED_POST = {
+  zh_cn: {
+    title: POST_TITLE,
+    content: [[{ tag: 'md', text: MARKDOWN_BODY }]],
+  },
+} as const
 
 interface FakeResponse {
   exitCode?: number | null
@@ -108,6 +119,13 @@ function subcommand(argv: readonly string[]): string | undefined {
   return argv.find(argument => argument.startsWith('+'))
 }
 
+/** Parse the post JSON a transport put on stdin. */
+function postPayload(spec: NotifySubprocessSpawnSpec): LarkPostPayload {
+  const stdin = spec.stdio.stdin
+  assert.ok(stdin !== undefined && typeof stdin === 'object', 'a post payload is on stdin')
+  return JSON.parse(stdin.data) as LarkPostPayload
+}
+
 function threadResponder(latest = LATEST, sendResponse: FakeResponse = {}): Responder {
   return (argv) => {
     if (argv.includes('+threads-messages-list')) {
@@ -118,7 +136,7 @@ function threadResponder(latest = LATEST, sendResponse: FakeResponse = {}): Resp
   }
 }
 
-test('the lark-cli transport sends chat Markdown as the bot over ctx.subprocess', async () => {
+test('the lark-cli transport sends chat Markdown as an explicit post JSON over ctx.subprocess', async () => {
   const fake = new FakeSubprocess()
   const transport = transportWith(fake)
   assert.equal(transport.name, 'lark-cli')
@@ -137,15 +155,75 @@ test('the lark-cli transport sends chat Markdown as the bot over ctx.subprocess'
   assert.equal(subcommand(spec.argv), '+messages-send')
   assert.equal(flagValue(spec.argv, '--as'), 'bot')
   assert.equal(flagValue(spec.argv, '--chat-id'), CHAT)
-  assert.equal(flagValue(spec.argv, '--markdown'), '-')
+  assert.equal(flagValue(spec.argv, '--msg-type'), 'post')
+  assert.equal(flagValue(spec.argv, '--content'), '-')
+  assert.equal(spec.argv.includes('--markdown'), false, 'post notifications no longer use --markdown -')
   assert.equal(flagValue(spec.argv, '--idempotency-key'), 'sa-version-key')
   assert.equal(spec.argv.includes('--profile'), false, 'an empty profile adds no flag')
   assert.equal(spec.argv.includes('--reply-in-thread'), false)
-  assert.deepEqual(spec.stdio.stdin, { data: MARKDOWN }, 'the rendered Markdown is the stdin body')
+  assert.deepEqual(postPayload(spec), EXPECTED_POST, 'the exact post JSON carries the title and Markdown body')
+  assert.equal(postPayload(spec).zh_cn.content[0][0].text.includes(POST_TITLE), false, 'the title is not repeated in the body')
   assert.equal(spec.cwd, process.cwd())
   assert.ok(spec.stdio.stdout && typeof spec.stdio.stdout === 'object')
   assert.ok(spec.stdio.stderr && typeof spec.stdio.stderr === 'object')
   assert.ok(spec.graceMs > 0)
+})
+
+test('splitPostMarkdown takes the first Markdown heading as the post title and removes it from the body', () => {
+  assert.deepEqual(
+    splitPostMarkdown('## [Superagent needs a human] demo\n\n**bold**\n- one\n\n`superagent_task`\n'),
+    {
+      title: '[Superagent needs a human] demo',
+      body: '**bold**\n- one\n\n`superagent_task`\n',
+    },
+  )
+  assert.deepEqual(
+    splitPostMarkdown('intro\n\n## First title\n\nbody\n\n### Second heading stays\n\nmore'),
+    { title: 'First title', body: 'intro\n\nbody\n\n### Second heading stays\n\nmore' },
+    'only the first heading becomes the title; later headings stay in the body',
+  )
+  assert.deepEqual(
+    splitPostMarkdown('   ### Spaced title ###\nbody'),
+    { title: 'Spaced title', body: 'body' },
+    'an ATX heading may be indented and carry closing hashes',
+  )
+  assert.deepEqual(
+    splitPostMarkdown('## Only title\n'),
+    { title: 'Only title', body: '' },
+  )
+})
+
+test('a message without a Markdown heading keeps its text unchanged and sends an empty title', () => {
+  const plain = 'plain **text**\n\n- one\n\n`code`'
+  assert.deepEqual(splitPostMarkdown(plain), { title: '', body: plain })
+  assert.deepEqual(buildLarkPostPayload(plain), {
+    zh_cn: { title: '', content: [[{ tag: 'md', text: plain }]] },
+  })
+})
+
+test('a heading inside a fenced code block is not the post title', () => {
+  const text = '```\n## not the title\n```\n\n## Real title\n\n**bold** body'
+  assert.deepEqual(splitPostMarkdown(text), {
+    title: 'Real title',
+    body: '```\n## not the title\n```\n\n**bold** body',
+  })
+})
+
+test('buildLarkPostPayload wraps the extracted title and Markdown body in the exact zh_cn post JSON', () => {
+  assert.deepEqual(buildLarkPostPayload(MARKDOWN), EXPECTED_POST)
+})
+
+test('the lark-cli transport sends a headingless message with an empty post title and unchanged md content', async () => {
+  const fake = new FakeSubprocess()
+  const plain = 'plain **text**\n\n- one\n\n`code`'
+  assert.deepEqual(await transportWith(fake).send({ chatId: CHAT, text: plain }), { delivered: true })
+  const spec = fake.calls[0]
+  assert.equal(flagValue(spec.argv, '--msg-type'), 'post')
+  assert.equal(flagValue(spec.argv, '--content'), '-')
+  assert.equal(spec.argv.includes('--markdown'), false)
+  assert.deepEqual(postPayload(spec), {
+    zh_cn: { title: '', content: [[{ tag: 'md', text: plain }]] },
+  })
 })
 
 test('the profile option is passed to lark-cli on every invocation', async () => {
@@ -194,10 +272,12 @@ test('a thread target resolves its latest message and replies in the thread', as
   assert.equal(flagValue(reply.argv, '--message-id'), LATEST)
   assert.equal(flagValue(reply.argv, '--as'), 'bot')
   assert.equal(reply.argv.includes('--reply-in-thread'), true)
-  assert.equal(flagValue(reply.argv, '--markdown'), '-')
+  assert.equal(flagValue(reply.argv, '--msg-type'), 'post')
+  assert.equal(flagValue(reply.argv, '--content'), '-')
+  assert.equal(reply.argv.includes('--markdown'), false)
   assert.equal(flagValue(reply.argv, '--idempotency-key'), 'key-thread')
   assert.equal(reply.argv.includes('--chat-id'), false, 'a reply is addressed by message id')
-  assert.deepEqual(reply.stdio.stdin, { data: MARKDOWN })
+  assert.deepEqual(postPayload(reply), EXPECTED_POST, 'a threaded reply sends the same post JSON')
 })
 
 test('an unresolvable thread falls back to the chat with the thread id in the body', async () => {
@@ -225,12 +305,16 @@ test('an unresolvable thread falls back to the chat with the thread id in the bo
     const send = fake.calls[1]
     assert.equal(subcommand(send.argv), '+messages-send', label)
     assert.equal(flagValue(send.argv, '--chat-id'), CHAT, label)
-    assert.equal(flagValue(send.argv, '--markdown'), '-', label)
+    assert.equal(flagValue(send.argv, '--msg-type'), 'post', label)
+    assert.equal(flagValue(send.argv, '--content'), '-', label)
+    assert.equal(send.argv.includes('--markdown'), false, label)
     assert.equal(flagValue(send.argv, '--idempotency-key'), 'key-fallback', label)
     assert.equal(send.argv.includes('--reply-in-thread'), false, label)
-    assert.ok(send.stdio.stdin !== undefined && typeof send.stdio.stdin === 'object', label)
-    const body = send.stdio.stdin.data
-    assert.ok(body.startsWith(MARKDOWN), `${label}: the original Markdown is kept verbatim`)
+    const payload = postPayload(send)
+    assert.equal(payload.zh_cn.title, POST_TITLE, label)
+    const body = payload.zh_cn.content[0][0].text
+    assert.ok(body.startsWith(MARKDOWN_BODY), `${label}: the original Markdown body is kept verbatim`)
+    assert.equal(body.includes(POST_TITLE), false, `${label}: the title is not repeated in the body`)
     assert.match(body, /^---$/mu, label)
     assert.ok(body.includes(THREAD), `${label}: the fallback body names the thread id`)
     assert.ok(body.includes('sent to the chat'), label)
@@ -256,6 +340,9 @@ test('a failed thread reply stays failed and is not re-sent to the chat', async 
   assert.match(result.detail ?? '', /permission denied/u)
   assert.equal(fake.calls.length, 2)
   assert.equal(fake.calls.some(spec => spec.argv.includes('+messages-send')), false)
+  assert.equal(flagValue(fake.calls[1].argv, '--msg-type'), 'post')
+  assert.equal(flagValue(fake.calls[1].argv, '--content'), '-')
+  assert.deepEqual(postPayload(fake.calls[1]), EXPECTED_POST)
 })
 
 test('an empty chatAllowlist fails closed without spawning lark-cli', async () => {
@@ -307,6 +394,8 @@ test('a non-zero exit returns command-failed with the stderr detail and does not
   assert.match(result.detail ?? '', /permission denied for chat/u)
   assert.match(result.detail ?? '', /\+messages-send/u)
   assert.equal(fake.calls.length, 1)
+  assert.equal(flagValue(fake.calls[0].argv, '--msg-type'), 'post')
+  assert.deepEqual(postPayload(fake.calls[0]), EXPECTED_POST)
 })
 
 test('a not-logged-in failure is classified as not-authenticated', async () => {
@@ -342,6 +431,8 @@ test('a timeout aborts the child and returns command-timeout without throwing', 
   assert.match(result.detail ?? '', /timed out after 10ms/u)
   assert.equal(fake.calls.length, 1)
   assert.equal(fake.calls[0].signal?.aborted, true, 'the spawn signal was aborted')
+  assert.equal(flagValue(fake.calls[0].argv, '--msg-type'), 'post')
+  assert.deepEqual(postPayload(fake.calls[0]), EXPECTED_POST, 'the timed-out send still carried the post payload')
   assert.ok(fake.terminations >= 1, 'the managed range was asked to terminate')
   assert.ok(Date.now() - started < 1_000, 'the timeout settles promptly')
 })
