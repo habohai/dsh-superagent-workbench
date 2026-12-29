@@ -25,6 +25,17 @@
  * and each one becomes its own `run.needs-human` event. A request whose ticket
  * has left `needs-decision` produces nothing.
  *
+ * The second source is the derived `authorization` need-you row
+ * (human-friendly-notifications/05). The observation carries one
+ * `authorization` fact: the observer resolved the feature with the same
+ * predicates the row uses (it needs a run, carries a spec, and no effective
+ * authorization covers it), and the system wrote the four lines from that
+ * scope. Those requests are gated by that fact instead of by a ticket: once an
+ * authorization covers the feature, or the person revoked it, or the feature
+ * needs no run, the same record produces no event. The record's id/version
+ * still dedupes, so re-observing one request sends nothing new and the Host
+ * never nags.
+ *
  * `run.completed` is a delivery result, not a progress report
  * (human-friendly-notifications/04). It is detected only when the overall
  * review passed, every counted ticket is done, and the Domain Lead has written
@@ -50,7 +61,8 @@
  * modules and are not implemented here.
  */
 
-import type { HumanDecisionRequest } from './human-decisions.js'
+import { HUMAN_DECISION_SOURCE_KINDS } from './human-decisions.js'
+import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 import type { NotifyEventKind } from './notification-store.js'
 import type { OrchestratorFailureKind } from './orchestrator.js'
 
@@ -156,7 +168,14 @@ export interface NotificationHumanDecisionState {
   id: string
   /** Explicit record version; a text update bumps it and notifies once more. */
   version: number
-  /** Feature-qualified Task ticket id the request was escalated for. */
+  /**
+   * Which source wrote the request. A `needs-decision` request is gated on its
+   * ticket still being `needs-decision`; an `authorization` request
+   * (human-friendly-notifications/05) is gated on the observation's
+   * `authorization` fact instead.
+   */
+  source: HumanDecisionSourceKind
+  /** Feature-qualified Task ticket id the request was escalated for (`authorization` for the row source). */
   task: string
   /** Human-readable title; the message heading. */
   title: string
@@ -170,6 +189,19 @@ export interface NotificationHumanDecisionState {
   howToReply: string
 }
 
+/**
+ * The derived authorization need of one feature (human-friendly-notifications/05).
+ *
+ * The observer resolves it with the same predicates as the `authorization`
+ * `need_you` row and hands the answer to detection. `needed: false` is the
+ * explicit "no new notification": an effective authorization covers the
+ * feature, the person revoked it, or the feature needs no run right now.
+ */
+export interface NotificationAuthorizationState {
+  /** True exactly when the feature needs a run and no effective authorization covers it. */
+  needed: boolean
+}
+
 /** One observation of everything the three events depend on. */
 export interface NotificationObservation {
   /** Absolute Workspace root. */
@@ -180,6 +212,12 @@ export interface NotificationObservation {
   tickets: readonly NotificationTicketState[]
   /** The feature's escalated human decision requests; absent means none. */
   humanDecisions?: readonly NotificationHumanDecisionState[]
+  /**
+   * The derived authorization need of this feature, when the observer could
+   * resolve it. Absent means the question could not be answered, and then no
+   * authorization request notifies (fail closed).
+   */
+  authorization?: NotificationAuthorizationState
   /** The feature's run record, when one exists. No current trigger reads it. */
   run?: NotificationRunState
   /** The latest recorded overall review, when one exists. */
@@ -384,6 +422,9 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.humanDecisions === undefined
       ? {}
       : { humanDecisions: observation.humanDecisions.map(normalizeHumanDecision) }),
+    ...(observation.authorization === undefined
+      ? {}
+      : { authorization: { needed: observation.authorization.needed === true } }),
     ...(observation.deliverySummary === undefined
       ? {}
       : { deliverySummary: normalizeDeliverySummary(observation.deliverySummary) }),
@@ -409,6 +450,7 @@ export function notificationHumanDecisionState(
   return {
     id: requireText(request.id, 'human decision id'),
     version: requireDecisionVersion(request.version),
+    source: requireSource(request.source.kind),
     task: requireText(request.task, 'human decision task'),
     title: requireText(request.title, 'human decision title'),
     decide: requireText(request.decide, 'human decision decide line'),
@@ -439,9 +481,15 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       .filter(ticket => ticket.execution === 'needs-decision')
       .map(ticket => [ticket.id, ticket] as const),
   )
-  if (tickets.size === 0) return []
+  // The two sources are gated differently: a needs-decision request needs its
+  // ticket to still be needs-decision, while the authorization request
+  // (human-friendly-notifications/05) needs the feature to still be
+  // unauthorized. `needed: false` and an absent fact both suppress it.
+  const authorizationNeeded = observation.authorization?.needed === true
   const decisions = [...(observation.humanDecisions ?? [])]
-    .filter(decision => tickets.has(decision.task))
+    .filter(decision => (decision.source === 'authorization'
+      ? authorizationNeeded
+      : tickets.has(decision.task)))
     .sort((left, right) => left.id.localeCompare(right.id))
   return decisions.map((decision) => {
     const stateVersion = `needs-human:${decision.id}@v${decision.version}`
@@ -458,6 +506,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       humanDecision: {
         id: decision.id,
         version: decision.version,
+        source: decision.source,
         task: decision.task,
         title: decision.title,
         decide: decision.decide,
@@ -573,6 +622,7 @@ function normalizeHumanDecision(
   return {
     id: requireText(decision.id, 'human decision id'),
     version: requireDecisionVersion(decision.version),
+    source: requireSource(decision.source),
     task: requireText(decision.task, 'human decision task'),
     title: requireText(decision.title, 'human decision title'),
     decide: requireText(decision.decide, 'human decision decide line'),
@@ -619,6 +669,16 @@ function reviewCoversEveryTicket(
   const reviewed = new Set(review.reviewedTaskIds)
   if (reviewed.size !== tickets.length) return false
   return tickets.every(ticket => reviewed.has(ticket.id))
+}
+
+function requireSource(value: HumanDecisionSourceKind): HumanDecisionSourceKind {
+  if (!(HUMAN_DECISION_SOURCE_KINDS as readonly string[]).includes(value)) {
+    throw new TypeError(
+      'superagent-workbench: a human decision notification requires the source `needs-decision` or '
+        + '`authorization`.',
+    )
+  }
+  return value
 }
 
 function requireDecisionVersion(value: number): number {

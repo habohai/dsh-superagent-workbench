@@ -415,6 +415,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // submits only state versions that `lastSent` has not seen.
   const notificationObserver = createNotificationObserver({
     tasks: requireTasksRegistration(shared).taskOperations,
+    // The second human-decision source (human-friendly-notifications/05): the
+    // derived `authorization` need-you row. The Task operations answer it with
+    // the same predicates the row uses and write the system-authored four
+    // lines; the read grants nothing.
+    authorization: requireTasksRegistration(shared).taskOperations,
     runs: shared.runStore,
     reviews: shared.finalReviewStore,
     workspaces: shared.store,

@@ -120,7 +120,11 @@ import { RunGrantStore, activeRunGrant } from './run-grant.js'
 import type { RunGrantState } from './run-grant.js'
 import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-authority.js'
 import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
-import { HumanDecisionStore, upsertHumanDecision } from './human-decisions.js'
+import {
+  HumanDecisionStore,
+  upsertAuthorizationDecision,
+  upsertHumanDecision,
+} from './human-decisions.js'
 import type { HumanDecisionRequest } from './human-decisions.js'
 
 /** Stable failure codes for Task operations. */
@@ -590,6 +594,43 @@ export function featureRunIntent(readiness: Pick<TaskReadinessResult, 'ready' | 
  */
 export function featureNeedsRun(readiness: Pick<TaskReadinessResult, 'ready' | 'tasks'>): boolean {
   return featureRunIntent(readiness).needsRun
+}
+
+/**
+ * Why the derived `authorization` decision gate answered as it did
+ * (human-friendly-notifications/05).
+ *
+ * `needs-authorization` is the only reason that produces a human request; the
+ * others are the documented "no new notification" outcomes, and
+ * `state-unreadable` is the fail-closed answer when the three authorization
+ * records cannot be read.
+ */
+export type TaskAuthorizationDecisionReason =
+  | 'needs-authorization'
+  | 'covered'
+  | 'revoked'
+  | 'no-run-needed'
+  | 'no-spec'
+  | 'state-unreadable'
+
+/**
+ * The human decision request of a feature's derived `authorization` need-you
+ * row, as the notification observer reads it.
+ *
+ * `needed` mirrors the row: true exactly when the feature needs a run, carries
+ * a `spec.md`, no effective authorization (run authority, pending / started
+ * batch item or issued / started run grant) covers it, and the person did not
+ * already revoke it. The request is present only when `needed`: the system
+ * wrote it into the human-decision ledger from the authorization scope, and
+ * writing it grants nothing.
+ */
+export interface TaskAuthorizationDecision {
+  workspace: string
+  feature: string
+  needed: boolean
+  reason: TaskAuthorizationDecisionReason
+  /** The system-written request; present only when `needed`. */
+  request?: HumanDecisionRequest
 }
 
 /** Result of the workspace-wide person-stage query. */
@@ -1072,6 +1113,23 @@ export interface TaskOperations {
    * inventory exactly as before.
    */
   needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string; owner?: NeedYouOwner }): Promise<TaskNeedYouResult>
+  /**
+   * Resolve the derived `authorization` human decision of one feature for the
+   * notification observer (human-friendly-notifications/05).
+   *
+   * It applies the same predicates as the `need_you` row (`featureNeedsRun`, the
+   * `spec.md` check, the three coverage records and the explicit revoke), so the
+   * row and the notification can never disagree. When the feature needs the
+   * authorization it writes the system-authored title + four lines into the
+   * human-decision ledger and returns it; it never grants, revokes, starts a run
+   * or touches a ticket. It takes an explicit Workspace root because the
+   * observer has no calling Session to bind to.
+   */
+  authorizationDecision(input: {
+    workspace: string
+    feature: string
+    signal?: AbortSignal
+  }): Promise<TaskAuthorizationDecision>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
@@ -2311,6 +2369,101 @@ export function createTaskOperations(
         workspace,
         feature,
         tasks: await viewsFor(workspace, feature, tickets, experienceLoader(workspace)),
+      }
+    },
+
+    async authorizationDecision(input) {
+      input.signal?.throwIfAborted()
+      const feature = normalizeFeature(input.feature)
+      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (workspace === '' || workspace.includes('\0')) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'authorizationDecision requires an explicit Workspace root.',
+        )
+      }
+      /**
+       * Fail closed: when one of the three coverage records cannot be read, the
+       * gate cannot answer. No row and no notification is the safe answer, and
+       * a readable warning tells the Host why.
+       */
+      const unreadable = (detail: string): TaskAuthorizationDecision => {
+        ctx.logger.warn(
+          'superagent: reading the authorization state of feature %s failed: %s',
+          feature,
+          detail,
+        )
+        return { workspace, feature, needed: false, reason: 'state-unreadable' }
+      }
+      // Archived features are cold storage: the row producer skips them, so the
+      // notification must too (a legacy marker-only archive still has live files).
+      if (await isFeatureArchived(workspace, feature)) {
+        return { workspace, feature, needed: false, reason: 'no-run-needed' }
+      }
+      let tickets: LoadedTicket[]
+      try {
+        tickets = await loadTickets(workspace, feature)
+      } catch (error) {
+        if (error instanceof TaskOperationError && error.code === 'feature-not-found') {
+          return { workspace, feature, needed: false, reason: 'no-run-needed' }
+        }
+        throw error
+      }
+      input.signal?.throwIfAborted()
+      const views = await viewsFor(workspace, feature, tickets)
+      const readyViews = views.filter(view => view.ready)
+      // The row and the notification share the one run-need predicate: a feature
+      // with no ready / review / verification-failed ticket needs no run, so it
+      // never asks a person for an authorization.
+      if (!featureNeedsRun({ ready: readyViews.map(view => view.id), tasks: views })) {
+        return { workspace, feature, needed: false, reason: 'no-run-needed' }
+      }
+      if (!(await featureHasSpecFile(workspace, feature))) {
+        return { workspace, feature, needed: false, reason: 'no-spec' }
+      }
+      let authorityRecord: PortfolioRunAuthorityRecord | undefined
+      let batches: BatchRecord[]
+      let grants: RunGrantState
+      try {
+        authorityRecord = (await new PortfolioRunAuthorityStore().read()).authority
+      } catch (error) {
+        return unreadable(`the run authority is unreadable: ${String(error)}`)
+      }
+      try {
+        batches = Object.values((await new BatchStore().read()).batches)
+      } catch (error) {
+        return unreadable(`the batch authorizations are unreadable: ${String(error)}`)
+      }
+      try {
+        grants = await new RunGrantStore().read()
+      } catch (error) {
+        return unreadable(`the run grants are unreadable: ${String(error)}`)
+      }
+      const facts = { authority: authorityRecord, batches, workspace, feature }
+      // The person's explicit no wins over everything: a revoked authority or a
+      // revoked batch item never asks again.
+      if (authorizationWasRevoked(facts)) {
+        return { workspace, feature, needed: false, reason: 'revoked' }
+      }
+      // An effective authorization (the same union the controller's delegate
+      // reads) means there is nothing to ask: no new notification.
+      if (authorizationCoversPair({ ...facts, grants })) {
+        return { workspace, feature, needed: false, reason: 'covered' }
+      }
+      const ready = readyViews.map(view => view.id)
+      const outcome = await decisions.run(state => upsertAuthorizationDecision(state, {
+        workspace,
+        feature,
+        language,
+        ...(ready.length === 0 ? {} : { ready }),
+        at: new Date().toISOString(),
+      }))
+      return {
+        workspace,
+        feature,
+        needed: true,
+        reason: 'needs-authorization',
+        request: outcome.request,
       }
     },
 

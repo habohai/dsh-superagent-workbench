@@ -11,7 +11,13 @@
  *   requests, its run record, the recorded overall review, the open
  *   orchestrator-failure row and the Domain Lead's written delivery summary)
  *   and assembles the pure `NotificationObservation` that
- *   `detectNotificationEvents` consumes.
+ *   `detectNotificationEvents` consumes. It also asks the Task operations for
+ *   the feature's derived authorization decision
+ *   (human-friendly-notifications/05): when the feature needs a run and no
+ *   effective authorization covers it, that read writes the system-authored
+ *   title + four lines into the human-decision ledger and returns it, so the
+ *   same 02/03 record, card and dedupe carry this second source unchanged. The
+ *   read grants nothing and changes no ticket, batch, grant or authority.
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
  *   buckets, quiet hours and the `lastSent` state-version dedupe.
@@ -41,6 +47,7 @@ import { finalReviewStateKey } from './final-review.js'
 import type { FinalReviewStore } from './final-review.js'
 import { DeliverySummaryStore, findDeliverySummary } from './delivery-notes.js'
 import { HumanDecisionStore, humanDecisionsForFeature } from './human-decisions.js'
+import type { HumanDecisionRequest } from './human-decisions.js'
 import {
   detectNotificationEvents,
   notificationHumanDecisionState,
@@ -87,6 +94,32 @@ export type NotificationOrchestratorFailureRow = NotificationOrchestratorFailure
   feature: string
 }
 
+/**
+ * The derived authorization decision of one feature, as the observer reads it
+ * (human-friendly-notifications/05).
+ *
+ * `needed` mirrors the `authorization` need-you row; `request` is the
+ * system-written human decision request, present only when `needed`.
+ */
+export interface NotificationAuthorizationDecision {
+  needed: boolean
+  request?: HumanDecisionRequest
+}
+
+/**
+ * The Task operations seam the observer needs for the authorization source.
+ *
+ * `TaskOperations.authorizationDecision` matches it structurally; a Host test
+ * can supply the same shape without constructing the whole Task surface.
+ */
+export interface NotificationAuthorizationReader {
+  authorizationDecision(input: {
+    workspace: string
+    feature: string
+    signal?: AbortSignal
+  }): Promise<NotificationAuthorizationDecision | undefined>
+}
+
 /** Dependencies of the notification observer. */
 export interface NotificationObserverDeps {
   /** Read the feature's Task tickets (the Host's explicit-root listing). */
@@ -105,6 +138,12 @@ export interface NotificationObserverDeps {
    * event; defaults to the plugin data ledger.
    */
   decisions?: Pick<HumanDecisionStore, 'read'>
+  /**
+   * The derived authorization decision of one feature
+   * (human-friendly-notifications/05). Absent means the observer cannot answer
+   * the authorization question at all, and no authorization request notifies.
+   */
+  authorization?: NotificationAuthorizationReader
   /**
    * Durable delivery title + summary written by the Domain Lead
    * (human-friendly-notifications/04). Without a record a passing review
@@ -217,17 +256,45 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     }
   }
 
+  /**
+   * Resolve the feature's derived authorization decision, failing closed.
+   *
+   * The Task operations apply the same predicates as the `authorization`
+   * `need_you` row and write the system-authored request when the feature needs
+   * that authorization. A failure here must never suppress a delivery, an
+   * orchestrator alert or a `needs-decision` request, so it only warns and
+   * leaves the authorization fact absent (which notifies nothing for this
+   * source).
+   */
+  async function readAuthorization(
+    workspace: string,
+    feature: string,
+  ): Promise<NotificationAuthorizationDecision | undefined> {
+    const reader = deps.authorization
+    if (reader === undefined) return undefined
+    try {
+      return await reader.authorizationDecision({ workspace, feature })
+    } catch (error) {
+      warn(
+        `superagent-workbench: reading the authorization decision of feature ${feature} failed: `
+          + `${errorText(error)}. No authorization notification is produced from this observation.`,
+      )
+      return undefined
+    }
+  }
+
   async function buildObservation(
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
-    const [listed, runState, reviewState, failureRows, decisionState, deliveryState] = await Promise.all([
+    const [listed, runState, reviewState, failureRows, decisionState, deliveryState, authorization] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
       deps.runs.read(),
       deps.reviews.read(),
       failures(),
       decisions.read(),
       deliverySummaries.read(),
+      readAuthorization(workspace, feature),
     ])
     const run = await runOf(runState, workspace, feature)
     const review = reviewState.reviews[finalReviewStateKey(workspace, feature)]
@@ -239,14 +306,30 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
         cycle: review.cycle,
         reviewedTaskIds: review.reviewedTaskIds,
       }
-    const humanDecisions = humanDecisionsForFeature(decisionState, workspace, feature)
-      .map(request => notificationHumanDecisionState(request))
+    // The ledger read ran beside the authorization read, which may have just
+    // written the system request; merge both by id so the freshest version of
+    // the same request wins and neither is duplicated.
+    const decisionsById = new Map(
+      humanDecisionsForFeature(decisionState, workspace, feature)
+        .map(request => [request.id, notificationHumanDecisionState(request)] as const),
+    )
+    const authorizationRequest = authorization?.needed === true ? authorization.request : undefined
+    if (authorizationRequest !== undefined) {
+      decisionsById.set(
+        authorizationRequest.id,
+        notificationHumanDecisionState(authorizationRequest),
+      )
+    }
+    const humanDecisions = [...decisionsById.values()].sort((left, right) => left.id.localeCompare(right.id))
     const delivery = findDeliverySummary(deliveryState, { workspace, feature })
     return {
       workspace,
       feature,
       tickets: listed.tasks.map(view => notificationTicketState(view)),
       ...(humanDecisions.length === 0 ? {} : { humanDecisions }),
+      ...(authorization === undefined
+        ? {}
+        : { authorization: { needed: authorization.needed } }),
       ...(delivery === undefined
         ? {}
         : { deliverySummary: { title: delivery.title, summary: delivery.summary } }),
