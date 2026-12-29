@@ -264,6 +264,14 @@ async function waitFor(predicate, label, timeoutMs = 8000) {
   }
 }
 
+async function waitUntil(predicate, label, timeoutMs = 12000) {
+  const deadline = Date.now() + timeoutMs
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+}
+
 function ticketBody(number, title, blockedBy = 'None (can start immediately)') {
   return `# ${number}: ${title}
 
@@ -1890,6 +1898,212 @@ test('worker.timeoutMs stops the run with worker-timeout, blocks the Ticket and 
     assert.equal(started.length, 1, 'the Host never automatically re-dispatches the timed-out Worker')
     assert.equal(modelCalls, 1, 'no second Worker model call was made')
   } finally {
+    for (const dispose of ownDisposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the registration.
+      }
+    }
+    for (const ownHandle of ownHandles.reverse()) {
+      try {
+        await ownHandle.dispose()
+      } catch {
+        // The Host may already have disposed the handle.
+      }
+    }
+    await otherHost.close()
+  }
+})
+
+test('a worker-timeout run stops instead of waiting for an unclaimed new-ticket worktree request, frees its lease and lets the next run start', async () => {
+  const otherHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  const ownHandles = []
+  const ownDisposers = []
+  let queueModule
+  let originalClaimNext
+  let stopStarted
+  try {
+    const otherCtx = otherHost.ctx
+    const otherPlugin = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'index.js')).href)
+    await otherCtx.plugin(otherPlugin, otherPlugin.Config({
+      worker: { timeoutMs: 6000 },
+      run: { heartbeatIntervalMs: 100 },
+    }))
+    queueModule = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'integration-queue.js')).href)
+    const runModule = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'workspace-run.js')).href)
+
+    const provider = `run-timeout-unclaimed-${Date.now()}`
+    let stalledCalls = 0
+    const workerB = scriptedWorker({ 'demo/02': {} })
+    class MixedAdapter extends LlmAdapter {
+      async *stream(options) {
+        if (options.purpose === 'session-title') { yield* emitText('title'); return }
+        const info = parseWorkerPrompt(options)
+        if (info.taskId === 'demo/01') {
+          stalledCalls += 1
+          await new Promise((resolve) => {
+            if (options.signal?.aborted) { resolve(); return }
+            options.signal?.addEventListener('abort', resolve, { once: true })
+          })
+          return
+        }
+        if (info.taskId === 'demo/02') { yield* workerB(options); return }
+        yield* emitText('acknowledged')
+      }
+    }
+    ownDisposers.push(otherCtx.llm.registerAdapter([provider], new MixedAdapter()))
+
+    const base = await mkdtemp(join(otherHost.home, 'run-timeout-unclaimed-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'run timeout unclaimed worktree workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/run-timeout-unclaimed-0' }],
+    })
+    const root = await realpath(workspace)
+    const handle = await otherCtx.agents.create({
+      sessionId: 'run-timeout-unclaimed-main',
+      meta: { cwd: base },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    ownHandles.push(handle)
+    const agent = handle.agent
+    const entered = await callTool(otherCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+
+    const ticketPath = await writeTicket(root, 'demo', '01-build-widget.md', defaultTicket)
+    const ticketBPath = join(root, '.scratch', 'demo', 'issues', '02-second-widget.md')
+    const ticketB = `# 02: Second widget
+
+**What to build:** Build the second widget.
+
+**Blocked by:** None (can start immediately)
+
+**Docs domain:** runs
+
+**Status:** ready-for-agent
+
+**Execution:** pending
+
+**写范围：** \`src/task-02.ts\`
+
+## 验收
+
+- [ ] The second widget is built.
+`
+    const planA = runPlan('demo', '01')
+    const runKey = runModule.workspaceRunStateKey(root, 'demo')
+    const queueStore = new queueModule.IntegrationQueueStore()
+    const readQueue = async () => (await queueStore.read()).workspaces[root]?.requests ?? []
+    const readRunRecord = async () => (await new runModule.WorkspaceRunStore().read())
+
+    // Inject one lost integration-lane pump: the claim of the new ticket's
+    // queued worktree request throws before it is persisted as running, so the
+    // request stays `queued` with `attempts: 0` (the exact loss-of-pump state).
+    let claimErrors = 0
+    originalClaimNext = queueModule.IntegrationQueue.prototype.claimNext
+    queueModule.IntegrationQueue.prototype.claimNext = async function (rootArg, lane) {
+      if (lane === 'integration') {
+        const snapshot = await this.store.read()
+        const target = (snapshot.workspaces[rootArg]?.requests ?? []).find(request => (
+          request.kind === 'worktree' && request.task === 'demo/02'
+          && request.status === 'queued' && request.attempts === 0
+        ))
+        if (target !== undefined) {
+          claimErrors += 1
+          throw new Error('injected lost integration queue pump')
+        }
+      }
+      return await originalClaimNext.call(this, rootArg, lane)
+    }
+
+    const started = []
+    stopStarted = otherCtx.on('subagent/start', (info) => { started.push(info) }, { global: true })
+    try {
+      await enableTestOrchestratorRole(agent)
+      const provisioned = await provisionTestOrchestrator(agent, 'demo', [planA])
+      const startPromise = callTool(otherCtx, agent, RUN_TOOL, {
+        action: 'start',
+        feature: 'demo',
+        grantId: provisioned.grantId,
+        plan: [planA],
+      })
+      await waitUntil(async () => /\*\*Execution:\*\* running/u.test(await readFile(ticketPath, 'utf8')),
+        'the first Worker to run')
+      // A new ticket is finalised while the run is live. Its derived plan maps
+      // to repo-a, so the loop submits a worktree request for it; the injected
+      // claim failure (kept armed for the rest of this run) leaves that request
+      // queued, attempts 0, with no surviving pump.
+      await writeTicket(root, 'demo', '02-second-widget.md', ticketB)
+      await waitUntil(() => claimErrors >= 1, 'the new ticket worktree request to lose its pump')
+
+      const result = await startPromise
+      assert.equal(result.isError, false, result.text)
+      const value = result.result.value
+      assert.equal(value.status, 'stopped', 'the worker-timeout run must not remain in waiting-integration')
+      assert.equal(value.stopReason, 'worker-timeout')
+      assert.match(value.warnings.join(' '), /was still queued and unclaimed when the run stopped/u)
+
+      const afterStop = await readRunRecord()
+      assert.equal(afterStop.runs[runKey]?.status, 'stopped')
+      assert.equal(afterStop.runs[runKey]?.stopReason, 'worker-timeout')
+      assert.ok(afterStop.runs[runKey]?.stoppedAt)
+      assert.equal(afterStop.leases[runKey], undefined, 'the stopped run released its feature-level lease')
+      assert.equal(JSON.stringify(afterStop.runs[runKey]).includes('waiting-integration'), false,
+        'the stopped run never persisted waiting-integration')
+
+      assert.equal(stalledCalls, 1, 'the timed-out Worker was never re-dispatched')
+      assert.equal(started.length, 1, 'no Worker was started for the queued new-ticket worktree request')
+      assert.match(await readFile(ticketBPath, 'utf8'), /^\*\*Execution:\*\* pending$/m,
+        'the new ticket keeps its pending execution and is not dispatched by the stopped run')
+
+      const queuedAtStop = (await readQueue()).filter(candidate => (
+        candidate.kind === 'worktree' && candidate.task === 'demo/02'
+      ))
+      assert.equal(queuedAtStop.length, 1, 'the stopped run submitted one worktree request for the new ticket')
+      assert.equal(queuedAtStop[0]?.status, 'queued', 'the unclaimed request stays queued, untouched by the stop')
+      assert.equal(queuedAtStop[0]?.attempts, 0, 'the request was never claimed while the pump was lost')
+    } finally {
+      if (originalClaimNext !== undefined) {
+        queueModule.IntegrationQueue.prototype.claimNext = originalClaimNext
+        originalClaimNext = undefined
+      }
+    }
+
+    // With the lease free, a new grant can start a new run for the same
+    // feature. That run's wait tick re-arms the lane consumer, the still-queued
+    // worktree request is claimed exactly once, and the new ticket completes.
+    const secondGrant = await issueGrant(agent, 'demo')
+    const planB = runPlan('demo', '02')
+    const second = await callTool(otherCtx, agent, RUN_TOOL, {
+      action: 'start',
+      feature: 'demo',
+      grantId: secondGrant,
+      plan: [planB],
+    })
+    assert.equal(second.isError, false, second.text)
+    assert.match(await readFile(ticketBPath, 'utf8'), /^\*\*Execution:\*\* done$/m,
+      'the next run reuses the preserved worktree and completes the new ticket')
+    assert.equal(stalledCalls, 1, 'the next run never re-dispatches the timed-out Worker')
+    assert.equal(started.length, 2, 'the next run dispatched the new ticket Worker exactly once')
+    const worktreeRequests = (await readQueue()).filter(candidate => (
+      candidate.kind === 'worktree' && candidate.task === 'demo/02'
+    ))
+    assert.equal(worktreeRequests.length, 1, 'the still-queued request was joined, not submitted twice')
+    assert.equal(worktreeRequests[0]?.status, 'done')
+    assert.equal(worktreeRequests[0]?.attempts, 1, 'the self-healed request was claimed exactly once')
+    const afterSecond = await readRunRecord()
+    assert.equal(afterSecond.leases[runKey], undefined, 'the next run released the feature lease too')
+  } finally {
+    stopStarted?.()
+    if (originalClaimNext !== undefined && queueModule !== undefined) {
+      queueModule.IntegrationQueue.prototype.claimNext = originalClaimNext
+    }
     for (const dispose of ownDisposers.reverse()) {
       try {
         dispose()

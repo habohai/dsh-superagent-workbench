@@ -505,6 +505,28 @@ test('a queued worktree request that completes after cancellation never dispatch
   assert.match(fixture.run.warnings.join(' '), /was cancelled \(prerequisite-dropped\)/u)
 })
 
+test('a worktree request that completes after a run stop never dispatches a Worker', async () => {
+  const fixture = createFixture('pending')
+  fixture.run.plans.set('demo/01', planFor())
+  fixture.run.stop = { reason: 'worker-timeout', taskId: 'demo/01', message: 'Worker timed out.' }
+  const request = {
+    id: 'queue-1',
+    status: 'done',
+    kind: 'worktree',
+  } as unknown as Parameters<ReturnType<typeof createWorkerDispatch>['applyWorktreeRequest']>[0]
+
+  await fixture.dispatch.applyWorktreeRequest(request, {
+    requestId: 'queue-1',
+    purpose: 'worktree',
+    taskId: 'demo/01',
+  })
+
+  assert.equal(fixture.workerCalls.length, 0, 'a stopped run dispatches no new Worker for the finished worktree')
+  assert.equal(fixture.run.stop.reason, 'worker-timeout', 'the observed stop reason is kept')
+  assert.match(fixture.run.warnings.join(' '), /finished after the run stopped \(worker-timeout\)/u)
+  assert.match(fixture.run.warnings.join(' '), /worktree, branch and scene are preserved/u)
+})
+
 test('a dispatch error caused by cancellation is recorded, not turned into a run stop', async () => {
   const fixture = createFixture('dropped', { ticket: { stage: 'ended', waitsFor: undefined } })
   const item = {
