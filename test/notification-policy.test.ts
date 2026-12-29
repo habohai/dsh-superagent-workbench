@@ -700,6 +700,7 @@ function decisionEvent(
     humanDecision: {
       id,
       version,
+      sourceKind: 'needs-decision',
       task: `${feature}/03-decide`,
       title,
       decide: 'Allow src/outside-scope.ts?',

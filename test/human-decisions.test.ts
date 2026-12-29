@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  HUMAN_DECISION_CONVERSATION_KIND,
   HUMAN_DECISION_LINE_LIMIT,
+  HUMAN_DECISION_TOPIC_LIMIT,
   HUMAN_DECISION_TITLE_LIMIT,
   HumanDecisionError,
   HumanDecisionStore,
@@ -36,6 +38,23 @@ function input(overrides: Partial<HumanDecisionWriteInput> = {}): HumanDecisionW
     howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
     source: { kind: 'needs-decision', task, title: 'Choose the write scope' },
     details: { execution: 'needs-decision', lastExecution: 4, lastExecutionStatus: 'needs-decision' },
+    at: AT,
+    ...overrides,
+  }
+}
+
+function conversationInput(overrides: Partial<HumanDecisionWriteInput> = {}): HumanDecisionWriteInput {
+  const topic = overrides.topic ?? 'open-repair-ticket'
+  return {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    topic,
+    title: 'Open a separate repair ticket?',
+    decide: 'Should this acceptance fix become its own repair ticket?',
+    whyNow: 'The repair would touch the integration script, outside this feature.',
+    recommendation: 'Open one repair ticket and keep this feature closed.',
+    howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    source: { kind: HUMAN_DECISION_CONVERSATION_KIND, topic },
     at: AT,
     ...overrides,
   }
@@ -139,8 +158,8 @@ test('detail-only refreshes never bump the notification version', () => {
   assert.equal(refreshed.versionChanged, false)
   assert.equal(refreshed.changed, true)
   assert.equal(refreshed.request.version, 1, 'details are not part of the message, so they do not re-notify')
-  assert.equal(refreshed.request.details.lastExecution, 5)
-  assert.deepEqual(refreshed.request.details.unresolved, ['still outside the write scope'])
+  assert.equal(refreshed.request.details?.lastExecution, 5)
+  assert.deepEqual(refreshed.request.details?.unresolved, ['still outside the write scope'])
 })
 
 test('blank, multi-line or over-long fields are refused with a readable reason', () => {
@@ -254,9 +273,13 @@ test('feature queries filter by workspace and feature, and lookups use the ticke
     task: 'demo/01-other',
     source: { kind: 'needs-decision', task: 'demo/01-other' },
   }))
+  upsertHumanDecision(state, conversationInput())
   const requests = humanDecisionsForFeature(state, WORKSPACE, FEATURE)
-  assert.deepEqual(requests.map(request => request.task), ['demo/03-decide', 'demo/04-second'],
-    'requests of one feature are sorted by task id')
+  assert.deepEqual(requests.map(request => request.task ?? request.topic), [
+    'demo/03-decide',
+    'demo/04-second',
+    'open-repair-ticket',
+  ], 'requests of one feature are sorted by their ticket id or conversation topic')
   assert.equal(humanDecisionsForFeature(state, '/workspace/other', FEATURE).length, 1)
   assert.equal(
     findHumanDecision(state, { workspace: WORKSPACE, feature: FEATURE, task: TASK })?.title,
@@ -296,6 +319,103 @@ test('the detail facts name the feature-qualified ticket and repeat the handling
   for (const technical of ['.scratch/', 'worker-session:', 'stack']) {
     assert.equal(facts.task.includes(technical), false)
   }
+})
+
+test('a needs-decision id keeps the exact ticket digest it had before conversation questions', () => {
+  assert.equal(
+    humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: TASK }),
+    'hd-c5cf6b76a50789f2198027d7',
+    'existing records must keep their id, or a restart would create a duplicate request',
+  )
+})
+
+test('a conversation question needs no ticket: its id follows the topic and it keeps the same record on update', () => {
+  const state = emptyHumanDecisionState()
+  const first = upsertHumanDecision(state, conversationInput())
+  assert.equal(first.created, true)
+  assert.equal(first.request.task, undefined, 'a conversation question belongs to no ticket')
+  assert.equal(first.request.topic, 'open-repair-ticket')
+  assert.equal(first.request.source.kind, HUMAN_DECISION_CONVERSATION_KIND)
+  assert.deepEqual(first.request.source, { kind: HUMAN_DECISION_CONVERSATION_KIND, topic: 'open-repair-ticket' })
+  assert.equal(first.request.details, undefined, 'no ticket detail data is invented')
+  assert.equal(
+    first.request.id,
+    humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, topic: 'open-repair-ticket' }),
+  )
+  assert.notEqual(first.request.id, humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, topic: 'other' }))
+  assert.notEqual(first.request.id, humanDecisionId({ workspace: WORKSPACE, feature: FEATURE, task: TASK }),
+    'a conversation topic and a ticket never share an id')
+
+  const again = upsertHumanDecision(state, conversationInput({ at: '2026-12-29T11:00:00.000Z' }))
+  assert.equal(again.created, false)
+  assert.equal(again.versionChanged, false)
+  assert.equal(again.request.version, 1, 'identical conversation text notifies nothing again')
+
+  const updated = upsertHumanDecision(state, conversationInput({
+    recommendation: 'Open two repair tickets, one per failing check.',
+    at: '2026-12-29T11:30:00.000Z',
+  }))
+  assert.equal(updated.request.id, first.request.id, 'the same topic updates the same request')
+  assert.equal(updated.request.version, 2)
+
+  const other = upsertHumanDecision(state, conversationInput({
+    topic: 'change-scope',
+    source: { kind: HUMAN_DECISION_CONVERSATION_KIND, topic: 'change-scope' },
+  }))
+  assert.notEqual(other.request.id, first.request.id, 'another topic is another question')
+  assert.equal(Object.keys(state.requests).length, 2)
+})
+
+test('a conversation question cannot name a ticket and a ticket escalation still requires one', () => {
+  const state = emptyHumanDecisionState()
+  assert.throws(
+    () => upsertHumanDecision(state, conversationInput({ task: TASK })),
+    /cannot also belong/u,
+    'one request belongs to a ticket or to a conversation topic, never to both',
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, conversationInput({
+      source: { kind: 'needs-decision', task: TASK } as unknown as HumanDecisionWriteInput['source'],
+    })),
+    /requires the Task id/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, conversationInput({
+      topic: 'one',
+      source: { kind: HUMAN_DECISION_CONVERSATION_KIND, topic: 'two' },
+    })),
+    /names topic/u,
+  )
+  assert.throws(
+    () => upsertHumanDecision(state, conversationInput({ topic: 'x'.repeat(HUMAN_DECISION_TOPIC_LIMIT + 1) })),
+    /longer than/u,
+  )
+  assert.equal(Object.keys(state.requests).length, 0, 'a refused conversation write leaves no record behind')
+})
+
+test('conversation detail facts name the source and repeat the optional note', () => {
+  const request = upsertHumanDecision(emptyHumanDecisionState(), conversationInput({
+    details: { note: 'The repair touches the integration script.' },
+  })).request
+  const facts = humanDecisionDetailFacts(request)
+  assert.equal(facts.task, undefined, 'a conversation question names no ticket number')
+  assert.equal(facts.topic, 'open-repair-ticket')
+  assert.equal(facts.sourceTitle, undefined)
+  assert.equal(facts.whyNow, request.whyNow)
+  assert.equal(facts.details?.note, 'The repair touches the integration script.')
+})
+
+test('a conversation question with no detail data round-trips across store instances', async () => {
+  await withStore(async (store) => {
+    const written = await store.run(state => upsertHumanDecision(state, conversationInput()))
+    const reopened = await new HumanDecisionStore(store.path()).read()
+    assert.deepEqual(reopened.requests[written.request.id], written.request)
+    const raw = await readFile(store.path(), 'utf8')
+    assert.match(raw, /"kind": "conversation"/u)
+    assert.match(raw, /"topic": "open-repair-ticket"/u)
+    assert.equal(raw.includes('"task"'), false, 'a conversation record stores no ticket field')
+    assert.equal(raw.includes('"details"'), false, 'a conversation record may have no detail block')
+  })
 })
 
 test('the stored ledger keeps only the written text, source and detail data', async () => {

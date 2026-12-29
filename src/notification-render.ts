@@ -170,10 +170,16 @@ export function renderHumanDecisionDetail(
 ): string {
   const zh = language === 'zh'
   const lines: string[] = [`## ${facts.title}${zh ? ' · 详情' : ' · details'}`, '']
-  const ticket = facts.sourceTitle === undefined
-    ? `\`${facts.task}\``
-    : `\`${facts.task}\` — ${facts.sourceTitle}`
-  lines.push(`- **${zh ? '票号：' : 'Ticket:'}** ${ticket}`)
+  if (facts.task === undefined) {
+    // A conversation question belongs to no ticket: the detail view says where
+    // it came from instead of inventing a ticket number.
+    lines.push(`- **${zh ? '来源：' : 'Source:'}** ${zh ? '会话里的提问' : 'a question asked in the conversation'}`)
+  } else {
+    const ticket = facts.sourceTitle === undefined
+      ? `\`${facts.task}\``
+      : `\`${facts.task}\` — ${facts.sourceTitle}`
+    lines.push(`- **${zh ? '票号：' : 'Ticket:'}** ${ticket}`)
+  }
   lines.push(`- **${zh ? '原因：' : 'Why:'}** ${facts.whyNow}`)
   lines.push(`- **${zh ? '我的建议：' : 'My recommendation:'}** ${facts.recommendation}`)
   const record = humanDecisionRecordRows(facts, language)
@@ -198,6 +204,9 @@ function humanDecisionRecordRows(
   if (details === undefined) return []
   const zh = language === 'zh'
   const rows: string[] = []
+  if (details.note !== undefined) {
+    rows.push(zh ? `补充说明：${details.note}` : `note: ${details.note}`)
+  }
   if (details.lastExecution !== undefined) {
     const entry = `#${details.lastExecution}${details.lastExecutionStatus === undefined ? '' : ` ${details.lastExecutionStatus}`}`
     rows.push(zh

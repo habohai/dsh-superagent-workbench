@@ -1626,6 +1626,7 @@ function decisionEvent(
     humanDecision: {
       id,
       version,
+      sourceKind: 'needs-decision',
       task: '03-decide',
       title,
       decide: 'Allow src/outside-scope.ts?',
@@ -1726,6 +1727,54 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
     assert.equal(records[0].detail?.label, 'See details')
     assert.equal(records[0].consumed, undefined)
     assert.equal(records[0].detail?.sends, undefined)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a conversation decision card records no ticket number and stays a four-line message', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event: NotifyEvent = {
+      ...decisionEvent(h.workspace, 'hd-conv', 1, 'Open a separate repair ticket?'),
+      humanDecision: {
+        id: 'hd-conv',
+        version: 1,
+        sourceKind: 'conversation',
+        topic: 'open-repair-ticket',
+        title: 'Open a separate repair ticket?',
+        decide: 'Should this acceptance fix become its own repair ticket?',
+        whyNow: 'The repair would touch the integration script, outside this feature.',
+        recommendation: 'Open one repair ticket and keep this feature closed.',
+        howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      },
+    }
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.equal(message.text, renderNotification(event, 'en'))
+    assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
+    assert.ok(message.card !== undefined, 'the four-line card is still offered')
+    const serialized = JSON.stringify(message.card)
+    for (const technical of ['open-repair-ticket', 'conversation', 'demo', '.scratch/', '/Users/']) {
+      assert.equal(serialized.includes(technical), false, `${technical} stays off the conversation card`)
+    }
+    const state = await h.store.read()
+    const record = Object.values(state.cardActions)[0]
+    assert.equal(record.itemKind, 'human-decision')
+    assert.equal(record.detail?.requestId, 'hd-conv')
+    assert.equal(record.detail?.version, 1)
+    assert.equal(record.detail?.task, undefined, 'a conversation card records no ticket number')
   } finally {
     await h.close()
   }

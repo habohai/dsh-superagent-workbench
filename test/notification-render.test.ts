@@ -521,6 +521,7 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     humanDecision: {
       id: 'hd-aaa',
       version: 1,
+      sourceKind: 'needs-decision',
       task: TICKET_ID,
       title: '选择这次验收的范围',
       decide: '是否允许把验收范围扩大到 src/outside-scope.ts？',
@@ -604,6 +605,55 @@ test('the four decision labels are one shared source for the message and the car
   for (const label of [en.decide, en.whyNow, en.recommendation, en.howToReply]) {
     assert.ok(grouped.includes(`**${label}**`), `${label} survives the digest`)
   }
+})
+
+test('a conversation question renders the same four lines and a ticket-less detail source', () => {
+  const event = decisionEvent({
+    humanDecision: {
+      id: 'hd-conv',
+      version: 1,
+      sourceKind: 'conversation',
+      topic: 'open-repair-ticket',
+      title: '是否另开一张修复票',
+      decide: '这次验收修复是否要单独开一张修复票？',
+      whyNow: '修复会动到集成脚本，超出这个 feature 的范围。',
+      recommendation: '单开一张修复票，这个 feature 先收尾。',
+      howToReply: '回复 1 另开一张 / 2 先跳过 / 3 先放着',
+    },
+  })
+  const zh = renderNotification(event, 'zh').trimEnd().split('\n')
+  assert.equal(zh[0], '## 是否另开一张修复票')
+  assert.equal(zh[1], '')
+  assert.deepEqual(zh.slice(2), [
+    '**要你决定什么：** 这次验收修复是否要单独开一张修复票？',
+    '**为什么现在需要你：** 修复会动到集成脚本，超出这个 feature 的范围。',
+    '**我的建议：** 单开一张修复票，这个 feature 先收尾。',
+    '**你可以怎么回：** 回复 1 另开一张 / 2 先跳过 / 3 先放着',
+  ], 'a conversation question uses the same written title plus four lines')
+  for (const technical of ['open-repair-ticket', FEATURE, '03-decide', '.scratch/']) {
+    assert.equal(renderNotification(event, 'zh').includes(technical), false,
+      `${technical} stays out of the conversation body`)
+  }
+
+  const facts = {
+    title: '是否另开一张修复票',
+    topic: 'open-repair-ticket',
+    whyNow: '修复会动到集成脚本，超出这个 feature 的范围。',
+    recommendation: '单开一张修复票，这个 feature 先收尾。',
+    howToReply: '回复 1 另开一张 / 2 先跳过 / 3 先放着',
+    details: { note: '修复会影响集成脚本，需要另一张票的写范围。' },
+  }
+  const detail = renderHumanDecisionDetail(facts, 'zh')
+  assert.match(detail, /^- \*\*来源：\*\* 会话里的提问$/mu, 'a conversation detail names its source instead of a ticket')
+  assert.equal(detail.includes('票号'), false, 'no ticket number is invented')
+  assert.match(detail, /补充说明：修复会影响集成脚本/u)
+  assert.equal(detail.includes('这条请求还没有执行记录'), false,
+    'a written note is a handling record, so the empty-record fallback is not used')
+  assert.equal(hasMarkdownTable(detail), false)
+
+  const en = renderHumanDecisionDetail(facts, 'en')
+  assert.match(en, /^- \*\*Source:\*\* a question asked in the conversation$/mu)
+  assert.match(en, /^  - note: /mu)
 })
 
 test('the detail message names the ticket, the reason and the handling record', () => {

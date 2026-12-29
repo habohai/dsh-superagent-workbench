@@ -379,6 +379,34 @@ function humanDecisionResult(): TaskHumanDecisionResult {
       createdAt: '2026-12-29T10:00:00.000Z',
       updatedAt: '2026-12-29T10:00:00.000Z',
     },
+    sourceKind: 'needs-decision',
+    created: true,
+    versionChanged: true,
+    changed: true,
+  }
+}
+
+function conversationDecisionResult(): TaskHumanDecisionResult {
+  return {
+    workspace: '/workspace',
+    feature: 'demo',
+    sourceKind: 'conversation',
+    decision: {
+      id: 'hd-conv0123456789abcdef0123',
+      workspace: '/workspace',
+      feature: 'demo',
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      source: { kind: 'conversation', topic: 'open-repair-ticket' },
+      details: { note: 'The repair touches the integration script.' },
+      version: 1,
+      createdAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    },
     created: true,
     versionChanged: true,
     changed: true,
@@ -397,6 +425,12 @@ test('request_human_decision is a documented action with the four required lines
       assert.ok((properties[field]?.description ?? '').trim() !== '', `${preference}: ${field} is documented`)
     }
     assert.match(properties.title?.description ?? '', /request_human_decision/u)
+    for (const field of ['topic', 'detail'] as const) {
+      assert.equal(properties[field]?.type, 'string', `${preference}: ${field} is a string parameter`)
+      assert.ok((properties[field]?.description ?? '').trim() !== '', `${preference}: ${field} is documented`)
+    }
+    assert.match(properties.topic?.description ?? '', /request_human_decision/u)
+    assert.match(properties.detail?.description ?? '', /see-details|详情/u)
     assert.deepEqual(
       validateJsonSchemaValue(definition.parameters, {
         action: 'request_human_decision',
@@ -410,6 +444,21 @@ test('request_human_decision is a documented action with the four required lines
       }),
       [],
       `${preference}: the public schema accepts the escalation input`,
+    )
+    assert.deepEqual(
+      validateJsonSchemaValue(definition.parameters, {
+        action: 'request_human_decision',
+        feature: 'demo',
+        topic: 'open-repair-ticket',
+        title: 'Open a separate repair ticket?',
+        decide: 'Should this become its own repair ticket?',
+        whyNow: 'The repair touches another feature.',
+        recommendation: 'Open one repair ticket.',
+        howToReply: 'Reply 1 to open it / 2 to skip it.',
+        detail: 'The repair touches the integration script.',
+      }),
+      [],
+      `${preference}: the public schema accepts the conversation form`,
     )
   }
 })
@@ -426,6 +475,8 @@ test('the Chinese request_human_decision copy names the four lines and the no-st
   assert.match(properties.howToReply?.description ?? '', /你可以怎么回/u)
   assert.match(definition.description, /不改变票的执行状态/u)
   assert.match(definition.description, /Worker 报 needs-decision/u)
+  assert.match(definition.description, /会话里拍板/u)
+  assert.match(definition.description, /只在对话里说一遍不会发飞书/u)
 })
 
 test('request_human_decision forwards the written text and returns the record without a ticket change', async () => {
@@ -465,6 +516,7 @@ test('request_human_decision forwards the written text and returns the record wi
   assert.deepEqual(value.humanDecision, {
     id: 'hd-0123456789abcdef01234567',
     version: 1,
+    sourceKind: 'needs-decision',
     task: 'demo/10',
     title: 'Choose the write scope',
     decide: 'Allow src/outside-scope.ts?',
@@ -496,5 +548,72 @@ test('request_human_decision refuses to run without its written text', async () 
       title: 'Choose',
     }, toolExec()),
     /decide is required for request_human_decision/u,
+  )
+})
+
+test('request_human_decision forwards a conversation question without any ticket', async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const operations = {
+    async requestHumanDecision(input: Record<string, unknown>) {
+      calls.push(input)
+      return conversationDecisionResult()
+    },
+  } as unknown as TaskOperations
+  const definition = registeredTaskDefinition(operations, {} as TaskWorktreeOperations)
+  const value = await definition.execute({
+    action: 'request_human_decision',
+    feature: 'demo',
+    topic: 'open-repair-ticket',
+    title: 'Open a separate repair ticket?',
+    decide: 'Should this acceptance fix become its own repair ticket?',
+    whyNow: 'The repair would touch the integration script, outside this feature.',
+    recommendation: 'Open one repair ticket and keep this feature closed.',
+    howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    detail: 'The repair touches the integration script.',
+  }, toolExec()) as {
+    message: string
+    task?: TaskView
+    humanDecision: Record<string, unknown>
+  }
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.feature, 'demo')
+  assert.equal('task' in (calls[0] ?? {}), false, 'no ticket id is forwarded for a conversation question')
+  assert.equal(calls[0]?.topic, 'open-repair-ticket')
+  assert.equal(calls[0]?.detail, 'The repair touches the integration script.')
+  assert.equal(value.task, undefined, 'the tool returns no Task view')
+  assert.equal(value.humanDecision.sourceKind, 'conversation')
+  assert.equal(value.humanDecision.task, undefined)
+  assert.equal(value.humanDecision.topic, 'open-repair-ticket')
+  assert.match(value.message, /conversation topic/u)
+  assert.match(value.message, /ordinary conversation text does not/u)
+  assert.deepEqual(validateJsonSchemaValue(definition.output.schema, value), [])
+})
+
+test('request_human_decision refuses a mixed or missing identity', async () => {
+  const definition = registeredTaskDefinition(
+    { requestHumanDecision: async () => humanDecisionResult() } as unknown as TaskOperations,
+    {} as TaskWorktreeOperations,
+  )
+  const text = {
+    title: 'A decision',
+    decide: 'Decide this.',
+    whyNow: 'It is needed now.',
+    recommendation: 'Do the safe thing.',
+    howToReply: 'Reply 1 or 2.',
+  }
+  await assert.rejects(
+    () => definition.execute({ action: 'request_human_decision', feature: 'demo', ...text }, toolExec()),
+    /task or topic is required for request_human_decision/u,
+  )
+  await assert.rejects(
+    () => definition.execute({
+      action: 'request_human_decision',
+      feature: 'demo',
+      task: 'demo/10',
+      topic: 'open-repair-ticket',
+      ...text,
+    }, toolExec()),
+    /takes either task or topic, not both/u,
   )
 })

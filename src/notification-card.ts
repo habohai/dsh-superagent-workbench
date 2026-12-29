@@ -393,7 +393,9 @@ export function humanDecisionCardAction(
       label: labels.detail,
       requestId: decision.id,
       version: decision.version,
-      task: `${source.feature}/${decision.task}`,
+      // A conversation question belongs to no ticket, so the detail record has
+      // no ticket number to name; the detail message says where it came from.
+      ...(decision.task === undefined ? {} : { task: `${source.feature}/${decision.task}` }),
       title: decision.title,
       whyNow: decision.whyNow,
       recommendation: decision.recommendation,

@@ -1565,6 +1565,87 @@ test('a needs-decision ticket alone is silent; an escalated four-line request is
   }
 })
 
+test('a conversation question is one four-line message without any needs-decision ticket, day or night', async () => {
+  const { workspace, ticketPath, ticket } = await createFeatureWorkspace('conversation-decision')
+  const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+  const decisionStore = new modules.decisions.HumanDecisionStore()
+  const text = {
+    title: 'Open a separate repair ticket?',
+    decide: 'Should this acceptance fix become its own repair ticket?',
+    whyNow: 'The repair would touch the integration script, outside this feature.',
+    recommendation: 'Open one repair ticket and keep this feature closed.',
+    howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    detail: 'The repair touches the integration script.',
+  }
+  await decisionStore.run(state => modules.decisions.upsertHumanDecision(state, {
+    workspace,
+    feature: FEATURE,
+    topic: 'open-repair-ticket',
+    ...text,
+    source: { kind: 'conversation', topic: 'open-repair-ticket' },
+    details: { note: text.detail },
+  }))
+
+  const events = modules.events.detectNotificationEvents(
+    await observer.buildObservation(workspace, FEATURE),
+  )
+  assert.equal(events.length, 1, 'the explicit conversation question is the only event')
+  assert.equal(events[0].humanDecision.sourceKind, 'conversation')
+  assert.equal(events[0].humanDecision.task, undefined)
+  assert.deepEqual(events[0].tickets, [], 'no ticket fact travels with the question')
+
+  // Daytime: one message at once, exactly the written title plus four lines.
+  const daytime = Date.parse('2026-12-22T12:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: daytime })
+  const calls = runtime.calls
+  try {
+    await subscribe(runtime, workspace)
+    const submitted = await runtime.policy.submit(events[0])
+    assert.equal(submitted.outcome, 'sent')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].title, text.title)
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      `**What you need to decide:** ${text.decide}`,
+      `**Why this needs you now:** ${text.whyNow}`,
+      `**My recommendation:** ${text.recommendation}`,
+      `**How you can reply:** ${text.howToReply}`,
+    ], 'a conversation question uses the same title plus four lines as an escalation')
+    for (const technical of [
+      'open-repair-ticket', FEATURE, '01-first', '.scratch/', '/Users/',
+      text.detail, 'conversation', 'superagent',
+    ]) {
+      assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the body`)
+    }
+    const replay = await runtime.policy.submit(events[0])
+    assert.equal(replay.outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the same request version is not sent twice')
+    assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'no ticket file was changed')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+
+  // Night: the same question obeys quiet hours and reaches the morning digest.
+  const night = Date.parse('2026-12-21T23:30:00+08:00')
+  const morning = Date.parse('2026-12-22T08:00:00+08:00')
+  const nightRuntime = await createRuntime(workspace, { now: night })
+  try {
+    await subscribe(nightRuntime, workspace)
+    const held = await nightRuntime.policy.submit(events[0])
+    assert.equal(held.outcome, 'buffered', 'a conversation question takes the quiet-hours pending path')
+    assert.equal(nightRuntime.calls.length, 0, 'nothing is delivered at night')
+    nightRuntime.clock.now = morning
+    const tick = await nightRuntime.policy.tick({ now: morning })
+    assert.equal(tick.digests.length, 1, 'the morning digest carries the conversation question')
+    assert.equal(nightRuntime.calls.length, 1)
+    assert.ok(nightRuntime.calls[0].markdown.includes(text.title), 'the digest keeps the written title')
+    assert.ok(nightRuntime.calls[0].markdown.includes(text.decide), 'the digest keeps the four lines')
+    assert.equal(nightRuntime.calls[0].markdown.includes('open-repair-ticket'), false,
+      'the digest stays free of the internal topic handle')
+  } finally {
+    await rm(nightRuntime.root, { recursive: true, force: true })
+  }
+})
+
 test('the controller whitelist lets the notification transport reach feishu_send_to_chat while other tools stay refused', async () => {
   const calls = []
   const disposeGateway = await registerFakeGateway(calls)

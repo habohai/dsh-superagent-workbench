@@ -25,6 +25,15 @@
  * and each one becomes its own `run.needs-human` event. A request whose ticket
  * has left `needs-decision` produces nothing.
  *
+ * A conversation question (human-friendly-notifications/07) is the same kind of
+ * request from the feature's own ledger, with `sourceKind: 'conversation'` and
+ * no ticket: the Domain Lead asked a person something in the session that needs
+ * a decision (open a repair ticket? change the scope?). It needs no ticket, so
+ * it has no ticket state to leave; it becomes its own event on every
+ * observation, and the `id@version` dedupe sends each version exactly once.
+ * Ordinary conversation text is never inspected: only a request the Domain Lead
+ * wrote through the explicit entry produces an event.
+ *
  * `run.completed` is a delivery result, not a progress report
  * (human-friendly-notifications/04). It is detected only when the overall
  * review passed, every counted ticket is done, and the Domain Lead has written
@@ -156,8 +165,15 @@ export interface NotificationHumanDecisionState {
   id: string
   /** Explicit record version; a text update bumps it and notifies once more. */
   version: number
-  /** Feature-qualified Task ticket id the request was escalated for. */
-  task: string
+  /**
+   * Where the request came from. Absent on a legacy event and treated as a
+   * `needs-decision` escalation, which keeps old snapshots renderable.
+   */
+  sourceKind?: 'needs-decision' | 'conversation'
+  /** Feature-qualified Task ticket id; absent for a conversation question. */
+  task?: string
+  /** Stable conversation handle; present only for a conversation question. */
+  topic?: string
   /** Human-readable title; the message heading. */
   title: string
   /** Line 1: what the person must decide. */
@@ -409,7 +425,9 @@ export function notificationHumanDecisionState(
   return {
     id: requireText(request.id, 'human decision id'),
     version: requireDecisionVersion(request.version),
-    task: requireText(request.task, 'human decision task'),
+    sourceKind: request.source.kind,
+    ...(request.task === undefined ? {} : { task: requireText(request.task, 'human decision task') }),
+    ...(request.topic === undefined ? {} : { topic: requireText(request.topic, 'human decision topic') }),
     title: requireText(request.title, 'human decision title'),
     decide: requireText(request.decide, 'human decision decide line'),
     whyNow: requireText(request.whyNow, 'human decision why-now line'),
@@ -420,14 +438,16 @@ export function notificationHumanDecisionState(
 
 /**
  * The human-waiting events of one observation: exactly one per escalated human
- * decision request whose ticket is currently `needs-decision`.
+ * decision request.
  *
  * A ticket that only reports `needs-decision` (a Worker Report, a Domain Lead
  * state write) is not a notification: the Domain Lead answers it itself. Only
  * an explicit request recorded through the DL's `request_human_decision` entry
- * turns it into a message. A request whose ticket has moved on produces
- * nothing, and every request is its own event (one message per request, never
- * merged into a progress summary).
+ * turns it into a message. A `needs-decision` request whose ticket has moved on
+ * produces nothing; a `conversation` request belongs to no ticket and is always
+ * open (the `id@version` dedupe still sends each version once). Every request
+ * is its own event (one message per request, never merged into a progress
+ * summary).
  *
  * The version is `needs-human:<request id>@v<version>`: re-observing the same
  * record is suppressed by the existing dedupe, while a new record or a text
@@ -439,9 +459,9 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       .filter(ticket => ticket.execution === 'needs-decision')
       .map(ticket => [ticket.id, ticket] as const),
   )
-  if (tickets.size === 0) return []
   const decisions = [...(observation.humanDecisions ?? [])]
-    .filter(decision => tickets.has(decision.task))
+    .filter(decision => decision.sourceKind === 'conversation'
+      || (decision.task !== undefined && tickets.has(decision.task)))
     .sort((left, right) => left.id.localeCompare(right.id))
   return decisions.map((decision) => {
     const stateVersion = `needs-human:${decision.id}@v${decision.version}`
@@ -458,7 +478,9 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       humanDecision: {
         id: decision.id,
         version: decision.version,
-        task: decision.task,
+        sourceKind: decision.sourceKind ?? 'needs-decision',
+        ...(decision.task === undefined ? {} : { task: decision.task }),
+        ...(decision.topic === undefined ? {} : { topic: decision.topic }),
         title: decision.title,
         decide: decision.decide,
         whyNow: decision.whyNow,
@@ -570,9 +592,35 @@ function normalizeDeliverySummary(
 function normalizeHumanDecision(
   decision: NotificationHumanDecisionState,
 ): NotificationHumanDecisionState {
+  const sourceKind = decision.sourceKind ?? 'needs-decision'
+  if (sourceKind === 'conversation') {
+    if (decision.task !== undefined) {
+      throw new TypeError('superagent-workbench: a conversation decision cannot name a task.')
+    }
+    return {
+      id: requireText(decision.id, 'human decision id'),
+      version: requireDecisionVersion(decision.version),
+      sourceKind,
+      ...(decision.topic === undefined ? {} : { topic: requireText(decision.topic, 'human decision topic') }),
+      title: requireText(decision.title, 'human decision title'),
+      decide: requireText(decision.decide, 'human decision decide line'),
+      whyNow: requireText(decision.whyNow, 'human decision why-now line'),
+      recommendation: requireText(decision.recommendation, 'human decision recommendation line'),
+      howToReply: requireText(decision.howToReply, 'human decision how-to-reply line'),
+    }
+  }
+  if (sourceKind !== 'needs-decision') {
+    throw new TypeError(
+      'superagent-workbench: a human decision request requires sourceKind needs-decision or conversation.',
+    )
+  }
+  if (decision.task === undefined) {
+    throw new TypeError('superagent-workbench: a needs-decision request requires a human decision task.')
+  }
   return {
     id: requireText(decision.id, 'human decision id'),
     version: requireDecisionVersion(decision.version),
+    sourceKind,
     task: requireText(decision.task, 'human decision task'),
     title: requireText(decision.title, 'human decision title'),
     decide: requireText(decision.decide, 'human decision decide line'),

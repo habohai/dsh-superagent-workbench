@@ -35,6 +35,7 @@ function decision(overrides: Partial<NotificationHumanDecisionState> = {}): Noti
   return {
     id: 'hd-aaa',
     version: 1,
+    sourceKind: 'needs-decision',
     task: '03-decide',
     title: 'Choose the write scope',
     decide: '是否允许改动 src/outside-scope.ts',
@@ -87,6 +88,7 @@ test('an escalated decision request is one run.needs-human event', () => {
   assert.deepEqual(event.humanDecision, {
     id: 'hd-aaa',
     version: 1,
+    sourceKind: 'needs-decision',
     task: '03-decide',
     title: 'Choose the write scope',
     decide: '是否允许改动 src/outside-scope.ts',
@@ -166,6 +168,71 @@ test('a request for another ticket or feature is not attached to this ticket', (
     humanDecisions: [decision({ task: '04-other' })],
   }))
   assert.deepEqual(mismatch, [], 'the request must name the ticket it was escalated for')
+})
+
+test('a conversation question notifies without any needs-decision ticket', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    humanDecisions: [decision({
+      id: 'hd-conv',
+      sourceKind: 'conversation',
+      task: undefined,
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    })],
+  }))
+  assert.equal(events.length, 1, 'the explicit conversation request is the whole event')
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.itemKey, 'decision:hd-conv')
+  assert.equal(event.stateVersion, 'needs-human:hd-conv@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with a conversation question')
+  assert.equal(event.humanDecision?.sourceKind, 'conversation')
+  assert.equal(event.humanDecision?.task, undefined)
+  assert.equal(event.humanDecision?.topic, 'open-repair-ticket')
+})
+
+test('a conversation question stays open after the tickets move on, and each version is its own event', () => {
+  const conversation = decision({
+    id: 'hd-conv',
+    sourceKind: 'conversation',
+    task: undefined,
+    topic: 'open-repair-ticket',
+  })
+  const done = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [conversation],
+  }))
+  assert.equal(done.length, 1, 'a conversation question has no ticket state to leave')
+
+  const replay = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [conversation],
+  }))
+  assert.equal(replay[0].stateVersion, done[0].stateVersion, 'the same request and version replay the same event')
+
+  const updated = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [{ ...conversation, version: 2 }],
+  }))
+  assert.equal(updated[0].stateVersion, 'needs-human:hd-conv@v2', 'a new written version notifies once more')
+})
+
+test('plain conversation with no written request produces no event at all', () => {
+  // Nothing in ticket state, run state or review state is read as a question:
+  // only a request written through the DL entry can notify.
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'pending' }),
+    ],
+    run: { status: 'stopped', stopReason: 'no-ready-tasks', stopMessage: 'nothing left to do' },
+  }))
+  assert.deepEqual(events, [])
 })
 
 test('the 44-blocked / 51-failed fixture produces no human notification at all', () => {

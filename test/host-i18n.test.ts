@@ -80,6 +80,22 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /要你决定什么/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /不改变票的执行状态/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /Worker 报 needs-decision/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /会话里拍板/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /不碰任何票、run 或授权/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /只在对话里说一遍不会发飞书/u)
+})
+
+test('the DL skill copy requires the explicit entry for a conversation decision', () => {
+  for (const text of [
+    WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH,
+  ]) {
+    assert.match(text, /request_human_decision/u, 'the skill copy names the explicit entry')
+    assert.match(text, /只在对话里(问|说一遍)不会(发飞书|产生飞书通知)/u,
+      'the skill copy says a prose question alone never reaches Feishu')
+  }
+  assert.match(WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH, /四行/u)
 })
 
 test('the Chinese superagent_workspace description documents the delivery-summary entry', () => {

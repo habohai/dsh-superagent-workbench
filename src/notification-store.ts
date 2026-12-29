@@ -240,8 +240,11 @@ export interface NotificationCardDetailAction {
   requestId: string
   /** The request version the card was rendered from; a newer one supersedes it. */
   version: number
-  /** Feature-qualified ticket number, named only in the detail message. */
-  task: string
+  /**
+   * Feature-qualified ticket number, named only in the detail message. Absent
+   * for a conversation question, which belongs to no ticket.
+   */
+  task?: string
   /** The written title, repeated in the detail heading. */
   title: string
   /** Line 2 of the request; the detail reason. */
@@ -1253,10 +1256,15 @@ function parseCardDetail(value: unknown, file: string, actionId: string): void {
     throw invalidState(file, `${label} must be an object when present`)
   }
   const detail = value as Record<string, unknown>
-  for (const field of ['label', 'requestId', 'task', 'title', 'whyNow', 'recommendation', 'howToReply'] as const) {
+  for (const field of ['label', 'requestId', 'title', 'whyNow', 'recommendation', 'howToReply'] as const) {
     if (typeof detail[field] !== 'string' || (detail[field] as string).trim() === '') {
       throw invalidState(file, `${label}.${field} must be a non-empty string`)
     }
+  }
+  // A ticket number is kept only for an escalated needs-decision request; a
+  // conversation question has none and must not fabricate one.
+  if (detail.task !== undefined && (typeof detail.task !== 'string' || detail.task.trim() === '')) {
+    throw invalidState(file, `${label}.task must be a non-empty string when present`)
   }
   if (typeof detail.version !== 'number' || !Number.isInteger(detail.version) || detail.version < 1) {
     throw invalidState(file, `${label}.version must be a positive integer`)
