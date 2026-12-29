@@ -667,6 +667,95 @@ test('a consumed card action mapping is never overwritten by a later record of t
   })
 })
 
+test('the "see details" payload of a decision card round-trips and survives a re-send', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-aaa',
+      itemLabel: 'Choose the write scope',
+      title: 'Choose the write scope',
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-aaa',
+        version: 1,
+        task: 'demo/03-decide',
+        title: 'Choose the write scope',
+        whyNow: 'The write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        sends: [{ eventId: 'evt-detail-1', at: NOW, sent: true }],
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+    const detail = reloaded.cardActions[record.actionId].detail
+    assert.equal(detail?.task, 'demo/03-decide')
+    assert.equal(detail?.version, 1)
+    assert.equal(detail?.sends?.[0].sent, true)
+
+    // A detail send is durable: re-recording the same button must not erase it.
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [cardRecord({
+        itemKind: 'human-decision',
+        itemKey: 'decision:hd-aaa',
+        detail: { ...record.detail!, sends: [] },
+      })]), 0)
+      assert.equal(state.cardActions[record.actionId].detail?.sends?.length, 1)
+    })
+  })
+})
+
+test('a malformed detail payload is a readable state error, not a silent drop', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      detail: { label: 'See details', requestId: 'hd-aaa' } as unknown as NotificationCardActionRecord['detail'],
+    })
+    await store.run((state) => {
+      recordNotificationCardActions(state, [record])
+    })
+    await assert.rejects(async () => await new NotificationStore(file).read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /cardActions.*detail/u)
+      return true
+    })
+
+    const badVersion = cardRecord({
+      itemKind: 'human-decision',
+      detail: {
+        label: 'See details',
+        requestId: 'hd-aaa',
+        task: 'demo/03-decide',
+        title: 'Choose the write scope',
+        whyNow: 'why',
+        recommendation: 'recommendation',
+        howToReply: 'how',
+        version: 0,
+      },
+    })
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+      cardActions: { [badVersion.actionId]: badVersion },
+    }), 'utf8')
+    await assert.rejects(async () => await new NotificationStore(file).read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /detail\.version/u)
+      return true
+    })
+  })
+})
+
 test('a malformed cardActions section is a readable state error, not a silent reset', async () => {
   await withStateFile(async (file, store) => {
     await writeFile(file, JSON.stringify({

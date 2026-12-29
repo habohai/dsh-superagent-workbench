@@ -27,27 +27,44 @@
  * update uses the callback token through
  * `lark-cli api POST /open-apis/interactive/v1/card/update --as bot`; a failed
  * update only logs one warning and never rolls back a successful injection.
+ *
+ * A human decision card (human-friendly-notifications/03) adds a second action
+ * kind, `superagent-human-decision-detail`: clicking "see details" sends the
+ * detailed version (ticket number, reason, handling record) into the same chat
+ * instead of injecting a reply. That send is idempotent per card action and
+ * per callback event id, and it is refused once the request text moved on
+ * (`action-superseded`), so an old card can never answer or describe a newer
+ * request.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Readable, Writable } from 'node:stream'
 import {
+  HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
+  NEEDS_HUMAN_CARD_ACTION_KIND,
+  humanDecisionCardElements,
   invokeLarkCli,
 } from './notification-card.js'
 import type { FeishuCardJson } from './notification-card.js'
-import { NEEDS_HUMAN_CARD_ACTION_KIND } from './notification-card.js'
+import { humanDecisionDetailFacts } from './human-decisions.js'
+import type { HumanDecisionRequest } from './human-decisions.js'
+import { renderHumanDecisionDetail } from './notification-render.js'
 import { NOTIFICATION_CARD_CHOICES } from './notification-store.js'
 import type {
   NotificationCardActionRecord,
   NotificationCardChoice,
   NotificationStore,
 } from './notification-store.js'
+import type { NotifyTransportResult } from './notification-transport.js'
 
 /** EventKey the persistent consumer subscribes to. */
 export const NEEDS_HUMAN_CARD_CALLBACK_EVENT_TYPE = 'card.action.trigger'
 
 /** Host service name of the consumer (`ctx.get(...)`). */
 export const NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME = 'superagentNotifyCardCallback'
+
+/** How many detail-send attempts one card action keeps (for idempotency). */
+const CARD_DETAIL_SEND_LIMIT = 5
 
 /** stdout NDJSON / stderr ready-marker parsing constants. */
 export const NEEDS_HUMAN_CARD_CONSUMER_READY_MARKER = '[event] ready event_key=card.action.trigger'
@@ -57,18 +74,25 @@ const DEFAULT_RECONNECT_BASE_MS = 400
 const DEFAULT_RECONNECT_MAX_MS = 30_000
 const MAX_RECONNECT_EXPONENT = 8
 
-/** The normalized callback fields one card button click carries. */
-export interface NeedsHumanCardCallbackEvent {
+/** Which button of the card was clicked: one of the three choices or the detail button. */
+export type NeedsHumanCardCallbackAction = 'choice' | 'detail'
+
+/** The fields every accepted card button click carries. */
+export interface NeedsHumanCardCallbackBase {
   eventId: string
   chatId: string
   operatorId: string
   actionId: string
-  choice: NotificationCardChoice
   token?: string
   messageId?: string
   actionTag?: string
   timestamp?: string
 }
+
+/** The normalized callback fields one card button click carries. */
+export type NeedsHumanCardCallbackEvent =
+  | (NeedsHumanCardCallbackBase & { action: 'choice'; choice: NotificationCardChoice })
+  | (NeedsHumanCardCallbackBase & { action: 'detail'; choice?: undefined })
 
 /** Result of parsing one NDJSON stdout line. */
 export type NeedsHumanCardCallbackParseResult =
@@ -109,32 +133,32 @@ export function parseNeedsHumanCardCallback(raw: unknown): NeedsHumanCardCallbac
     }
   }
   if (!isRecord(value)) return { ok: false, reason: 'the callback has no action_value object' }
-  if (value.kind !== NEEDS_HUMAN_CARD_ACTION_KIND) {
-    return { ok: false, reason: 'action_value.kind is not superagent-needs-human' }
-  }
   const actionId = firstString(value.actionId)
   if (actionId === undefined) return { ok: false, reason: 'action_value has no actionId' }
+  const token = firstString(inner.token)
+  const messageId = firstString(inner.message_id)
+  const timestamp = firstString(inner.timestamp)
+  const base: NeedsHumanCardCallbackBase = {
+    eventId,
+    chatId,
+    operatorId,
+    actionId,
+    ...(token === undefined ? {} : { token }),
+    ...(messageId === undefined ? {} : { messageId }),
+    ...(actionTag === undefined ? {} : { actionTag }),
+    ...(timestamp === undefined ? {} : { timestamp }),
+  }
+  if (value.kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND) {
+    return { ok: true, event: { action: 'detail', choice: undefined, ...base } }
+  }
+  if (value.kind !== NEEDS_HUMAN_CARD_ACTION_KIND) {
+    return { ok: false, reason: 'action_value.kind is not a superagent card action' }
+  }
   const choice = value.choice
   if (typeof choice !== 'string' || !(NOTIFICATION_CARD_CHOICES as readonly string[]).includes(choice)) {
     return { ok: false, reason: 'action_value.choice is not act, decline or hold' }
   }
-  const token = firstString(inner.token)
-  const messageId = firstString(inner.message_id)
-  const timestamp = firstString(inner.timestamp)
-  return {
-    ok: true,
-    event: {
-      eventId,
-      chatId,
-      operatorId,
-      actionId,
-      choice: choice as NotificationCardChoice,
-      ...(token === undefined ? {} : { token }),
-      ...(messageId === undefined ? {} : { messageId }),
-      ...(actionTag === undefined ? {} : { actionTag }),
-      ...(timestamp === undefined ? {} : { timestamp }),
-    },
-  }
+  return { ok: true, event: { action: 'choice', choice: choice as NotificationCardChoice, ...base } }
 }
 
 /** A minimal queue-mode prompt request (the Host brands the ids at its seam). */
@@ -163,6 +187,14 @@ export type NeedsHumanCardUpdater = (input: {
   operatorId: string
 }) => Promise<NeedsHumanCardUpdateResult> | NeedsHumanCardUpdateResult
 
+/** One detail message to deliver into the card's own chat. */
+export interface NeedsHumanCardDetailMessage {
+  chatId: string
+  threadId?: string
+  text: string
+  idempotencyKey: string
+}
+
 /** Dependencies of the callback handler. */
 export interface NeedsHumanCardCallbackHandlerDeps {
   store: NotificationStore
@@ -172,6 +204,21 @@ export interface NeedsHumanCardCallbackHandlerDeps {
   /** Resolve the Portfolio Controller Session id at click time. */
   controllerSessionId: () => Promise<string | undefined> | string | undefined
   updateCard: NeedsHumanCardUpdater
+  /**
+   * Read the current stored human decision request of one card. Absent means
+   * the detail view falls back to the facts recorded with the card and no
+   * staleness check is possible.
+   */
+  readDecision?: (
+    requestId: string,
+  ) => Promise<HumanDecisionRequest | undefined> | HumanDecisionRequest | undefined
+  /**
+   * Deliver the detail message into the same chat (the text transport).
+   * Absent means the Host cannot answer a detail click at all.
+   */
+  sendDetail?: (
+    message: NeedsHumanCardDetailMessage,
+  ) => Promise<NotifyTransportResult> | NotifyTransportResult
   now?: () => number
   warn?: (message: string, detail?: unknown) => void
   /** Injectable request-id factory for tests. */
@@ -189,6 +236,7 @@ export type NeedsHumanCardCallbackOutcome =
     choice: NotificationCardChoice
     cardUpdated: boolean
   }
+  | { outcome: 'detail-sent'; actionId: string; eventId: string }
 
 /** The callback handler the consumer feeds every stdout JSON line to. */
 export interface NeedsHumanCardCallbackHandler {
@@ -234,6 +282,174 @@ export function createNeedsHumanCardCallbackHandler(
     }
   }
 
+  /** Read one recorded card action without writing the state file. */
+  const readRecord = async (
+    actionId: string,
+  ): Promise<NotificationCardActionRecord | undefined> => {
+    try {
+      return (await deps.store.read()).cardActions[actionId]
+    } catch (error) {
+      warn(`superagent-workbench: reading the recorded card action ${actionId} failed: ${errorText(error)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * Whether the request a decision card was rendered from has moved on, and
+   * the latest stored request when it could be read.
+   *
+   * A newer version carries new actionIds (the stateVersion is part of the
+   * digest), so an old card's clicks cannot be applied to the new text. A
+   * missing ledger or a read failure is not a reason to refuse the click.
+   */
+  const readDecisionState = async (
+    record: NotificationCardActionRecord,
+  ): Promise<{ latest?: HumanDecisionRequest; reason?: string }> => {
+    const detail = record.detail
+    if (detail === undefined || deps.readDecision === undefined) return {}
+    let latest: HumanDecisionRequest | undefined
+    try {
+      latest = await deps.readDecision(detail.requestId)
+    } catch (error) {
+      warn(
+        `superagent-workbench: reading the human decision ${detail.requestId} for card action `
+          + `${record.actionId} failed: ${errorText(error)}. The click is still accepted.`,
+      )
+      return {}
+    }
+    if (latest !== undefined && latest.version > detail.version) {
+      return { latest, reason: 'action-superseded' }
+    }
+    return latest === undefined ? {} : { latest }
+  }
+
+  /** The `action-superseded` reason of one recorded decision card, when stale. */
+  const decisionMovedOn = async (
+    record: NotificationCardActionRecord,
+  ): Promise<string | undefined> => (await readDecisionState(record)).reason
+
+  /**
+   * Answer a "see details" click: send the detailed version into the card's
+   * own chat, at most once per card action and per callback event id.
+   *
+   * The claim (event id + `sent: false`) is persisted before the send so two
+   * concurrent clicks cannot both send; a failed send releases the claim so a
+   * Feishu redelivery can still retry. This path never prompts the controller
+   * and never changes a ticket, grant or run.
+   */
+  const handleDetail = async (
+    event: NeedsHumanCardCallbackEvent,
+  ): Promise<NeedsHumanCardCallbackOutcome> => {
+    const record = await readRecord(event.actionId)
+    if (record === undefined) return ignored(event, 'unknown-action')
+    const detail = record.detail
+    if (detail === undefined) return ignored(event, 'action-is-not-a-detail-button')
+    if (record.chatId !== event.chatId) return ignored(event, 'chat-does-not-match-action')
+    const expiresAt = Date.parse(record.expiresAt)
+    if (!Number.isFinite(expiresAt) || expiresAt <= now()) return ignored(event, 'expired-action')
+    const decision = await readDecisionState(record)
+    if (decision.reason !== undefined) return ignored(event, decision.reason)
+    if (deps.sendDetail === undefined) {
+      warn(
+        `superagent-workbench: the detail button of card action ${event.actionId} cannot be answered because the `
+          + 'Host has no detail transport; no detail message was sent.',
+      )
+      return {
+        outcome: 'failed',
+        reason: 'detail-transport-unavailable',
+        actionId: event.actionId,
+        eventId: event.eventId,
+      }
+    }
+
+    let claim: ClaimResult
+    try {
+      claim = await deps.store.run((state): ClaimResult => {
+        const current = state.cardActions[event.actionId]
+        if (current === undefined) return { kind: 'ignored', reason: 'unknown-action' }
+        const currentDetail = current.detail
+        if (currentDetail === undefined) return { kind: 'ignored', reason: 'action-is-not-a-detail-button' }
+        const sends = currentDetail.sends ?? []
+        if (sends.some(send => send.eventId === event.eventId)) {
+          return { kind: 'ignored', reason: 'event-already-consumed' }
+        }
+        if (sends.some(send => send.sent)) return { kind: 'ignored', reason: 'detail-already-sent' }
+        currentDetail.sends = [
+          ...sends,
+          { eventId: event.eventId, at: new Date(now()).toISOString(), sent: false },
+        ].slice(-CARD_DETAIL_SEND_LIMIT)
+        return { kind: 'claimed', record: structuredClone(current) }
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: claiming the detail button of card action ${event.actionId} failed: `
+          + `${errorText(error)}`,
+      )
+      return { outcome: 'failed', reason: 'claim-failed', actionId: event.actionId, eventId: event.eventId }
+    }
+    if (claim.kind === 'ignored') return ignored(event, claim.reason)
+
+    const facts = decision.latest === undefined
+      ? {
+          title: detail.title,
+          task: detail.task,
+          whyNow: detail.whyNow,
+          recommendation: detail.recommendation,
+          howToReply: detail.howToReply,
+        }
+      : humanDecisionDetailFacts(decision.latest)
+    const text = renderHumanDecisionDetail(facts, record.language)
+    let delivered: NotifyTransportResult
+    try {
+      delivered = await deps.sendDetail({
+        chatId: record.chatId,
+        ...(record.threadId === undefined ? {} : { threadId: record.threadId }),
+        text,
+        idempotencyKey: humanDecisionDetailIdempotencyKey(record.actionId),
+      })
+    } catch (error) {
+      delivered = { delivered: false, code: 'transport-unavailable', detail: errorText(error) }
+    }
+    if (!delivered.delivered) {
+      try {
+        await deps.store.run((state) => {
+          const current = state.cardActions[event.actionId]?.detail
+          if (current?.sends === undefined) return
+          current.sends = current.sends.filter(send => send.eventId !== event.eventId)
+        })
+      } catch (error) {
+        warn(
+          `superagent-workbench: releasing the failed detail attempt of card action ${event.actionId} failed: `
+            + `${errorText(error)}`,
+        )
+      }
+      warn(
+        `superagent-workbench: sending the detail of card action ${event.actionId} failed: `
+          + `${delivered.detail ?? delivered.code ?? 'unknown error'}`,
+      )
+      return {
+        outcome: 'failed',
+        reason: delivered.detail ?? delivered.code ?? 'detail-send-failed',
+        actionId: event.actionId,
+        eventId: event.eventId,
+      }
+    }
+    try {
+      await deps.store.run((state) => {
+        const send = state.cardActions[event.actionId]?.detail?.sends?.find(
+          entry => entry.eventId === event.eventId,
+        )
+        if (send !== undefined) send.sent = true
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: the detail of card action ${event.actionId} was sent but recording that fact failed: `
+          + `${errorText(error)}`,
+      )
+    }
+    return { outcome: 'detail-sent', actionId: event.actionId, eventId: event.eventId }
+  }
+
   async function handleEvent(raw: unknown): Promise<NeedsHumanCardCallbackOutcome> {
     try {
       const parsed = parseNeedsHumanCardCallback(raw)
@@ -241,6 +457,12 @@ export function createNeedsHumanCardCallbackHandler(
       const event = parsed.event
 
       if (!allowlist.has(event.chatId)) return ignored(event, 'chat-not-allowed')
+      if (event.action === 'detail') return await handleDetail(event)
+
+      const existing = await readRecord(event.actionId)
+      if (existing === undefined) return ignored(event, 'unknown-action')
+      const superseded = await decisionMovedOn(existing)
+      if (superseded !== undefined) return ignored(event, superseded)
 
       let claim: ClaimResult
       try {
@@ -379,6 +601,19 @@ export function createNeedsHumanCardCallbackHandler(
 }
 
 /**
+ * The idempotency key of one detail message.
+ *
+ * It is derived from the card action, so a redelivered click or an overlapping
+ * send can never post the detailed version twice, and it stays well under the
+ * provider's 50-character limit.
+ * @param actionId - the opaque card action id.
+ * @returns a stable `sa-hdd-` prefixed key.
+ */
+export function humanDecisionDetailIdempotencyKey(actionId: string): string {
+  return `sa-hdd-${createHash('sha256').update(actionId).digest('hex').slice(0, 24)}`
+}
+
+/**
  * Build the controller-session user message for one accepted choice.
  *
  * It carries the feature, the ticket / event item, both the choice label and
@@ -388,10 +623,18 @@ export function createNeedsHumanCardCallbackHandler(
  */
 export function buildNeedsHumanCardChoiceMessage(
   record: NotificationCardActionRecord,
-  event: Pick<NeedsHumanCardCallbackEvent, 'choice' | 'operatorId' | 'eventId' | 'chatId' | 'messageId'>,
+  event: {
+    choice: NotificationCardChoice
+    operatorId: string
+    eventId: string
+    chatId: string
+    messageId?: string
+  },
 ): string {
   const zh = record.language === 'zh'
   const label = record.choiceLabels[event.choice]
+  const decisionTask = record.detail === undefined ? '' : `（票号 ${record.detail.task}）`
+  const decisionTaskEn = record.detail === undefined ? '' : ` (ticket ${record.detail.task})`
   const semantics = record.choiceSemantics[event.choice]
   const audit = [
     `operator_id=${event.operatorId}`,
@@ -404,7 +647,9 @@ export function buildNeedsHumanCardChoiceMessage(
   if (zh) {
     const item = record.itemKind === 'ticket'
       ? `票 ${record.ticketId ?? record.itemLabel}`
-      : `事件 ${record.itemLabel}`
+      : record.itemKind === 'human-decision'
+        ? `决定「${record.itemLabel}」${decisionTask}`
+        : `事件 ${record.itemLabel}`
     return [
       '[Superagent 飞书卡片选择]',
       `我在飞书通知卡片上选择了「${label}」（choice=${event.choice}）。请按这个选择继续处理。`,
@@ -416,7 +661,9 @@ export function buildNeedsHumanCardChoiceMessage(
   }
   const item = record.itemKind === 'ticket'
     ? `ticket ${record.ticketId ?? record.itemLabel}`
-    : `event ${record.itemLabel}`
+    : record.itemKind === 'human-decision'
+      ? `decision "${record.itemLabel}"${decisionTaskEn}`
+      : `event ${record.itemLabel}`
   return [
     '[Superagent Feishu card choice]',
     `I chose "${label}" (choice=${event.choice}) on the Feishu notification card. Please continue with this choice.`,
@@ -439,6 +686,31 @@ export function renderNeedsHumanCardSelected(
 ): FeishuCardJson {
   const zh = record.language === 'zh'
   const label = record.choiceLabels[selection.choice]
+  const detail = record.detail
+  if (detail !== undefined) {
+    // A human decision card keeps its two-column phone layout after a click:
+    // all four buttons stay where the person saw them, disabled, and the
+    // chosen one is marked.
+    const selectedBody = zh
+      ? `**已选择：** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
+        + `operator_id：\`${selection.operatorId}\` · ${selection.at}\n`
+        + '这张卡片的按钮已禁用；同一个选择不会重复注入总控会话。'
+      : `**Selected:** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
+        + `operator_id: \`${selection.operatorId}\` · ${selection.at}\n`
+        + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
+    return {
+      config: { wide_screen_mode: false, update_multi: true },
+      header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
+      elements: humanDecisionCardElements({
+        body: selectedBody,
+        actionId: record.actionId,
+        labels: { ...record.choiceLabels, detail: detail.label },
+        selected: selection.choice,
+        disabled: true,
+      }),
+      open_ids: [selection.operatorId],
+    }
+  }
   const body = zh
     ? `**已选择：** ${label}（${record.itemLabel}）\n${record.choiceSemantics[selection.choice]}\n\n`
       + `operator_id：\`${selection.operatorId}\` · ${selection.at}\n`
@@ -452,16 +724,16 @@ export function renderNeedsHumanCardSelected(
       tag: 'plain_text',
       content: choice === selection.choice ? `✓ ${record.choiceLabels[choice]}` : record.choiceLabels[choice],
     },
-    type: choice === 'act' ? 'primary' : choice === 'decline' ? 'danger' : 'default',
+    type: choice === 'act' ? 'primary' : 'default',
     disabled: true,
     value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: record.actionId, choice },
   }))
   return {
-    config: { wide_screen_mode: true, update_multi: true },
+    config: { wide_screen_mode: false, update_multi: true },
     header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
     elements: [
       { tag: 'markdown', content: body },
-      { tag: 'action', actions },
+      { tag: 'action', layout: 'bisected', actions },
     ],
     open_ids: [selection.operatorId],
   }

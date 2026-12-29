@@ -3,13 +3,18 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
 import {
+  humanDecisionLineLabels,
   needsHumanCardContent,
   renderNotification,
 } from '../src/notification-render.js'
 import {
+  HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
+  HUMAN_DECISION_CARD_LABELS,
   NEEDS_HUMAN_CARD_ACTION_KIND,
   createCardRoutingNotifyTransport,
   createLarkCliInteractiveCardTransport,
+  humanDecisionCardAction,
+  humanDecisionChoiceSemantics,
   needsHumanCardActionId,
   needsHumanCardActions,
   renderNeedsHumanCard,
@@ -59,11 +64,12 @@ interface CardButton {
   text: { tag: string; content: string }
   type?: string
   disabled?: boolean
-  value: { kind: string; actionId: string; choice: string }
+  value: { kind: string; actionId: string; choice?: string }
 }
 
 interface CardElement {
   tag: string
+  layout?: string
   content?: string
   actions?: CardButton[]
 }
@@ -347,6 +353,7 @@ test('a grouped needs-human delivery renders one card with every event and prefi
     tickets: [ticket({ id: '02-second', title: 'Second ticket', execution: 'failed' })],
   })
   const rendered = renderNeedsHumanCardGroup([first, second], 'en', CHAT)
+  assert.ok(rendered !== undefined)
   assert.equal(rendered.actions.length, 2)
   assert.equal(actionElements(rendered.card).length, 2)
   const serialized = JSON.stringify(rendered.card)
@@ -358,6 +365,192 @@ test('a grouped needs-human delivery renders one card with every event and prefi
     '02-second · Act on the suggestion',
   ])
   assert.equal(hasMarkdownTable(markdownText(rendered.card)), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* human decision card: four lines, 2×2 buttons, see-details (ticket 03)      */
+/* -------------------------------------------------------------------------- */
+
+/** One escalated human decision request: the only production needs-human event. */
+function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'needs-human:hd-aaa@v1',
+    itemKey: 'decision:hd-aaa',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-aaa',
+      version: 1,
+      task: '03-decide',
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+    ...overrides,
+  }
+}
+
+test('a decision card is the written title plus the four written lines, exactly', () => {
+  const source = decisionEvent()
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    const card = rendered.card
+    assert.equal(headerTitle(card), 'Choose the write scope')
+    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+    const labels = humanDecisionLineLabels(language)
+    assert.deepEqual(markdownText(card).split('\n'), [
+      `**${labels.decide}** Allow src/outside-scope.ts?`,
+      `**${labels.whyNow}** The ticket stopped because the write scope is too narrow.`,
+      `**${labels.recommendation}** Widen the write scope and rerun the ticket.`,
+      `**${labels.howToReply}** Reply 1 to widen it / 2 to keep it / 3 to hold.`,
+    ], `${language}: exactly the four written lines`)
+    assert.equal(elements(card).filter(element => element.tag === 'markdown').length, 1)
+    assert.equal(elements(card)[0]?.tag, 'markdown')
+    assert.equal(hasMarkdownTable(markdownText(card)), false, `${language}: no table`)
+  }
+})
+
+test('the decision card buttons are two rows of two, short labels, solid recommendation and no red', () => {
+  const source = decisionEvent()
+  for (const language of ['zh', 'en'] as const) {
+    const rendered = renderNeedsHumanCard(source, language, CHAT)
+    const rows = actionElements(rendered.card)
+    assert.equal(rows.length, 2, `${language}: two button rows`)
+    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], `${language}: two columns each`)
+    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], `${language}: equal columns`)
+    const labels = HUMAN_DECISION_CARD_LABELS[language]
+    assert.deepEqual(buttons(rendered.card).map(button => button.text.content), [
+      labels.act, labels.detail, labels.decline, labels.hold,
+    ])
+    assert.deepEqual(buttons(rendered.card).map(button => button.text.content), language === 'zh'
+      ? ['按建议办', '看详情', '我有其他想法', '先放着']
+      : ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now'])
+    const [act, detail, decline, hold] = buttons(rendered.card)
+    assert.equal(act.type, 'primary', 'only the recommendation is solid')
+    for (const button of [detail, decline, hold]) assert.equal(button.type, 'default')
+    for (const button of buttons(rendered.card)) {
+      assert.notEqual(button.type, 'danger', 'no red button on the card')
+      assert.equal(button.text.tag, 'plain_text')
+      assert.equal(button.value.actionId, rendered.actions[0].actionId)
+    }
+    assert.equal(detail.value.kind, HUMAN_DECISION_CARD_DETAIL_ACTION_KIND)
+    assert.equal(detail.value.kind, 'superagent-human-decision-detail')
+    assert.deepEqual(Object.keys(detail.value).sort(), ['actionId', 'kind'], 'a detail click is not a choice')
+    assert.deepEqual(buttons(rendered.card).slice(0, 1).concat(buttons(rendered.card).slice(2))
+      .map(button => button.value.choice), ['act', 'decline', 'hold'])
+    for (const button of [act, decline, hold]) {
+      assert.equal(button.value.kind, NEEDS_HUMAN_CARD_ACTION_KIND)
+      assert.equal(button.disabled, undefined, 'a fresh card is clickable')
+    }
+    // A label is a short action only: no feature name and no ticket number.
+    for (const button of buttons(rendered.card)) {
+      assert.equal(button.text.content.includes(FEATURE), false)
+      assert.equal(button.text.content.includes('03-decide'), false)
+    }
+  }
+})
+
+test('a decision card never shows a ticket, a feature, a Worker, a UUID, a path or a tool name', () => {
+  // Even when ticket facts are attached to the event, the card body is the four
+  // written lines; the detail view is the one place allowed to name the ticket.
+  const source = decisionEvent({
+    tickets: [ticket({
+      id: '03-decide',
+      title: 'Choose the write scope',
+      file: `.scratch/${FEATURE}/issues/03-decide.md`,
+      lastExecutionSummary: 'worker-session: 3f2a failed in src/a.test.ts',
+    })],
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const serialized = JSON.stringify(renderNeedsHumanCard(source, language, CHAT).card)
+    for (const technical of [
+      '03-decide',
+      `"${FEATURE}"`,
+      '.scratch/',
+      '/Users/',
+      'worker-session:',
+      'needs-decision',
+      'superagent_task',
+      '3f2a',
+    ]) {
+      assert.equal(serialized.includes(technical), false, `${language}: ${technical} stays off the card`)
+    }
+    assert.equal(serialized.includes('Choose the write scope'), true, 'the written title is the header')
+  }
+})
+
+test('one decision request has one action mapping with its complete detail payload', () => {
+  const source = decisionEvent()
+  const decision = source.humanDecision
+  assert.ok(decision !== undefined)
+  const zh = renderNeedsHumanCard(source, 'zh', CHAT, THREAD)
+  const en = renderNeedsHumanCard(source, 'en', CHAT, THREAD)
+  assert.equal(zh.actions.length, 1, 'one request per card, not one row per choice')
+  const [action] = zh.actions
+  assert.equal(action.itemKind, 'human-decision')
+  assert.equal(action.itemKey, 'decision:hd-aaa')
+  assert.equal(action.itemLabel, 'Choose the write scope')
+  assert.equal(action.ticketId, undefined, 'the card record does not need the ticket id')
+  assert.equal(action.threadId, THREAD)
+  assert.deepEqual(action.choiceLabels, { act: '按建议办', decline: '我有其他想法', hold: '先放着' })
+  assert.deepEqual(action.choiceSemantics, humanDecisionChoiceSemantics(decision, 'zh'))
+  assert.ok(action.choiceSemantics.act.includes(decision.recommendation))
+  assert.match(action.choiceSemantics.hold, /不改票/u)
+  assert.equal(action.detail?.label, '看详情')
+  assert.equal(action.detail?.requestId, 'hd-aaa')
+  assert.equal(action.detail?.version, 1)
+  assert.equal(action.detail?.task, 'demo/03-decide', 'the detail view names the ticket number')
+  assert.equal(action.detail?.title, decision.title)
+  assert.equal(action.detail?.whyNow, decision.whyNow)
+  assert.equal(action.detail?.recommendation, decision.recommendation)
+  assert.equal(action.detail?.howToReply, decision.howToReply)
+  assert.equal(action.detail?.sends, undefined, 'no detail was sent yet')
+
+  const expectedId = needsHumanCardActionId({
+    workspace: source.workspace,
+    feature: source.feature,
+    stateVersion: source.stateVersion,
+    chatId: CHAT,
+    itemKey: 'decision:hd-aaa',
+  })
+  assert.equal(action.actionId, expectedId)
+  assert.match(action.actionId, /^nh_[0-9a-f]{32}$/u)
+  assert.equal(action.actionId, en.actions[0].actionId, 'language does not change the actionId')
+  assert.equal(action.actionId.includes('03-decide'), false, 'the actionId stays opaque')
+  assert.deepEqual(zh.actions, [humanDecisionCardAction({
+    workspace: source.workspace,
+    feature: source.feature,
+    stateVersion: source.stateVersion,
+    decision,
+  }, 'zh', CHAT, THREAD)])
+  assert.deepEqual(renderNeedsHumanCard(source, 'zh', CHAT, THREAD).actions, needsHumanCardActions(source, 'zh', CHAT, THREAD))
+})
+
+test('two decision requests are never merged into one card', () => {
+  const first = decisionEvent()
+  const second = decisionEvent({
+    stateVersion: 'needs-human:hd-bbb@v1',
+    itemKey: 'decision:hd-bbb',
+    humanDecision: {
+      id: 'hd-bbb',
+      version: 1,
+      task: '04-other',
+      title: 'Pick the release branch',
+      decide: 'Which branch?',
+      whyNow: 'Both branches are ready.',
+      recommendation: 'Release from main.',
+      howToReply: 'Reply 1 for main / 2 for the release branch.',
+    },
+  })
+  assert.equal(renderNeedsHumanCardGroup([first, second], 'en', CHAT), undefined,
+    'one message per decision: the caller keeps the grouped text instead')
+  const single = renderNeedsHumanCardGroup([first], 'en', CHAT)
+  assert.ok(single !== undefined)
+  assert.equal(single.actions.length, 1)
 })
 
 /* -------------------------------------------------------------------------- */

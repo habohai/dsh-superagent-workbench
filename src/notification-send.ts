@@ -50,7 +50,7 @@ import type {
   NotifyEventKind,
 } from './notification-store.js'
 import type { NotifyOperations } from './notify-operations.js'
-import type { NotifyTransport } from './notification-transport.js'
+import type { NotifyTransport, NotifyTransportResult } from './notification-transport.js'
 import {
   NEEDS_HUMAN_CARD_ACTION_TTL_MS,
   renderNeedsHumanCard,
@@ -186,6 +186,19 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     }
   }
 
+  /** What the text-only fallback of one event is, for the warning wording. */
+  const textFallbackShape = (event: NotifyEvent): string => (event.humanDecision === undefined
+    ? 'the Markdown text with 1/2/3 options'
+    : 'the four written lines')
+
+  /**
+   * Whether the text fallback of a failed card send can differ from the card
+   * failure at all. A refused / invalid message would fail identically on the
+   * text path, so those two codes are not retried.
+   */
+  const textFallbackMakesSense = (receipt: NotifyTransportResult): boolean => receipt.code !== 'chat-not-allowed'
+    && receipt.code !== 'invalid-message'
+
   /** Persist the actionId -> feature / stateVersion / chatId / semantics map after a card delivery. */
   const rememberCard = async (card: RenderedNeedsHumanCard, label: string): Promise<void> => {
     const stamp = nowMs()
@@ -269,11 +282,11 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       } else {
         warn(
           `superagent-workbench: the interactive card callback consumer is not ready, so the ${event.kind} notification `
-            + `for feature ${event.feature} falls back to the Markdown text with 1/2/3 options.`,
+            + `for feature ${event.feature} falls back to ${textFallbackShape(event)}.`,
         )
       }
     }
-    let receipt
+    let receipt: NotifyTransportResult
     try {
       receipt = await deps.transport.send({
         chatId: key.chatId,
@@ -288,6 +301,30 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         `superagent-workbench: the ${event.kind} notification for feature ${event.feature} to chat ${key.chatId} failed: ${reason}.`,
       )
       return { ...base, outcome: 'failed', reason }
+    }
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
+      // A card that could not be delivered must never leave a message whose
+      // buttons cannot be clicked: send the same four written lines as text.
+      warn(
+        `superagent-workbench: the interactive card for the ${event.kind} notification of feature `
+          + `${event.feature} could not be delivered (${receipt.code ?? 'unknown'}): `
+          + `${receipt.detail ?? 'no detail'}. Sending the four written lines as text instead.`,
+      )
+      try {
+        receipt = await deps.transport.send({
+          chatId: key.chatId,
+          ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
+          text,
+          idempotencyKey: `${notificationIdempotencyKey(event, target)}:text`,
+        })
+      } catch (error) {
+        const reason = `the notification transport threw: ${errorText(error)}`
+        warn(
+          `superagent-workbench: the ${event.kind} notification for feature ${event.feature} to chat ${key.chatId} failed: ${reason}.`,
+        )
+        return { ...base, outcome: 'failed', reason }
+      }
+      if (receipt.delivered) card = undefined
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
@@ -370,7 +407,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         if (cardsReady()) {
           try {
             const rendered = renderNeedsHumanCardGroup(needed, deps.language, target.chatId, target.threadId)
-            if (rendered.actions.length > 0) card = rendered
+            if (rendered !== undefined && rendered.actions.length > 0) card = rendered
           } catch (error) {
             warn(
               `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
@@ -380,12 +417,13 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         } else {
           warn(
             `superagent-workbench: the interactive card callback consumer is not ready, so the ${needed.length} `
-              + `notification(s) for feature ${feature} fall back to the Markdown text with 1/2/3 options.`,
+              + `notification(s) for feature ${feature} fall back to `
+              + `${needed.some(event => event.humanDecision !== undefined) ? 'the four written lines' : 'the Markdown text with 1/2/3 options'}.`,
           )
         }
       }
     }
-    let receipt
+    let receipt: NotifyTransportResult
     try {
       receipt = await deps.transport.send({
         chatId: target.chatId,
@@ -401,6 +439,29 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
           + `failed: ${reason}.`,
       )
       return { ...base, outcome: 'failed', reason }
+    }
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
+      warn(
+        `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
+          + `could not be delivered (${receipt.code ?? 'unknown'}): ${receipt.detail ?? 'no detail'}. `
+          + 'Sending the grouped text instead.',
+      )
+      try {
+        receipt = await deps.transport.send({
+          chatId: target.chatId,
+          ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
+          text,
+          idempotencyKey: `${notificationBatchIdempotencyKey(needed, target)}:text`,
+        })
+      } catch (error) {
+        const reason = `the notification transport threw: ${errorText(error)}`
+        warn(
+          `superagent-workbench: the ${needed.length} notification(s) for feature ${feature} to chat ${target.chatId} `
+            + `failed: ${reason}.`,
+        )
+        return { ...base, outcome: 'failed', reason }
+      }
+      if (receipt.delivered) card = undefined
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'

@@ -1,14 +1,17 @@
 /**
- * Real Host acceptance for needs-human-notifications/06: a fake `lark-cli`
- * executable proves the full interactive-card loop over the real
+ * Real Host acceptance for human-friendly-notifications/03: a fake `lark-cli`
+ * executable proves the whole human decision card loop over the real
  * `ctx.subprocess`, the real `sessionController.prompt` path and the real
- * notification store:
+ * notification / human-decision stores:
  *
- *   send needs-human card -> stderr ready marker -> stdout callback NDJSON
+ *   send decision card (title + four lines + 2x2 buttons)
+ *   -> stderr ready marker -> stdout callback NDJSON
  *   -> queue-mode prompt into the Portfolio Controller Session -> card update
+ *   -> "see details" posts the detailed version into the same chat exactly once
  *
- * It also proves the callback is idempotent across a redelivered event and a
- * consumer reconnect, and that Host dispose stops the persistent consumer.
+ * It also proves the detail send is idempotent across a redelivered event and a
+ * consumer reconnect, that the detail click never prompts the controller, and
+ * that Host dispose stops the persistent consumer.
  */
 
 import assert from 'node:assert/strict'
@@ -25,6 +28,7 @@ const CONTROLLER_SESSION = 'card-host-controller'
 const OPERATOR = 'ou_card_operator'
 const NOW = '2026-12-29T00:00:00.000Z'
 const EVENT_ID = 'evt-card-host-1'
+const DETAIL_EVENT_ID = 'evt-card-host-detail-1'
 const CALLBACK_TOKEN = 'callback-token-host-1'
 
 let host
@@ -33,6 +37,7 @@ let consumer
 let sender
 let workspace
 let notificationFile
+let decisionFile
 let invocationsFile
 let eventsFile
 let consumePidFile
@@ -87,18 +92,44 @@ async function controllerChoiceMessages(actionId) {
     .map(event => eventText(event))
 }
 
-function needsHumanEvent(stateVersion) {
+/** Every `lark-cli` card send (`--msg-type interactive`). */
+async function cardSends() {
+  return (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'send' && hostFlagValue(entry.args, '--msg-type') === 'interactive')
+}
+
+/** Every `lark-cli` post send (`--msg-type post`), used by the detail message. */
+async function postSends() {
+  return (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'send' && hostFlagValue(entry.args, '--msg-type') === 'post')
+}
+
+/** One escalated human decision request: the only production needs-human event. */
+function decisionEvent(id, version, title, overrides = {}) {
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
-    stateVersion,
-    tickets: [{
-      id: '01-first',
-      title: 'First card ticket',
-      execution: 'blocked',
-      file: `.scratch/${FEATURE}/issues/01-first.md`,
-    }],
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      task: id === 'hd-host-01' ? '01-first' : '02-second',
+      title,
+      decide: id === 'hd-host-01'
+        ? 'Allow src/outside-scope.ts?'
+        : 'Use the release branch?',
+      whyNow: id === 'hd-host-01'
+        ? 'The ticket stopped because the write scope is too narrow.'
+        : 'Both candidate branches pass the acceptance run.',
+      recommendation: id === 'hd-host-01'
+        ? 'Widen the write scope and rerun the ticket.'
+        : 'Use main; the release branch adds no value.',
+      howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+    },
+    ...overrides,
   }
 }
 
@@ -116,8 +147,51 @@ function callbackEvent(actionId, choice = 'act', overrides = {}) {
   }
 }
 
+function detailCallbackEvent(actionId, overrides = {}) {
+  return {
+    type: 'card.action.trigger',
+    event_id: DETAIL_EVENT_ID,
+    operator_id: OPERATOR,
+    chat_id: CHAT,
+    message_id: 'om_card_host_sent',
+    token: CALLBACK_TOKEN,
+    action_tag: 'button',
+    action_value: JSON.stringify({ kind: 'superagent-human-decision-detail', actionId }),
+    ...overrides,
+  }
+}
+
 function readState() {
   return readFile(notificationFile, 'utf8').then(text => JSON.parse(text))
+}
+
+/** One stored decision request, as `human-decisions.json` keeps it. */
+function decisionRecord(id, task, title, overrides = {}) {
+  return {
+    id,
+    workspace,
+    feature: FEATURE,
+    task,
+    title,
+    decide: 'Allow the change?',
+    whyNow: 'The ticket stopped on this question.',
+    recommendation: 'Widen the scope and rerun.',
+    howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+    source: { kind: 'needs-decision', task, title },
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 4,
+      lastExecutionStatus: 'failed',
+      summary: 'The acceptance run failed on the stale fixture.',
+      continuation: 'Re-run the live acceptance after fixing the fixture.',
+      unresolved: ['Confirm the stale fixture before closing.'],
+      needs: ['answer'],
+    },
+    version: 1,
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  }
 }
 
 before(async () => {
@@ -130,6 +204,7 @@ before(async () => {
   const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
   await mkdir(dataDir, { recursive: true })
   notificationFile = join(dataDir, 'notifications.json')
+  decisionFile = join(dataDir, 'human-decisions.json')
   // The workspace switch's resolved target is enough for sender.publish: the
   // sender only needs the allowlist + ctx.subprocess, not a gateway binding.
   await writeFile(notificationFile, JSON.stringify({
@@ -140,6 +215,14 @@ before(async () => {
     lastSent: {},
     bucket: {},
     pending: [],
+  }), 'utf8')
+  // The detail button reads the request from the real ledger at click time.
+  await writeFile(decisionFile, JSON.stringify({
+    version: 1,
+    requests: {
+      'hd-host-01': decisionRecord('hd-host-01', '01-first', 'Choose the write scope'),
+      'hd-host-02': decisionRecord('hd-host-02', '02-second', 'Choose the second scope'),
+    },
   }), 'utf8')
   await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
     version: 1,
@@ -260,7 +343,7 @@ after(async () => {
   await host?.close()
 })
 
-test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt -> card update', async () => {
+test('fake lark-cli: decision card -> ready -> choice callback -> controller prompt -> card update', async () => {
   assert.equal(consumer.isReady(), true, 'ready only after the stderr ready marker')
   const argv = (await readJsonLines(invocationsFile)).find(entry => entry.kind === 'consume-start')?.args ?? []
   assert.equal(argv.includes('event'), true)
@@ -268,12 +351,12 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   assert.equal(argv.includes('card.action.trigger'), true)
   assert.equal(hostFlagValue(argv, '--as'), 'bot')
 
-  const event = needsHumanEvent('needs-human:card-host@blocked#1')
+  const event = decisionEvent('hd-host-01', 1, 'Choose the write scope')
   const published = await sender.publish(event)
   assert.equal(published.results.length, 1)
   assert.equal(published.results[0].outcome, 'sent')
 
-  const sent = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'send')
+  const sent = await cardSends()
   assert.equal(sent.length, 1, 'the fake lark-cli executable really ran via ctx.subprocess')
   const send = sent[0]
   assert.equal(hostFlagValue(send.args, '--as'), 'bot')
@@ -283,22 +366,39 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   assert.equal(send.args.includes('--markdown'), false, 'a card is not sent as Markdown text')
   const card = JSON.parse(send.stdin)
   assert.equal('zh_cn' in card, false, 'a card payload is not the post JSON envelope')
-  assert.equal(card.header.title.content, '[Superagent needs a human] demo')
-  const buttons = card.elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
-  assert.equal(buttons.length, 3)
-  assert.equal(buttons.every(button => button.value.kind === 'superagent-needs-human'), true)
+  assert.equal(card.header.title.content, 'Choose the write scope')
+  assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+  const rows = card.elements.filter(element => element.tag === 'action')
+  assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'two equal columns each')
+  const buttons = rows.flatMap(row => row.actions ?? [])
+  assert.deepEqual(buttons.map(button => button.text.content), [
+    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+  ])
+  assert.equal(buttons[0].type, 'primary')
+  assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
+  assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
+  const body = card.elements[0].content
+  assert.deepEqual(body.split('\n'), [
+    '**What you need to decide:** Allow src/outside-scope.ts?',
+    '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
+    '**My recommendation:** Widen the write scope and rerun the ticket.',
+    '**How you can reply:** Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+  ], 'exactly the four written lines make up the body')
+  for (const technical of ['01-first', 'demo', '.scratch/', '/Users/', 'needs-decision']) {
+    assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
+  }
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
   assert.match(actionId, /^nh_[0-9a-f]{32}$/u)
 
   const stateAfterSend = await readState()
   const action = stateAfterSend.cardActions[actionId]
   assert.ok(action, 'the delivered card recorded its actionId -> feature / version / chat / semantics map')
+  assert.equal(action.itemKind, 'human-decision')
   assert.equal(action.feature, FEATURE)
   assert.equal(action.stateVersion, event.stateVersion)
   assert.equal(action.chatId, CHAT)
-  assert.equal(action.choiceSemantics.act.length > 10, true)
+  assert.equal(action.detail.task, 'demo/01-first')
+  assert.equal(action.detail.version, 1)
   assert.equal(action.consumed, undefined)
 
   // The operator clicks the "act" button: one NDJSON line on stdout.
@@ -306,11 +406,12 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the controller choice message')
   const [choiceText] = await controllerChoiceMessages(actionId)
   assert.match(choiceText, /feature: demo/u)
-  assert.match(choiceText, /ticket 01-first/u)
+  assert.match(choiceText, /decision "Choose the write scope"/u)
+  assert.match(choiceText, /ticket demo\/01-first/u)
   assert.match(choiceText, /choice=act/u)
   assert.match(choiceText, new RegExp(`operator_id=${OPERATOR}`, 'u'))
   assert.match(choiceText, new RegExp(`event_id=${EVENT_ID}`, 'u'))
-  assert.match(choiceText, /stateVersion=needs-human:card-host@blocked#1/u)
+  assert.match(choiceText, /stateVersion=needs-human:hd-host-01@v1/u)
   assert.ok(choiceText.includes(action.choiceSemantics.act), 'the complete choice semantics reached the controller')
 
   await waitFor(
@@ -328,10 +429,14 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   assert.equal(update.token, CALLBACK_TOKEN)
   assert.deepEqual(update.card.open_ids, [OPERATOR])
   assert.match(update.card.elements[0].content, /Selected:/u)
-  const updatedButtons = update.card.elements[1].actions
-  assert.equal(updatedButtons.length, 3)
+  assert.match(update.card.elements[0].content, /Act on the suggestion/u)
+  const updatedRows = update.card.elements.filter(element => element.tag === 'action')
+  assert.deepEqual(updatedRows.map(row => row.layout), ['bisected', 'bisected'], 'the answered card keeps 2x2')
+  const updatedButtons = updatedRows.flatMap(row => row.actions ?? [])
+  assert.equal(updatedButtons.length, 4)
   assert.equal(updatedButtons.every(button => button.disabled === true), true, 'every button is disabled')
-  assert.match(JSON.stringify(updatedButtons), /✓/u)
+  assert.equal(updatedButtons.every(button => button.type !== 'danger'), true, 'no red button after the click')
+  assert.match(JSON.stringify(updatedButtons), /✓ Act on the suggestion/u)
 
   await waitFor(async () => {
     const state = await readState()
@@ -345,12 +450,68 @@ test('fake lark-cli: send card -> ready -> callback NDJSON -> controller prompt 
   assert.equal(consumed.messageId, 'om_card_host_sent')
 })
 
+test('fake lark-cli: "see details" posts the detailed version once and never prompts', async () => {
+  const event = decisionEvent('hd-host-02', 1, 'Choose the second scope')
+  const published = await sender.publish(event)
+  assert.equal(published.results[0].outcome, 'sent')
+  const sends = await cardSends()
+  assert.equal(sends.length, 2, 'the second request is its own card')
+  const card = JSON.parse(sends[1].stdin)
+  const buttons = card.elements
+    .filter(element => element.tag === 'action')
+    .flatMap(element => element.actions ?? [])
+  const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
+  assert.ok(detailButton, 'the card offers the detail button')
+  const actionId = detailButton.value.actionId
+
+  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId))}\n`, 'utf8')
+  await waitFor(async () => (await postSends()).length === 1, 'the detail message')
+
+  const detail = await postSends()
+  assert.equal(detail.length, 1, 'the detailed version is a text post in the same conversation')
+  const post = detail[0]
+  assert.equal(hostFlagValue(post.args, '--as'), 'bot')
+  assert.equal(hostFlagValue(post.args, '--chat-id'), CHAT)
+  assert.equal(hostFlagValue(post.args, '--content'), '-')
+  assert.equal(post.args.includes('--markdown'), false)
+  const payload = JSON.parse(post.stdin)
+  assert.equal(payload.zh_cn.title, 'Choose the second scope · details', 'the detail heading is the post title')
+  const text = payload.zh_cn.content[0][0].text
+  assert.match(text, /^- \*\*Ticket:\*\* `demo\/02-second`/mu, 'the detail names the ticket number')
+  assert.match(text, /^- \*\*Why:\*\* /mu)
+  assert.match(text, /^- \*\*Handling record:\*\*$/mu)
+  assert.match(text, /^ {2}- latest execution: #4 failed/mu)
+  assert.match(text, /^ {2}- unresolved: Confirm the stale fixture before closing\./mu)
+  assert.match(text, /^ {2}- needs you: answer/mu)
+  const detailKey = hostFlagValue(post.args, '--idempotency-key')
+  assert.ok(detailKey !== undefined && detailKey.length <= 50)
+
+  assert.equal(
+    (await controllerChoiceMessages(actionId)).length,
+    0,
+    'a detail click is not a choice and never prompts the controller',
+  )
+  assert.equal(
+    (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length,
+    1,
+    'a detail click does not rewrite the card',
+  )
+
+  // A redelivered event id and a second click both stay silent.
+  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId))}\n`, 'utf8')
+  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId, { event_id: 'evt-card-host-detail-2' }))}\n`, 'utf8')
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal((await postSends()).length, 1, 'the same request never sends the detail twice')
+  const stored = (await readState()).cardActions[actionId]
+  assert.equal(stored.detail.sends.filter(entry => entry.sent === true).length, 1)
+  assert.equal(stored.consumed, undefined, 'a detail click leaves the choice buttons usable')
+})
+
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {
   const state = await readState()
-  const [actionId] = Object.keys(state.cardActions)
-  assert.ok(actionId, 'the previous test recorded one action')
-  const before = (await controllerChoiceMessages(actionId)).length
-  assert.equal(before, 1)
+  const actionId = Object.keys(state.cardActions).find(id => state.cardActions[id].consumed?.injected === true)
+  assert.ok(actionId, 'the first test recorded one injected action')
+  assert.equal((await controllerChoiceMessages(actionId)).length, 1)
 
   // Duplicate the same NDJSON line: the persisted actionId / event_id claim
   // ignores it and never calls the controller prompt or the card update again.
@@ -362,6 +523,7 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
     1,
     'a repeated callback does not update the card again',
   )
+  assert.equal((await postSends()).length, 1, 'a repeated callback does not send a detail message')
 
   // Kill the persistent consumer child: the Host reconnects with backoff and
   // the fake executable replays its whole events file on the new attempt.
@@ -379,6 +541,7 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
     1,
     'a reconnect replay does not update the card again',
   )
+  assert.equal((await postSends()).length, 1, 'a reconnect replay does not send the detail again')
   const consumed = (await readState()).cardActions[actionId].consumed
   assert.equal(consumed?.injected, true)
 

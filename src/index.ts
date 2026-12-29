@@ -55,6 +55,7 @@ import { registerWorkspaceRetroSkill } from './skills.js'
 import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
 import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend } from './notification-store.js'
+import { HumanDecisionStore } from './human-decisions.js'
 import {
   configuredFeishuGateway,
   createFeishuConversationDirectory,
@@ -245,6 +246,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
   const notificationStore = new NotificationStore()
+  // The decision ledger is read only by the "see details" callback: the main
+  // card is rendered from the event alone, and the detail view may name the
+  // ticket number and the escalation's handling record.
+  const humanDecisionStore = new HumanDecisionStore()
   const larkCliConfig = effective.notify.larkCli
   const baseNotificationOperations = createNotifyOperations({
     store: notificationStore,
@@ -342,6 +347,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         subprocess: ctx.get('subprocess'),
         command: larkCliConfig.command,
         profile: larkCliConfig.profile,
+      }),
+      // A "see details" click reads the current request (for the ticket number
+      // and the handling record) and re-detects a superseded card; the detail
+      // message goes through the same lark-cli transport as every other text
+      // notification, into the card's own chat.
+      readDecision: async (requestId) => (await humanDecisionStore.read()).requests[requestId],
+      sendDetail: (message) => notificationTransport.send({
+        chatId: message.chatId,
+        ...(message.threadId === undefined ? {} : { threadId: message.threadId }),
+        text: message.text,
+        idempotencyKey: message.idempotencyKey,
       }),
       warn: cardWarn,
     })

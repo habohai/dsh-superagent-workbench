@@ -20,12 +20,21 @@
  * the Host's `ctx.subprocess`, the same login and allowlist as ticket 05) and
  * a tiny routing transport that keeps every non-card message on the 05
  * Markdown path unchanged.
+ *
+ * The production shape is the human decision card
+ * (human-friendly-notifications/03): `renderHumanDecisionCard` renders the
+ * written title plus exactly the four written lines, then two rows of two
+ * buttons — the recommendation and "see details", then "I have another idea"
+ * and "leave it for now". The recommendation is the only solid button, the
+ * detail button carries its own action kind, and no card uses a red button.
+ * The legacy per-ticket rows above remain only for an old queued snapshot; a
+ * decision request is always its own card and is never merged with another.
  */
 
 import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
-import type { NotifyEvent } from './notification-events.js'
-import { needsHumanCardContent } from './notification-render.js'
+import type { NotificationHumanDecisionState, NotifyEvent } from './notification-events.js'
+import { humanDecisionLineLabels, needsHumanCardContent } from './notification-render.js'
 import type { NeedsHumanActionItem } from './notification-render.js'
 import {
   NOTIFICATION_CARD_CHOICES,
@@ -55,6 +64,16 @@ import type {
 /** Value kind every needs-human card button carries in its `value`. */
 export const NEEDS_HUMAN_CARD_ACTION_KIND = 'superagent-needs-human'
 
+/**
+ * Value kind of the "see details" button of a human decision card
+ * (human-friendly-notifications/03).
+ *
+ * It is deliberately a second kind: a detail click is not a choice. It sends
+ * the detailed version of the request into the same Feishu conversation and
+ * never injects a reply into the controller session.
+ */
+export const HUMAN_DECISION_CARD_DETAIL_ACTION_KIND = 'superagent-human-decision-detail'
+
 /** How long a recorded card button action stays acceptable to the callback. */
 export const NEEDS_HUMAN_CARD_ACTION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
@@ -73,11 +92,35 @@ const CHOICE_LABELS: Record<HostLanguage, Record<NotificationCardChoice, string>
   en: { act: 'Act on the suggestion', decline: 'Decline', hold: 'Hold' },
 }
 
-/** Feishu button type per choice (the hold choice stays neutral). */
+/**
+ * Feishu button type per choice: the recommendation is the one solid button
+ * and everything else stays neutral. There is deliberately no red "decline"
+ * button on any card this Host sends.
+ */
 const CHOICE_BUTTON_TYPE: Record<NotificationCardChoice, string> = {
   act: 'primary',
-  decline: 'danger',
+  decline: 'default',
   hold: 'default',
+}
+
+/**
+ * The short phone labels of a human decision card, one set per language.
+ *
+ * Four buttons in two rows of two: `act` and `detail` on the first row,
+ * `decline` and `hold` on the second. A label is a short action only: it never
+ * carries a feature name or a ticket number.
+ */
+export const HUMAN_DECISION_CARD_LABELS: Record<
+  HostLanguage,
+  Record<NotificationCardChoice | 'detail', string>
+> = {
+  zh: { act: '按建议办', detail: '看详情', decline: '我有其他想法', hold: '先放着' },
+  en: {
+    act: 'Act on the suggestion',
+    detail: 'See details',
+    decline: 'I have another idea',
+    hold: 'Leave it for now',
+  },
 }
 
 /** The JSON document passed to lark-cli as an interactive message `content`. */
@@ -94,6 +137,14 @@ export type NeedsHumanCardAction = Omit<NotificationCardActionRecord, 'createdAt
 export interface RenderedNeedsHumanCard {
   card: FeishuCardJson
   actions: NeedsHumanCardAction[]
+}
+
+/** The event facts one human decision card is rendered from. */
+export interface HumanDecisionCardSource {
+  workspace: string
+  feature: string
+  stateVersion: string
+  decision: NotificationHumanDecisionState
 }
 
 /**
@@ -141,6 +192,15 @@ export function needsHumanCardActions(
   threadId?: string,
 ): NeedsHumanCardAction[] {
   if (event.kind !== 'run.needs-human') return []
+  const decision = event.humanDecision
+  if (decision !== undefined) {
+    return [humanDecisionCardAction({
+      workspace: event.workspace,
+      feature: event.feature,
+      stateVersion: event.stateVersion,
+      decision,
+    }, language, chatId, threadId)]
+  }
   const content = needsHumanCardContent(event, language)
   return buildCardActions(
     event,
@@ -218,6 +278,15 @@ export function renderNeedsHumanCard(
   chatId: string,
   threadId?: string,
 ): RenderedNeedsHumanCard {
+  const decision = event.humanDecision
+  if (decision !== undefined) {
+    return renderHumanDecisionCard({
+      workspace: event.workspace,
+      feature: event.feature,
+      stateVersion: event.stateVersion,
+      decision,
+    }, language, chatId, threadId)
+  }
   const content = needsHumanCardContent(event, language)
   const actions = buildCardActions(
     event,
@@ -235,17 +304,215 @@ export function renderNeedsHumanCard(
 }
 
 /**
+ * Render one human decision request as its phone-friendly card
+ * (human-friendly-notifications/03).
+ *
+ * The header is the written title and the body is exactly the four written
+ * lines, so no ticket number, feature name, Worker, UUID, stack trace or tool
+ * name can appear. The buttons are two rows of two: the recommendation is the
+ * only solid button, "see details" opens the detail message and the other two
+ * choices stay neutral (nothing is red).
+ * @param source - workspace / feature / stateVersion and the written request.
+ * @param language - Host output language.
+ * @param chatId - target chat (also part of the actionId).
+ * @param threadId - optional thread target, recorded for audit.
+ * @returns the card JSON and its single action mapping.
+ */
+export function renderHumanDecisionCard(
+  source: HumanDecisionCardSource,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): RenderedNeedsHumanCard {
+  const action = humanDecisionCardAction(source, language, chatId, threadId)
+  const labels = humanDecisionLineLabels(language)
+  const decision = source.decision
+  const body = [
+    `**${labels.decide}** ${decision.decide}`,
+    `**${labels.whyNow}** ${decision.whyNow}`,
+    `**${labels.recommendation}** ${decision.recommendation}`,
+    `**${labels.howToReply}** ${decision.howToReply}`,
+  ].join('\n')
+  return {
+    card: buildHumanDecisionCardJson({
+      title: decision.title,
+      body,
+      actionId: action.actionId,
+      labels: HUMAN_DECISION_CARD_LABELS[language],
+    }),
+    actions: [action],
+  }
+}
+
+/**
+ * The persisted action of one human decision card.
+ *
+ * It is one record per request (not one per choice): the three choice buttons
+ * share its actionId and its complete choice semantics, and `detail` carries
+ * everything the "see details" button needs.
+ * @param source - workspace / feature / stateVersion and the written request.
+ * @param language - Host output language.
+ * @param chatId - target chat.
+ * @param threadId - optional thread target.
+ * @returns the action mapping the sender records after delivery.
+ */
+export function humanDecisionCardAction(
+  source: HumanDecisionCardSource,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): NeedsHumanCardAction {
+  const decision = source.decision
+  const labels = HUMAN_DECISION_CARD_LABELS[language]
+  return {
+    actionId: needsHumanCardActionId({
+      workspace: source.workspace,
+      feature: source.feature,
+      stateVersion: source.stateVersion,
+      chatId,
+      itemKey: `decision:${decision.id}`,
+    }),
+    workspace: source.workspace,
+    feature: source.feature,
+    eventKind: 'run.needs-human',
+    stateVersion: source.stateVersion,
+    chatId,
+    ...(threadId === undefined ? {} : { threadId }),
+    itemKey: `decision:${decision.id}`,
+    itemKind: 'human-decision',
+    itemLabel: decision.title,
+    title: decision.title,
+    language,
+    choiceLabels: {
+      act: labels.act,
+      decline: labels.decline,
+      hold: labels.hold,
+    },
+    choiceSemantics: humanDecisionChoiceSemantics(decision, language),
+    detail: {
+      label: labels.detail,
+      requestId: decision.id,
+      version: decision.version,
+      task: `${source.feature}/${decision.task}`,
+      title: decision.title,
+      whyNow: decision.whyNow,
+      recommendation: decision.recommendation,
+      howToReply: decision.howToReply,
+    },
+  }
+}
+
+/**
+ * The complete meaning of each choice of one decision card.
+ *
+ * These are the sentences injected into the controller session when a button
+ * is clicked; a click never changes a ticket, a grant or a run by itself.
+ * Each one states the person's answer rather than asserting a state change.
+ * @param decision - the written request.
+ * @param language - Host output language.
+ * @returns one full sentence per choice.
+ */
+export function humanDecisionChoiceSemantics(
+  decision: NotificationHumanDecisionState,
+  language: HostLanguage,
+): Record<NotificationCardChoice, string> {
+  if (language === 'zh') {
+    return {
+      act: `就按我的建议办：${decision.recommendation}`,
+      decline: '我有其他想法，会在对话里补充说明；在我说明之前不要按建议执行，也不要改票、授权或重跑。',
+      hold: '先放着：保持现状，不改票、不授权、不重跑，也不自动催；需要时我会再回复。',
+    }
+  }
+  return {
+    act: `Act on my recommendation: ${decision.recommendation}`,
+    decline: 'I have another idea and will explain it in the conversation; do not act on the recommendation before that, and do not change a ticket, a grant or a run.',
+    hold: 'Leave it for now — keep the current state: no ticket change, no authorization, no rerun and no reminder; I will reply when needed.',
+  }
+}
+
+/**
+ * The shared 2×2 body of a decision card and of its answered update.
+ *
+ * Row 1 is the recommendation and the detail button, row 2 the other two
+ * choices; `layout: 'bisected'` gives each row exactly two equal columns on a
+ * phone. The answered update disables every button and marks the chosen one.
+ * @param input - body, actionId, labels and the optional answered state.
+ * @returns the card elements, in order.
+ */
+export function humanDecisionCardElements(input: {
+  body: string
+  actionId: string
+  labels: Record<NotificationCardChoice | 'detail', string>
+  selected?: NotificationCardChoice
+  disabled?: boolean
+}): Record<string, unknown>[] {
+  const disabled = input.disabled === true
+  const button = (choice: NotificationCardChoice): Record<string, unknown> => ({
+    tag: 'button',
+    text: {
+      tag: 'plain_text',
+      content: input.selected === choice ? `✓ ${input.labels[choice]}` : input.labels[choice],
+    },
+    type: CHOICE_BUTTON_TYPE[choice],
+    ...(disabled ? { disabled: true } : {}),
+    value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: input.actionId, choice },
+  })
+  const detail: Record<string, unknown> = {
+    tag: 'button',
+    text: {
+      tag: 'plain_text',
+      content: input.labels.detail,
+    },
+    type: 'default',
+    ...(disabled ? { disabled: true } : {}),
+    value: { kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId: input.actionId },
+  }
+  return [
+    { tag: 'markdown', content: input.body },
+    { tag: 'action', layout: 'bisected', actions: [button('act'), detail] },
+    { tag: 'action', layout: 'bisected', actions: [button('decline'), button('hold')] },
+  ]
+}
+
+/** Build the decision card JSON (narrow / phone layout, no red). */
+function buildHumanDecisionCardJson(input: {
+  title: string
+  body: string
+  actionId: string
+  labels: Record<NotificationCardChoice | 'detail', string>
+  selected?: NotificationCardChoice
+  disabled?: boolean
+  operatorId?: string
+}): FeishuCardJson {
+  return {
+    config: { wide_screen_mode: false, update_multi: true },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: input.title },
+    },
+    elements: humanDecisionCardElements(input),
+    ...(input.operatorId === undefined ? {} : { open_ids: [input.operatorId] }),
+  }
+}
+
+/**
  * Render several needs-human events (one coalesced / digest delivery) as one
- * card. Only `run.needs-human` events belong here; a mixed group stays on the
- * 04 grouped Markdown path in `notification-send.ts`.
+ * card.
+ *
+ * Only `run.needs-human` events belong here. An escalated decision request is
+ * always its own message, so several different requests are never merged into
+ * one card: `undefined` means "send no card" and the caller keeps the grouped
+ * Markdown text. A mixed group stays on the 04 grouped path in
+ * `notification-send.ts`, too.
  */
 export function renderNeedsHumanCardGroup(
   events: readonly NotifyEvent[],
   language: HostLanguage,
   chatId: string,
   threadId?: string,
-): RenderedNeedsHumanCard {
+): RenderedNeedsHumanCard | undefined {
   if (events.length === 1) return renderNeedsHumanCard(events[0], language, chatId, threadId)
+  if (events.some(event => event.humanDecision !== undefined)) return undefined
   const zh = language === 'zh'
   const pairs = events.map(event => ({
     event,

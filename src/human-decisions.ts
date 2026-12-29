@@ -123,6 +123,53 @@ export interface HumanDecisionState {
   requests: Record<string, HumanDecisionRequest>
 }
 
+/**
+ * The facts the "see details" message of a decision card is rendered from
+ * (human-friendly-notifications/03).
+ *
+ * The main card deliberately carries only the written title and the four
+ * lines; the detail view is the one place that names the ticket and repeats
+ * the escalation's handling record.
+ */
+export interface HumanDecisionDetailFacts {
+  /** Human-readable title; the detail heading. */
+  title: string
+  /** Feature-qualified ticket number, e.g. `demo/03-decide`. */
+  task: string
+  /** Line 2 of the request: why a person is needed now. */
+  whyNow: string
+  /** Line 3: the Domain Lead's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply. */
+  howToReply: string
+  /** Ticket title at escalation time, when it was recorded. */
+  sourceTitle?: string
+  /** Detail data captured at escalation time, when it is still recorded. */
+  details?: HumanDecisionDetails
+}
+
+/**
+ * Adapt one stored request to the detail-message facts.
+ *
+ * The ticket number is the feature-qualified one (`<feature>/<task>`), which is
+ * what the detail view may name; the notification body never does.
+ * @param request - the durable request.
+ * @returns the facts `renderHumanDecisionDetail` renders.
+ */
+export function humanDecisionDetailFacts(
+  request: HumanDecisionRequest,
+): HumanDecisionDetailFacts {
+  return {
+    title: request.title,
+    task: `${request.feature}/${request.task}`,
+    whyNow: request.whyNow,
+    recommendation: request.recommendation,
+    howToReply: request.howToReply,
+    ...(request.source.title === undefined ? {} : { sourceTitle: request.source.title }),
+    details: request.details,
+  }
+}
+
 /** Stable machine codes for human-decision refusals. */
 export type HumanDecisionErrorCode = 'invalid-request' | 'state-invalid'
 
