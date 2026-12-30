@@ -123,6 +123,40 @@ async function contactLookups() {
     .filter(entry => entry.kind === 'contact-get-user')
 }
 
+/**
+ * Return a human-decision card's buttons for either the legacy 2x2 `action`
+ * rows or the weighted `column_set` grid introduced by
+ * authorization-card-run/04. This keeps the operator-name tests green while
+ * the grid change is still on its own task branch and after it lands.
+ */
+function decisionCardButtons(card, label) {
+  const actionRows = card.elements.filter(element => element.tag === 'action')
+  const gridRows = card.elements.filter(element => element.tag === 'column_set')
+  assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
+  if (gridRows.length > 0) {
+    assert.equal(gridRows.length, 2, `${label}: two button rows`)
+    for (const row of gridRows) {
+      assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
+      assert.deepEqual(row.columns.map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
+      assert.deepEqual(row.columns.map(column => column.weight), [1, 1], `${label}: equal column weights`)
+      assert.deepEqual(
+        row.columns.map(column => column.elements.map(element => element.tag)),
+        [['button'], ['button']],
+        `${label}: one direct button per column`,
+      )
+    }
+    assert.deepEqual(
+      gridRows.map(row => row.columns.map(column => `${column.width}:${column.weight}`)),
+      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
+      `${label}: all rows share the same column edges`,
+    )
+    return gridRows.flatMap(row => row.columns.flatMap(column => column.elements))
+  }
+  assert.equal(actionRows.length, 2, `${label}: two button rows`)
+  assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
+  return actionRows.flatMap(row => row.actions ?? [])
+}
+
 /** One escalated human decision request: the only production needs-human event. */
 function decisionEvent(id, version, title, overrides = {}) {
   return {
@@ -437,9 +471,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal('zh_cn' in card, false, 'a card payload is not the post JSON envelope')
   assert.equal(card.header.title.content, 'Choose the write scope')
   assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-  const rows = card.elements.filter(element => element.tag === 'action')
-  assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'two equal columns each')
-  const buttons = rows.flatMap(row => row.actions ?? [])
+  const buttons = decisionCardButtons(card, 'decision card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
@@ -515,9 +547,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(update.card.elements[0].content.includes(OPERATOR), false,
     'the selected card body never shows the raw open_id')
   assert.equal(update.card.elements[0].content.includes('operator_id'), false)
-  const updatedRows = update.card.elements.filter(element => element.tag === 'action')
-  assert.deepEqual(updatedRows.map(row => row.layout), ['bisected', 'bisected'], 'the answered card keeps 2x2')
-  const updatedButtons = updatedRows.flatMap(row => row.actions ?? [])
+  const updatedButtons = decisionCardButtons(update.card, 'answered card')
   assert.equal(updatedButtons.length, 4)
   assert.equal(updatedButtons.every(button => button.disabled === true), true, 'every button is disabled')
   assert.equal(updatedButtons.every(button => button.type !== 'danger'), true, 'no red button after the click')
@@ -542,9 +572,7 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   const sends = await cardSends()
   assert.equal(sends.length, 2, 'the second request is its own card')
   const card = JSON.parse(sends[1].stdin)
-  const buttons = card.elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
+  const buttons = decisionCardButtons(card, 'second decision card')
   const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
   assert.ok(detailButton, 'the card offers the detail button')
   const actionId = detailButton.value.actionId
@@ -603,9 +631,7 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   const card = JSON.parse(sends.at(-1).stdin)
   assert.equal(card.header.title.content, 'Allow the extra write scope')
   assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-  const rows = card.elements.filter(element => element.tag === 'action')
-  assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'the same 2x2 phone layout')
-  const buttons = rows.flatMap(row => row.actions ?? [])
+  const buttons = decisionCardButtons(card, 'repair card')
   assert.equal(buttons.length, 4)
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
@@ -688,9 +714,7 @@ test('the real observer turns an unauthorized feature into one authorization car
     '**How you can reply:** Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
       + '"I have another idea" to change the scope; "Leave it for now" to hold.',
   ], 'exactly the four written lines make up the body')
-  const buttons = card.elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
+  const buttons = decisionCardButtons(card, 'authorization card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
@@ -826,9 +850,7 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
   const sends = await cardSends()
   assert.equal(sends.length, sendsBefore + 1, 'the third decision card is its own message')
   const card = JSON.parse(sends.at(-1).stdin)
-  const buttons = card.elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
+  const buttons = decisionCardButtons(card, 'fallback decision card')
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
 
   // The fake contact lookup fails for this operator (non-zero exit), so the

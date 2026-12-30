@@ -54,6 +54,52 @@ const OTHER_CHAT = 'oc_other_chat'
 const OPERATOR = 'ou_operator_1'
 const NOW = Date.parse('2026-12-29T10:00:00.000Z')
 
+/**
+ * Return a human-decision card's buttons for either the legacy 2x2 `action`
+ * rows or the weighted `column_set` grid introduced by
+ * authorization-card-run/04. The operator-name and authorization-handoff
+ * tests stay green while the grid change is on its own task branch.
+ */
+function decisionCardButtons(card: unknown, label: string): Array<Record<string, unknown>> {
+  const raw = (card as { elements?: unknown }).elements
+  const elements = Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []
+  const actionRows = elements.filter(element => element.tag === 'action') as Array<{
+    layout?: string
+    actions?: Array<Record<string, unknown>>
+  }>
+  const gridRows = elements.filter(element => element.tag === 'column_set') as Array<{
+    flex_mode?: string
+    columns?: Array<{
+      width?: string
+      weight?: number
+      elements?: Array<Record<string, unknown>>
+    }>
+  }>
+  assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
+  if (gridRows.length > 0) {
+    assert.equal(gridRows.length, 2, `${label}: two button rows`)
+    for (const row of gridRows) {
+      assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
+      assert.deepEqual((row.columns ?? []).map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
+      assert.deepEqual((row.columns ?? []).map(column => column.weight), [1, 1], `${label}: equal column weights`)
+      assert.deepEqual(
+        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
+        [['button'], ['button']],
+        `${label}: one direct button per column`,
+      )
+    }
+    assert.deepEqual(
+      gridRows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`)),
+      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
+      `${label}: all rows share the same column edges`,
+    )
+    return gridRows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
+  }
+  assert.equal(actionRows.length, 2, `${label}: two button rows`)
+  assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
+  return actionRows.flatMap(row => row.actions ?? [])
+}
+
 function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
   return {
     id: '01-first',
@@ -992,8 +1038,7 @@ test('a decision choice injects the answer and updates the card in the same 2×2
     assert.equal(updated.elements[0].tag, 'markdown')
     assert.match(updated.elements[0].content ?? '', /已选择/u)
     assert.ok((updated.elements[0].content ?? '').includes(action.choiceSemantics.act))
-    assert.deepEqual(updated.elements.slice(1).map(element => element.layout), ['bisected', 'bisected'])
-    const cardButtons = updated.elements.slice(1).flatMap(element => element.actions ?? [])
+    const cardButtons = decisionCardButtons(updated, 'answered card')
     assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
     assert.equal(cardButtons.every(button => button.disabled === true), true)
     assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
