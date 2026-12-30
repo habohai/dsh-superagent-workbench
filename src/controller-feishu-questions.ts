@@ -15,6 +15,8 @@
  *     answered, and the whole answer batch is returned only after the last
  *     question);
  *   - single-select option buttons (08): clicking an option answers at once;
+ *     the card is a Feishu Card 2.0 default-width card with one `width: 'fill'`
+ *     button per option in original option order;
  *   - multi-select: the card is a Feishu Card 2.0 `form` with one `checker`
  *     per option and a submit button. Toggling a checker is pure client
  *     state - no callback, no answer - and the submit callback carries the
@@ -42,10 +44,12 @@
  *
  *   { kind: 'superagent-controller-question', actionId, questionId, label }
  *
- * with one opaque actionId per question. A multi-select card is a Card 2.0
- * form whose submit button `name` is `sa_cq_submit_<actionId>` and whose
- * checker names are `qopt_<index>`; its callback has `form_value` and
- * `action_name` instead of an action_value button payload.
+ * with one opaque actionId per question. Single-select and optionless custom
+ * question cards are Card 2.0 default-width cards as well. A multi-select
+ * card is a Card 2.0 form whose submit button `name` is
+ * `sa_cq_submit_<actionId>` and whose checker names are `qopt_<index>`; its
+ * callback has `form_value` and `action_name` instead of an action_value
+ * button payload.
  *
  * The answer is not injected into the Session: the pending
  * `user-questions/request` promise resolves with
@@ -239,7 +243,7 @@ export interface ControllerFeishuQuestionSubmitButton {
 export interface RenderedControllerFeishuQuestionCard {
   card: FeishuCardJson
   /**
-   * `buttons`: a Card 1.0 option-button card (single-select, intent, ...);
+   * `buttons`: a Card 2.0 option-button card (single-select, intent, ...);
    * `form`: a Card 2.0 multi-select form; `custom`: no choices, text only.
    */
   mode: 'buttons' | 'form' | 'custom'
@@ -549,10 +553,11 @@ function localizedIntentCopy(
  *
  * Pure: the same question, actionId, progress and language always produce
  * the same card and payload. Single-select questions (including the intents)
- * use a Card 1.0 option-button card whose button value carries the raw option
- * label; a multi-select question uses a Card 2.0 form with one `checker` per
- * option and a submit button. An optionless question has no controls and is
- * answered by replying in the chat.
+ * use a Card 2.0 default-width card: one `width: 'fill'` button per option in
+ * option order, its callback value carrying the raw option label. A
+ * multi-select question uses a Card 2.0 form with one `checker` per option
+ * and a submit button. An optionless question has no controls (also a Card
+ * 2.0 default-width card) and is answered by replying in the chat.
  * @param input - the question, its card actionId, the Host language and the
  *   optional position of the question inside a multi-question request.
  * @returns the Feishu card JSON and the controls it encodes.
@@ -657,7 +662,9 @@ export function renderControllerFeishuQuestionCard(input: {
     }
   }
 
-  // Single-select option buttons (including the intent presentations).
+  // Single-select option buttons (including the intent presentations): a
+  // Card 2.0 default-width card. Each option is a body-level button in
+  // option order; `width: 'fill'` makes it span the single column.
   const buttons: ControllerFeishuQuestionCardButton[] = options.map(option => {
     const role = controllerFeishuQuestionIntentRole(question, option.label)
     return {
@@ -677,21 +684,20 @@ export function renderControllerFeishuQuestionCard(input: {
   const elements: Record<string, unknown>[] = [...intro]
   for (const button of buttons) {
     elements.push({
-      tag: 'action',
-      actions: [{
-        tag: 'button',
-        text: { tag: 'plain_text', content: button.text },
-        type: optionButtonType(button.role),
-        value: button.value,
-      }],
+      tag: 'button',
+      text: { tag: 'plain_text', content: button.text },
+      type: optionButtonType(button.role),
+      width: 'fill',
+      behaviors: [{ type: 'callback', value: button.value }],
     })
   }
   elements.push({ tag: 'markdown', content: hint })
   return {
     card: {
-      config: { wide_screen_mode: false, update_multi: true },
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
       header,
-      elements,
+      body: { elements },
     },
     mode: buttons.length === 0 ? 'custom' : 'buttons',
     buttons,
