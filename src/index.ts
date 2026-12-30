@@ -68,7 +68,9 @@ import { migrateControllerFeishuNotificationTargets } from './controller-feishu-
 import {
   CONTROLLER_FEISHU_SERVICE_NAME,
   createControllerFeishuChannel,
+  createControllerFeishuReplySender,
 } from './controller-feishu-channel.js'
+import { createControllerFeishuCommandBridge } from './controller-feishu-commands.js'
 import {
   composeCardCallbackHandlers,
   createControllerFeishuQuestionBridge,
@@ -127,6 +129,7 @@ export * from './delivery-notes.js'
 export * from './controller-feishu-binding.js'
 export * from './controller-feishu-binding-migration.js'
 export * from './controller-feishu-channel.js'
+export * from './controller-feishu-commands.js'
 export * from './controller-feishu-questions.js'
 export * from './controller-feishu-approvals.js'
 
@@ -538,6 +541,47 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       'superagent: controller Feishu question inbound text',
     )
   }
+  // controller-feishu-channel/11: bound-p2p human text may be a real DSH human
+  // slash command. The bridge asks the DSH commands registry (through
+  // `ctx.commands.execute`, never a local name list) to run the exact line as
+  // the human input on the current controller Agent; a name or syntax the
+  // registry does not admit falls through to the ordinary queue prompt. A
+  // command's success / error text is replied to the same Feishu message, and
+  // the model turn a command starts is marked as Feishu-originated for tickets
+  // 08 / 10. It is registered after the question handler above, so a waiting
+  // native question still owns inbound text as its custom answer (ticket 09);
+  // it is registered even without card callbacks. No tool or permanent button
+  // is added.
+  const controllerFeishuCommands = createControllerFeishuCommandBridge({
+    execute: async (request) => {
+      // The commands registry runs against the exact controller Agent. A cold
+      // Session is resumed through the same Session Controller seam the
+      // ordinary prompt path uses; an unresolvable Session is a readable
+      // command error reply, not a silent drop.
+      const resolved = await ctx.sessionController.resolveAgent(SessionId(request.sessionId))
+      if ('error' in resolved) {
+        throw new Error(
+          `the controller Session ${request.sessionId} could not be resolved for the command: `
+            + `${resolved.error.code}: ${resolved.error.message}`,
+        )
+      }
+      return ctx.commands.execute(resolved.agent, request.line, [], request.signal)
+    },
+    reply: createControllerFeishuReplySender({
+      subprocess: ctx.get('subprocess'),
+      command: larkCliConfig.command,
+      profile: () => larkCliConfig.profile,
+    }),
+    channel: controllerFeishuChannel,
+    binding: () => controllerFeishuChannel.binding(),
+    warn: (message) => ctx.logger.warn(message),
+  })
+  ctx.effect(
+    () => controllerFeishuChannel.registerInboundTextHandler(
+      inbound => controllerFeishuCommands.handleInboundText(inbound),
+    ),
+    'superagent: controller Feishu human command bridge',
+  )
   // controller-feishu-channel/05: the Workbench-owned inbound channel for the
   // dedicated bot's bound owner p2p. It starts one persistent
   // `lark-cli event consume im.message.receive_v1 --as bot` consumer (through
