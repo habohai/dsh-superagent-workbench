@@ -93,8 +93,36 @@ function elements(card: FeishuCardJson): CardElement[] {
   return (card.elements ?? body?.elements ?? []) as CardElement[]
 }
 
-function actionElements(card: FeishuCardJson): CardElement[] {
-  return elements(card).filter(element => element.tag === 'action')
+/**
+ * The legacy per-ticket card's button rows: each actionable item is one
+ * Card 2.0 `column_set` (`flex_mode: 'none'`) with three equal `weighted`
+ * columns (weight 1) and one direct `width: 'fill'` button per column.
+ * Returns the three columns of every row, in document order.
+ */
+function needsHumanButtonRows(card: FeishuCardJson, label: string): CardColumn[][] {
+  assert.equal(elements(card).some(element => element.tag === 'action'), false, `${label}: no Card 1.0 action row`)
+  const rows = elements(card).filter(element => element.tag === 'column_set')
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted', 'weighted'], `${label}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1, 1], `${label}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button'], ['button']],
+      `${label}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill'], ['fill']],
+      `${label}: every button fills its equal-width column`,
+    )
+  }
+  return rows.map(row => row.columns ?? [])
+}
+
+/** The raw button elements inside the rows returned by {@link needsHumanButtonRows}. */
+function needsHumanRowButtons(rows: CardColumn[][]): CardButton[] {
+  return rows.flatMap(row => row.flatMap(column => (column.elements ?? []) as unknown as CardButton[]))
 }
 
 /** Every button in document order, including buttons inside a `column_set` grid. */
@@ -184,6 +212,9 @@ test('the needs-human card is pure JSON reusing the 04 title, rows and next step
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     const content = needsHumanCardContent(source, language)
     const card = rendered.card
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal((card.header as { template?: string }).template, 'orange')
     assert.equal(headerTitle(card), content.title)
     assert.equal(headerTitle(card), language === 'zh'
       ? '[Superagent 需要人处理] demo'
@@ -197,10 +228,15 @@ test('the needs-human card is pure JSON reusing the 04 title, rows and next step
     assert.ok(text.includes(content.nextStepLine), 'the 04 Markdown uses the same next step')
 
     assert.equal(elements(card)[0]?.tag, 'markdown')
-    assert.equal(actionElements(card).length, 1, 'one actionable item has one action row')
+    const rows = needsHumanButtonRows(card, language)
+    assert.equal(rows.length, 1, 'one actionable item has one button row')
+    const rawButtons = needsHumanRowButtons(rows)
+    assert.equal(rawButtons.length, 3, 'the row has three direct buttons')
     const row = buttons(card)
     assert.equal(row.length, 3, 'each item has exactly three buttons')
     assert.deepEqual(row.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.deepEqual(row.map(button => button.type), ['primary', 'default', 'default'])
+    assert.equal(row.every(button => button.disabled === undefined), true, 'a fresh card is clickable')
     assert.deepEqual(row.map(button => button.text.content), language === 'zh'
       ? ['按建议处理', '拒绝', '挂起']
       : ['Act on the suggestion', 'Decline', 'Hold'])
@@ -211,7 +247,14 @@ test('the needs-human card is pure JSON reusing the 04 title, rows and next step
       assert.equal(button.value.kind, 'superagent-needs-human')
       assert.equal(button.value.actionId, rendered.actions[0].actionId)
       assert.equal(Object.keys(button.value).sort().join(','), 'actionId,choice,kind')
-      assert.equal(button.width, undefined, 'the three-button needs-human card keeps its own button layout')
+      assert.equal(button.width, 'fill', 'each button fills its equal-width column')
+      assert.equal(button.behaviors?.[0]?.type, 'callback')
+    }
+    for (const raw of rawButtons) {
+      assert.equal(raw.value, undefined, 'Card 2.0 buttons use behaviors instead of a top-level value')
+      assert.equal(raw.behaviors?.[0]?.type, 'callback')
+      assert.deepEqual(Object.keys(raw.behaviors?.[0]?.value ?? {}).sort(), ['actionId', 'choice', 'kind'])
+      assert.equal(raw.width, 'fill')
     }
     assert.equal(rendered.actions.length, 1)
     assert.equal(rendered.actions[0].workspace, '/workspace/demo')
@@ -295,7 +338,8 @@ test('every actionable item counts once and has three buttons with its own seman
     for (const language of ['zh', 'en'] as const) {
       const rendered = renderNeedsHumanCard(sample.source, language, CHAT)
       assert.equal(rendered.actions.length, 1, `${sample.name}/${language}: one actionable item`)
-      assert.equal(actionElements(rendered.card).length, 1, `${sample.name}/${language}: one action row`)
+      assert.equal(needsHumanButtonRows(rendered.card, `${sample.name}/${language}`).length, 1,
+        `${sample.name}/${language}: one button row`)
       assert.equal(buttons(rendered.card).length, 3, `${sample.name}/${language}: three buttons`)
       const semantics = rendered.actions[0].choiceSemantics
       assert.ok(semantics.act.length > 10, `${sample.name}/${language}: act semantics is complete`)
@@ -324,16 +368,15 @@ test('a combined event renders one action row per actionable ticket, review find
   })
   const rendered = renderNeedsHumanCard(source, 'en', CHAT)
   assert.equal(rendered.actions.length, 6, 'four tickets + review findings + dispatch-failed')
-  assert.equal(actionElements(rendered.card).length, 6)
+  assert.equal(needsHumanButtonRows(rendered.card, 'combined').length, 6)
   assert.equal(buttons(rendered.card).length, 18)
   const kinds = rendered.actions.map(action => action.itemKind)
   assert.deepEqual(kinds, [
     'ticket', 'ticket', 'ticket', 'ticket', 'review-findings', 'dispatch-failed',
   ])
   for (const action of rendered.actions) {
-    const labels = elements(rendered.card)
-      .filter(element => element.tag === 'action')
-      .flatMap(element => (element.actions ?? []).filter(button => button.value.actionId === action.actionId))
+    const labels = buttons(rendered.card)
+      .filter(button => button.value.actionId === action.actionId)
       .map(button => button.text.content)
     assert.equal(labels.length, 3)
     for (const label of labels) {
@@ -362,7 +405,7 @@ test('multi-ticket labels carry the ticket id, titles stay only in their reason 
   })
   const zh = renderNeedsHumanCard(source, 'zh', CHAT)
   const en = renderNeedsHumanCard(source, 'en', CHAT)
-  assert.equal(actionElements(zh.card).length, 2)
+  assert.equal(needsHumanButtonRows(zh.card, 'multi-ticket').length, 2)
   assert.equal(buttons(zh.card).length, 6)
   assert.deepEqual(
     zh.actions.map(action => action.choiceLabels.act),
@@ -415,8 +458,10 @@ test('a grouped needs-human delivery renders one card with every event and prefi
   })
   const rendered = renderNeedsHumanCardGroup([first, second], 'en', CHAT)
   assert.ok(rendered !== undefined)
+  assert.equal(rendered.card.schema, '2.0')
+  assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
   assert.equal(rendered.actions.length, 2)
-  assert.equal(actionElements(rendered.card).length, 2)
+  assert.equal(needsHumanButtonRows(rendered.card, 'grouped').length, 2)
   const serialized = JSON.stringify(rendered.card)
   assert.ok(serialized.includes('First ticket'))
   assert.ok(serialized.includes('Second ticket'))

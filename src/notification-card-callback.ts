@@ -31,8 +31,8 @@
  * resolved from operator_id with `lark-cli contact +get-user --as user`
  * (user identity; the bot identity cannot read it). An empty result, an
  * error or a timeout only warns and falls back to the localized "you"; the
- * open_id is never shown in the card body, only in the audit message (and, on
- * the legacy Card 1.0 card update, in `open_ids:[operator_id]`).
+ * open_id is never shown in the card body, only in the audit message and
+ * the `consumed.operatorId` record.
  *
  * A human decision card (human-friendly-notifications/03) adds a second action
  * kind, `superagent-human-decision-detail`: clicking "see details" sends the
@@ -871,8 +871,9 @@ export function buildNeedsHumanCardChoiceMessage(
  * named, the recorded semantics are repeated and all three buttons are
  * disabled. The body names the operator by `operatorName` (or the localized
  * "you" / "你" fallback); the raw `operatorId` is never shown there.
- * The legacy Card 1.0 update still uses `open_ids` to limit visibility; the
- * Card 2.0 human-decision update no longer carries that Card 1.0 field.
+ * The legacy per-ticket update is a Card 2.0 default-width card: its three
+ * buttons stay in one equal-width `column_set` row, and as on the
+ * human-decision update it no longer carries the Card 1.0 `open_ids` field.
  */
 export function renderNeedsHumanCardSelected(
   record: NotificationCardActionRecord,
@@ -922,24 +923,36 @@ export function renderNeedsHumanCardSelected(
     : `**Selected:** ${label} (${record.itemLabel})\n${record.choiceSemantics[selection.choice]}\n\n`
       + `Operator: ${operatorName} · ${selection.at}\n`
       + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
-  const actions = NOTIFICATION_CARD_CHOICES.map(choice => ({
+  const buttons = NOTIFICATION_CARD_CHOICES.map(choice => ({
     tag: 'button',
     text: {
       tag: 'plain_text',
       content: choice === selection.choice ? `✓ ${record.choiceLabels[choice]}` : record.choiceLabels[choice],
     },
     type: choice === 'act' ? 'primary' : 'default',
+    width: 'fill',
     disabled: true,
-    value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: record.actionId, choice },
+    behaviors: [{ type: 'callback', value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: record.actionId, choice } }],
   }))
   return {
-    config: { wide_screen_mode: false, update_multi: true },
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
     header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
-    elements: [
-      { tag: 'markdown', content: body },
-      { tag: 'action', layout: 'bisected', actions },
-    ],
-    open_ids: [selection.operatorId],
+    body: {
+      elements: [
+        { tag: 'markdown', content: body },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          columns: buttons.map(button => ({
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            elements: [button],
+          })),
+        },
+      ],
+    },
   }
 }
 
