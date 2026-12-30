@@ -401,27 +401,42 @@ export function renderControllerFeishuApprovalCard(input: {
       choice,
     },
   }))
+  // Card 2.0: the two choices share one row of two equal-width columns, and
+  // every button spans its column (`width: 'fill'`) instead of its label.
+  // `flex_mode: 'none'` keeps `width: 'weighted'` in effect, so both columns
+  // keep the same 1:1 split on a wide screen and on a phone.
+  const cardButton = (button: ControllerFeishuApprovalCardButton): Record<string, unknown> => ({
+    tag: 'button',
+    text: { tag: 'plain_text', content: button.label },
+    type: button.choice === 'allow-once' ? 'primary' : 'default',
+    width: 'fill',
+    behaviors: [{ type: 'callback', value: button.value }],
+  })
   return {
     card: {
-      config: { wide_screen_mode: false, update_multi: true },
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
       header: {
         template: 'orange',
         title: { tag: 'plain_text', content: copy.title },
       },
-      elements: [
-        { tag: 'markdown', content: `**${copy.toolLabel}:** ${toolName}` },
-        { tag: 'markdown', content: `**${copy.reasonLabel}:** ${reason}` },
-        {
-          tag: 'action',
-          actions: buttons.map(button => ({
-            tag: 'button',
-            text: { tag: 'plain_text', content: button.label },
-            type: button.choice === 'allow-once' ? 'primary' : 'default',
-            value: button.value,
-          })),
-        },
-        { tag: 'markdown', content: copy.hint },
-      ],
+      body: {
+        elements: [
+          { tag: 'markdown', content: `**${copy.toolLabel}:** ${toolName}` },
+          { tag: 'markdown', content: `**${copy.reasonLabel}:** ${reason}` },
+          {
+            tag: 'column_set',
+            flex_mode: 'none',
+            columns: buttons.map(button => ({
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              elements: [cardButton(button)],
+            })),
+          },
+          { tag: 'markdown', content: copy.hint },
+        ],
+      },
     },
     buttons,
   }

@@ -103,22 +103,40 @@ function harness(overrides: Partial<ControllerFeishuApprovalsDeps> = {}): Harnes
   }
 }
 
+interface ApprovalCardButtonValue {
+  kind: string
+  actionId: string
+  choice: string
+}
+
 interface CardButton {
   tag: string
   text: { tag: string; content: string }
   type: string
-  value: { kind: string; actionId: string; choice: string }
+  width?: string
+  behaviors: { type: string; value: ApprovalCardButtonValue }[]
 }
 
-/** Every button of a rendered card, in card element order. */
+/** The callback value a Card 2.0 button carries in its single behavior. */
+function buttonValue(button: CardButton): ApprovalCardButtonValue {
+  const behavior = button.behaviors[0]
+  assert.ok(behavior, 'the card button carries a callback behavior')
+  assert.equal(behavior.type, 'callback')
+  return behavior.value
+}
+
+/** Every button of a rendered approval card, in card element order. */
 function cardButtons(card: Record<string, unknown>): CardButton[] {
-  const elements = card.elements as Record<string, unknown>[]
+  const body = card.body as { elements?: Record<string, unknown>[] } | undefined
+  const elements = body?.elements
+  assert.ok(Array.isArray(elements), 'the approval card is Card 2.0 with body.elements')
   return elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions as CardButton[])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns as Record<string, unknown>[])
+      .flatMap(column => column.elements as CardButton[]))
 }
 
-function clickEvent(button: { value: unknown }, overrides: Record<string, unknown> = {}) {
+function clickEvent(value: unknown, overrides: Record<string, unknown> = {}) {
   return {
     type: 'card.action.trigger',
     event_id: 'evt-approval-1',
@@ -126,7 +144,7 @@ function clickEvent(button: { value: unknown }, overrides: Record<string, unknow
     chat_id: CHAT,
     message_id: 'om_approval_card',
     action_tag: 'button',
-    action_value: JSON.stringify(button.value),
+    action_value: JSON.stringify(value),
     ...overrides,
   }
 }
@@ -166,15 +184,35 @@ test('a rendered approval card shows the tool and displayReason and offers only 
   assert.equal(text.includes('RAW ASKER REASON'), false, 'displayReason wins over the plain reason')
   const title = (card.header as { title: { content: string } }).title.content
   assert.equal(title, 'The controller is waiting for your approval')
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal('elements' in card, false, 'Card 2.0 puts its elements in body.elements')
+  const body = card.body as { elements: Record<string, unknown>[] }
+  assert.deepEqual(body.elements.map(element => element.tag), ['markdown', 'markdown', 'column_set', 'markdown'])
+  assert.equal(body.elements[0]!.content, '**Tool:** bash')
+  assert.equal(body.elements[1]!.content, '**Reason:** Run a shell command in the workspace.')
+  const row = body.elements[2] as { flex_mode: string; columns: Array<Record<string, unknown>> }
+  assert.equal(row.flex_mode, 'none')
+  assert.equal(row.columns.length, 2, 'both choices share one two-column row')
+  for (const column of row.columns) {
+    assert.equal(column.tag, 'column')
+    assert.equal(column.width, 'weighted')
+    assert.equal(column.weight, 1)
+  }
   const buttons = cardButtons(card)
   assert.equal(buttons.length, 2, 'exactly two choices are offered')
   assert.deepEqual(buttons.map(button => button.text.content), ['Allow once', 'Reject'])
-  assert.deepEqual(buttons.map(button => button.value.choice), [...CONTROLLER_FEISHU_APPROVAL_CHOICES])
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'default'])
+  assert.deepEqual(buttons.map(button => button.width), ['fill', 'fill'])
+  assert.deepEqual(buttons.map(button => buttonValue(button).choice), [...CONTROLLER_FEISHU_APPROVAL_CHOICES])
   for (const button of buttons) {
     assert.equal(button.tag, 'button')
-    assert.equal(button.value.kind, CONTROLLER_FEISHU_APPROVAL_ACTION_KIND)
-    assert.equal(button.value.actionId, actionId)
-    assert.equal(JSON.stringify(button.value).includes('always'), false)
+    assert.equal('value' in button, false, 'Card 2.0 carries the callback in behaviors, not a top-level value')
+    assert.equal(button.behaviors.length, 1)
+    assert.equal(button.behaviors[0]!.type, 'callback')
+    assert.equal(buttonValue(button).kind, CONTROLLER_FEISHU_APPROVAL_ACTION_KIND)
+    assert.equal(buttonValue(button).actionId, actionId)
+    assert.equal(JSON.stringify(buttonValue(button)).includes('always'), false)
   }
   assert.equal(text.toLowerCase().includes('always'), false)
   assert.equal(text.toLowerCase().includes('permanent'), false)
@@ -253,15 +291,13 @@ test('the actionId idempotency key is stable, short enough and distinct per acti
 
 test('callback parsing recognizes this action kind and delegates every other shape', () => {
   const actionId = controllerFeishuApprovalActionId()
-  const button = {
-    value: {
-      kind: CONTROLLER_FEISHU_APPROVAL_ACTION_KIND,
-      actionId,
-      choice: 'allow-once',
-    },
+  const value = {
+    kind: CONTROLLER_FEISHU_APPROVAL_ACTION_KIND,
+    actionId,
+    choice: 'allow-once',
   }
 
-  const parsed = parseControllerFeishuApprovalCallback(clickEvent(button))
+  const parsed = parseControllerFeishuApprovalCallback(clickEvent(value))
   assert.equal(parsed.kind, 'match')
   if (parsed.kind === 'match') {
     assert.equal(parsed.event.actionId, actionId)
@@ -273,8 +309,8 @@ test('callback parsing recognizes this action kind and delegates every other sha
 
   // An object action_value (already parsed) is accepted too.
   const objectValue = parseControllerFeishuApprovalCallback({
-    ...clickEvent(button),
-    action_value: button.value,
+    ...clickEvent(value),
+    action_value: value,
   })
   assert.equal(objectValue.kind, 'match')
 
@@ -307,13 +343,13 @@ test('callback parsing recognizes this action kind and delegates every other sha
 
   // A callback of our kind that is missing a field or offers an unsupported
   // choice is invalid, never "other".
-  assert.equal(parseControllerFeishuApprovalCallback({ ...clickEvent(button), event_id: '' }).kind, 'invalid')
+  assert.equal(parseControllerFeishuApprovalCallback({ ...clickEvent(value), event_id: '' }).kind, 'invalid')
   assert.equal(parseControllerFeishuApprovalCallback({
-    ...clickEvent(button),
-    action_value: JSON.stringify({ ...button.value, choice: 'always-allow' }),
+    ...clickEvent(value),
+    action_value: JSON.stringify({ ...value, choice: 'always-allow' }),
   }).kind, 'invalid')
   assert.equal(parseControllerFeishuApprovalCallback({
-    ...clickEvent(button),
+    ...clickEvent(value),
     action_tag: 'menu',
   }).kind, 'invalid')
 })
@@ -329,11 +365,11 @@ test('a Feishu turn of the controller takes the approval over and Allow once res
   assert.equal(h.bridge.pendingCount(), 1)
   assert.equal(send.chatId, CHAT)
   assert.ok(send.text.includes('bash'))
-  const actionId = buttons[0]!.value.actionId
-  assert.equal(actionId, buttons[1]!.value.actionId)
+  const actionId = buttonValue(buttons[0]!).actionId
+  assert.equal(actionId, buttonValue(buttons[1]!).actionId)
   assert.equal(send.idempotencyKey, controllerFeishuApprovalIdempotencyKey(actionId))
 
-  const event = await h.bridge.handleEvent(clickEvent(buttons[0]!))
+  const event = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!)))
   assert.equal(event?.outcome, 'decided')
   if (event?.outcome === 'decided') {
     assert.equal(event.choice, 'allow-once')
@@ -347,7 +383,7 @@ test('a Feishu turn of the controller takes the approval over and Allow once res
 test('Reject maps back to the rejected ApprovalOutcome', async () => {
   const h = harness()
   const { outcome, buttons } = await startApproval(h)
-  const event = await h.bridge.handleEvent(clickEvent(buttons[1]!))
+  const event = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[1]!)))
   assert.equal(event?.outcome, 'decided')
   if (event?.outcome === 'decided') {
     assert.equal(event.choice, 'reject')
@@ -435,7 +471,7 @@ test('a late click after a failed send is ignored and can never approve', async 
   const result = await h.bridge.handleRequest(approvalRequest(), called.next)
   assert.equal(result, 'unavailable')
   const buttons = cardButtons(sent[0]!.card)
-  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!))
+  const late = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!)))
   assert.equal(late?.outcome, 'ignored')
   assert.equal((late as { reason: string }).reason, 'action-already-consumed')
   assert.equal(h.bridge.pendingCount(), 0)
@@ -448,7 +484,7 @@ test('a late click after a failed send is ignored and can never approve', async 
 test('a click from a chat that is not the bound p2p is ignored and the approval stays answerable', async () => {
   const h = harness()
   const { outcome, buttons } = await startApproval(h)
-  const before = await h.bridge.handleEvent(clickEvent(buttons[0]!, { chat_id: OTHER_CHAT }))
+  const before = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!), { chat_id: OTHER_CHAT }))
   assert.equal(before?.outcome, 'ignored')
   assert.equal((before as { reason: string }).reason, 'chat-not-bound-p2p')
   assert.equal(h.bridge.pendingCount(), 1)
@@ -458,13 +494,13 @@ test('a click from a chat that is not the bound p2p is ignored and the approval 
   const h2 = harness({ binding: () => current })
   const started = await startApproval(h2)
   current = undefined
-  const unbind = await h2.bridge.handleEvent(clickEvent(started.buttons[0]!))
+  const unbind = await h2.bridge.handleEvent(clickEvent(buttonValue(started.buttons[0]!)))
   assert.equal(unbind?.outcome, 'ignored')
   assert.equal((unbind as { reason: string }).reason, 'no-binding')
   assert.equal(h2.bridge.pendingCount(), 1)
 
   // The bound click still answers exactly once.
-  const ok = await h.bridge.handleEvent(clickEvent(buttons[1]!))
+  const ok = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[1]!)))
   assert.equal(ok?.outcome, 'decided')
   assert.equal(await outcome, 'rejected')
 })
@@ -475,16 +511,16 @@ test('a duplicate event or a second click on a consumed action never decides twi
   let resolutions = 0
   void outcome.then(() => { resolutions += 1 })
 
-  const decided = await h.bridge.handleEvent(clickEvent(buttons[0]!))
+  const decided = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!)))
   assert.equal(decided?.outcome, 'decided')
   assert.equal(await outcome, 'allowed-once')
   assert.equal(resolutions, 1)
 
-  const replay = await h.bridge.handleEvent(clickEvent(buttons[0]!))
+  const replay = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!)))
   assert.equal(replay?.outcome, 'ignored')
   assert.equal((replay as { reason: string }).reason, 'event-already-consumed')
 
-  const secondClick = await h.bridge.handleEvent(clickEvent(buttons[1]!, { event_id: 'evt-approval-2' }))
+  const secondClick = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[1]!), { event_id: 'evt-approval-2' }))
   assert.equal(secondClick?.outcome, 'ignored')
   assert.equal((secondClick as { reason: string }).reason, 'action-already-consumed')
   assert.equal(resolutions, 1)
@@ -496,13 +532,15 @@ test('clicks with an unknown action, an unsupported choice or a wrong shape are 
   const { outcome, buttons } = await startApproval(h)
 
   const unknown = await h.bridge.handleEvent(clickEvent({
-    value: { ...buttons[0]!.value, actionId: 'ca_unknown' },
+    ...buttonValue(buttons[0]!),
+    actionId: 'ca_unknown',
   }, { event_id: 'evt-unknown' }))
   assert.equal(unknown?.outcome, 'ignored')
   assert.equal((unknown as { reason: string }).reason, 'unknown-action')
 
   const badChoice = await h.bridge.handleEvent(clickEvent({
-    value: { ...buttons[0]!.value, choice: 'always-allow' },
+    ...buttonValue(buttons[0]!),
+    choice: 'always-allow',
   }, { event_id: 'evt-bad-choice' }))
   assert.equal(badChoice?.outcome, 'ignored')
   assert.equal((badChoice as { reason: string }).reason, 'action_value has an unsupported approval choice')
@@ -518,7 +556,7 @@ test('clicks with an unknown action, an unsupported choice or a wrong shape are 
 
   // None of the rejected clicks consumed the action.
   assert.equal(h.bridge.pendingCount(), 1)
-  const ok = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-valid' }))
+  const ok = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!), { event_id: 'evt-valid' }))
   assert.equal(ok?.outcome, 'decided')
   assert.equal(await outcome, 'allowed-once')
 })
@@ -538,7 +576,7 @@ test('an aborting request signal invalidates the pending card and refuses a late
   assert.equal(await outcome, 'cancelled')
   assert.equal(h.bridge.pendingCount(), 0)
 
-  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-late' }))
+  const late = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!), { event_id: 'evt-late' }))
   assert.equal(late?.outcome, 'ignored')
   assert.equal((late as { reason: string }).reason, 'action-already-consumed')
   assert.equal(h.nextCalls(), 0)
@@ -551,7 +589,7 @@ test('dispose resolves the pending approval with the fail-closed unavailable out
   h.bridge.dispose()
   assert.equal(await outcome, 'unavailable')
   assert.equal(h.bridge.pendingCount(), 0)
-  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!))
+  const late = await h.bridge.handleEvent(clickEvent(buttonValue(buttons[0]!)))
   assert.equal(late?.outcome, 'ignored')
   assert.equal(h.nextCalls(), 0)
 })
@@ -565,14 +603,14 @@ test('two concurrent approvals get distinct actionIds and independent outcomes',
   assert.equal(h.sent.length, 2)
   const firstButtons = cardButtons(h.sent[0]!.card)
   const secondButtons = cardButtons(h.sent[1]!.card)
-  assert.notEqual(firstButtons[0]!.value.actionId, secondButtons[0]!.value.actionId)
+  assert.notEqual(buttonValue(firstButtons[0]!).actionId, buttonValue(secondButtons[0]!).actionId)
   assert.equal(h.bridge.pendingCount(), 2)
 
-  await h.bridge.handleEvent(clickEvent(secondButtons[1]!, { event_id: 'evt-second' }))
+  await h.bridge.handleEvent(clickEvent(buttonValue(secondButtons[1]!), { event_id: 'evt-second' }))
   assert.equal(await second, 'rejected')
   assert.equal(h.bridge.pendingCount(), 1)
 
-  await h.bridge.handleEvent(clickEvent(firstButtons[0]!, { event_id: 'evt-first' }))
+  await h.bridge.handleEvent(clickEvent(buttonValue(firstButtons[0]!), { event_id: 'evt-first' }))
   assert.equal(await first, 'allowed-once')
   assert.equal(h.bridge.pendingCount(), 0)
 })
@@ -611,7 +649,7 @@ test('the composed handler gives approval callbacks to the bridge and keeps need
   assert.equal(seen.length, 1, 'the needs-human handler got the needs-human callback unchanged')
 
   const { outcome, buttons } = await startApproval(h)
-  const decided = await composed.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-approval-composed' }))
+  const decided = await composed.handleEvent(clickEvent(buttonValue(buttons[0]!), { event_id: 'evt-approval-composed' }))
   assert.equal(decided.outcome, 'decided')
   assert.equal(await outcome, 'allowed-once')
   assert.equal(seen.length, 1, 'the needs-human handler never sees a controller-approval callback')
@@ -628,7 +666,7 @@ test('the composed handler gives approval callbacks to the bridge and keeps need
   }
   const composed2 = composeCardCallbackHandlers(h2.bridge, needsHuman2)
   const { buttons: buttons2 } = await startApproval(h2)
-  const ignored = await composed2.handleEvent(clickEvent(buttons2[0]!, { chat_id: OTHER_CHAT }))
+  const ignored = await composed2.handleEvent(clickEvent(buttonValue(buttons2[0]!), { chat_id: OTHER_CHAT }))
   assert.equal(ignored.outcome, 'ignored')
   assert.deepEqual(seen2, [], 'an owned approval callback does not fall through to needs-human')
 })

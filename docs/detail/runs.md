@@ -670,6 +670,7 @@ session-host-notifications/03 把编排者通道改成 Host 通知卡后，固�
 ### 工具审批的飞书桥接（controller-feishu-channel/10）
 
 - **接管与选择**：只接管飞书来源总控回合的 `approval/request`：把工具审批渲染成交互卡片，显示工具名与可读原因（优先 Host 语言的 `displayReason`，再英文、再普通 `reason`，最后中性兜底），只给「允许一次 / 拒绝」两个选择，分别 resolve 为 `allowed-once` / `rejected`。没有永久允许入口，不改授权边界。
+- **卡片形状**：审批卡是飞书 Card 2.0（`schema: '2.0'`、`config.width_mode: 'default'`，桌面端按默认宽度显示、不会被拉满）：header 仍是 orange + 标题，正文两行 markdown（工具名 / 原因）与「允许一次 / 拒绝」文案、顺序、主次类型不变；两个选项放在同一个 `column_set`（`flex_mode: 'none'`、两列 `width: 'weighted'` / `weight: 1`、按钮 `width: 'fill'`）里排成等宽一行。按钮回调改由 `behaviors: [{ type: 'callback', value }]` 携带 `{ kind: 'superagent-controller-approval', actionId, choice }`，不再写顶层 `value`；回调解析、裁决与发送 / 失败释放路径不变。
 - **其它来源**：DSH 来源 / 内部回合、别的 Session、未绑定、卡片消费者未 ready、无法投递或没有可显示工具名时调用 `next()`，不抢答也不吞掉审批；卡片发送失败 / 抛错会释放 pending action 后交回 DSH；取消或超时 resolve 为 `cancelled`（绝不自动允许）；插件 dispose 时未决审批 resolve 为 fail-closed 的 `unavailable`。
 - **回调与接线**：与提问桥接同样的校验（绑定 p2p 现读、`event_id` / actionId 未消费、仍 pending、choice 合法）；接受的点击先同步 claim，重复 / 重投 / 过期卡片的回调不再裁决。它与提问桥接、needs-human handler 一起组合在同一个 `card.action.trigger` 消费者上（question → approval → needs-human），不新建第二个消费者。
 - **测试**：`test/controller-feishu-approvals.test.ts`（来源过滤、allow-once / reject、重复回调、非绑定点击、未 ready / 投递失败、取消）；`test/host/controller-feishu-approvals.test.mjs`（真实 Host：真实 ApprovalService 审批经卡片得到结果、取消、DSH 来源 `next()`、只有一个 consumer、needs-human 回归）；`test/host/notification-card.test.mjs`、`test/host/controller-feishu-questions.test.mjs`。
