@@ -109,6 +109,10 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   assert.equal(context.isError, true)
   assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
   assert.match(context.text, /orchestrator whitelist|Context authority|Domain Lead/i)
+  assert.match(context.text, /read, glob and grep/u,
+    'the refusal points at the allowed read-only tools')
+  assert.match(context.text, /need-human/u,
+    'the refusal points at reporting need-human instead of escalating')
 
   // The orchestrator may inspect the overall review state, but it cannot close
   // external issues or turn findings into tickets through the review.

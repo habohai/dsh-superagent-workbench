@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { before, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
@@ -41,6 +41,45 @@ import {
   waitUntil,
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
+
+/**
+ * The shared fixture mounts the plugin module directly instead of loading the
+ * package bundle, so its `cordis.patch.yml` rows are not applied. Install the
+ * real preset registry and the real preset declaration from that patch here,
+ * exactly as the profile loader would: the spawn paths then select the
+ * workbench preset for every child.
+ */
+before(async () => {
+  // node:test runs sibling top-level before hooks concurrently, so wait for
+  // the shared fixture hook to finish loading the Host and mounting plugin.
+  while (host === undefined || ctx === undefined || orchestratorModule === undefined) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const yaml = await import(pathToFileURL(join(host.install, '..', '..', 'js-yaml', 'dist', 'js-yaml.mjs')).href)
+  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'))
+  const row = patch
+    .flatMap(entry => Array.isArray(entry.insert) ? entry.insert : [])
+    .find(entry => entry.id === 'preset-superagent-workbench-subagent')
+  assert.ok(row, 'the bundle patch declares the workbench child preset')
+  const { default: Registry } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset-registry', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(Registry, {})
+  const { default: AgentPreset } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(AgentPreset, row.config)
+  // A minimal legacy preset so a pre-migration fixed orchestrator can run a
+  // recorded `standard` turn exactly like the Session `fed9b371…` did.
+  await ctx.plugin(AgentPreset, {
+    id: 'standard',
+    plugins: [
+      { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a coding agent powered by the {{model}} model.' } },
+      { id: 'tool-registry-native', name: '@deepseek-ai/dsh-tool-registry-native', config: { allow: ['read'] } },
+    ],
+  })
+  assert.equal(ctx.get('agentPresets') !== undefined, true, 'the real preset registry serves the Host')
+})
 
 /** Host-delivered orchestrator report messages in one Session log. */
 function hostReportsOf(agent) {
@@ -242,10 +281,39 @@ test('delegate returns immediately with the orchestrator and grant identity; the
     assert.ok(visible.includes(allowed), `orchestrator sees ${allowed}: ${visible.join(', ')}`)
   }
   for (const denied of [
-    'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
+    'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill', 'cua', 'cua_run_code',
     CONTEXT_TOOL, BRIEF_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
   ]) {
     assert.equal(visible.includes(denied), false, `orchestrator does not see ${denied}`)
+  }
+  assert.deepEqual(
+    [...new Set(visible)].sort(),
+    [...orchestratorModule.ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
+    'the orchestrator model-visible tools are exactly its whitelist',
+  )
+  assert.equal(
+    orchestratorAgent.session.header.agentPreset,
+    orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the orchestrator is composed under the workbench child preset',
+  )
+  // A whitelist-external tool registered after the Agent was composed must
+  // stay hidden too: the preset's native root allow list is the boundary,
+  // not a deny list snapshotted at agent/created (which is how late CUA
+  // registration previously leaked into the request tool list).
+  const disposeLateTool = ctx.tools.register({
+    name: 'cua_run_code',
+    description: 'Late whitelist-external registration probe.',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute() { return 'late' },
+  })
+  try {
+    const afterLate = ctx.tools.getAll(orchestratorAgent).map(tool => tool.name)
+    assert.equal(afterLate.includes('cua_run_code'), false,
+      'a tool registered after composition is still filtered by the preset allow list')
+    assert.deepEqual([...new Set(afterLate)].sort(), [...orchestratorModule.ORCHESTRATOR_TOOL_ALLOWLIST].sort())
+  } finally {
+    disposeLateTool()
   }
   const ticketDuringRun = await readFile(ticketPath, 'utf8')
   assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
@@ -298,8 +366,13 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(orchestratorAgent.session.header.delegationDepth, 1)
   assert.equal(
     orchestratorAgent.session.header.agentPreset,
+    orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the orchestrator uses the workbench child preset instead of inheriting the Domain Lead preset',
+  )
+  assert.notEqual(
+    orchestratorAgent.session.header.agentPreset,
     agent.session.header.agentPreset,
-    'the orchestrator joins the Domain Lead preset generation',
+    'the orchestrator no longer joins the Domain Lead standard preset generation',
   )
   assert.equal(orchestratorCalls.length >= 1, true)
   assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the Domain Lead model route')
@@ -782,8 +855,11 @@ test('a multi-orchestrator feature adopts its most recent orchestrator as fixed 
     'another feature fixed record is untouched')
   assert.equal(archived.has(String(controller.id)), false, 'the Portfolio Controller is not a feature Session')
 
-  // The next delegate reuses the adopted Session (no fresh spawn) under a
-  // fresh grant, and the name stays the one its catalog entry carries.
+  // Adopted legacy orchestrators predate the workbench child preset. DSH
+  // cannot re-compose a Session that already ran a turn (agent-preset/locked),
+  // so the next delegate rotates the fixed record onto a fresh Session id and
+  // materialises it under the workbench preset. The retired Session stays in
+  // the Session store and its history remains readable.
   const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
     workspace,
@@ -791,27 +867,43 @@ test('a multi-orchestrator feature adopts its most recent orchestrator as fixed 
     plan: [runPlan('demo', '01')],
   })
   assert.equal(delegated.isError, false, delegated.text)
-  assert.equal(delegated.result.value.orchestrator, newOrchestrator)
-  assert.equal(delegated.result.value.orchestratorName, fixed.name)
-  assert.equal(
-    (await orchestratorModule.readFixedOrchestrator(workspace, 'demo'))?.sessionId,
-    newOrchestrator,
-    'delegate reuses the adopted fixed orchestrator',
-  )
-  const freshGrant = (await grantStore.read()).grants[delegated.result.value.grantId]
-  assert.equal(freshGrant?.orchestrator, newOrchestrator)
-  await waitUntil(() => ctx.agents.get(newOrchestrator) === undefined,
-    'the reused legacy orchestrator to settle')
+  const rotated = delegated.result.value
+  assert.notEqual(rotated.orchestrator, newOrchestrator,
+    'the legacy (preset-less) fixed orchestrator is rotated for the preset migration')
+  const afterDelegate = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.equal(afterDelegate?.sessionId, rotated.orchestrator,
+    'the fixed record now names the rotated Session')
+  assert.deepEqual(afterDelegate?.previousSessionIds, [newOrchestrator],
+    'the retired legacy orchestrator stays recorded for readback')
+  assert.equal(rotated.orchestratorName, afterDelegate?.name,
+    'the pinned name follows the rotated Session id')
+  assert.equal(rotated.orchestratorName, orchestratorModule.orchestratorSessionName('demo', rotated.orchestrator))
+  assert.equal(ctx.agents.get(rotated.orchestrator)?.session.header.agentPreset,
+    orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the rotated Session composes under the workbench preset')
+  const freshGrant = (await grantStore.read()).grants[rotated.grantId]
+  assert.equal(freshGrant?.orchestrator, rotated.orchestrator)
+  await waitUntil(() => ctx.agents.get(rotated.orchestrator) === undefined,
+    'the rotated orchestrator to settle')
+  const retiredLog = await ctx.sessionQuery.readSession(newOrchestrator)
+  assert.ok(retiredLog.events.length > 0,
+    'the retired legacy orchestrator Session history stays readable after rotation')
 
-  // Re-running the migration archives nothing twice and changes no fixed
-  // record; the old orchestrator tree is already in the Host archive set.
-  const archivedAfterFirst = [...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort()
+  // The rotation retired the adopted legacy tree: the next migration pass
+  // archives exactly that tree once, and a further pass is a no-op. The
+  // retired Session history stays readable after it is archived.
   const second = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature: 'demo' })
   assert.deepEqual(second.adoptedOrchestrators, [], 'the fixed record already exists; nothing is adopted again')
-  assert.deepEqual(second.archivedSessionIds, [], 'already-archived Sessions are never sent to archiveSession again')
+  assert.deepEqual([...second.archivedSessionIds].sort(), [newOrchestrator, newWorker].sort(),
+    'the rotated-out legacy orchestrator and its Worker are archived once')
   assert.deepEqual(second.backfilledFeatures, [], 'the active feature is not an archived-feature backfill')
-  assert.deepEqual([...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort(), archivedAfterFirst)
-  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo'))?.sessionId, newOrchestrator)
+  const archivedAfterSecond = [...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort()
+  const third = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature: 'demo' })
+  assert.deepEqual(third.archivedSessionIds, [], 'already-archived Sessions are never sent to archiveSession again')
+  assert.deepEqual([...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort(), archivedAfterSecond)
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo'))?.sessionId, rotated.orchestrator)
+  assert.ok((await ctx.sessionQuery.readSession(newOrchestrator)).events.length > 0,
+    'the archived legacy orchestrator history is still readable')
 })
 
 test('a never-materialised fixed-orchestrator reservation is replaced by the most recent legacy orchestrator', async () => {
@@ -1305,4 +1397,71 @@ test('a report-bearing subagent-settled notice is removed before it can enter th
   } finally {
     orchestratorModule.orchestratorScopes.release(senderSessionId)
   }
+})
+test('a fixed orchestrator that already ran a standard turn is rotated to the workbench preset and its history stays readable', async () => {
+  const provider = nextProvider('legacy-standard-preset')
+  let orchestratorTurns = 0
+  registerAdapter(provider, {
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      orchestratorTurns += 1
+      // This probe never starts its granted run: the test observes the
+      // migration that happens when the next delegate reuses the feature.
+      yield* emitText('SUPERAGENT_REPORT waiting\nLegacy standard orchestrator answered.')
+    },
+    worker: scriptedWorker(),
+  })
+  const { workspace } = await createBoundWorkspaceWithRepos('legacy-standard-preset', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const legacyId = 'legacy-standard-preset-orchestrator'
+  const legacyName = orchestratorModule.orchestratorSessionName('demo', legacyId)
+  const activation = await ctx.subagents.startActivation({
+    provider: 'spawn',
+    label: 'Orchestrator · demo',
+    name: legacyName,
+    childId: legacyId,
+    parent: controller,
+    signal: new AbortController().signal,
+    cwd: orchestratorModule.orchestratorWorkingDirectory(workspace, 'demo'),
+    prompt: [{ type: 'text', text: 'Superagent Run Orchestrator standard legacy probe' }],
+    delivery: 'caller',
+    maxDepth: 2,
+    agentPreset: 'standard',
+  })
+  assert.equal(ctx.agents.get(legacyId)?.session.header.agentPreset, 'standard',
+    'the old fixed orchestrator was created under the standard preset')
+  await activation.result
+  await waitUntil(() => ctx.agents.get(legacyId) === undefined, 'the legacy standard orchestrator turn to settle')
+  assert.equal(orchestratorTurns, 1)
+  assert.equal(await orchestratorModule.fixedOrchestratorRecordedPreset(ctx, legacyId), 'standard',
+    'the old Session records the standard preset it already ran a turn under')
+
+  await orchestratorModule.ensureFixedOrchestratorSession({ workspace, feature: 'demo', sessionId: legacyId })
+  await orchestratorModule.pinFixedOrchestratorName({ workspace, feature: 'demo', sessionId: legacyId, name: legacyName })
+  await orchestratorModule.markFixedOrchestratorSpawned({ workspace, feature: 'demo', sessionId: legacyId })
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.notEqual(value.orchestrator, legacyId, 'the locked standard Session is rotated, not re-composed')
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.equal(fixed?.sessionId, value.orchestrator)
+  assert.deepEqual(fixed?.previousSessionIds, [legacyId], 'the retired Session id stays recorded for readback')
+  assert.equal(ctx.agents.get(value.orchestrator)?.session.header.agentPreset,
+    orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the rotated-in Session composes under the workbench preset')
+  const oldLog = await ctx.sessionQuery.readSession(legacyId)
+  assert.ok(oldLog.events.some(event => event.type === 'assistant/message'),
+    'the retired standard Session history remains readable')
+  await waitUntil(() => ctx.agents.get(value.orchestrator) === undefined, 'the rotated orchestrator to settle')
 })

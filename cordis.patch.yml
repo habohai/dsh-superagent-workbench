@@ -1,5 +1,13 @@
 # Superagent Workbench: mounted as one Host row over the profile's core.
 # All values here are defaults; the plugin's Config validates them on load.
+
+# The workbench spawns every child Session under its own agent preset, so the
+# preset registry must be available even in a profile whose mode bundle does
+# not enable it. This row only flips the base row on; a profile that already
+# configures a default keeps that configuration.
+- id: agent-preset-registry
+  disabled: false
+
 - insert:
     - id: superagent-workbench
       name: 'dsh-superagent-workbench'
@@ -13,3 +21,71 @@
         verify:
           timing: each
           repos: {}
+
+    # Workbench child-session composition. `src/orchestrator.ts` passes this
+    # preset to every spawn it owns; the native root's `allow` list is the
+    # model-facing tool boundary. `cua` / `cua_run_code` are deliberately
+    # absent: the CUA provider registers `cua_run_code` for Agents whose preset
+    # is not a match, which is why inheriting the parent's `standard` preset
+    # leaked it into orchestrator and Worker requests.
+    #
+    # The allow list is the union the workbench roles need. The orchestrator
+    # and auxiliary reviewer are narrowed back to their own tools by the
+    # existing per-Agent `tools.restrict` policy, and a Worker is narrowed to
+    # its Task Packet tools the same way. Keep `config.id` equal to
+    # WORKBENCH_SUBAGENT_AGENT_PRESET in `src/orchestrator.ts`.
+    - id: preset-superagent-workbench-subagent
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: superagent-workbench-subagent
+        name: 'Superagent Workbench subagent'
+        description: 'Workbench-orchestrated subagents with the native tool root and no Computer Use tools.'
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - read
+                - write
+                - edit
+                - apply_patch
+                - bash
+                - pwsh
+                - glob
+                - grep
+                - skill
+                - superagent_run
+                - superagent_task
+                - superagent_task_packet
+                - superagent_worker
+                - superagent_review
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

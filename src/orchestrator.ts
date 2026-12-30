@@ -81,6 +81,52 @@ export const ORCHESTRATOR_TOOL_ALLOWLIST = [
 ] as const
 
 /**
+ * The workbench-owned DSH agent preset every session this plugin spawns is
+ * composed under (the child preset declared in `cordis.patch.yml`).
+ *
+ * The preset's native tool root filters the model-facing tool list with its
+ * `allow` list. CUA is deliberately absent: the CUA provider registers
+ * `cua_run_code` for every Agent whose preset does not match, so inheriting
+ * the parent's `standard` preset is exactly what leaked it into a child's
+ * model request. Keep this id equal to the `config.id` of the
+ * `preset-superagent-workbench-subagent` row in the bundle patch.
+ */
+export const WORKBENCH_SUBAGENT_AGENT_PRESET = 'superagent-workbench-subagent'
+
+/** The small part of DSH's optional `agentPresets` service the workbench uses. */
+export interface AgentPresetSelection {
+  /** Rebind a live, not-yet-started Agent to another preset. */
+  select(agent: Agent, agentPreset: string): Promise<string>
+}
+
+/**
+ * Read DSH's optional `agentPresets` service without making it a hard
+ * dependency: base-backed profiles without a preset roster must keep loading
+ * the plugin, and their child spawns simply keep inheriting the parent's
+ * composition. The workbench bundle patch enables the registry so the
+ * workbench preset is normally always available.
+ * @param ctx - Host context that may carry the service.
+ * @returns the preset service, or undefined when this Host has none.
+ */
+export function agentPresetSelection(ctx: Context): AgentPresetSelection | undefined {
+  const service = (ctx as unknown as { get(name: string): unknown }).get('agentPresets')
+  if (service === null || typeof service !== 'object') return undefined
+  if (typeof (service as { select?: unknown }).select !== 'function') return undefined
+  return service as AgentPresetSelection
+}
+
+/**
+ * The agent preset id a workbench child spawn should pass, when this Host can
+ * compose presets at all. Without the service the previous inherited
+ * composition is kept rather than making the spawn fail outright.
+ * @param ctx - Host context.
+ * @returns the workbench preset id, or undefined for a preset-less Host.
+ */
+export function workbenchSubagentAgentPreset(ctx: Context): string | undefined {
+  return agentPresetSelection(ctx) === undefined ? undefined : WORKBENCH_SUBAGENT_AGENT_PRESET
+}
+
+/**
  * The four states a run orchestrator reports to the Session that authorized
  * it. The report is a state notification, not a new authorization.
  */
@@ -1173,9 +1219,11 @@ export function orchestratorToolDenial(
   if (!(ORCHESTRATOR_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
-        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
-        + 'A run orchestrator has dispatch, integration and review authority only; defining tickets, acceptance, Context '
-        + 'authority and permission boundaries belongs to the Domain Lead.',
+        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and the read-only '
+        + 'tools read, glob and grep). Use read, glob or grep to inspect the Workspace, or report need-human in your final '
+        + 'answer when the work cannot proceed without a tool outside that set. A run orchestrator has dispatch, integration '
+        + 'and review authority only; defining tickets, acceptance, Context authority and permission boundaries belongs to '
+        + 'the Domain Lead.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
     }
   }
@@ -1399,6 +1447,16 @@ export interface FixedOrchestratorRecord {
   createdAt: string
   /** Set once the Session has been materialised (at first finalisation or by the delegate fallback). */
   spawnedAt?: string
+  /**
+   * Earlier fixed-orchestrator Session ids this record rotated away from.
+   *
+   * Rotation happens only for the agent-preset migration: a Session that
+   * already ran a turn under the inherited preset cannot be re-composed
+   * (`agent-preset/locked`), so the workbench retires its id from the record
+   * and materialises a fresh Session. The old Session and its history stay in
+   * the Session store, readable through the normal Session APIs.
+   */
+  previousSessionIds?: string[]
 }
 
 /** Entire plugin-owned fixed-orchestrator state file. */
@@ -1583,6 +1641,68 @@ export async function mutateFixedOrchestratorState<T>(
   return await fixedOrchestratorStore.run(mutate)
 }
 
+/**
+ * The agent preset a fixed orchestrator Session actually records, read from
+ * its durable projection (falling back to the creation header). A Session
+ * whose log records no preset returns undefined.
+ * @param ctx - Host context carrying the session query service.
+ * @param sessionId - fixed orchestrator Session id.
+ * @returns the recorded preset id, or undefined when none is recorded or the Session cannot be read.
+ */
+export async function fixedOrchestratorRecordedPreset(
+  ctx: Context,
+  sessionId: string,
+): Promise<string | undefined> {
+  try {
+    const observation = await ctx.sessionQuery.observeSession(SessionId(sessionId))
+    try {
+      const values = observation.projections?.values as unknown as Record<string, unknown> | undefined
+      const projected = values?.agentPreset
+      if (typeof projected === 'string') return projected
+      return observation.header.agentPreset
+    } finally {
+      observation[Symbol.dispose]()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Rotate a feature's fixed orchestrator record onto a fresh Session id.
+ *
+ * Used when the recorded Session cannot be re-composed to the workbench
+ * preset in place (it already started a turn under the inherited preset, or a
+ * cold Session would have to be resumed just to be re-selected). The old id is
+ * kept in `previousSessionIds` for audit and readback; the caller then
+ * materialises the new id exactly like a first spawn. The record's `name`
+ * follows the new id because DSH catalog names are derived from it.
+ * @param input - feature identity and the Session id the record currently names.
+ * @returns the updated record, or undefined when no matching record exists.
+ */
+export async function rotateFixedOrchestratorPresetSession(input: {
+  workspace: string
+  feature: string
+  fromSessionId: string
+  at?: string
+}): Promise<FixedOrchestratorRecord | undefined> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  return await fixedOrchestratorStore.run(async (state) => {
+    const record = state.orchestrators[key]
+    if (record === undefined || record.sessionId !== input.fromSessionId) return record
+    const previous = record.previousSessionIds ?? []
+    const sessionId = randomUUID()
+    record.previousSessionIds = previous.includes(record.sessionId)
+      ? previous
+      : [...previous, record.sessionId]
+    record.sessionId = sessionId
+    record.name = orchestratorSessionName(input.feature, sessionId)
+    record.createdAt = input.at ?? new Date().toISOString()
+    delete record.spawnedAt
+    return record
+  })
+}
+
 export interface MaterialiseFixedOrchestratorInput {
   /** Host context carrying the subagent runtime. */
   ctx: Context
@@ -1682,6 +1802,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
     started: false,
   })
   const modelOptions = agentModelOptions(parent)
+  const agentPreset = workbenchSubagentAgentPreset(ctx)
   let activation
   try {
     activation = await ctx.subagents.startActivation({
@@ -1694,6 +1815,7 @@ export async function materialiseFixedOrchestratorAtFinalisation(
       cwd: orchestratorWorkingDirectory(workspace, feature),
       prompt: [{ type: 'text', text: fixedOrchestratorActivationPrompt({ workspace, feature }) }],
       delivery: 'caller',
+      ...(agentPreset === undefined ? {} : { agentPreset }),
       ...(modelOptions === undefined ? {} : { agentOptions: modelOptions }),
       ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
     })
