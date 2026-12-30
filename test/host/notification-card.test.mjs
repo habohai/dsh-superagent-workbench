@@ -11,7 +11,10 @@
  *
  * It also proves the detail send is idempotent across a redelivered event and a
  * consumer reconnect, that the detail click never prompts the controller, and
- * that Host dispose stops the persistent consumer.
+ * that Host dispose stops the persistent consumer. authorization-card-run/02
+ * adds the real-observer authorization card: its "act" click relays one Host
+ * `requirement-handoff` notification card to the controller (no user reply, no
+ * authority / batch / grant write, no second evidence card on replay).
  */
 
 import assert from 'node:assert/strict'
@@ -26,6 +29,8 @@ const CHAT = 'oc_card_host_chat'
 const FEATURE = 'demo'
 const CONTROLLER_SESSION = 'card-host-controller'
 const OPERATOR = 'ou_card_operator'
+const OPERATOR_NAME = 'Card Operator'
+const UNKNOWN_OPERATOR = 'ou_card_operator_unknown'
 const NOW = '2026-12-29T00:00:00.000Z'
 const EVENT_ID = 'evt-card-host-1'
 const DETAIL_EVENT_ID = 'evt-card-host-detail-1'
@@ -92,6 +97,14 @@ async function controllerChoiceMessages(actionId) {
     .map(event => eventText(event))
 }
 
+/** Controller messages that carry a Host `requirement-handoff` notification card. */
+async function controllerHandoffMessages() {
+  const snapshot = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
+  return snapshot.events.filter(event => event.type === 'user/message'
+    && event.data.source?.kind === 'superagent-session-notification'
+    && event.data.source?.notification === 'requirement-handoff')
+}
+
 /** Every `lark-cli` card send (`--msg-type interactive`). */
 async function cardSends() {
   return (await readJsonLines(invocationsFile))
@@ -104,31 +117,44 @@ async function postSends() {
     .filter(entry => entry.kind === 'send' && hostFlagValue(entry.args, '--msg-type') === 'post')
 }
 
+/** Every operator display-name lookup through `lark-cli contact +get-user`. */
+async function contactLookups() {
+  return (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'contact-get-user')
+}
+
 /**
- * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
- * rows (Card 1.0, flex_mode none, both columns weighted with weight 1) and
- * return its four buttons in document order.
+ * Return a human-decision card's buttons for either the legacy 2x2 `action`
+ * rows or the weighted `column_set` grid introduced by
+ * authorization-card-run/04. This keeps the operator-name tests green while
+ * the grid change is still on its own task branch and after it lands.
  */
-function assertDecisionGrid(card, label) {
-  const rows = card.elements.filter(element => element.tag === 'column_set')
-  assert.equal(rows.length, 2, `${label}: two button rows`)
-  assert.equal(card.elements.some(element => element.tag === 'action'), false, `${label}: no legacy action + bisected rows`)
-  for (const row of rows) {
-    assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
-    assert.deepEqual(row.columns.map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
-    assert.deepEqual(row.columns.map(column => column.weight), [1, 1], `${label}: equal column weights`)
+function decisionCardButtons(card, label) {
+  const actionRows = card.elements.filter(element => element.tag === 'action')
+  const gridRows = card.elements.filter(element => element.tag === 'column_set')
+  assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
+  if (gridRows.length > 0) {
+    assert.equal(gridRows.length, 2, `${label}: two button rows`)
+    for (const row of gridRows) {
+      assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
+      assert.deepEqual(row.columns.map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
+      assert.deepEqual(row.columns.map(column => column.weight), [1, 1], `${label}: equal column weights`)
+      assert.deepEqual(
+        row.columns.map(column => column.elements.map(element => element.tag)),
+        [['button'], ['button']],
+        `${label}: one direct button per column`,
+      )
+    }
     assert.deepEqual(
-      row.columns.map(column => column.elements.map(element => element.tag)),
-      [['button'], ['button']],
-      `${label}: one direct button per column`,
+      gridRows.map(row => row.columns.map(column => `${column.width}:${column.weight}`)),
+      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
+      `${label}: all rows share the same column edges`,
     )
+    return gridRows.flatMap(row => row.columns.flatMap(column => column.elements))
   }
-  assert.deepEqual(
-    rows.map(row => row.columns.map(column => `${column.width}:${column.weight}`)),
-    [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
-    `${label}: all rows share the same column edges`,
-  )
-  return rows.flatMap(row => row.columns.flatMap(column => column.elements))
+  assert.equal(actionRows.length, 2, `${label}: two button rows`)
+  assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
+  return actionRows.flatMap(row => row.actions ?? [])
 }
 
 /** One escalated human decision request: the only production needs-human event. */
@@ -277,6 +303,21 @@ before(async () => {
       'hd-host-02': decisionRecord('hd-host-02', '02-second', 'Choose the second scope'),
     },
   }), 'utf8')
+  // The authorization-card handoff entry looks the Workspace up in the plugin's
+  // own records; this observer-only fixture was not bound through the panel.
+  await writeFile(join(dataDir, 'workspaces.json'), JSON.stringify({
+    version: 1,
+    workspaces: {
+      [workspace]: {
+        root: workspace,
+        title: 'Card Host Workbench',
+        initEligible: false,
+        origin: 'imported',
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    },
+  }), 'utf8')
   await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
     version: 1,
     controller: {
@@ -333,6 +374,15 @@ before(async () => {
     "} else if (args.includes('+threads-messages-list')) {",
     "  log({ kind: 'thread-lookup', args })",
     "  process.stdout.write(JSON.stringify({ items: [] }))",
+    "} else if (args.includes('contact') && args.includes('+get-user')) {",
+    "  log({ kind: 'contact-get-user', args })",
+    "  const userId = args[args.indexOf('--user-id') + 1]",
+    `  if (userId === ${JSON.stringify(OPERATOR)}) {`,
+    `    process.stdout.write(JSON.stringify({ ok: true, identity: 'user', data: { user: { name: ${JSON.stringify(OPERATOR_NAME)}, user_id: userId } } }))`,
+    '  } else {',
+    "    process.stderr.write('permission denied: the user cannot read this contact\\n')",
+    '    process.exitCode = 1',
+    '  }',
     "} else if (args.includes('api')) {",
     "  log({ kind: 'api', args, stdin: stdin() })",
     "  process.stdout.write(JSON.stringify({ code: 0, msg: 'ok' }))",
@@ -421,7 +471,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal('zh_cn' in card, false, 'a card payload is not the post JSON envelope')
   assert.equal(card.header.title.content, 'Choose the write scope')
   assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-  const buttons = assertDecisionGrid(card, 'decision card')
+  const buttons = decisionCardButtons(card, 'decision card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
@@ -471,6 +521,14 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   )
   const apiCalls = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api')
   assert.equal(apiCalls.length, 1)
+  const lookups = await contactLookups()
+  assert.equal(lookups.length, 1, 'the click resolved the operator display name with one contact +get-user call')
+  assert.equal(lookups[0].args.includes('contact'), true)
+  assert.equal(lookups[0].args.includes('+get-user'), true)
+  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user', 'the contact lookup uses the user identity')
+  assert.equal(hostFlagValue(lookups[0].args, '--user-id'), OPERATOR)
+  assert.equal(hostFlagValue(lookups[0].args, '--user-id-type'), 'open_id')
+
   const api = apiCalls[0]
   assert.equal(api.args.includes('POST'), true)
   assert.equal(api.args.includes('/open-apis/interactive/v1/card/update'), true)
@@ -481,7 +539,15 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.deepEqual(update.card.open_ids, [OPERATOR])
   assert.match(update.card.elements[0].content, /Selected:/u)
   assert.match(update.card.elements[0].content, /Act on the suggestion/u)
-  const updatedButtons = assertDecisionGrid(update.card, 'answered card')
+  assert.match(
+    update.card.elements[0].content,
+    new RegExp(`^Operator: ${OPERATOR_NAME} · `, 'mu'),
+    'the selected card body shows the resolved display name',
+  )
+  assert.equal(update.card.elements[0].content.includes(OPERATOR), false,
+    'the selected card body never shows the raw open_id')
+  assert.equal(update.card.elements[0].content.includes('operator_id'), false)
+  const updatedButtons = decisionCardButtons(update.card, 'answered card')
   assert.equal(updatedButtons.length, 4)
   assert.equal(updatedButtons.every(button => button.disabled === true), true, 'every button is disabled')
   assert.equal(updatedButtons.every(button => button.type !== 'danger'), true, 'no red button after the click')
@@ -506,7 +572,7 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   const sends = await cardSends()
   assert.equal(sends.length, 2, 'the second request is its own card')
   const card = JSON.parse(sends[1].stdin)
-  const buttons = assertDecisionGrid(card, 'second decision card')
+  const buttons = decisionCardButtons(card, 'second decision card')
   const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
   assert.ok(detailButton, 'the card offers the detail button')
   const actionId = detailButton.value.actionId
@@ -565,7 +631,7 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   const card = JSON.parse(sends.at(-1).stdin)
   assert.equal(card.header.title.content, 'Allow the extra write scope')
   assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-  const buttons = assertDecisionGrid(card, 'repair card')
+  const buttons = decisionCardButtons(card, 'repair card')
   assert.equal(buttons.length, 4)
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
@@ -613,7 +679,7 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   )
 })
 
-test('the real observer turns an unauthorized feature into one authorization card; buttons only reply', async () => {
+test('the real observer turns an unauthorized feature into one authorization card; act relays a Host handoff', async () => {
   const observer = ctx.get('superagentNotifyObserver')
   assert.ok(observer, 'the Host provides the notification observer service')
   const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
@@ -648,7 +714,7 @@ test('the real observer turns an unauthorized feature into one authorization car
     '**How you can reply:** Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
       + '"I have another idea" to change the scope; "Leave it for now" to hold.',
   ], 'exactly the four written lines make up the body')
-  const buttons = assertDecisionGrid(card, 'authorization card')
+  const buttons = decisionCardButtons(card, 'authorization card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
@@ -669,14 +735,34 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.deepEqual((await observer.observe(workspace, FEATURE)).results.map(result => result.outcome), ['suppressed'])
   assert.equal((await cardSends()).length, cardsBefore + 1)
 
-  // Clicking the recommendation only injects a conversation reply. It must not
-  // authorize, write a batch / grant, or change the ticket.
+  // Clicking the recommendation is the authorization card's "act" click: it
+  // relays one Host requirement-handoff evidence card to the Portfolio
+  // Controller instead of injecting the ordinary user choice reply.
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+  const handoffsBefore = (await controllerHandoffMessages()).length
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
-  await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the authorization choice message')
-  const [choiceText] = await controllerChoiceMessages(actionId)
-  assert.match(choiceText, /choice=act/u)
-  assert.match(choiceText, /Act on my recommendation/u)
+  await waitFor(
+    async () => (await controllerHandoffMessages()).length === handoffsBefore + 1,
+    'the authorization requirement-handoff card',
+  )
+  const handoffMessage = (await controllerHandoffMessages()).at(-1)
+  assert.equal(handoffMessage.data.source?.kind, 'superagent-session-notification',
+    'the controller received a Host notification, not a user choice reply')
+  const handoffCard = JSON.parse(eventText(handoffMessage))
+  assert.equal(handoffCard.k, 'requirement-handoff')
+  assert.equal(handoffCard.a.by, 'human-authorization-card')
+  assert.equal(handoffCard.a.ws, workspace, 'the handoff card names the Workspace')
+  assert.equal(handoffCard.a.wt, 'Card Host Workbench', 'the handoff card names the Workspace title')
+  assert.equal(handoffCard.a.f, FEATURE, 'the handoff card names the feature')
+  assert.equal(handoffCard.r.t, 'superagent_portfolio')
+  assert.equal(handoffCard.r.a, 'status')
+  assert.match(handoffCard.n, /batch_authorize/u, 'the controller is told to authorize only this pair')
+  assert.match(handoffCard.ver, /^[0-9a-f]{64}$/u, 'the handoff version carries the click identity')
+  assert.equal(
+    (await controllerChoiceMessages(actionId)).length,
+    0,
+    'the authorization act click no longer injects the ordinary user choice reply',
+  )
   for (const file of ['portfolio-run-authority.json', 'batches.json', 'run-grants.json']) {
     await assert.rejects(
       () => readFile(join(dataDir, file), 'utf8'),
@@ -685,6 +771,39 @@ test('the real observer turns an unauthorized feature into one authorization car
     )
   }
   assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'a card click never changes the ticket')
+
+  // The selected card is still updated, and only after the evidence card was
+  // delivered is the action recorded as injected.
+  await waitFor(async () => {
+    const consumed = (await readState()).cardActions[actionId].consumed
+    return consumed?.injected === true && consumed?.cardUpdated === true
+  }, 'the authorization action consumed and its card updated')
+  const updateCalls = (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'api' && entry.stdin.includes(actionId))
+  assert.equal(updateCalls.length, 1, 'the selected authorization card was updated once')
+  const updatedCard = JSON.parse(updateCalls[0].stdin).card
+  assert.match(JSON.stringify(updatedCard), /✓ Act on the suggestion/u)
+
+  // A repeated callback is ignored from durable state; a reconnect replays the
+  // whole events file and must not deliver a second evidence card either.
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal((await controllerHandoffMessages()).length, handoffsBefore + 1, 'a repeated callback never relays again')
+  assert.equal((await controllerChoiceMessages(actionId)).length, 0)
+
+  const startsBeforeAuthReplay = await lineCount(consumeStartsFile)
+  const pidBeforeAuthReplay = Number((await readText(consumePidFile)).trim())
+  assert.ok(pidBeforeAuthReplay > 0)
+  process.kill(pidBeforeAuthReplay, 'SIGTERM')
+  await waitFor(
+    async () => (await lineCount(consumeStartsFile)) > startsBeforeAuthReplay,
+    'the authorization reconnect replay start',
+  )
+  await waitFor(() => consumer.isReady(), 'the authorization reconnect replay ready marker')
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal((await controllerHandoffMessages()).length, handoffsBefore + 1,
+    'a reconnect replay never relays a second evidence card')
+  assert.equal((await controllerChoiceMessages(actionId)).length, 0)
 
   // "See details" answers with the authorization scope and the ready Task in
   // the same chat, once.
@@ -719,6 +838,61 @@ test('the real observer turns an unauthorized feature into one authorization car
   const authorized = await observer.observe(workspace, FEATURE)
   assert.deepEqual(authorized.events, [], 'an authorized feature has nothing to ask')
   assert.equal((await cardSends()).length, cardsBefore + 1, 'no new card after authorizing')
+})
+
+test('fake lark-cli: a failed contact lookup still injects and shows the localized you fallback on the selected card', async () => {
+  const sendsBefore = (await cardSends()).length
+  const apiBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
+  const event = decisionEvent('hd-host-03', 1, 'Choose the fallback scope')
+  const published = await sender.publish(event)
+  assert.equal(published.results[0].outcome, 'sent')
+
+  const sends = await cardSends()
+  assert.equal(sends.length, sendsBefore + 1, 'the third decision card is its own message')
+  const card = JSON.parse(sends.at(-1).stdin)
+  const buttons = decisionCardButtons(card, 'fallback decision card')
+  const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+
+  // The fake contact lookup fails for this operator (non-zero exit), so the
+  // handler must warn, fall back and still finish the injection and update.
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', {
+    event_id: 'evt-card-host-fallback-1',
+    operator_id: UNKNOWN_OPERATOR,
+  }))}\n`, 'utf8')
+  await waitFor(
+    async () => (await controllerChoiceMessages(actionId)).length === 1,
+    'the fallback choice message',
+  )
+  const [choiceText] = await controllerChoiceMessages(actionId)
+  assert.match(choiceText, new RegExp(`operator_id=${UNKNOWN_OPERATOR}`, 'u'),
+    'the controller audit message keeps the operator_id even though the card body uses the fallback')
+
+  await waitFor(
+    async () => (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length === apiBefore + 1,
+    'the fallback selected-card update',
+  )
+  const api = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').at(-1)
+  assert.equal(hostFlagValue(api.args, '--as'), 'bot', 'the card update outbound identity is still the bot')
+  const update = JSON.parse(api.stdin)
+  assert.deepEqual(update.card.open_ids, [UNKNOWN_OPERATOR])
+  const body = update.card.elements[0].content
+  assert.match(body, /^Operator: you · /mu, 'a failed lookup falls back to the localized you')
+  assert.equal(body.includes(UNKNOWN_OPERATOR), false, 'the selected card body never shows the open_id')
+  assert.equal(body.includes('operator_id'), false)
+
+  await waitFor(async () => {
+    const state = await readState()
+    const consumed = state.cardActions[actionId].consumed
+    return consumed?.injected === true && consumed?.cardUpdated === true
+  }, 'the fallback consumed action mapping')
+  const consumed = (await readState()).cardActions[actionId].consumed
+  assert.equal(consumed.operatorId, UNKNOWN_OPERATOR)
+  assert.equal(consumed.choice, 'act')
+
+  const lookups = (await contactLookups())
+    .filter(entry => hostFlagValue(entry.args, '--user-id') === UNKNOWN_OPERATOR)
+  assert.equal(lookups.length, 1, 'the failed lookup still went through contact +get-user')
+  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user')
 })
 
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {

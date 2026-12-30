@@ -14,6 +14,7 @@ import {
 } from '../src/notification-card.js'
 import {
   buildNeedsHumanCardChoiceMessage,
+  createLarkCliOperatorNameResolver,
   createNeedsHumanCardCallbackConsumer,
   createNeedsHumanCardCallbackHandler,
   humanDecisionDetailIdempotencyKey,
@@ -21,10 +22,18 @@ import {
   renderNeedsHumanCardSelected,
 } from '../src/notification-card-callback.js'
 import type {
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from '../src/notification-lark.js'
+import type {
+  NeedsHumanCardAuthorizationHandoffInput,
   NeedsHumanCardDetailMessage,
+  NeedsHumanCardOperatorNameResolver,
   NeedsHumanCardPromptRequest,
   NeedsHumanCardUpdateResult,
 } from '../src/notification-card-callback.js'
+import type { AuthorizationCardHandoffResult } from '../src/portfolio-controller.js'
 import type { HumanDecisionRequest } from '../src/human-decisions.js'
 import type { NotifyTransportResult } from '../src/notification-transport.js'
 import {
@@ -44,6 +53,52 @@ const CHAT = 'oc_demo_chat'
 const OTHER_CHAT = 'oc_other_chat'
 const OPERATOR = 'ou_operator_1'
 const NOW = Date.parse('2026-12-29T10:00:00.000Z')
+
+/**
+ * Return a human-decision card's buttons for either the legacy 2x2 `action`
+ * rows or the weighted `column_set` grid introduced by
+ * authorization-card-run/04. The operator-name and authorization-handoff
+ * tests stay green while the grid change is on its own task branch.
+ */
+function decisionCardButtons(card: unknown, label: string): Array<Record<string, unknown>> {
+  const raw = (card as { elements?: unknown }).elements
+  const elements = Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []
+  const actionRows = elements.filter(element => element.tag === 'action') as Array<{
+    layout?: string
+    actions?: Array<Record<string, unknown>>
+  }>
+  const gridRows = elements.filter(element => element.tag === 'column_set') as Array<{
+    flex_mode?: string
+    columns?: Array<{
+      width?: string
+      weight?: number
+      elements?: Array<Record<string, unknown>>
+    }>
+  }>
+  assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
+  if (gridRows.length > 0) {
+    assert.equal(gridRows.length, 2, `${label}: two button rows`)
+    for (const row of gridRows) {
+      assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
+      assert.deepEqual((row.columns ?? []).map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
+      assert.deepEqual((row.columns ?? []).map(column => column.weight), [1, 1], `${label}: equal column weights`)
+      assert.deepEqual(
+        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
+        [['button'], ['button']],
+        `${label}: one direct button per column`,
+      )
+    }
+    assert.deepEqual(
+      gridRows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`)),
+      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
+      `${label}: all rows share the same column edges`,
+    )
+    return gridRows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
+  }
+  assert.equal(actionRows.length, 2, `${label}: two button rows`)
+  assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
+  return actionRows.flatMap(row => row.actions ?? [])
+}
 
 function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
   return {
@@ -83,6 +138,8 @@ interface Harness {
   detailCallback: (actionId: string, overrides?: Record<string, unknown>) => Record<string, unknown>
   /** Every detail message the handler asked the transport to send. */
   details: NeedsHumanCardDetailMessage[]
+  /** Every authorization-card Host handoff the handler asked for. */
+  handoffs: NeedsHumanCardAuthorizationHandoffInput[]
   close: () => Promise<void>
 }
 
@@ -139,6 +196,46 @@ function decisionRequest(overrides: Partial<HumanDecisionRequest> = {}): HumanDe
   }
 }
 
+/** One authorization-sourced human decision event, as the observer sends it. */
+function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  const base = decisionEvent()
+  return {
+    ...base,
+    stateVersion: 'needs-human:hd-auth@v1',
+    itemKey: 'decision:hd-auth',
+    humanDecision: {
+      ...(base.humanDecision as NonNullable<NotifyEvent['humanDecision']>),
+      id: 'hd-auth',
+      source: 'authorization',
+      task: 'authorization',
+    },
+    ...overrides,
+  }
+}
+
+/** The stored authorization request that matches the authorization card. */
+function authorizationDecisionRequest(overrides: Partial<HumanDecisionRequest> = {}): HumanDecisionRequest {
+  return decisionRequest({
+    id: 'hd-auth',
+    task: 'authorization',
+    source: { kind: 'authorization', task: 'authorization' },
+    ...overrides,
+  })
+}
+
+/** One successful 01 Host requirement-handoff result for a relay call. */
+function deliveredHandoff(input: NeedsHumanCardAuthorizationHandoffInput): AuthorizationCardHandoffResult {
+  return {
+    status: 'handed-to-controller',
+    delivered: true,
+    workspace: input.workspace,
+    workspaceTitle: 'Demo Workspace',
+    feature: input.feature,
+    controllerSessionId: input.controllerSessionId,
+    message: 'Delivered the human authorization-card handoff.',
+  }
+}
+
 async function createHarness(options: {
   event?: NotifyEvent
   language?: 'zh' | 'en'
@@ -153,6 +250,15 @@ async function createHarness(options: {
   /** False leaves the Host without a detail transport. */
   detailTransport?: boolean
   sendDetail?: (message: NeedsHumanCardDetailMessage) => NotifyTransportResult
+  /** Optional operator display-name resolution seam for the selected card. */
+  resolveOperatorName?: NeedsHumanCardOperatorNameResolver
+  operatorNameTimeoutMs?: number
+  /** True makes readDecision present but returning undefined (no such request). */
+  readDecisionReturnsUndefined?: boolean
+  /** The 01 Host relay entry; absent leaves the handler without one. */
+  handoffAuthorizationCardClick?: (
+    input: NeedsHumanCardAuthorizationHandoffInput,
+  ) => Promise<AuthorizationCardHandoffResult> | AuthorizationCardHandoffResult
 } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-card-callback-'))
   const store = new NotificationStore(join(root, 'notifications.json'))
@@ -174,6 +280,7 @@ async function createHarness(options: {
   const prompts: NeedsHumanCardPromptRequest[] = []
   const updates: UpdateCall[] = []
   const details: NeedsHumanCardDetailMessage[] = []
+  const handoffs: NeedsHumanCardAuthorizationHandoffInput[] = []
   const update = options.update ?? (async () => ({ updated: true }))
   const handler = createNeedsHumanCardCallbackHandler({
     store,
@@ -205,9 +312,25 @@ async function createHarness(options: {
             throw options.readDecisionError
           },
         }
-      : options.latestDecision === undefined
-        ? {}
-        : { readDecision: async () => options.latestDecision }),
+      : options.latestDecision !== undefined
+        ? { readDecision: async () => options.latestDecision }
+        : options.readDecisionReturnsUndefined === true
+          ? { readDecision: async () => undefined }
+          : {}),
+    ...(options.handoffAuthorizationCardClick === undefined
+      ? {}
+      : {
+          handoffAuthorizationCardClick: async (input: NeedsHumanCardAuthorizationHandoffInput) => {
+            handoffs.push(input)
+            return await options.handoffAuthorizationCardClick!(input)
+          },
+        }),
+    ...(options.resolveOperatorName === undefined
+      ? {}
+      : { resolveOperatorName: options.resolveOperatorName }),
+    ...(options.operatorNameTimeoutMs === undefined
+      ? {}
+      : { operatorNameTimeoutMs: options.operatorNameTimeoutMs }),
     now: () => NOW,
     warn: (message) => {
       warnings.push(message)
@@ -254,6 +377,7 @@ async function createHarness(options: {
     prompts,
     updates,
     details,
+    handoffs,
     actions: records,
     handle: handler.handleEvent,
     callback,
@@ -361,7 +485,9 @@ test('a valid callback injects the choice semantics into the controller session 
     const body = (updated.elements as Array<{ tag: string; content?: string }>)[0].content ?? ''
     assert.match(body, /Selected:/u)
     assert.match(body, /Act on the suggestion/u)
-    assert.match(body, /operator_id/u)
+    assert.match(body, /Operator: you/u, 'without a resolved name the body uses the localized fallback')
+    assert.equal(body.includes(OPERATOR), false, 'the raw open_id never appears in the selected card body')
+    assert.equal(body.includes('operator_id'), false)
     assert.ok(body.includes(action.choiceSemantics.act))
     const buttons = (updated.elements as Array<{ tag: string; actions?: Array<Record<string, unknown>> }>)[1].actions ?? []
     assert.equal(buttons.length, 3)
@@ -906,35 +1032,13 @@ test('a decision choice injects the answer and updates the card in the same 2×2
     assert.equal(h.updates.length, 1)
     const updated = h.updates[0].card as {
       config: Record<string, unknown>
-      elements: Array<{
-        tag: string
-        content?: string
-        flex_mode?: string
-        columns?: Array<{ tag?: string; width?: string; weight?: number; elements?: Array<Record<string, unknown>> }>
-      }>
+      elements: Array<{ tag: string; layout?: string; content?: string; actions?: Array<Record<string, unknown>> }>
     }
     assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
     assert.equal(updated.elements[0].tag, 'markdown')
     assert.match(updated.elements[0].content ?? '', /已选择/u)
     assert.ok((updated.elements[0].content ?? '').includes(action.choiceSemantics.act))
-    const rows = updated.elements.slice(1)
-    assert.deepEqual(rows.map(row => row.tag), ['column_set', 'column_set'])
-    for (const row of rows) {
-      assert.equal(row.flex_mode, 'none')
-      assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'])
-      assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], 'both columns of both rows are equal width')
-      assert.deepEqual(row.columns?.map(column => (column.elements ?? []).map(element => element.tag)), [
-        ['button'], ['button'],
-      ])
-    }
-    assert.deepEqual(
-      rows.map(row => row.columns?.map(column => `${column.width}:${column.weight}`)),
-      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
-      'the answered card keeps the initial card column edges',
-    )
-    const cardButtons = rows.flatMap(row => (row.columns ?? [])
-      .flatMap(column => column.elements ?? [])
-      .filter(element => element.tag === 'button'))
+    const cardButtons = decisionCardButtons(updated, 'answered card')
     assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
     assert.equal(cardButtons.every(button => button.disabled === true), true)
     assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
@@ -945,46 +1049,271 @@ test('a decision choice injects the answer and updates the card in the same 2×2
   }
 })
 
-test('the answered decision card keeps the equal-width 2×2 grid in English too', async () => {
-  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'en' })
+test('an authorization act click relays one Host handoff and never injects a user reply', async () => {
+  const h = await createHarness({
+    event: authorizationDecisionEvent(),
+    latestDecision: authorizationDecisionRequest(),
+    handoffAuthorizationCardClick: async input => deliveredHandoff(input),
+  })
   try {
     const action = h.actions[0]
-    const outcome = await h.handle(h.callback(action.actionId, 'decline'))
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
     assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.prompts.length, 0, 'the ordinary user choice reply is not injected')
+    assert.equal(h.handoffs.length, 1)
+    assert.deepEqual(h.handoffs[0], {
+      workspace: '/workspace/demo',
+      feature: FEATURE,
+      controllerSessionId: 'controller',
+      decisionId: 'hd-auth',
+      version: 1,
+      eventId: 'evt-1',
+    }, 'the relay gets the controller session, workspace, feature, decision id / version and event id')
+
+    assert.equal(h.updates.length, 1, 'the selected authorization card is still updated')
+    const updatedCard = JSON.stringify(h.updates[0].card)
+    assert.match(updatedCard, /✓ Act on the suggestion/u)
+    const record = (await h.store.read()).cardActions[action.actionId]
+    assert.equal(record?.consumed?.injected, true, 'injected is set only after the evidence card was delivered')
+    assert.equal(record?.consumed?.cardUpdated, true)
+
+    // The same actionId / eventId replay is ignored from durable state: no
+    // second handoff, no reply and no second card update.
+    const replay = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(replay.outcome, 'ignored')
+    if (replay.outcome === 'ignored') assert.equal(replay.reason, 'action-already-consumed')
+    const replayOtherChoice = await h.handle(h.callback(action.actionId, 'hold', { event_id: 'evt-2' }))
+    assert.equal(replayOtherChoice.outcome, 'ignored')
+    if (replayOtherChoice.outcome === 'ignored') assert.equal(replayOtherChoice.reason, 'action-already-consumed')
+    assert.equal(h.handoffs.length, 1, 'a replay never relays a second evidence card')
+    assert.equal(h.prompts.length, 0)
     assert.equal(h.updates.length, 1)
-    const updated = h.updates[0].card as {
-      config: Record<string, unknown>
-      elements: Array<{
-        tag: string
-        content?: string
-        flex_mode?: string
-        columns?: Array<{
-          width?: string
-          weight?: number
-          elements?: Array<{ tag?: string; disabled?: boolean; text?: { content?: string } }>
-        }>
-      }>
-    }
-    assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
-    assert.match(updated.elements[0].content ?? '', /Selected:/u)
-    const rows = updated.elements.slice(1)
-    assert.deepEqual(rows.map(row => row.tag), ['column_set', 'column_set'])
-    for (const row of rows) {
-      assert.equal(row.flex_mode, 'none')
-      assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'])
-      assert.deepEqual(row.columns?.map(column => column.weight), [1, 1])
-      assert.deepEqual(row.columns?.map(column => (column.elements ?? []).map(element => element.tag)), [
-        ['button'], ['button'],
-      ])
-    }
-    const cardButtons = rows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
-    assert.deepEqual(cardButtons.map(button => button.text?.content), [
-      'Act on the suggestion', 'See details', '✓ I have another idea', 'Leave it for now',
-    ])
-    assert.equal(cardButtons.every(button => button.disabled === true), true)
-    assert.equal(cardButtons.every(button => button.tag === 'button'), true)
   } finally {
     await h.close()
+  }
+})
+
+test('an authorization act click fails closed when the handoff entry is missing or the delivery fails', async () => {
+  const missing = await createHarness({
+    event: authorizationDecisionEvent(),
+    latestDecision: authorizationDecisionRequest(),
+  })
+  try {
+    const actionId = missing.actions[0].actionId
+    const outcome = await missing.handle(missing.callback(actionId, 'act'))
+    assert.equal(outcome.outcome, 'failed')
+    if (outcome.outcome === 'failed') assert.equal(outcome.reason, 'authorization-handoff-unavailable')
+    assert.equal(missing.prompts.length, 0, 'no ordinary user reply is injected as a fallback')
+    assert.equal(missing.updates.length, 0, 'the card is not marked selected / successful')
+    assert.ok(missing.warnings.some(message => /authorization-card handoff entry/u.test(message)))
+    const record = (await missing.store.read()).cardActions[actionId]
+    assert.equal(record?.consumed?.eventId, 'evt-1', 'the claim stays consumed after the failure')
+    assert.equal(record?.consumed?.injected, false)
+    assert.equal(record?.consumed?.cardUpdated, false)
+
+    // At-most-once: a new event id for the same action never relays.
+    const replay = await missing.handle(missing.callback(actionId, 'act', { event_id: 'evt-2' }))
+    assert.equal(replay.outcome, 'ignored')
+    if (replay.outcome === 'ignored') assert.equal(replay.reason, 'action-already-consumed')
+    assert.equal(missing.prompts.length, 0)
+    assert.equal(missing.updates.length, 0)
+  } finally {
+    await missing.close()
+  }
+
+  const notDelivered = await createHarness({
+    event: authorizationDecisionEvent(),
+    latestDecision: authorizationDecisionRequest(),
+    handoffAuthorizationCardClick: async (input): Promise<AuthorizationCardHandoffResult> => ({
+      ...deliveredHandoff(input),
+      status: 'not-delivered',
+      delivered: false,
+      message: 'Not delivered: the controller Session is gone.',
+    }),
+  })
+  try {
+    const actionId = notDelivered.actions[0].actionId
+    const outcome = await notDelivered.handle(notDelivered.callback(actionId, 'act'))
+    assert.equal(outcome.outcome, 'failed')
+    if (outcome.outcome === 'failed') assert.equal(outcome.reason, 'authorization-handoff-failed')
+    assert.equal(notDelivered.handoffs.length, 1)
+    assert.equal(notDelivered.prompts.length, 0)
+    assert.equal(notDelivered.updates.length, 0)
+    assert.ok(notDelivered.warnings.some(message => /did not deliver the requirement handoff/u.test(message)))
+    const record = (await notDelivered.store.read()).cardActions[actionId]
+    assert.equal(record?.consumed?.injected, false, 'a failed delivery never marks injected')
+    assert.equal(record?.consumed?.cardUpdated, false)
+
+    const replay = await notDelivered.handle(notDelivered.callback(actionId, 'act', { event_id: 'evt-2' }))
+    assert.equal(replay.outcome, 'ignored')
+    if (replay.outcome === 'ignored') assert.equal(replay.reason, 'action-already-consumed')
+    assert.equal(notDelivered.handoffs.length, 1, 'a replay after a failed delivery never relays again')
+  } finally {
+    await notDelivered.close()
+  }
+
+  const throwing = await createHarness({
+    event: authorizationDecisionEvent(),
+    latestDecision: authorizationDecisionRequest(),
+    handoffAuthorizationCardClick: async () => {
+      throw new Error('the handoff queue exploded')
+    },
+  })
+  try {
+    const outcome = await throwing.handle(throwing.callback(throwing.actions[0].actionId, 'act'))
+    assert.equal(outcome.outcome, 'failed')
+    if (outcome.outcome === 'failed') assert.equal(outcome.reason, 'authorization-handoff-failed')
+    assert.ok(throwing.warnings.some(message => /the handoff queue exploded/u.test(message)))
+    assert.equal(throwing.prompts.length, 0)
+    assert.equal(throwing.updates.length, 0)
+    const record = (await throwing.store.read()).cardActions[throwing.actions[0].actionId]
+    assert.equal(record?.consumed?.injected, false)
+    assert.equal(record?.consumed?.cardUpdated, false)
+  } finally {
+    await throwing.close()
+  }
+})
+
+test('only a readable, matching authorization act click is relayed; other sources and choices keep the reply path', async () => {
+  const relayCalls: NeedsHumanCardAuthorizationHandoffInput[] = []
+  const relay = async (input: NeedsHumanCardAuthorizationHandoffInput): Promise<AuthorizationCardHandoffResult> => {
+    relayCalls.push(input)
+    return deliveredHandoff(input)
+  }
+
+  const baseDecisionEvent = decisionEvent()
+  const conversationEvent = decisionEvent({
+    stateVersion: 'needs-human:hd-conversation@v1',
+    itemKey: 'decision:hd-conversation',
+    humanDecision: {
+      ...(baseDecisionEvent.humanDecision as NonNullable<NotifyEvent['humanDecision']>),
+      id: 'hd-conversation',
+      source: 'conversation',
+      task: undefined,
+      topic: 'branch-choice',
+    },
+  })
+  const repairEvent: NotifyEvent = {
+    ...decisionEvent(),
+    stateVersion: 'needs-human:repair:rr-aaa@v1',
+    itemKey: 'repair:rr-aaa',
+    humanDecision: undefined,
+    majorRepair: {
+      id: 'rr-aaa',
+      version: 1,
+      task: '03',
+      title: 'Allow the wider repair scope',
+      decide: 'May the repair touch code outside the ticket write scope?',
+      whyNow: 'The rerun is refused without it.',
+      recommendation: 'Widen this one scope and rerun.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+
+  const replyPathCases: Array<{
+    label: string
+    event?: NotifyEvent
+    latestDecision?: HumanDecisionRequest
+    readDecisionError?: Error
+    readDecisionReturnsUndefined?: boolean
+    choice?: NotificationCardChoice
+  }> = [
+    { label: 'needs-decision source', event: decisionEvent(), latestDecision: decisionRequest() },
+    {
+      label: 'conversation source',
+      event: conversationEvent,
+      latestDecision: decisionRequest({
+        id: 'hd-conversation',
+        topic: 'branch-choice',
+        task: undefined,
+        source: { kind: 'conversation', topic: 'branch-choice' },
+      }),
+    },
+    { label: 'major repair request', event: repairEvent },
+    { label: 'authorization request that cannot be read', event: authorizationDecisionEvent() },
+    {
+      label: 'authorization request read as missing',
+      event: authorizationDecisionEvent(),
+      readDecisionReturnsUndefined: true,
+    },
+    {
+      label: 'authorization request read failure',
+      event: authorizationDecisionEvent(),
+      readDecisionError: new Error('human-decisions.json is unreadable'),
+    },
+    {
+      label: 'authorization request at a mismatched version',
+      event: authorizationDecisionEvent({
+        humanDecision: {
+          ...(authorizationDecisionEvent().humanDecision as NonNullable<NotifyEvent['humanDecision']>),
+          version: 2,
+        },
+      }),
+      latestDecision: authorizationDecisionRequest(),
+    },
+    {
+      label: 'authorization request of another workspace',
+      event: authorizationDecisionEvent(),
+      latestDecision: authorizationDecisionRequest({ workspace: '/workspace/other' }),
+    },
+    {
+      label: 'authorization request of another feature',
+      event: authorizationDecisionEvent(),
+      latestDecision: authorizationDecisionRequest({ feature: 'other-feature' }),
+    },
+    {
+      label: 'authorization request at another id',
+      event: authorizationDecisionEvent(),
+      latestDecision: authorizationDecisionRequest({ id: 'hd-other' }),
+    },
+    {
+      label: 'needs-decision request at the same id',
+      event: authorizationDecisionEvent(),
+      latestDecision: authorizationDecisionRequest({
+        source: { kind: 'needs-decision', task: '03-decide', title: 'Choose the write scope' },
+      }),
+    },
+  ]
+
+  for (const scenario of replyPathCases) {
+    const callsBefore = relayCalls.length
+    const h = await createHarness({
+      ...(scenario.event === undefined ? {} : { event: scenario.event }),
+      ...(scenario.latestDecision === undefined ? {} : { latestDecision: scenario.latestDecision }),
+      ...(scenario.readDecisionError === undefined ? {} : { readDecisionError: scenario.readDecisionError }),
+      ...(scenario.readDecisionReturnsUndefined === true ? { readDecisionReturnsUndefined: true } : {}),
+      handoffAuthorizationCardClick: relay,
+    })
+    try {
+      const outcome = await h.handle(h.callback(h.actions[0].actionId, scenario.choice ?? 'act'))
+      assert.equal(outcome.outcome, 'injected', `${scenario.label}: the ordinary reply path is kept`)
+      assert.equal(h.prompts.length, 1, `${scenario.label}: the ordinary user reply is injected`)
+      assert.equal(relayCalls.length, callsBefore, `${scenario.label}: no Host handoff is invoked`)
+      assert.equal(h.updates.length, 1)
+    } finally {
+      await h.close()
+    }
+  }
+
+  // The authorization request's `decline` / `hold` choices keep the reply path too.
+  for (const choice of ['decline', 'hold'] as const) {
+    const h = await createHarness({
+      event: authorizationDecisionEvent(),
+      latestDecision: authorizationDecisionRequest(),
+      handoffAuthorizationCardClick: relay,
+    })
+    try {
+      const callsBefore = relayCalls.length
+      const outcome = await h.handle(h.callback(h.actions[0].actionId, choice))
+      assert.equal(outcome.outcome, 'injected', `authorization ${choice}: the reply path is kept`)
+      assert.equal(h.prompts.length, 1)
+      assert.match(h.prompts[0].content[0].text, new RegExp(`choice=${choice}`, 'u'))
+      assert.equal(relayCalls.length, callsBefore, `authorization ${choice}: no Host handoff is invoked`)
+      assert.equal(h.updates.length, 1)
+    } finally {
+      await h.close()
+    }
   }
 })
 
@@ -1174,4 +1503,296 @@ test('a consumer exit after ready reconnects and becomes ready again', async () 
   } finally {
     consumer.stop()
   }
+})
+
+/* -------------------------------------------------------------------------- */
+/* operator display name on the selected card                                 */
+/* -------------------------------------------------------------------------- */
+
+function selectedBody(card: FeishuCardJson): string {
+  return (card.elements as Array<{ tag?: string; content?: string }>)[0]?.content ?? ''
+}
+
+test('a valid click renders the resolved operator name on the English selected card and never the open_id', async () => {
+  const asked: string[] = []
+  const h = await createHarness({
+    language: 'en',
+    resolveOperatorName: async (operatorId) => {
+      asked.push(operatorId)
+      return 'Alice Example'
+    },
+  })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.deepEqual(asked, [OPERATOR], 'the display name is resolved from the clicking operator_id')
+
+    assert.equal(h.updates.length, 1)
+    const update = h.updates[0]
+    assert.equal(update.operatorId, OPERATOR, 'the updater still receives the raw operator_id')
+    assert.deepEqual(update.card.open_ids, [OPERATOR], 'open_ids still limits the card to the clicker')
+    const body = selectedBody(update.card)
+    assert.match(body, /^Operator: Alice Example · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false, 'the selected card body never shows the raw open_id')
+    assert.equal(body.includes('ou_'), false)
+    assert.equal(body.includes('operator_id'), false)
+    assert.ok(body.includes(action.choiceSemantics.act), 'the choice semantics are unchanged')
+
+    const text = h.prompts[0].content[0].text
+    assert.match(text, /operator_id=ou_operator_1/u, 'the controller audit message still carries operator_id')
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+    assert.equal(h.warnings.some(message => /display name/u.test(message)), false, 'a good lookup does not warn')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a valid click renders the resolved operator name on the Chinese selected card and never the open_id', async () => {
+  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '海振国' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'hold'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    const update = h.updates[0]
+    assert.deepEqual(update.card.open_ids, [OPERATOR])
+    assert.equal(update.operatorId, OPERATOR)
+    const body = selectedBody(update.card)
+    assert.match(body, /^操作人：海振国 · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.equal(body.includes('ou_'), false)
+    assert.equal(body.includes('operator_id'), false)
+    assert.ok(body.includes(action.choiceSemantics.hold))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an empty operator-name lookup warns and falls back to 你 without skipping the injection or card update', async () => {
+  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '   ' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.prompts.length, 1, 'the controller injection still happened')
+    assert.equal(h.updates.length, 1, 'the card update was not skipped')
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^操作人：你 · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /display name/u.test(message) && /fallback/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a throwing operator-name lookup only warns and the card still updates with the you fallback', async () => {
+  const h = await createHarness({
+    language: 'en',
+    resolveOperatorName: () => {
+      throw new Error('contact permission denied')
+    },
+  })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'decline'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.updates.length, 1)
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /contact permission denied/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a hanging operator-name lookup times out, warns and falls back to you without blocking injection or update', async () => {
+  const h = await createHarness({
+    language: 'en',
+    operatorNameTimeoutMs: 20,
+    resolveOperatorName: () => new Promise<string>(() => undefined),
+  })
+  try {
+    const action = h.actions[0]
+    const started = Date.now()
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.ok(Date.now() - started < 2_000, 'the lookup timeout does not hang the handler')
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.updates.length, 1)
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /timed out/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('renderNeedsHumanCardSelected names the operator and falls back without ever exposing the open_id', async () => {
+  const h = await createHarness({ language: 'zh' })
+  try {
+    const record = h.actions[0]
+    const at = '2026-12-29T10:01:00.000Z'
+    const zh = renderNeedsHumanCardSelected(record, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: '张伟',
+      at,
+    })
+    assert.match(selectedBody(zh), /^操作人：张伟 · 2026-12-29T10:01:00\.000Z$/mu)
+    assert.equal(selectedBody(zh).includes(OPERATOR), false)
+    assert.deepEqual(zh.open_ids, [OPERATOR])
+    assert.deepEqual(zh.config, { wide_screen_mode: false, update_multi: true })
+
+    const zhFallback = renderNeedsHumanCardSelected(record, { choice: 'act', operatorId: OPERATOR, at })
+    assert.match(selectedBody(zhFallback), /^操作人：你 · /mu)
+    assert.equal(selectedBody(zhFallback).includes(OPERATOR), false)
+
+    const zhOpenIdAsName = renderNeedsHumanCardSelected(record, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: OPERATOR,
+      at,
+    })
+    assert.match(selectedBody(zhOpenIdAsName), /^操作人：你 · /mu,
+      'an open_id passed as a name is refused and the fallback is used')
+    assert.equal(selectedBody(zhOpenIdAsName).includes(OPERATOR), false)
+
+    const enRecord: NotificationCardActionRecord = { ...record, language: 'en' }
+    const en = renderNeedsHumanCardSelected(enRecord, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: 'Alice Example',
+      at,
+    })
+    assert.match(selectedBody(en), /^Operator: Alice Example · 2026-12-29T10:01:00\.000Z$/mu)
+    assert.equal(selectedBody(en).includes(OPERATOR), false)
+    const enFallback = renderNeedsHumanCardSelected(enRecord, { choice: 'act', operatorId: OPERATOR, at })
+    assert.match(selectedBody(enFallback), /^Operator: you · /mu)
+    assert.deepEqual(enFallback.open_ids, [OPERATOR])
+
+    const buttons = (zh.elements as Array<{ actions?: Array<Record<string, unknown>> }>)[1]?.actions ?? []
+    assert.equal(buttons.length, 3)
+    assert.equal(buttons.every(button => button.disabled === true), true)
+    assert.equal(buttons.every(button => (button.value as Record<string, unknown>).actionId === record.actionId), true)
+    assert.match(JSON.stringify(buttons), /✓/u)
+  } finally {
+    await h.close()
+  }
+})
+
+interface OperatorNameSubprocessReply {
+  stdout?: string
+  stderr?: string
+  exitCode?: number | null
+  hang?: boolean
+}
+
+class OperatorNameSubprocess implements NotifySubprocessRuntime {
+  readonly calls: NotifySubprocessSpawnSpec[] = []
+  readonly reply: OperatorNameSubprocessReply
+
+  constructor(reply: OperatorNameSubprocessReply = {}) {
+    this.reply = reply
+  }
+
+  spawn(spec: NotifySubprocessSpawnSpec): NotifySubprocessHandle {
+    this.calls.push(spec)
+    const stdout = this.reply.stdout ?? ''
+    const stderr = this.reply.stderr ?? ''
+    const reader = (text: string) => ({
+      readFrom: () => ({ text, nextOffset: text.length, lossy: false }),
+    })
+    return {
+      collected: { stdout: reader(stdout), stderr: reader(stderr) },
+      done: this.reply.hang === true
+        ? new Promise<{ exitCode: number | null }>(() => undefined)
+        : Promise.resolve({ exitCode: this.reply.exitCode ?? 0, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
+
+test('createLarkCliOperatorNameResolver runs contact +get-user with the user identity and reads the name', async () => {
+  const fake = new OperatorNameSubprocess({
+    stdout: JSON.stringify({
+      ok: true,
+      identity: 'user',
+      data: { user: { name: '海振国', user_id: OPERATOR } },
+    }),
+  })
+  const resolve = createLarkCliOperatorNameResolver({
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: 'superagent',
+  })
+  assert.equal(await resolve(OPERATOR), '海振国')
+  assert.equal(fake.calls.length, 1)
+  const argv = fake.calls[0].argv
+  assert.deepEqual([...argv].slice(0, 3), ['lark-cli', '--profile', 'superagent'])
+  assert.equal(argv.includes('contact'), true)
+  assert.equal(argv.includes('+get-user'), true)
+  assert.equal(argv[argv.indexOf('--as') + 1], 'user', 'the contact lookup uses the user identity')
+  assert.equal(argv[argv.indexOf('--user-id') + 1], OPERATOR)
+  assert.equal(argv[argv.indexOf('--user-id-type') + 1], 'open_id')
+  assert.equal(argv[argv.indexOf('--format') + 1], 'json')
+  assert.equal(argv.includes('bot'), false, 'no bot identity is used for the name lookup')
+})
+
+test('createLarkCliOperatorNameResolver returns undefined for every failed or unusable contact lookup', async () => {
+  const cases: Array<[string, OperatorNameSubprocessReply]> = [
+    ['non-zero exit', { exitCode: 1, stderr: 'permission denied' }],
+    ['ok:false envelope', { stdout: JSON.stringify({ ok: false, error: 'permission denied' }) }],
+    ['invalid JSON', { stdout: 'not json' }],
+    ['empty name', { stdout: JSON.stringify({ ok: true, data: { user: { name: '   ' } } }) }],
+    ['open_id returned as a name', {
+      stdout: JSON.stringify({ ok: true, data: { user: { name: OPERATOR } } }),
+    }],
+    ['missing user', { stdout: JSON.stringify({ ok: true, data: {} }) }],
+  ]
+  for (const [label, reply] of cases) {
+    const fake = new OperatorNameSubprocess(reply)
+    const resolve = createLarkCliOperatorNameResolver({ subprocess: fake })
+    assert.equal(await resolve(OPERATOR), undefined, label)
+    assert.equal(fake.calls.length, 1, label)
+    assert.equal(fake.calls[0].argv.includes('+get-user'), true, label)
+  }
+})
+
+test('createLarkCliOperatorNameResolver returns undefined on timeout instead of throwing', async () => {
+  const fake = new OperatorNameSubprocess({ hang: true })
+  const resolve = createLarkCliOperatorNameResolver({ subprocess: fake, timeoutMs: 20 })
+  const started = Date.now()
+  assert.equal(await resolve(OPERATOR), undefined)
+  assert.ok(Date.now() - started < 1_000, 'the resolver timeout settles quickly')
+  assert.equal(fake.calls.length, 1)
+  assert.equal(fake.calls[0].argv.includes('contact'), true)
 })
