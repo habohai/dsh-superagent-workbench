@@ -168,6 +168,14 @@ function cardButtons(card) {
     .flatMap(element => element.actions ?? [])
 }
 
+/** A human decision card's buttons (Card 2.0: body.elements → column_set → column). */
+function decisionCardButtons(card) {
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column => column.elements ?? []))
+    .filter(element => element.tag === 'button')
+}
+
 /** The checkers and submit button of a Card 2.0 multi-select question card. */
 function formOf(card) {
   const form = (card.body?.elements ?? []).find(element => element.tag === 'form')
@@ -574,16 +582,13 @@ test('the existing needs-human card callback still runs through the composed han
   const needsSend = sends.find(send => send.stdin.includes('Choose the write scope'))
   assert.ok(needsSend, 'the needs-human decision card was sent')
   const card = JSON.parse(needsSend.stdin)
-  const buttons = (card.elements ?? [])
-    .filter(element => element.tag === 'action' || element.tag === 'column_set')
-  const flat = buttons.flatMap(element => element.tag === 'action'
-    ? element.actions ?? []
-    : (element.columns ?? []).flatMap(column => column.elements ?? []))
-  const act = flat.find(button => button.value?.choice === 'act')
+  assert.equal(card.schema, '2.0', 'a human decision card is Card 2.0')
+  const act = decisionCardButtons(card)
+    .find(button => button.behaviors?.[0]?.value?.choice === 'act')
   assert.ok(act, 'the needs-human card has its act button')
 
   const before = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
-  const choiceActionId = act.value.actionId
+  const choiceActionId = act.behaviors[0].value.actionId
   await appendEvent(CARD_EVENT, {
     type: 'card.action.trigger',
     event_id: 'evt-needs-human-after-compose',
