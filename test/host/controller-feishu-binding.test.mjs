@@ -49,6 +49,19 @@ async function readInvocations(logPath) {
   }
 }
 
+/**
+ * Binding discovery is the bot-identity lookup plus the owner-p2p chat list.
+ * The controller inbound channel also runs `lark-cli event consume` against the
+ * same binary; those calls (and their reconnects) are not discovery and must
+ * not change the binding-call counts.
+ */
+async function readDiscoveryInvocations(logPath) {
+  const invocations = await readInvocations(logPath)
+  return invocations.filter(argv => (
+    argv.includes('/open-apis/bot/v3/info') || argv.includes('+chat-list')
+  ))
+}
+
 /** A fake lark-cli that answers bot lookup and returns one valid + two refused chats. */
 async function installFakeLarkCli(home) {
   const scriptDir = await mkdtemp(join(home, 'fake-lark-'))
@@ -252,8 +265,8 @@ test('a real Host seeds the own controller binding from the dedicated bot owner 
     assert.equal(state.binding.botOpenId, BOT_OPEN_ID)
     assert.equal(state.binding.source, 'initial')
 
-    const invocations = await readInvocations(fake.logPath)
-    assert.equal(invocations.length, 2, 'startup only runs the bot lookup and the p2p list')
+    const invocations = await readDiscoveryInvocations(fake.logPath)
+    assert.equal(invocations.length, 2, 'startup discovery only runs the bot lookup and the p2p list')
     assert.ok(invocations[0].includes('/open-apis/bot/v3/info'))
     assert.equal(flagValue(invocations[0], '--profile'), PROFILE)
     assert.equal(flagValue(invocations[0], '--as'), 'bot')
@@ -313,7 +326,7 @@ test('a restart keeps the own binding without rediscovery and an explicit unbind
 
   let host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
   try {
-    assert.equal((await readInvocations(fake.logPath)).length, 2, 'the first boot discovered the owner p2p')
+    assert.equal((await readDiscoveryInvocations(fake.logPath)).length, 2, 'the first boot discovered the owner p2p')
     const seeded = await readFile(bindingFile(fixture.dataDir), 'utf8')
     assert.equal(JSON.parse(seeded).status, 'bound')
   } finally {
@@ -325,7 +338,7 @@ test('a restart keeps the own binding without rediscovery and an explicit unbind
   await setControllerSession(fixture.dataDir, CONTROLLER_ID_2)
   host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
   try {
-    assert.equal((await readInvocations(fake.logPath)).length, 2, 'a restart does not rediscover the binding')
+    assert.equal((await readDiscoveryInvocations(fake.logPath)).length, 2, 'a restart does not rediscover the binding')
     const controllerHandle = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID_2)
     try {
       const status = await notifyStatus(host.ctx, controllerHandle.agent, fixture.workspace, FEATURE)
@@ -351,7 +364,7 @@ test('a restart keeps the own binding without rediscovery and an explicit unbind
   await setControllerSession(fixture.dataDir, CONTROLLER_ID_3)
   host = await bootHost(fixture.home, fake.scriptPath)
   try {
-    assert.equal((await readInvocations(fake.logPath)).length, 2, 'an unbind blocks the automatic restore discovery')
+    assert.equal((await readDiscoveryInvocations(fake.logPath)).length, 2, 'an unbind blocks the automatic restore discovery')
     const state = JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8'))
     assert.equal(state.status, 'unbound')
 
@@ -407,7 +420,7 @@ test('a real Host serves controller Feishu binding status, bind, rebind and unbi
   const fake = await installDynamicFakeLarkCli(fixture.home, [p2pChatRecord(CHAT_ID)])
   let host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
   try {
-    assert.equal((await readInvocations(fake.logPath)).length, 2, 'the first boot seeded the binding from the dedicated bot owner p2p')
+    assert.equal((await readDiscoveryInvocations(fake.logPath)).length, 2, 'the first boot seeded the binding from the dedicated bot owner p2p')
     const { controllerHandle, dlHandle } = await createAgents(host.ctx, fixture.workspace)
     try {
       // The model-facing workspace tool does not expose the binding actions:
@@ -436,12 +449,12 @@ test('a real Host serves controller Feishu binding status, bind, rebind and unbi
       assert.equal(status.value.profile, PROFILE)
       assert.deepEqual(status.value.candidates, [{ chatId: CHAT_ID, name: 'Dedicated bot' }])
       assert.equal(status.value.candidatesError, undefined)
-      assert.equal((await readInvocations(fake.logPath)).length, 4, 'status discovers the dedicated bot p2p list')
+      assert.equal((await readDiscoveryInvocations(fake.logPath)).length, 4, 'status discovers the dedicated bot p2p list')
 
       // A Domain Lead Session is not the controller: a readable refusal and
       // no lark-cli call, no write.
       const bindingBefore = await readFile(bindingFile(fixture.dataDir), 'utf8')
-      const spawnsBeforeRefusal = (await readInvocations(fake.logPath)).length
+      const spawnsBeforeRefusal = (await readDiscoveryInvocations(fake.logPath)).length
       const refusedStatus = await callPanel(host.ctx, dlHandle.agent, {
         action: 'controller-feishu-binding-status',
       })
@@ -458,7 +471,11 @@ test('a real Host serves controller Feishu binding status, bind, rebind and unbi
       })
       assert.equal(refusedUnbind.ok, false)
       assert.match(refusedUnbind.text, /not-main-session/)
-      assert.equal((await readInvocations(fake.logPath)).length, spawnsBeforeRefusal, 'refused Sessions never spawn discovery')
+      assert.equal(
+        (await readDiscoveryInvocations(fake.logPath)).length,
+        spawnsBeforeRefusal,
+        'refused Sessions never spawn discovery',
+      )
       assert.equal(await readFile(bindingFile(fixture.dataDir), 'utf8'), bindingBefore, 'refused Sessions never change the binding')
 
       // A chat that is not a dedicated-bot owner p2p candidate is refused.
@@ -527,11 +544,11 @@ test('a real Host serves controller Feishu binding status, bind, rebind and unbi
       await controllerHandle.dispose()
     }
 
-    const beforeRestart = (await readInvocations(fake.logPath)).length
+    const beforeRestart = (await readDiscoveryInvocations(fake.logPath)).length
     await host.close()
     await setControllerSession(fixture.dataDir, CONTROLLER_ID_2)
     host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
-    assert.equal((await readInvocations(fake.logPath)).length, beforeRestart,
+    assert.equal((await readDiscoveryInvocations(fake.logPath)).length, beforeRestart,
       'a restart with a persisted binding does not rediscover the dedicated bot chats')
     const restartedController = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID_2)
     try {
