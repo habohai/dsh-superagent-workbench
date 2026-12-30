@@ -102,7 +102,10 @@ function commandFailure(text: string): RemoteResult<CommandExecution> {
 
 function createPanelHarness(
   initial: WorkspaceRecord[],
-  options: { holdMigrateApply?: boolean } = {},
+  options: {
+    holdMigrateApply?: boolean
+    role?: 'controller' | 'domain-lead' | 'orchestrator' | 'worker' | 'other'
+  } = {},
 ) {
   const requests: PanelRequest[] = []
   let workspaces = initial.map(record => ({ ...record }))
@@ -144,7 +147,11 @@ function createPanelHarness(
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
     if (request.action === 'list') return commandSuccess({ workspaces })
     if (request.action === 'overview') {
-      return commandSuccess({ workspaces, init: { found: false } })
+      return commandSuccess({
+        workspaces,
+        init: { found: false },
+        ...(options.role === undefined ? {} : { role: options.role }),
+      })
     }
     if (request.action === 'detect') {
       return commandSuccess(detectEntry(String(request.path)))
@@ -1050,6 +1057,104 @@ test('the panel stop entry offers soft and hard explicitly and defaults to soft'
     for (const request of harness.requests) {
       assert.equal(request.agentId, 'session-1')
     }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+
+test('the controller stop entry requires and sends an explicit Workspace', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([{
+    root: '/w/existing',
+    title: 'Existing',
+    initEligible: false,
+    origin: 'imported',
+    planningSessionId: 'session-1',
+    registered: true,
+  }, {
+    root: '/w/second',
+    title: 'Second',
+    initEligible: false,
+    origin: 'imported',
+    planningSessionId: 'session-2',
+    registered: true,
+  }], { role: 'controller' })
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    const select = container.querySelector<HTMLSelectElement>('[data-run-stop-workspace]')
+    assert.ok(select, 'the controller stop card names a Workspace explicitly')
+    const button = buttonByLabel(container, 'Stop the active run')
+    assert.equal(select.value, '', 'several Workspaces do not guess which run to stop')
+    assert.equal(button.disabled, true, 'the controller cannot stop before choosing a Workspace')
+
+    await act(async () => {
+      select.value = '/w/second'
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle()
+    assert.equal(button.disabled, false, 'choosing a Workspace arms the stop button')
+    await click(button)
+
+    const runRequests = () => harness.requests
+      .filter(request => request.line.startsWith(RUN_COMMAND_PREFIX))
+      .map(request => JSON.parse(request.line.slice(RUN_COMMAND_PREFIX.length)))
+    assert.deepEqual(runRequests().at(-1), {
+      action: 'stop',
+      mode: 'soft',
+      workspace: '/w/second',
+    })
+    assert.match(container.querySelector('[data-run-stop-notice]')?.textContent ?? '', /Soft stop requested/)
+
+    const feature = container.querySelector<HTMLInputElement>('[data-run-stop-feature]')
+    assert.ok(feature, 'the controller can name the feature when the Workspace has several active runs')
+    await typeInto(feature, 'controller-feishu-channel')
+    await settle()
+    assert.equal(feature.value, 'controller-feishu-channel')
+    const secondButton = buttonByLabel(container, 'Stop the active run')
+    assert.equal(secondButton.disabled, false, 'the optional feature does not disable the stop button')
+    await click(secondButton)
+    assert.equal(runRequests().length, 2, 'the second press sends a second stop request')
+    assert.deepEqual(runRequests().at(-1), {
+      action: 'stop',
+      mode: 'soft',
+      workspace: '/w/second',
+      feature: 'controller-feishu-channel',
+    })
   } finally {
     await act(async () => {
       root.unmount()

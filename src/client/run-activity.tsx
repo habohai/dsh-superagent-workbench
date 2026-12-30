@@ -242,12 +242,21 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
    * built-in control owns the confirmation; hard stop is offered explicitly
    * in the expanded body through the same `superagent_run` stop action.
    */
-  function stopFunctionOf(state: SessionState, feature: string): () => Promise<boolean> {
+  function stopFunctionOf(
+    state: SessionState,
+    feature: string,
+    workspace: string,
+  ): () => Promise<boolean> {
     let stopFunction = state.stopFunctions.get(feature)
     if (stopFunction === undefined) {
       stopFunction = async (): Promise<boolean> => {
         try {
-          return stopAccepted(await deps.stopRun(state.sessionId, { action: 'stop', feature, mode: 'soft' }))
+          return stopAccepted(await deps.stopRun(state.sessionId, {
+            action: 'stop',
+            feature,
+            ...(workspace === '' ? {} : { workspace }),
+            mode: 'soft',
+          }))
         } catch {
           return false
         }
@@ -276,7 +285,7 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
           action: { kind: 'expand' },
           details: { description: runDescriptionOf(run, deps.t) },
           ...(STOPPABLE_RUN_STATUSES.has(run.runStatus)
-            ? { onStop: stopFunctionOf(state, run.feature) }
+            ? { onStop: stopFunctionOf(state, run.feature, read.workspace) }
             : {}),
         }
       })
@@ -1264,7 +1273,7 @@ function RunActivityBody({ run, sessionId, workspace, stopRun, runDraftCommand, 
       {(run.activity?.length ?? 0) > 0
         ? <RunActivityProgress entries={run.activity ?? []} t={t} />
         : null}
-      <RunStopControl run={run} sessionId={sessionId} stopRun={stopRun} t={t} />
+      <RunStopControl run={run} sessionId={sessionId} workspace={workspace} stopRun={stopRun} t={t} />
     </div>
   )
 }
@@ -1482,6 +1491,7 @@ type StopPhase = 'idle' | 'armed' | 'stopping' | 'requested' | 'failed'
 interface RunStopControlProps {
   readonly run: RunActivityRun
   readonly sessionId: string
+  readonly workspace: string
   readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunActivityRequest) => Promise<unknown>
   readonly t: Translator
 }
@@ -1492,7 +1502,7 @@ interface RunStopControlProps {
  * soft / hard stop semantics. The panel's own row stop button is the soft
  * stop through the same command.
  */
-function RunStopControl({ run, sessionId, stopRun, t }: RunStopControlProps): ReactNode {
+function RunStopControl({ run, sessionId, workspace, stopRun, t }: RunStopControlProps): ReactNode {
   const [mode, setMode] = useState<'soft' | 'hard'>('soft')
   const [phase, setPhase] = useState<StopPhase>('idle')
   const [notice, setNotice] = useState<string | undefined>(undefined)
@@ -1514,7 +1524,12 @@ function RunStopControl({ run, sessionId, stopRun, t }: RunStopControlProps): Re
     setPhase('stopping')
     void (async () => {
       try {
-        const value = await stopRun(sessionId, { action: 'stop', feature: run.feature, mode })
+        const value = await stopRun(sessionId, {
+          action: 'stop',
+          feature: run.feature,
+          ...(workspace === '' ? {} : { workspace }),
+          mode,
+        })
         if (stopAccepted(value)) {
           setPhase('requested')
           setNotice(stopMessageOf(value) ?? t('activity.stop.requested'))

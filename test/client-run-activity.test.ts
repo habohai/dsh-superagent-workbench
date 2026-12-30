@@ -1535,7 +1535,12 @@ test('an inactive run has no built-in stop callback; a running run exposes the s
   assert.equal(call.agentId, 'session-1')
   assert.match(call.line, /^\/superagent-run /)
   const request = JSON.parse(call.line.slice('/superagent-run '.length))
-  assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+  assert.deepEqual(request, {
+    action: 'stop',
+    feature: 'demo',
+    workspace: '/workspace/demo',
+    mode: 'soft',
+  })
   unsubscribe()
 })
 
@@ -1562,7 +1567,12 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
     await settle()
     assert.equal(harness.commandCalls.length, 1)
     let request = JSON.parse(harness.commandCalls[0]!.line.slice('/superagent-run '.length))
-    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+    assert.deepEqual(request, {
+      action: 'stop',
+      feature: 'demo',
+      workspace: '/workspace/demo',
+      mode: 'soft',
+    })
     assert.equal(button.getAttribute('data-stop-state'), 'requested')
     assert.ok(container.querySelector('[data-run-activity-stop-notice]'))
 
@@ -1575,7 +1585,12 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
     await settle()
     assert.equal(harness.commandCalls.length, 2)
     request = JSON.parse(harness.commandCalls[1]!.line.slice('/superagent-run '.length))
-    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'hard' })
+    assert.deepEqual(request, {
+      action: 'stop',
+      feature: 'demo',
+      workspace: '/workspace/demo',
+      mode: 'hard',
+    })
   })
   unsubscribe()
 })

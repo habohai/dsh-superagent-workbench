@@ -2310,6 +2310,10 @@ export function WorkspacePanel({
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
   const [stopMode, setStopMode] = useState<'soft' | 'hard'>('soft')
+  // The controller is not bound to a Workspace: the top-level stop card must
+  // name one explicitly. A single known Workspace is selected automatically.
+  const [stopWorkspace, setStopWorkspace] = useState('')
+  const [stopFeature, setStopFeature] = useState('')
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState<string | undefined>()
   const [controllerBusy, setControllerBusy] = useState(false)
@@ -3131,13 +3135,30 @@ export function WorkspacePanel({
     }
   }
 
+  const stopWorkspaceForController = stopWorkspace !== ''
+    ? stopWorkspace
+    : activeRole === 'controller' && workspaces.length === 1
+      ? workspaces[0]!.root
+      : ''
+
   const stopActiveRun = async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
+    if (activeRole === 'controller' && stopWorkspaceForController === '') return
     setStopBusy(true)
     setStopNotice(undefined)
     setError(undefined)
     try {
-      const value = await stopRun(sessionId, { action: 'stop', mode: stopMode })
+      const feature = stopFeature.trim()
+      const value = await stopRun(sessionId, {
+        action: 'stop',
+        mode: stopMode,
+        ...(activeRole === 'controller'
+          ? {
+            workspace: stopWorkspaceForController,
+            ...(feature === '' ? {} : { feature }),
+          }
+          : {}),
+      })
       const message = value !== null && typeof value === 'object'
         && typeof (value as { message?: unknown }).message === 'string'
         ? (value as { message: string }).message
@@ -4611,6 +4632,48 @@ export function WorkspacePanel({
           >
             <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('run.stopTitle')}</div>
             <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('run.stopHint')}</div>
+            {activeRole === 'controller'
+              ? (
+                <div style={{ marginBottom: 8 }}>
+                  <label
+                    style={{ display: 'block', fontSize: 12, color: labelSecondary, marginBottom: 4 }}
+                  >
+                    {t('run.stopWorkspace')}
+                    <select
+                      data-run-stop-workspace
+                      aria-label={t('run.stopWorkspace')}
+                      value={stopWorkspaceForController}
+                      onChange={event => setStopWorkspace(event.target.value)}
+                      style={{ display: 'block', marginTop: 4, maxWidth: '100%' }}
+                    >
+                      <option value="">{t('run.stopWorkspacePlaceholder')}</option>
+                      {workspaces.map(workspace => (
+                        <option key={workspace.root} value={workspace.root}>
+                          {workspace.title} — {workspace.root}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label
+                    style={{ display: 'block', fontSize: 12, color: labelSecondary, marginTop: 8 }}
+                  >
+                    {t('run.stopFeature')}
+                    <input
+                      data-run-stop-feature
+                      type="text"
+                      aria-label={t('run.stopFeature')}
+                      value={stopFeature}
+                      placeholder={t('run.stopFeaturePlaceholder')}
+                      onChange={event => setStopFeature(event.target.value)}
+                      style={{ display: 'block', marginTop: 4, maxWidth: '100%' }}
+                    />
+                  </label>
+                  <div style={{ fontSize: 11.5, color: labelSecondary, marginTop: 4 }}>
+                    {t('run.stopWorkspaceHint')}
+                  </div>
+                </div>
+              )
+              : null}
             <fieldset style={{ border: 'none', padding: 0, margin: '0 0 8px' }}>
               <legend style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
                 {t('run.stopModeLegend')}
@@ -4641,7 +4704,7 @@ export function WorkspacePanel({
             <button
               type="button"
               aria-label={t('aria.stopRun')}
-              disabled={stopBusy}
+              disabled={stopBusy || (activeRole === 'controller' && stopWorkspaceForController === '')}
               onClick={() => { void stopActiveRun() }}
               style={{ ...secondaryButton, color: danger }}
             >

@@ -52,6 +52,11 @@ export interface WorkspaceRunStopRequest {
   action: 'stop'
   mode?: 'soft' | 'hard'
   feature?: string
+  /**
+   * Explicit Workspace root. The Portfolio Controller is not bound to a
+   * Workspace, so a client acting for it must name the run's Workspace.
+   */
+  workspace?: string
 }
 
 /**

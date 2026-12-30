@@ -619,3 +619,70 @@ test('the panel Session command stops the active run with the default soft mode'
   assert.equal(startResult.isError, false, startResult.text)
   assert.equal(startResult.result.value.stopReason, 'soft-stop')
 })
+
+test('the controller command stops a delegated run only when it names the Workspace root', async () => {
+  const provider = nextProvider('controller-command')
+  const gate = deferred()
+  const starts = []
+  const aborts = []
+  let orchestratorStep = 0
+  const worker = stopScriptedWorker({
+    'demo/01': {
+      gate,
+      commitOnStart: true,
+      onStart(info) { starts.push(info.taskId) },
+      onAbort(info) { aborts.push(info.taskId) },
+    },
+  })
+  const director = {
+    worker,
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      if (orchestratorStep === 0) {
+        orchestratorStep = 1
+        const grantId = latestNotificationGrantId(options)
+          ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator finished')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace } = await createBoundWorkspace('stop-controller-command', provider)
+  const ticket01 = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTestSpec(workspace, 'demo')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  await waitUntil(() => starts.length === 1, 'the delegated run to start its Worker')
+
+  const refused = await callRunCommand(controller, { action: 'stop', feature: 'demo', mode: 'hard' })
+  assert.equal(refused.ok, false, 'the controller must not stop a run through an implicit Workspace lookup')
+  assert.match(refused.text, /not-main-session/u)
+  assert.equal(aborts.length, 0, 'the refused command cancelled nothing')
+
+  const stopped = await callRunCommand(controller, {
+    action: 'stop',
+    feature: 'demo',
+    mode: 'hard',
+    workspace,
+  })
+  assert.equal(stopped.ok, true, stopped.text)
+  assert.equal(stopped.value?.stopRequested, true)
+  assert.equal(stopped.value?.mode, 'hard')
+
+  await waitUntil(async () => (await runRecord(workspace, 'demo'))?.status === 'stopped',
+    'the delegated run to stop after the controller command')
+  await waitUntil(() => aborts.length === 1, 'the delegated Worker to observe its cancellation')
+  assert.match(await readFile(ticket01, 'utf8'), /^\*\*Execution:\*\* blocked$/m)
+})

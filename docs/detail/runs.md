@@ -300,7 +300,7 @@
 
 ### 停止：柔和停与硬停
 
-- 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。
+- 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature?, workspace? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。总控未绑定 Workspace，停止时必须显式给出 `workspace`；面板停止区要求先选择 Workspace，并可在同一 Workspace 有多个 active run 时填写 `feature`。绑定的领域主责或 run 编排者可省略 `workspace`。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。
 - 循环在**每轮和每次等待前**检查停止信号（显式 stop 请求或调用方 abort signal）；观察到后停止派发新 Task、结束循环并 `finalize`，`finally` 释放该 feature 的租约。例外是 `waiting-integration` 的阻塞等待：调用方 abort（turn 被取消）时循环返回可恢复的 `waiting-integration`（记录不改、grant 不撤、不 finalize），下次终态唤醒或同 grant 的 `start` 继续；显式 stop 则经 `ActiveRunControl.stopInterrupt` 打断等待并照本节语义 finalize。
 - `waiting-integration` 阻塞等待期间 `activeRuns` 仍在：soft / hard stop 经 `ActiveRunControl.stopInterrupt` 打断等待，循环在 checkpoint 观察 stop 后先 `applyPendingResults` 应用已到的终态结果再 finalize 为 stopped（soft / hard 的 Worker 语义不变）。
 - 柔和停（默认）：不再派发新 Task；在跑的 Worker 不被打断、照常跑完并收 Report/集成，然后 run 以 `stopReason: "soft-stop"` 结束。

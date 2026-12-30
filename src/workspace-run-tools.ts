@@ -178,6 +178,8 @@ export interface WorkspaceRunCommandRequest {
   action: 'stop'
   mode?: WorkspaceRunStopMode
   feature?: string
+  /** Explicit Workspace root for the unbound Portfolio Controller. */
+  workspace?: string
 }
 
 /**
@@ -200,7 +202,7 @@ export function parseWorkspaceRunCommandInput(rawInput: string): WorkspaceRunCom
   }
   const record = parsed as Record<string, unknown>
   for (const key of Object.keys(record)) {
-    if (key !== 'action' && key !== 'mode' && key !== 'feature') {
+    if (key !== 'action' && key !== 'mode' && key !== 'feature' && key !== 'workspace') {
       throw new Error(`Unsupported run-control command field ${JSON.stringify(key)}.`)
     }
   }
@@ -216,10 +218,16 @@ export function parseWorkspaceRunCommandInput(rawInput: string): WorkspaceRunCom
     && (typeof feature !== 'string' || feature.trim() === '' || feature.length > 200)) {
     throw new Error('feature must be a non-empty string of at most 200 characters.')
   }
+  const workspace = record.workspace
+  if (workspace !== undefined
+    && (typeof workspace !== 'string' || workspace.trim() === '' || workspace.length > 4096)) {
+    throw new Error('workspace must be a non-empty string of at most 4096 characters.')
+  }
   return {
     action: 'stop',
     ...(mode === undefined ? {} : { mode }),
     ...(feature === undefined ? {} : { feature: (feature as string).trim() }),
+    ...(workspace === undefined ? {} : { workspace: (workspace as string).trim() }),
   }
 }
 
@@ -241,6 +249,7 @@ export function registerWorkspaceRunCommand(ctx: Context, operations: WorkspaceR
         const result = await operations.stop({
           agent: invocation.agent,
           ...(request.feature === undefined ? {} : { feature: request.feature }),
+          ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
           ...(request.mode === undefined ? {} : { mode: request.mode }),
           signal: invocation.signal,
         })

@@ -567,7 +567,7 @@ export function createOrchestratorOperations(
     }
     const scope = orchestratorScopes.get(sessionId)
     const root = scope === undefined
-      ? await boundRoot(agent, input.signal)
+      ? await boundRoot(agent, input.signal, input.workspace)
       : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
     const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
     let control: ActiveRunControl | undefined
