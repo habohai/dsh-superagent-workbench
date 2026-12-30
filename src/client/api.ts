@@ -1163,14 +1163,23 @@ export async function runPortfolioAuthorityCommand(
 
 /**
  * Run one panel request. Read-only `overview`, `init-status`, `need-you`,
- * `notify-status` and `notify-quiet-hours` requests first use the Host's read
- * route when the Client has a transport; every write and `init-claim` never
- * goes through that route. `controller-session` is also read first so opening
- * an existing controller Session leaves no command record: the read route
- * returns its payload, or `null` when no controller exists yet. Only that
- * `null` (or a missing route / unreachable transport) falls back to the same
- * session command, whose `ensure` creates the controller when needed. A real
- * route error is surfaced.
+ * `notify-status`, `notify-quiet-hours` and `controller-feishu-binding-status`
+ * requests first use the Host's read route when the Client has a transport;
+ * every write and `init-claim` never goes through that route.
+ * `controller-session` is also read first so opening an existing controller
+ * Session leaves no command record: the read route returns its payload, or
+ * `null` when no controller exists yet. Only that `null` (or a missing route /
+ * unreachable transport) falls back to the same session command, whose
+ * `ensure` creates the controller when needed. A real route error is surfaced.
+ *
+ * `controller-feishu-binding-status` (controller-feishu-channel/16) takes no
+ * request field, so the controller panel's automatic binding read - on mount,
+ * the manual reload and the post-write refresh - goes through the route and
+ * leaves no `Superagent 工作台` command record. A missing route (404/405/503) or
+ * an unreachable transport falls back to the same `superagent-workspace`
+ * command, while a real route error (a non-controller Session, a Session that
+ * is not live on the Host) is thrown for the panel to display, never silently
+ * retried as a command. The bind / rebind / unbind writes stay on that command.
  * @param commands - Client `remote.commands` face.
  * @param sessionId - Session the panel belongs to.
  * @param request - explicit operation and its user-provided fields.
@@ -1211,6 +1220,17 @@ export async function runWorkspaceRequest(
       ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
       ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
     })
+    if (outcome.kind === 'value') return outcome.value
+    if (outcome.kind === 'error') {
+      throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+    }
+  }
+  if (readTransport !== undefined && request.action === 'controller-feishu-binding-status') {
+    // This route action takes no request field (the Host rejects a `path` or
+    // any other field), so only the action is sent even though `chatId` is part
+    // of the same action family. The payload still goes to the caller's
+    // existing `readControllerFeishuBindingStatus` validation.
+    const outcome = await readWorkspacePanel(readTransport, sessionId, { action: request.action })
     if (outcome.kind === 'value') return outcome.value
     if (outcome.kind === 'error') {
       throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)

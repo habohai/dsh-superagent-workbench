@@ -473,7 +473,8 @@ interface TicketBoardCommandOptions {
    * undefined to leave the read unanswered (the fixture's 404 keeps the
    * command fallback), or a value/status to serve it on the read route.
    */
-  onRead?: (url: URL) => { value: unknown; status?: number } | undefined
+  onRead?: (url: URL) =>
+    { value: unknown; status?: number } | undefined | Promise<{ value: unknown; status?: number } | undefined>
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1365,19 +1366,23 @@ async function withTicketBoard(
     messages: ClientModule['messages']
     rerender: (t: Translator) => Promise<void>
     requests: Record<string, unknown>[]
+    /** Every read-route URL the panel requested, in call order. */
+    reads: URL[]
   }) => Promise<void>,
   options: TicketBoardCommandOptions = {},
 ): Promise<void> {
   const requests: Record<string, unknown>[] = []
+  const reads: URL[] = []
   const fetch: PanelFetch = async (input: string) => {
     const url = new URL(input)
+    reads.push(url)
     const action = url.searchParams.get('action') ?? ''
     const json = (value: unknown, status = 200) => ({
       ok: status >= 200 && status < 300,
       status,
       text: async () => JSON.stringify(value),
     })
-    const read = options.onRead?.(url)
+    const read = await options.onRead?.(url)
     if (read !== undefined) return json(read.value, read.status ?? 200)
     if (action !== 'authority') return json({}, 404)
     if (role === 'controller') {
@@ -1452,7 +1457,7 @@ async function withTicketBoard(
   }
   try {
     await rerender(boardTranslator(mod.messages.zh))
-    await run({ container, messages: mod.messages, rerender, requests })
+    await run({ container, messages: mod.messages, rerender, requests, reads })
   } finally {
     await act(async () => {
       root.unmount()
@@ -2794,13 +2799,23 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
   let chatId = 'oc_one'
   let statusReads = 0
   const bindingRequests: Record<string, unknown>[] = []
+  const statusReadActions = (urls: URL[]) => urls
+    .filter(url => url.searchParams.get('action') === 'controller-feishu-binding-status')
+  // controller-feishu-channel/16: every status read (mount, reload, post-write
+  // refresh) goes through the read-only route, so only the three writes are
+  // session commands.
+  const onRead = (url: URL): { value: unknown } | undefined => {
+    if (url.searchParams.get('action') !== 'controller-feishu-binding-status') return undefined
+    statusReads += 1
+    assert.equal(url.searchParams.get('sessionId'), 'session-1')
+    return { value: bindingTestStatus({ state, chatId, candidates }) }
+  }
   const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
     if (!String(request.action).startsWith('controller-feishu-binding-')) return undefined
-    bindingRequests.push(request)
     if (request.action === 'controller-feishu-binding-status') {
-      statusReads += 1
-      return { value: bindingTestStatus({ state, chatId, candidates }) }
+      return { error: 'the controller Feishu binding status read must use the read-only route' }
     }
+    bindingRequests.push(request)
     if (request.action === 'controller-feishu-binding-bind') {
       assert.ok(candidates.some(candidate => candidate.chatId === request.chatId))
       chatId = String(request.chatId)
@@ -2841,7 +2856,7 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
   await withTicketBoard(
     'controller',
     [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
-    async ({ container, messages }) => {
+    async ({ container, messages, reads }) => {
       const section = (): HTMLElement => {
         const node = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
         assert.ok(node, 'the controller panel renders the Feishu channel section')
@@ -2862,7 +2877,12 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
 
       assert.equal(messages.zh['feishuBinding.title'], '飞书通道')
       assert.equal(statusReads, 1, 'the controller reads the status exactly once when mounted')
-      assert.deepEqual(bindingRequests[0], { action: 'controller-feishu-binding-status' })
+      assert.equal(
+        statusReadActions(reads).length,
+        1,
+        'the mount read is one controller-feishu-binding-status read-route call',
+      )
+      assert.equal(bindingRequests.length, 0, 'the mount read produces no session command record')
       assert.match(section().querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_one/)
       assert.match(section().querySelector('[data-controller-feishu-binding-profile]')?.textContent ?? '', /free-bot/)
       assert.match(
@@ -2891,13 +2911,18 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
       assert.equal(candidateRadio('oc_two').checked, true)
 
       const readsAfterMount = statusReads
+      const routeReadsAfterMount = statusReadActions(reads).length
       await click(submit())
-      assert.deepEqual(bindingRequests.at(-2), {
+      assert.deepEqual(bindingRequests.at(-1), {
         action: 'controller-feishu-binding-bind',
         chatId: 'oc_two',
       })
-      assert.deepEqual(bindingRequests.at(-1), { action: 'controller-feishu-binding-status' })
       assert.equal(statusReads, readsAfterMount + 1, 'a successful bind re-reads the status')
+      assert.equal(
+        statusReadActions(reads).length,
+        routeReadsAfterMount + 1,
+        'the post-bind refresh is another read-route read, not a command',
+      )
       assert.match(section().querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_two/)
       assert.match(section().querySelector('[data-controller-feishu-binding-notice]')?.textContent ?? '', /已重新绑定/)
       assert.equal(section().querySelector('[data-controller-feishu-binding-write-error]'), null)
@@ -2905,12 +2930,17 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
       // Unbind persists the explicit unbound marker; after the re-read the
       // section shows 未绑定, hides unbind and offers a plain bind again.
       const readsBeforeUnbind = statusReads
+      const routeReadsBeforeUnbind = statusReadActions(reads).length
       const unbindButton = section().querySelector<HTMLButtonElement>('[data-controller-feishu-binding-unbind]')
       assert.ok(unbindButton)
       await click(unbindButton)
-      assert.deepEqual(bindingRequests.at(-2), { action: 'controller-feishu-binding-unbind' })
-      assert.deepEqual(bindingRequests.at(-1), { action: 'controller-feishu-binding-status' })
+      assert.deepEqual(bindingRequests.at(-1), { action: 'controller-feishu-binding-unbind' })
       assert.equal(statusReads, readsBeforeUnbind + 1, 'a successful unbind re-reads the status')
+      assert.equal(
+        statusReadActions(reads).length,
+        routeReadsBeforeUnbind + 1,
+        'the post-unbind refresh is another read-route read, not a command',
+      )
       assert.ok(section().querySelector('[data-controller-feishu-binding-unbound]'), 'unbound is shown')
       assert.match(
         section().querySelector('[data-controller-feishu-binding-unbound-label]')?.textContent ?? '',
@@ -2929,15 +2959,20 @@ test('the controller Feishu channel section binds the chosen candidate, rebinds,
       // Binding again from the unbound state sends the still-listed candidate.
       const readsBeforeBind = statusReads
       await click(submit())
-      assert.deepEqual(bindingRequests.at(-2), {
+      assert.deepEqual(bindingRequests.at(-1), {
         action: 'controller-feishu-binding-bind',
         chatId: 'oc_two',
       })
       assert.equal(statusReads, readsBeforeBind + 1)
       assert.match(section().querySelector('[data-controller-feishu-binding-notice]')?.textContent ?? '', /已绑定/)
       assert.match(section().querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_two/)
+      assert.deepEqual(
+        bindingRequests.filter(request => request.action === 'controller-feishu-binding-status'),
+        [],
+        'no controller-feishu-binding-status ever reaches commands.execute',
+      )
     },
-    { onCommand },
+    { onCommand, onRead },
   )
 })
 
@@ -2946,16 +2981,24 @@ test('the controller Feishu channel section shows loading, no candidates, candid
   let holdFirstStatus = true
   let outcome: 'no-candidates' | 'candidates-error' | 'read-error' = 'no-candidates'
 
-  const onCommand = async (
-    request: Record<string, unknown>,
-  ): Promise<TicketBoardCommandOutcome | undefined> => {
-    if (request.action !== 'controller-feishu-binding-status') return undefined
+  // The status read is a read-only route call: the loading hold, the candidate
+  // failure and the real read error all come back through that channel.
+  const onRead = async (url: URL): Promise<{ value: unknown; status?: number } | undefined> => {
+    if (url.searchParams.get('action') !== 'controller-feishu-binding-status') return undefined
     if (holdFirstStatus) {
       holdFirstStatus = false
       await new Promise<void>((resolve) => { releaseFirstStatus = resolve })
     }
     if (outcome === 'read-error') {
-      return { error: 'binding-status-failed: the Host could not read the binding.' }
+      return {
+        value: {
+          error: {
+            code: 'binding-status-failed',
+            message: 'binding-status-failed: the Host could not read the binding.',
+          },
+        },
+        status: 403,
+      }
     }
     if (outcome === 'candidates-error') {
       return {
@@ -2967,11 +3010,15 @@ test('the controller Feishu channel section shows loading, no candidates, candid
     }
     return { value: bindingTestStatus({ state: 'unset' }) }
   }
+  const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
+    if (request.action !== 'controller-feishu-binding-status') return undefined
+    return { error: 'the controller Feishu binding status read must use the read-only route' }
+  }
 
   await withTicketBoard(
     'controller',
     [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
-    async ({ container, messages, rerender }) => {
+    async ({ container, messages, rerender, reads }) => {
       const section = (): HTMLElement => {
         const node = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
         assert.ok(node, 'the controller panel renders the Feishu channel section')
@@ -3055,8 +3102,15 @@ test('the controller Feishu channel section shows loading, no candidates, candid
       await click(reloadButton())
       assert.equal(section().querySelector('[data-controller-feishu-binding-read-error]'), null)
       assert.equal(noCandidates(), messages.zh['feishuBinding.noCandidates'])
+      // Four status reads (mount, candidates error, read error, recovery) all
+      // used the route; none of them reached the session command.
+      assert.equal(
+        reads.filter(url => url.searchParams.get('action') === 'controller-feishu-binding-status').length,
+        4,
+        'every status read goes through the read-only route',
+      )
     },
-    { onCommand },
+    { onCommand, onRead },
   )
 })
 
@@ -3068,9 +3122,14 @@ test('the controller Feishu channel section shows a bind or unbind refusal verba
   const bindFailure = 'candidate-not-found: chatId "oc_two" is not an owner p2p chat of the dedicated bot.'
   const unbindFailure = 'binding-unbind-failed: the Host could not persist the unbound marker.'
   const bindingRequests: Record<string, unknown>[] = []
+  const onRead = (url: URL): { value: unknown } | undefined => (
+    url.searchParams.get('action') === 'controller-feishu-binding-status'
+      ? { value: bindingTestStatus({ state: 'bound', chatId: 'oc_one', candidates }) }
+      : undefined
+  )
   const onCommand = (request: Record<string, unknown>): TicketBoardCommandOutcome | undefined => {
     if (request.action === 'controller-feishu-binding-status') {
-      return { value: bindingTestStatus({ state: 'bound', chatId: 'oc_one', candidates }) }
+      return { error: 'the controller Feishu binding status read must use the read-only route' }
     }
     if (request.action === 'controller-feishu-binding-bind') {
       bindingRequests.push(request)
@@ -3134,8 +3193,16 @@ test('the controller Feishu channel section shows a bind or unbind refusal verba
       assert.match(writeError()?.textContent ?? '', /修改飞书通道绑定失败/)
       assert.match(writeError()?.textContent ?? '', /binding-unbind-failed/)
       assert.match(section().querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_one/)
+      assert.deepEqual(
+        bindingRequests,
+        [
+          { action: 'controller-feishu-binding-bind', chatId: 'oc_two' },
+          { action: 'controller-feishu-binding-unbind' },
+        ],
+        'only the two refused writes are commands; the status read stays on the route',
+      )
     },
-    { onCommand },
+    { onCommand, onRead },
   )
 })
 
@@ -3144,7 +3211,7 @@ test('non-controller sessions neither render the Feishu channel section nor send
     await withTicketBoard(
       role,
       [boardWorkspace('/w/board', 'Board', [boardFeature('demo', [])])],
-      async ({ container, requests }) => {
+      async ({ container, requests, reads }) => {
         assert.equal(
           container.querySelector('[data-controller-feishu-binding]'),
           null,
@@ -3154,6 +3221,11 @@ test('non-controller sessions neither render the Feishu channel section nor send
           requests.some(request => String(request.action).startsWith('controller-feishu-binding-')),
           false,
           `${role} sends no controller-feishu-binding request`,
+        )
+        assert.equal(
+          reads.some(url => url.searchParams.get('action') === 'controller-feishu-binding-status'),
+          false,
+          `${role} sends no controller-feishu-binding-status read-route call either`,
         )
       },
     )
