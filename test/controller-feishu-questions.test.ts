@@ -128,16 +128,25 @@ interface CardButton {
   tag: string
   text: { tag: string; content: string }
   type: string
+  width: string
+  behaviors: Array<{
+    type: string
+    value: { kind: string; actionId: string; questionId: string; label: string }
+  }>
+  /** `behaviors[0].value`, the shape Feishu delivers as `action_value`. */
   value: { kind: string; actionId: string; questionId: string; label: string }
 }
 
-/** Every option button of a rendered card, in card element order. */
+/** Every option button of a rendered Card 2.0 card, in body element order. */
 function cardButtons(card: Record<string, unknown>): CardButton[] {
   const body = card.body as { elements?: Record<string, unknown>[] } | undefined
-  const elements = (card.elements ?? body?.elements ?? []) as Record<string, unknown>[]
+  const elements = (body?.elements ?? []) as Record<string, unknown>[]
   return elements
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions as CardButton[])
+    .filter(element => element.tag === 'button')
+    .map(element => {
+      const button = element as unknown as Omit<CardButton, 'value'>
+      return { ...button, value: button.behaviors[0]!.value }
+    })
 }
 
 function clickEvent(button: { value: unknown }, overrides: Record<string, unknown> = {}) {
@@ -251,17 +260,37 @@ test('a rendered question card encodes one button per option with the raw label 
     language: 'en',
   })
   const card = rendered.card
-  const elements = card.elements as Record<string, unknown>[]
+  assert.equal(card.schema, '2.0', 'a single-select question is a Card 2.0 card')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
+  const body = card.body as { elements: Record<string, unknown>[] }
+  const elements = body.elements
   assert.equal((card.header as { title: { content: string } }).title.content, 'Release channel')
   assert.equal(elements.some(element => element.tag === 'markdown' && element.content === 'Which release channel?'), true)
   assert.equal(elements.some(element => element.tag === 'markdown' && element.content === 'The current env supports both.'), true)
   const buttons = cardButtons(card)
   assert.deepEqual(buttons.map(button => button.text.content), ['Stable', 'Canary'])
+  // intro / question / detail / descriptions first, then one button per option
+  // in option order, then the hint last.
+  assert.deepEqual(elements.map(element => element.tag), [
+    'markdown', 'markdown', 'markdown', 'button', 'button', 'markdown',
+  ])
+  assert.equal(
+    (elements.at(-1) as { content: string }).content,
+    'Click one option to answer. This card accepts a single answer.',
+  )
   for (const button of buttons) {
     assert.equal(button.value.kind, CONTROLLER_FEISHU_QUESTION_ACTION_KIND)
     assert.equal(button.value.actionId, actionId)
     assert.equal(button.value.questionId, 'q-choice')
     assert.equal(button.value.label, button.text.content)
+    assert.equal(button.width, 'fill', 'each option button fills the single column')
+    assert.equal(button.behaviors[0]!.type, 'callback')
+    assert.deepEqual(button.behaviors[0]!.value, button.value)
+  }
+  for (const raw of elements.filter(element => element.tag === 'button')) {
+    assert.equal('value' in raw, false, 'Card 2.0 carries the callback value in behaviors, not the top level')
+    assert.equal('actions' in raw, false, 'Card 2.0 buttons are body elements, not Card 1.0 action rows')
   }
   assert.deepEqual(rendered.buttons.map(button => button.label), ['Stable', 'Canary'])
   assert.equal(JSON.stringify(card).includes('superagent-needs-human'), false)
@@ -799,6 +828,14 @@ test('optionless and multi-select questions both take a custom text answer', asy
     questions: [question({ id: 'q-free', question: 'What should I call it?', options: undefined })],
   }))
   assert.deepEqual(cardButtons(freeQuestion.send.card), [], 'an optionless card has no option buttons')
+  assert.equal(freeQuestion.send.card.schema, '2.0', 'an optionless custom-answer question is a Card 2.0 card')
+  assert.deepEqual(freeQuestion.send.card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(freeQuestion.send.card.elements, undefined)
+  const freeElements = (freeQuestion.send.card.body as { elements: Record<string, unknown>[] }).elements
+  assert.deepEqual(freeElements.map(element => element.tag), ['markdown', 'markdown'],
+    'an optionless card has no controls: just the question and the hint')
+  assert.equal(freeElements[0]!.content, 'What should I call it?')
+  assert.equal(freeElements[1]!.content, 'Reply in this Feishu chat with a text message to answer.')
   assert.equal(await free.bridge.handleInboundText(inbound({
     messageId: 'om_free_text', text: 'Call it Aurora',
   })), true)

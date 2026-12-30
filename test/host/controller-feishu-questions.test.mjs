@@ -161,11 +161,11 @@ async function questionCardSends() {
   return (await cardSends()).filter(send => send.stdin.includes(QUESTION_TEXT))
 }
 
-/** One card's option buttons (one action element per option). */
+/** One card's option buttons: Card 2.0 body-level buttons in element order. */
 function cardButtons(card) {
-  return (card.elements ?? [])
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'button')
+    .map(element => ({ ...element, value: element.behaviors?.[0]?.value }))
 }
 
 /** The checkers and submit button of a Card 2.0 multi-select question card. */
@@ -471,6 +471,12 @@ test('a Feishu-triggered controller ask_user_question is answered by a Feishu ca
   assert.equal(send.args.includes('--markdown'), false)
   const card = JSON.parse(send.stdin)
   assert.equal(card.header.title.content, 'Release channel')
+  assert.equal(card.schema, '2.0', 'a single-select question is a Card 2.0 card')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
+  assert.deepEqual(card.body.elements.map(element => element.tag), [
+    'markdown', 'markdown', 'button', 'button', 'markdown',
+  ])
   const cardText = JSON.stringify(card)
   assert.ok(cardText.includes(QUESTION_TEXT))
   assert.equal(cardText.includes('superagent-needs-human'), false, 'a question card is not a needs-human card')
@@ -480,6 +486,12 @@ test('a Feishu-triggered controller ask_user_question is answered by a Feishu ca
     assert.equal(button.value.kind, 'superagent-controller-question')
     assert.equal(button.value.questionId, QUESTION_ID)
     assert.equal(button.value.label, button.text.content)
+    assert.equal(button.width, 'fill', 'each option button spans the single column')
+    assert.equal(button.behaviors?.[0]?.type, 'callback')
+    assert.equal('actions' in button, false, 'Card 2.0 buttons are not Card 1.0 action rows')
+  }
+  for (const raw of card.body.elements.filter(element => element.tag === 'button')) {
+    assert.equal('value' in raw, false, 'Card 2.0 carries the callback value in behaviors, not the top level')
   }
   assert.equal(buttons[0].value.actionId, buttons[1].value.actionId,
     'one action id covers the whole card so only the first click can answer')
@@ -755,6 +767,8 @@ test('a waiting ask_user_question takes a bound p2p text as its custom answer, n
   const send = (await cardSends()).at(-1)
   assert.ok(send.stdin.includes(text))
   const card = JSON.parse(send.stdin)
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   assert.deepEqual(cardButtons(card).map(button => button.value.label), ['Postgres', 'SQLite'])
   let settled = false
   void asked.then(() => { settled = true })
