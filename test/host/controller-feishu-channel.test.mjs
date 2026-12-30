@@ -52,6 +52,8 @@ let controllerHandle
 /** The scripted adapter blocks every step on a gate so a turn stays open. */
 const gates = []
 let gateCount = 0
+/** Final assistant text for the next ordinary model turns (default `acknowledged`). */
+const answerQueue = []
 
 function hostFlagValue(argv, flag) {
   const index = argv.indexOf(flag)
@@ -102,6 +104,12 @@ async function controllerUserMessages() {
 
 async function consumeStarts() {
   return readJsonLines(consumeStartsFile)
+}
+
+/** Every `im +messages-reply` the fake lark-cli received, in invocation order. */
+async function replyInvocations() {
+  const all = await readJsonLines(invocationsFile)
+  return all.filter(entry => entry.kind === 'other' && entry.args.includes('+messages-reply'))
 }
 
 async function appendEvent(event) {
@@ -240,7 +248,9 @@ before(async () => {
     '  tick()',
     '  setInterval(tick, 20)',
     '} else {',
-    "  log({ kind: 'other', args })",
+    "  let stdin = ''",
+    "  try { stdin = readFileSync(0, 'utf8') } catch { stdin = '' }",
+    "  log({ kind: 'other', args, stdin })",
     "  process.stdout.write(JSON.stringify({ ok: true }))",
     '}',
   ].join('\n') + '\n'
@@ -258,11 +268,13 @@ before(async () => {
     async *stream(options) {
       // Only ordinary conversation steps are gated; auxiliary one-shot calls
       // (the session-title request) carry a purpose and complete immediately.
-      if (options?.purpose === undefined) {
-        gateCount += 1
-        await new Promise(resolve => gates.push(resolve))
+      if (options?.purpose !== undefined) {
+        yield* emitText('acknowledged')
+        return
       }
-      yield* emitText('acknowledged')
+      gateCount += 1
+      await new Promise(resolve => gates.push(resolve))
+      yield* emitText(answerQueue.shift() ?? 'acknowledged')
     }
   }
   adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
@@ -348,6 +360,7 @@ test('only the bound p2p text/post messages are injected into the real controlle
   assert.equal(origin?.chatId, CHAT)
   releaseGate()
   await waitForTurnClosed()
+  await channel.whenRepliesSettled()
 
   await appendEvent(textEvent('om_host_post_1', 'Weekly plan\nship the Feishu channel', { message_type: 'post' }))
   await waitForGate(2)
@@ -356,6 +369,7 @@ test('only the bound p2p text/post messages are injected into the real controlle
   assert.equal(messages.at(-1), 'Weekly plan\nship the Feishu channel')
   releaseGate()
   await waitForTurnClosed()
+  await channel.whenRepliesSettled()
 
   // The same Feishu message_id must not inject twice.
   await appendEvent(textEvent('om_host_text_1', 'hello from the bound p2p'))
@@ -366,6 +380,8 @@ test('only the bound p2p text/post messages are injected into the real controlle
 
 test('queued Feishu messages are injected in arrival order by queue mode without interrupting the current answer', async () => {
   const baseline = (await controllerUserMessages()).length
+  const replyBaseline = (await replyInvocations()).length
+  answerQueue.push('queue answer one', 'queue answer two', 'queue answer three')
 
   await appendEvent(textEvent('om_host_queue_a', 'queue first'))
   await waitForGate(3)
@@ -389,10 +405,79 @@ test('queued Feishu messages are injected in arrival order by queue mode without
   assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageId, 'om_host_queue_c')
   releaseGate()
   await waitForTurnClosed()
+  await channel.whenRepliesSettled()
 
   const messages = await controllerUserMessages()
   assert.deepEqual(messages.slice(baseline), ['queue first', 'queue second', 'queue third'],
     'the queued turns run exactly in arrival order')
+
+  await waitFor(
+    async () => (await replyInvocations()).length === replyBaseline + 3,
+    'three real Host replies, one per queued message',
+  )
+  const queuedReplies = (await replyInvocations()).slice(replyBaseline)
+  assert.deepEqual(
+    queuedReplies.map(entry => hostFlagValue(entry.args, '--message-id')),
+    ['om_host_queue_a', 'om_host_queue_b', 'om_host_queue_c'],
+    'each queued message is replied to through its own triggering message id',
+  )
+  assert.deepEqual(
+    queuedReplies.map(entry => entry.stdin),
+    ['queue answer one', 'queue answer two', 'queue answer three'],
+    'each queued turn replies its own final answer, never merged or crossed',
+  )
+})
+
+test('a real controller turn replies its final assistant text to the exact triggering Feishu message', async () => {
+  const baseline = (await replyInvocations()).length
+  answerQueue.push('the real controller final answer')
+  await appendEvent(textEvent('om_host_reply_1', 'please answer in the chat'))
+  await waitForGate(6)
+  assert.equal(channel.isFeishuTurn(CONTROLLER_SESSION), true)
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageId, 'om_host_reply_1')
+  assert.equal((await replyInvocations()).length, baseline, 'nothing is mirrored before the turn ends')
+
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+
+  const invocations = (await replyInvocations()).slice(baseline)
+  assert.equal(invocations.length, 1, 'the real Host sent exactly one reply for the turn')
+  const reply = invocations[0]
+  assert.ok(reply !== undefined)
+  assert.ok(reply.args.includes('+messages-reply'), 'the turn answer uses reply semantics')
+  assert.equal(hostFlagValue(reply.args, '--message-id'), 'om_host_reply_1')
+  assert.equal(hostFlagValue(reply.args, '--as'), 'bot')
+  assert.equal(hostFlagValue(reply.args, '--profile'), PROFILE)
+  assert.ok(reply.args.includes('--text'), 'a plain answer uses the text form')
+  assert.equal(reply.args.includes('--markdown'), false)
+  assert.equal(reply.stdin, 'the real controller final answer')
+  const key = hostFlagValue(reply.args, '--idempotency-key')
+  assert.ok(typeof key === 'string' && key.length > 0 && key.length <= 50,
+    'the reply carries a stable idempotency key')
+})
+
+test('a real DSH-origin turn answer is not mirrored to the Feishu chat', async () => {
+  const baseline = (await replyInvocations()).length
+  answerQueue.push('this internal answer must not reach Feishu')
+  await ctx.sessionController.prompt({
+    requestId: 'host-dsh-origin-request',
+    sessionId: CONTROLLER_SESSION,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'a DSH-origin prompt' }],
+  }, new AbortController().signal)
+  await waitForGate(7)
+  assert.equal(channel.isFeishuTurn(CONTROLLER_SESSION), false, 'a DSH-origin turn is not a Feishu turn')
+
+  releaseGate()
+  // `isFeishuTurn` is false throughout a DSH-origin turn, so wait for the real
+  // Agent to become idle instead of for a Feishu turn boundary.
+  await controllerHandle.agent.whenIdle()
+  await channel.whenRepliesSettled()
+  await pause(200)
+  assert.equal((await replyInvocations()).length, baseline,
+    'no Feishu reply was sent for the DSH-origin turn')
+  assert.equal((await controllerUserMessages()).at(-1), 'a DSH-origin prompt')
 })
 
 test('a rebind applies to the next event without restarting the consumer, and an unbind ignores all inbound', async () => {
@@ -410,10 +495,11 @@ test('a rebind applies to the next event without restarting the consumer, and an
     'the previously bound chat is no longer accepted')
 
   await appendEvent(textEvent('om_host_new_chat', 'new chat after rebind', { chat_id: OTHER_CHAT }))
-  await waitForGate(6)
+  await waitForGate(8)
   assert.equal((await controllerUserMessages()).at(-1), 'new chat after rebind')
   releaseGate()
   await waitForTurnClosed()
+  await channel.whenRepliesSettled()
   assert.equal((await consumeStarts()).length, startsBefore, 'still the same single consumer')
 
   await store.unbind(NOW)

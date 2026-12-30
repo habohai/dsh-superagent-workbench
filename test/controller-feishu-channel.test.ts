@@ -7,17 +7,26 @@ import { test } from 'node:test'
 import {
   CONTROLLER_FEISHU_INBOUND_CONSUMER_READY_MARKER,
   CONTROLLER_FEISHU_INBOUND_EVENT_TYPE,
+  CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT,
   CONTROLLER_FEISHU_SERVICE_NAME,
+  ControllerFeishuAssistantAnswers,
   ControllerFeishuInboundDedupeStore,
   ControllerFeishuTurnOrigins,
+  controllerFeishuReplyFormat,
+  controllerFeishuReplyIdempotencyKey,
   createControllerFeishuChannel,
   createControllerFeishuMessageConsumer,
+  createControllerFeishuReplySender,
   parseControllerFeishuInboundMessage,
+  splitControllerFeishuReply,
 } from '../src/controller-feishu-channel.js'
 import type {
   ControllerFeishuConsumerSubprocessRuntime,
   ControllerFeishuInboundText,
   ControllerFeishuPromptRequest,
+  ControllerFeishuReplyPart,
+  ControllerFeishuReplySender,
+  ControllerFeishuReplySubprocessRuntime,
 } from '../src/controller-feishu-channel.js'
 import { ControllerFeishuBindingStore } from '../src/controller-feishu-binding.js'
 
@@ -117,6 +126,7 @@ interface HarnessOptions {
   subprocess?: ControllerFeishuConsumerSubprocessRuntime
   reconnectBaseMs?: number
   reconnectMaxMs?: number
+  reply?: ControllerFeishuReplySender
 }
 
 interface Harness {
@@ -124,6 +134,7 @@ interface Harness {
   channel: ReturnType<typeof createControllerFeishuChannel>
   prompts: ControllerFeishuPromptRequest[]
   warnings: string[]
+  replies: ControllerFeishuReplyPart[]
   dedupeStore: ControllerFeishuInboundDedupeStore
   bindingStore: ControllerFeishuBindingStore
   close: () => Promise<void>
@@ -144,6 +155,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const dedupeStore = new ControllerFeishuInboundDedupeStore(join(dir, 'controller-feishu-inbound.json'))
   const prompts: ControllerFeishuPromptRequest[] = []
   const warnings: string[] = []
+  const replies: ControllerFeishuReplyPart[] = []
   let requestCounter = 0
   const channel = createControllerFeishuChannel({
     bindingStore,
@@ -161,12 +173,16 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     warn: (message) => {
       warnings.push(message)
     },
+    reply: options.reply ?? ((part) => {
+      replies.push(part)
+    }),
   })
   return {
     dir,
     channel,
     prompts,
     warnings,
+    replies,
     dedupeStore,
     bindingStore,
     close: () => rm(dir, { recursive: true, force: true }),
@@ -907,4 +923,449 @@ test('the channel prompt seam receives a queue request and an AbortSignal for ev
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Final answer capture and reply back                                         */
+/* -------------------------------------------------------------------------- */
+
+function assistantEvent(
+  text: string,
+  options: { reasoning?: string; toolCall?: boolean; stream?: unknown[] } = {},
+): { type: string; data: unknown } {
+  const content: Record<string, unknown>[] = []
+  if (options.reasoning !== undefined) content.push({ type: 'reasoning', text: options.reasoning })
+  if (text !== '') content.push({ type: 'text', text })
+  if (options.toolCall === true) {
+    content.push({ type: 'tool-call', id: 'call-1', name: 'bash', arguments: '{}' })
+  }
+  return {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content }, stream: options.stream ?? [] },
+  }
+}
+
+test('controller replies keep the existing 3500-character line-split habit and route Markdown through post', () => {
+  assert.equal(CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT, 3_500)
+  assert.deepEqual(splitControllerFeishuReply('   '), [])
+  assert.deepEqual(splitControllerFeishuReply(' short answer \n'), ['short answer'])
+
+  const paragraphs = Array.from({ length: 4 }, (_, index) => `answer ${index} ${'x'.repeat(990)}`)
+  const text = paragraphs.join('\n')
+  assert.ok(text.length > CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT)
+  const parts = splitControllerFeishuReply(text)
+  assert.equal(parts.length, 2)
+  assert.ok(parts.every(part => part.length <= CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT))
+  assert.equal(parts.join('\n'), text, 'splitting keeps the answer intact at line boundaries')
+
+  const longLine = 'a'.repeat(CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT + 25)
+  const hardParts = splitControllerFeishuReply(longLine)
+  assert.equal(hardParts.length, 2)
+  assert.equal(hardParts[0]?.length, CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT)
+  assert.equal(hardParts.join(''), longLine, 'a single long line is hard-split')
+
+  assert.equal(controllerFeishuReplyFormat('plain answer'), 'text')
+  assert.equal(controllerFeishuReplyFormat('**bold** answer'), 'post')
+  assert.equal(controllerFeishuReplyFormat('# Heading\nbody'), 'post')
+  assert.equal(controllerFeishuReplyFormat('a\n```ts\ncode\n```'), 'post')
+
+  const key = controllerFeishuReplyIdempotencyKey('om_reply_key', 0)
+  assert.equal(key, controllerFeishuReplyIdempotencyKey('om_reply_key', 0), 'the key is stable')
+  assert.notEqual(key, controllerFeishuReplyIdempotencyKey('om_reply_key', 1))
+  assert.notEqual(key, controllerFeishuReplyIdempotencyKey('om_other', 0))
+  assert.ok(key.length <= 50, 'the key fits the Feishu idempotency-key limit')
+})
+
+test('a Feishu turn replies its final assistant text to the exact message that triggered it', async () => {
+  const h = await createHarness()
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({ message_id: 'om_reply_final', content: 'please answer' }))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome !== 'injected') return
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: outcome.requestId }, content: [{ type: 'text', text: 'please answer' }] },
+    })
+    assert.equal(h.channel.isFeishuTurn(SESSION), true)
+
+    // Only the last non-empty assistant message is the answer: earlier tool
+    // steps and reasoning blocks never reach Feishu.
+    h.channel.observeSessionEvent(SESSION, assistantEvent('I will check the files.', {
+      reasoning: 'hidden reasoning',
+      toolCall: true,
+    }))
+    h.channel.observeSessionEvent(SESSION, assistantEvent('  Final answer  '))
+    assert.equal(h.replies.length, 0, 'no reply is sent before the turn ends')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    assert.equal(h.channel.isFeishuTurn(SESSION), false, 'a finished turn is no longer the current Feishu turn')
+
+    await h.channel.whenRepliesSettled()
+    assert.equal(h.replies.length, 1)
+    const part = h.replies[0]
+    assert.ok(part !== undefined)
+    assert.equal(part.chatId, CHAT)
+    assert.equal(part.messageId, 'om_reply_final')
+    assert.equal(part.sessionId, SESSION)
+    assert.equal(part.text, 'Final answer')
+    assert.equal(part.partIndex, 0)
+    assert.equal(part.partCount, 1)
+    assert.equal(part.format, 'text')
+    assert.equal(part.idempotencyKey, controllerFeishuReplyIdempotencyKey('om_reply_final', 0))
+  } finally {
+    await h.close()
+  }
+})
+
+test('final-answer folding takes the last non-empty assistant message and falls back to streamed text only without one', () => {
+  const fold = new ControllerFeishuAssistantAnswers()
+  fold.observe(SESSION, { type: 'turn/start' })
+  fold.observe(SESSION, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'first candidate' }] }, stream: [] },
+  })
+  fold.observe(SESSION, {
+    type: 'assistant/message',
+    data: { message: { content: [] }, stream: [] },
+  })
+  assert.equal(fold.take(SESSION), 'first candidate', 'an empty assistant message does not replace the candidate')
+
+  fold.observe(SESSION, { type: 'turn/start' })
+  fold.observe(SESSION, {
+    type: 'assistant/attempt',
+    data: { stream: [{ type: 'text-chunks', time0: 0, index: 0, dt: [], texts: ['streamed ', 'text'] }] },
+  })
+  assert.equal(fold.take(SESSION), 'streamed text', 'streamed text is the fallback when no message exists')
+
+  fold.observe(SESSION, { type: 'turn/start' })
+  fold.observe(SESSION, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'reasoning', text: 'secret' }] }, stream: [] },
+  })
+  assert.equal(fold.take(SESSION), undefined, 'reasoning is never a reply')
+
+  fold.observe(SESSION, { type: 'turn/start' })
+  assert.equal(fold.take(SESSION), undefined, 'an empty turn has no final text')
+  assert.equal(fold.take(SESSION), undefined, 'taking consumes the fold')
+})
+
+test('DSH-origin and internal turns are never mirrored; only the current Feishu turn reads true', async () => {
+  const h = await createHarness()
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_origin_filter',
+      content: 'real Feishu question',
+    }))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome !== 'injected') return
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: 'dsh-origin-request' } },
+    })
+    assert.equal(h.channel.isFeishuTurn(SESSION), false)
+    h.channel.observeSessionEvent(SESSION, assistantEvent('DSH answer'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await h.channel.whenRepliesSettled()
+    assert.equal(h.replies.length, 0, 'a DSH-origin turn is not mirrored')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 2 } })
+    assert.equal(h.channel.isFeishuTurn(SESSION), false)
+    h.channel.observeSessionEvent(SESSION, assistantEvent('scheduled internal answer'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+    await h.channel.whenRepliesSettled()
+    assert.equal(h.replies.length, 0, 'a turn with no user message has no Feishu origin')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 3 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: outcome.requestId } },
+    })
+    assert.equal(h.channel.isFeishuTurn(SESSION), true)
+    h.channel.observeSessionEvent(SESSION, assistantEvent('Feishu answer'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+    await h.channel.whenRepliesSettled()
+    assert.deepEqual(h.replies.map(part => part.text), ['Feishu answer'])
+    assert.equal(h.replies[0]?.messageId, 'om_origin_filter')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 4 } })
+    assert.equal(h.channel.isFeishuTurn(SESSION), false, 'the origin covers exactly one turn')
+  } finally {
+    await h.close()
+  }
+})
+
+test('queued Feishu messages each get their own turn reply in order, never merged or crossed', async () => {
+  const sent: ControllerFeishuReplyPart[] = []
+  let releaseFirst: () => void = () => undefined
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  const h = await createHarness({
+    reply: async (part) => {
+      sent.push(part)
+      if (part.messageId === 'om_queue_reply_a') await firstGate
+    },
+  })
+  try {
+    const first = await h.channel.handleEvent(textEvent({ message_id: 'om_queue_reply_a', content: 'first question' }))
+    const second = await h.channel.handleEvent(textEvent({ message_id: 'om_queue_reply_b', content: 'second question' }))
+    assert.equal(first.outcome, 'injected')
+    assert.equal(second.outcome, 'injected')
+    if (first.outcome !== 'injected' || second.outcome !== 'injected') return
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: first.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent('answer one'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 2 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: second.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent('answer two'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+    await pause()
+    assert.deepEqual(sent.map(part => part.messageId), ['om_queue_reply_a'],
+      'the second reply waits behind the first, still in flight')
+    releaseFirst()
+    await h.channel.whenRepliesSettled()
+
+    assert.deepEqual(sent.map(part => [part.messageId, part.text]), [
+      ['om_queue_reply_a', 'answer one'],
+      ['om_queue_reply_b', 'answer two'],
+    ], 'each queued message gets its own turn answer in order')
+    assert.equal(new Set(sent.map(part => part.idempotencyKey)).size, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a long Feishu turn answer is split into ordered text / post replies to the same message with distinct stable keys', async () => {
+  const h = await createHarness()
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({ message_id: 'om_reply_long', content: 'give a long answer' }))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome !== 'injected') return
+
+    const answer = [
+      `**Summary** ${'a'.repeat(1_200)}`,
+      `Second ${'b'.repeat(1_200)}`,
+      `Third ${'c'.repeat(1_200)}`,
+      `Fourth ${'d'.repeat(1_200)}`,
+    ].join('\n')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: outcome.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent(answer))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await h.channel.whenRepliesSettled()
+
+    assert.ok(h.replies.length >= 2, 'the long answer became several replies')
+    assert.ok(h.replies.every(part => part.messageId === 'om_reply_long'))
+    assert.ok(h.replies.every(part => part.chatId === CHAT))
+    assert.ok(h.replies.every(part => part.text.length <= CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT))
+    assert.deepEqual(h.replies.map(part => part.partIndex), h.replies.map((_, index) => index))
+    assert.ok(h.replies.every(part => part.partCount === h.replies.length))
+    assert.equal(h.replies.map(part => part.text).join('\n'), answer, 'the parts reproduce the answer in order')
+    assert.equal(new Set(h.replies.map(part => part.idempotencyKey)).size, h.replies.length)
+    for (const part of h.replies) {
+      assert.equal(part.idempotencyKey, controllerFeishuReplyIdempotencyKey('om_reply_long', part.partIndex))
+    }
+    assert.ok(h.replies.some(part => part.format === 'post'), 'a Markdown part is a rich-text post')
+    assert.ok(h.replies.some(part => part.format === 'text'), 'a plain part stays text')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed Feishu reply warns readably and the following queued reply still runs', async () => {
+  const sent: ControllerFeishuReplyPart[] = []
+  const h = await createHarness({
+    reply: async (part) => {
+      sent.push(part)
+      if (part.messageId === 'om_reply_fail') throw new Error('fake lark-cli exploded')
+    },
+  })
+  try {
+    const failing = await h.channel.handleEvent(textEvent({ message_id: 'om_reply_fail', content: 'fail please' }))
+    const next = await h.channel.handleEvent(textEvent({ message_id: 'om_reply_after_fail', content: 'still there' }))
+    assert.equal(failing.outcome, 'injected')
+    assert.equal(next.outcome, 'injected')
+    if (failing.outcome !== 'injected' || next.outcome !== 'injected') return
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: failing.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent('answer that cannot be delivered'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 2 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: next.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent('answer after the failure'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+    await h.channel.whenRepliesSettled()
+    assert.deepEqual(sent.map(part => part.messageId), ['om_reply_fail', 'om_reply_after_fail'],
+      'the failed reply did not block the next queued message')
+    assert.equal(sent[1]?.text, 'answer after the failure')
+    assert.ok(
+      h.warnings.some(message => message.includes('om_reply_fail') && message.includes('fake lark-cli exploded')),
+      'the failure produced a readable warning naming the message and reason',
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed reply part skips only that answer\'s remaining parts and not the next message', async () => {
+  const sent: ControllerFeishuReplyPart[] = []
+  const h = await createHarness({
+    reply: async (part) => {
+      sent.push(part)
+      if (part.messageId === 'om_reply_part_fail') throw new Error('part one refused')
+    },
+  })
+  try {
+    const failing = await h.channel.handleEvent(textEvent({
+      message_id: 'om_reply_part_fail',
+      content: 'long failing answer',
+    }))
+    const next = await h.channel.handleEvent(textEvent({ message_id: 'om_reply_part_next', content: 'next' }))
+    assert.equal(failing.outcome, 'injected')
+    assert.equal(next.outcome, 'injected')
+    if (failing.outcome !== 'injected' || next.outcome !== 'injected') return
+
+    const longAnswer = Array.from({ length: 4 }, (_, index) => `block ${index} ${'z'.repeat(990)}`).join('\n')
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 1 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: failing.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent(longAnswer))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start', data: { turn: 2 } })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: next.requestId } },
+    })
+    h.channel.observeSessionEvent(SESSION, assistantEvent('next answer'))
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+    await h.channel.whenRepliesSettled()
+    assert.deepEqual(sent.map(part => [part.messageId, part.partIndex]), [
+      ['om_reply_part_fail', 0],
+      ['om_reply_part_next', 0],
+    ], 'the failed answer sent no further part; the next message still got its reply')
+    assert.ok(h.warnings.some(message => message.includes('remaining') && message.includes('not sent')),
+      'the warning says the remaining parts were skipped')
+  } finally {
+    await h.close()
+  }
+})
+
+test('the default reply sender calls lark-cli im +messages-reply with reply semantics and the stable key', async () => {
+  interface Plan { exitCode?: number | null; stdout?: string; stderr?: string }
+  const plans: Plan[] = [
+    { exitCode: 0 },
+    { exitCode: 0 },
+    { exitCode: 1, stderr: 'not logged in' },
+  ]
+  const spawns: Array<Parameters<ControllerFeishuReplySubprocessRuntime['spawn']>[0]> = []
+  let terminated = false
+  const runtime: ControllerFeishuReplySubprocessRuntime = {
+    spawn(spec) {
+      spawns.push(spec)
+      const plan = plans.shift() ?? { exitCode: 0 }
+      return {
+        collected: {
+          stdout: { readFrom: () => ({ text: plan.stdout ?? '' }) },
+          stderr: { readFrom: () => ({ text: plan.stderr ?? '' }) },
+        },
+        done: Promise.resolve({ exitCode: plan.exitCode ?? 0, signal: null }),
+        terminate: () => {
+          terminated = true
+        },
+      }
+    },
+  }
+  const sender = createControllerFeishuReplySender({
+    subprocess: runtime,
+    command: 'lark-cli-test',
+    profile: 'free-bot',
+    cwd: '/tmp',
+  })
+  const basePart: ControllerFeishuReplyPart = {
+    chatId: CHAT,
+    messageId: 'om_cli_reply',
+    sessionId: SESSION,
+    text: 'plain reply',
+    partIndex: 0,
+    partCount: 1,
+    format: 'text',
+    idempotencyKey: controllerFeishuReplyIdempotencyKey('om_cli_reply', 0),
+  }
+  await sender(basePart)
+
+  const first = spawns[0]
+  assert.ok(first !== undefined)
+  assert.equal(first.argv[0], 'lark-cli-test')
+  assert.equal(first.argv[1], '--profile')
+  assert.equal(first.argv[2], 'free-bot')
+  assert.deepEqual(first.argv.slice(3), [
+    'im', '+messages-reply', '--as', 'bot',
+    '--message-id', 'om_cli_reply',
+    '--text', '-',
+    '--idempotency-key', basePart.idempotencyKey,
+  ])
+  assert.equal(first.cwd, '/tmp')
+  assert.equal(first.stdio.stdin.data, 'plain reply')
+
+  await sender({ ...basePart, text: '**rich** reply', partIndex: 1, partCount: 2, format: 'post' })
+  const second = spawns[1]
+  assert.ok(second !== undefined)
+  assert.ok(second.argv.includes('--markdown'), 'a Markdown part uses the rich-text post form')
+  assert.ok(!second.argv.includes('--text'))
+  assert.equal(second.stdio.stdin.data, '**rich** reply')
+
+  await assert.rejects(
+    () => Promise.resolve(sender({ ...basePart, messageId: 'om_cli_fail' })),
+    /lark-cli im \+messages-reply failed \(exit code 1\): not logged in/,
+  )
+  await assert.rejects(
+    () => Promise.resolve(createControllerFeishuReplySender({})(basePart)),
+    /no subprocess service/,
+  )
+
+  const hanging = createControllerFeishuReplySender({
+    timeoutMs: 10,
+    subprocess: {
+      spawn: () => ({
+        collected: {},
+        done: new Promise(() => undefined),
+        terminate: () => {
+          terminated = true
+        },
+      }),
+    },
+  })
+  await assert.rejects(() => Promise.resolve(hanging(basePart)), /timed out after 10ms/)
+  assert.equal(terminated, true, 'a timed-out reply is terminated')
 })
