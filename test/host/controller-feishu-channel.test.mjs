@@ -121,6 +121,26 @@ async function downloadInvocations() {
   return all.filter(entry => entry.kind === 'other' && entry.args.includes('+messages-resources-download'))
 }
 
+/** The hand-picked "received / working on it" reaction emoji set. */
+const ALLOWED_REACTIONS = ['OnIt', 'OK', 'THUMBSUP', 'CheckMark', 'OneSecond', 'Typing', 'Get', 'SMILE']
+
+/** Every `im reactions create` the fake lark-cli received, in invocation order. */
+async function reactionInvocations() {
+  const all = await readJsonLines(invocationsFile)
+  return all.filter(entry => entry.kind === 'other' && entry.args.includes('reactions') && entry.args.includes('create'))
+}
+
+/** The `reaction_type.emoji_type` of one reaction invocation's `--data` body. */
+function reactionEmoji(entry) {
+  const data = hostFlagValue(entry.args, '--data')
+  if (typeof data !== 'string') return undefined
+  try {
+    return JSON.parse(data)?.reaction_type?.emoji_type
+  } catch {
+    return undefined
+  }
+}
+
 /** Content-block arrays of the real human prompts in the controller Session. */
 async function controllerUserMessageContents() {
   const snapshot = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
@@ -296,8 +316,15 @@ before(async () => {
     "  let stdin = ''",
     "  try { stdin = readFileSync(0, 'utf8') } catch { stdin = '' }",
     "  log({ kind: 'other', args, stdin })",
-    "  if (args.includes('+messages-resources-download')) {",
-    "    const flag = name => { const index = args.indexOf(name); return index === -1 ? '' : (args[index + 1] || '') }",
+    "  const flag = name => { const index = args.indexOf(name); return index === -1 ? '' : (args[index + 1] || '') }",
+    "  if (args.includes('reactions') && args.includes('create')) {",
+    "    if (flag('--message-id') === 'om_host_reaction_fail') {",
+    "      log({ kind: 'reaction-rejected', args })",
+    "      process.stderr.write('reaction create failed: the bot may not react here\\n')",
+    '      process.exit(1)',
+    '    }',
+    "    process.stdout.write(JSON.stringify({ ok: true }))",
+    "  } else if (args.includes('+messages-resources-download')) {",
     "    const messageId = flag('--message-id')",
     "    const fileKey = flag('--file-key')",
     "    const output = flag('--output')",
@@ -703,4 +730,118 @@ test('a real Host never downloads or injects an attachment message outside the b
   assert.equal((await downloadInvocations()).length, downloadBaseline,
     'an attachment outside the bound p2p is never downloaded')
   assert.equal((await controllerUserMessageContents()).length, userBaseline)
+})
+
+/* -------------------------------------------------------------------------- */
+/* Inbound reaction acknowledgement (ticket 17)                               */
+/* -------------------------------------------------------------------------- */
+
+test('a real Host acknowledges an accepted inbound message once with a random reaction and never for a duplicate', async () => {
+  await channel.whenReactionsSettled()
+  const reactionBaseline = (await reactionInvocations()).length
+  const replyBaseline = (await replyInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+  const messageId = 'om_host_reaction_text'
+  answerQueue.push('the reaction acknowledgement answer')
+
+  await appendEvent(textEvent('om_host_reaction_group', 'an ignored group message', { chat_type: 'group' }))
+  await pause(300)
+  assert.equal((await reactionInvocations()).length, reactionBaseline,
+    'an ignored message is never acknowledged')
+
+  await appendEvent(textEvent(messageId, 'please acknowledge me'))
+  await waitForGate(12)
+
+  assert.equal((await controllerUserMessageContents()).length, userBaseline + 1,
+    'the acknowledgement never replaces the real controller injection')
+  await waitFor(
+    async () => (await reactionInvocations()).length === reactionBaseline + 1,
+    'the real Host reaction acknowledgement',
+  )
+  assert.equal((await replyInvocations()).length, replyBaseline,
+    'an acknowledgement adds no chat message and no reply')
+
+  const reaction = (await reactionInvocations())[reactionBaseline]
+  assert.ok(reaction !== undefined)
+  assert.ok(reaction.args.includes('reactions') && reaction.args.includes('create'))
+  assert.equal(hostFlagValue(reaction.args, '--as'), 'bot')
+  assert.equal(hostFlagValue(reaction.args, '--profile'), PROFILE)
+  assert.equal(hostFlagValue(reaction.args, '--message-id'), messageId,
+    'the reaction is put on the human message, not on a reply')
+  assert.ok(ALLOWED_REACTIONS.includes(reactionEmoji(reaction)),
+    `the ${String(reactionEmoji(reaction))} emoji belongs to the acknowledgement set`)
+  assert.equal(reaction.stdin, '', 'the reaction body travels in --data, not on stdin')
+
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+  await channel.whenReactionsSettled()
+
+  // The same message_id is redelivered: no second reaction, no second prompt.
+  const usersAfterTurn = (await controllerUserMessageContents()).length
+  const reactionsAfterTurn = (await reactionInvocations()).length
+  await appendEvent(textEvent(messageId, 'please acknowledge me'))
+  await pause(300)
+  assert.equal((await reactionInvocations()).length, reactionsAfterTurn,
+    'a redelivered message_id is not acknowledged a second time')
+  assert.equal((await controllerUserMessageContents()).length, usersAfterTurn,
+    'a redelivered message_id is still deduped before any reaction')
+})
+
+test('a failing reaction acknowledgement never blocks the injection, is not retried and later messages still flow', async () => {
+  await channel.whenReactionsSettled()
+  const messageId = 'om_host_reaction_fail'
+  const reactionBaseline = (await reactionInvocations()).length
+  const replyBaseline = (await replyInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+  answerQueue.push('an answer despite the failed acknowledgement')
+
+  await appendEvent(textEvent(messageId, 'acknowledge me even if the reaction fails'))
+  await waitForGate(13)
+
+  const contents = await controllerUserMessageContents()
+  assert.equal(contents.length, userBaseline + 1,
+    'the injection happens even though the reaction call fails')
+  assert.equal(contents.at(-1)?.[0]?.text, 'acknowledge me even if the reaction fails')
+
+  await waitFor(
+    async () => (await reactionInvocations()).length === reactionBaseline + 1,
+    'the attempted failing reaction invocation',
+  )
+  const reaction = (await reactionInvocations())[reactionBaseline]
+  assert.equal(hostFlagValue(reaction.args, '--message-id'), messageId)
+  await channel.whenReactionsSettled()
+  assert.ok(
+    (await readJsonLines(invocationsFile)).some(entry => entry.kind === 'reaction-rejected'
+      && hostFlagValue(entry.args, '--message-id') === messageId),
+    'the fake lark-cli really rejected the reaction, so this covers the failure path',
+  )
+  await pause(300)
+  assert.equal((await reactionInvocations()).length, reactionBaseline + 1,
+    'a failed acknowledgement is never retried')
+
+  const failureReplies = (await replyInvocations()).slice(replyBaseline)
+    .filter(entry => hostFlagValue(entry.args, '--message-id') === messageId)
+  assert.equal(failureReplies.length, 0, 'a failed acknowledgement sends no message of its own')
+
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+  await channel.whenReactionsSettled()
+
+  // Later messages keep flowing after the failed acknowledgement.
+  const nextGate = gateCount + 1
+  answerQueue.push('a later message still flows')
+  await appendEvent(textEvent('om_host_after_reaction_failure', 'a later message'))
+  await waitForGate(nextGate)
+  assert.equal((await controllerUserMessageContents()).at(-1)?.[0]?.text, 'a later message')
+  await waitFor(
+    async () => (await reactionInvocations())
+      .some(entry => hostFlagValue(entry.args, '--message-id') === 'om_host_after_reaction_failure'),
+    'the later message acknowledgement',
+  )
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+  await channel.whenReactionsSettled()
 })

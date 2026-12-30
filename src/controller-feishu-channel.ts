@@ -39,7 +39,11 @@
  *   - 08 / 10 gate native-interaction bridging on `isFeishuTurn(sessionId)`;
  *   - 11 registers `registerInboundTextHandler(...)` to turn `/` commands
  *     into real DSH commands instead of a plain prompt, and calls
- *     `markFeishuTurn(sessionId, ...)` for the model turn a command starts.
+ *     `markFeishuTurn(sessionId, ...)` for the model turn a command starts;
+ *   - 17 puts one randomly chosen "received / working on it" reaction on the
+ *     human message of every accepted inbound event, immediately after its
+ *     dedupe claim and without ever waiting for it; a failed or slow reaction
+ *     is one warning and never delays the attachment / command / queue work.
  *
  * The channel never bridges native interactions itself and does not call
  * habo-assistant.
@@ -898,6 +902,209 @@ function clipDetail(text: string): string {
     : `${text.slice(0, CONTROLLER_FEISHU_REPLY_DETAIL_LIMIT)}…`
 }
 
+/* -------------------------------------------------------------------------- */
+/* Inbound reaction acknowledgement (ticket 17)                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The hand-picked "received / working on it" reaction emoji set.
+ *
+ * One random member is put on an accepted human message as soon as its
+ * `message_id` claim succeeded, so the acknowledgement does not look like a
+ * fixed bot stamp.  Every member is a valid Feishu
+ * `reaction_type.emoji_type` value.
+ */
+export const CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS = [
+  'OnIt',
+  'OK',
+  'THUMBSUP',
+  'CheckMark',
+  'OneSecond',
+  'Typing',
+  'Get',
+  'SMILE',
+] as const
+
+/** One accepted "received / working on it" reaction emoji. */
+export type ControllerFeishuInboundReactionEmoji =
+  (typeof CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS)[number]
+
+/** Wall-clock limit of one `lark-cli im reactions create` invocation. */
+export const CONTROLLER_FEISHU_REACTION_TIMEOUT_MS = 5_000
+
+/** Bounded collected stdout / stderr per reaction invocation. */
+const CONTROLLER_FEISHU_REACTION_OUTPUT_MAX_BYTES = 16 * 1024
+
+/** Grace period the subprocess service has to terminate a timed-out reaction. */
+const CONTROLLER_FEISHU_REACTION_TERMINATION_GRACE_MS = 2_000
+
+/** Longest failure detail kept on a reaction error. */
+const CONTROLLER_FEISHU_REACTION_DETAIL_LIMIT = 500
+
+/**
+ * Pick the reaction emoji of one acknowledgement.
+ *
+ * The default `Math.random` source makes the acknowledgement vary from message
+ * to message; tests pass a deterministic source instead.
+ * @param random - uniform `[0, 1)` source.
+ * @returns one member of {@link CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS}.
+ */
+export function pickControllerFeishuInboundReactionEmoji(
+  random: () => number = Math.random,
+): ControllerFeishuInboundReactionEmoji {
+  const value = random()
+  const safe = Number.isFinite(value) ? Math.min(Math.max(value, 0), 0.999_999_999) : 0
+  const index = Math.floor(safe * CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS.length)
+  return CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS[index] as ControllerFeishuInboundReactionEmoji
+}
+
+/** One reaction acknowledgement addressed to an accepted inbound message. */
+export interface ControllerFeishuReactionRequest {
+  /** The human message the reaction is put on. */
+  readonly messageId: string
+  /** The bound p2p chat that message belongs to. */
+  readonly chatId: string
+  /** The randomly picked member of the acknowledgement set. */
+  readonly emojiType: ControllerFeishuInboundReactionEmoji
+}
+
+/**
+ * Puts one reaction acknowledgement on one human message.  A thrown error /
+ * rejected promise is turned into one readable warning by the channel; the
+ * message itself keeps flowing either way.
+ */
+export type ControllerFeishuReactionSender = (
+  request: ControllerFeishuReactionRequest,
+) => Promise<unknown> | unknown
+
+/** Structural subset of the Host subprocess service's collect-mode spawn. */
+export type ControllerFeishuReactionSubprocessRuntime = ControllerFeishuReplySubprocessRuntime
+
+/** One collected-output handle of a reaction-subprocess invocation. */
+export type ControllerFeishuReactionSubprocessHandle = ControllerFeishuReplySubprocessHandle
+
+/** Options of the default `lark-cli im reactions create` reaction sender. */
+export interface ControllerFeishuReactionSenderOptions {
+  subprocess?: ControllerFeishuReactionSubprocessRuntime
+  command?: string
+  profile?: string | (() => string)
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
+/**
+ * Build the default reaction sender: one
+ * `lark-cli im reactions create --as bot --message-id <id> --data
+ * '{"reaction_type":{"emoji_type":"…"}}'` call on the dedicated-bot profile.
+ *
+ * It only adds a reaction to the human message: no chat message is sent, and
+ * the original message is never edited or recalled.  The sender throws a
+ * readable Error on a spawn failure, timeout or non-zero exit; the channel
+ * catches it and logs one warning, because the acknowledgement is best effort.
+ */
+export function createControllerFeishuReactionSender(
+  options: ControllerFeishuReactionSenderOptions = {},
+): ControllerFeishuReactionSender {
+  const command = nonEmptyText(options.command) ?? 'lark-cli'
+  const cwd = nonEmptyText(options.cwd) ?? process.cwd()
+  const timeoutMs = positiveMs(options.timeoutMs, CONTROLLER_FEISHU_REACTION_TIMEOUT_MS)
+  const profileValue = (): string => {
+    try {
+      const value = options.profile
+      return typeof value === 'function' ? nonEmptyText(value()) ?? '' : nonEmptyText(value) ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  return async (request: ControllerFeishuReactionRequest): Promise<void> => {
+    const subprocess = options.subprocess
+    if (subprocess === undefined) {
+      throw new Error(
+        'the Host has no subprocess service (ctx.subprocess), so lark-cli im reactions create cannot be called',
+      )
+    }
+    const profile = profileValue()
+    const argv = [
+      command,
+      ...(profile === '' ? [] : ['--profile', profile]),
+      'im',
+      'reactions',
+      'create',
+      '--as',
+      'bot',
+      '--message-id',
+      request.messageId,
+      '--data',
+      JSON.stringify({ reaction_type: { emoji_type: request.emojiType } }),
+    ]
+    const controller = new AbortController()
+    let handle: ControllerFeishuReactionSubprocessHandle
+    try {
+      handle = subprocess.spawn({
+        argv,
+        cwd,
+        stdio: {
+          stdin: { data: '' },
+          stdout: { maxBytes: CONTROLLER_FEISHU_REACTION_OUTPUT_MAX_BYTES },
+          stderr: { maxBytes: CONTROLLER_FEISHU_REACTION_OUTPUT_MAX_BYTES },
+        },
+        graceMs: CONTROLLER_FEISHU_REACTION_TERMINATION_GRACE_MS,
+        signal: controller.signal,
+        ...(options.env === undefined ? {} : { env: options.env }),
+      })
+    } catch (error) {
+      throw new Error(`lark-cli im reactions create could not start: ${errorText(error)}`)
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    try {
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+          try {
+            handle.terminate()
+          } catch {
+            // Termination is best effort; the abort signal already started it.
+          }
+          resolve('timeout')
+        }, timeoutMs)
+      })
+      const completed = handle.done.then(outcome => ({ outcome }))
+      const raced = await Promise.race([completed, timeout])
+      if (raced === 'timeout' || timedOut) {
+        throw new Error(`lark-cli im reactions create timed out after ${timeoutMs}ms`)
+      }
+      const outcome = raced.outcome
+      if (outcome.exitCode === 0) return
+      const stderr = readCollectedReplyOutput(handle, 'stderr').trim()
+      const stdout = readCollectedReplyOutput(handle, 'stdout').trim()
+      const detail = clipReactionDetail([stderr, stdout].filter(text => text !== '').join('\n'))
+      const exit = outcome.exitCode === null
+        ? `signal ${outcome.signal ?? 'unknown'}`
+        : `exit code ${outcome.exitCode}`
+      throw new Error(
+        `lark-cli im reactions create failed (${exit})${detail === '' ? '' : `: ${detail}`}`,
+      )
+    } catch (error) {
+      if (timedOut) throw new Error(`lark-cli im reactions create timed out after ${timeoutMs}ms`)
+      if (error instanceof Error && error.message.startsWith('lark-cli im reactions create')) throw error
+      throw new Error(`lark-cli im reactions create failed: ${errorText(error)}`)
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+}
+
+function clipReactionDetail(text: string): string {
+  return text.length <= CONTROLLER_FEISHU_REACTION_DETAIL_LIMIT
+    ? text
+    : `${text.slice(0, CONTROLLER_FEISHU_REACTION_DETAIL_LIMIT)}…`
+}
+
 /**
  * Folds the final assistant text of the session's open turn from its real
  * `session/event` stream.
@@ -1397,6 +1604,12 @@ export interface ControllerFeishuChannelOptions {
   attachmentHost?: ControllerFeishuAttachmentHost
   /** Per-invocation timeout of the default lark-cli attachment download. */
   attachmentTimeoutMs?: number
+  /** Puts the "received / working on it" reaction on an accepted human message. */
+  reaction?: ControllerFeishuReactionSender
+  /** Picks the reaction emoji of one acknowledgement; defaults to a random member. */
+  pickReactionEmoji?: () => ControllerFeishuInboundReactionEmoji
+  /** Per-invocation timeout of the default lark-cli reaction transport. */
+  reactionTimeoutMs?: number
 }
 
 /**
@@ -1427,6 +1640,8 @@ export interface ControllerFeishuService {
   registerInboundTextHandler(handler: ControllerFeishuInboundTextHandler): () => void
   /** Resolves once every reply queued so far has been attempted. */
   whenRepliesSettled(): Promise<void>
+  /** Resolves once every reaction acknowledgement started so far was attempted. */
+  whenReactionsSettled(): Promise<void>
 }
 
 /**
@@ -1457,7 +1672,10 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
   private readonly replySender: ControllerFeishuReplySender
   private readonly downloadAttachment: ControllerFeishuAttachmentDownloader
   private readonly attachmentHost: ControllerFeishuAttachmentHost | undefined
+  private readonly reactionSender: ControllerFeishuReactionSender
+  private readonly pickReactionEmoji: () => ControllerFeishuInboundReactionEmoji
   private replyTail: Promise<void> = Promise.resolve()
+  private readonly pendingReactions = new Set<Promise<void>>()
   private readonly textHandlers: ControllerFeishuInboundTextHandler[] = []
 
   private consumer: ControllerFeishuMessageConsumer | undefined
@@ -1501,6 +1719,18 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
     })
     this.attachmentHost = options.attachmentHost
       ?? controllerFeishuAttachmentHostFromSubprocess(options.subprocess)
+    this.reactionSender = options.reaction ?? createControllerFeishuReactionSender({
+      ...(options.subprocess === undefined
+        ? {}
+        : { subprocess: options.subprocess as unknown as ControllerFeishuReactionSubprocessRuntime }),
+      ...(options.command === undefined ? {} : { command: options.command }),
+      profile: () => this.profileValue(),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.reactionTimeoutMs === undefined ? {} : { timeoutMs: options.reactionTimeoutMs }),
+    })
+    this.pickReactionEmoji = options.pickReactionEmoji
+      ?? (() => pickControllerFeishuInboundReactionEmoji())
   }
 
   /** Current configured dedicated-bot profile ('' when unconfigured). */
@@ -1686,6 +1916,50 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
     return this.replyTail
   }
 
+  /** Resolves after every reaction acknowledgement started so far was attempted. */
+  whenReactionsSettled(): Promise<void> {
+    return Promise.all([...this.pendingReactions]).then(() => undefined)
+  }
+
+  /**
+   * Put the "received / working on it" reaction on one accepted message.
+   *
+   * Best effort by design: the send is started and never awaited, so a slow or
+   * failing `lark-cli im reactions create` cannot delay or fail the attachment
+   * download, command dispatch or queue injection that follows.  The emoji is
+   * drawn from the hand-picked acknowledgement set, so the reaction varies per
+   * message.  A failure is one warning; it is never retried, never rolled back
+   * and never replaced by a "done" reaction - the reaction stays on the
+   * message after the turn finished.
+   */
+  private startReaction(message: ControllerFeishuInboundMessage): void {
+    let emojiType: ControllerFeishuInboundReactionEmoji
+    try {
+      emojiType = this.pickReactionEmoji()
+    } catch {
+      emojiType = pickControllerFeishuInboundReactionEmoji()
+    }
+    const request: ControllerFeishuReactionRequest = {
+      messageId: message.messageId,
+      chatId: message.chatId,
+      emojiType,
+    }
+    const run = (async () => {
+      try {
+        await this.reactionSender(request)
+      } catch (error) {
+        this.warnSafely(
+          `superagent-workbench: the ${request.emojiType} reaction acknowledgement on Feishu message `
+            + `${message.messageId} failed: ${errorText(error)}`,
+        )
+      }
+    })()
+    this.pendingReactions.add(run)
+    void run.then(() => {
+      this.pendingReactions.delete(run)
+    })
+  }
+
   /** Call the warning seam without letting a throwing logger break the event stream. */
   private warnSafely(message: string): void {
     try {
@@ -1790,6 +2064,13 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
       this.warn(`superagent-workbench: ${reason}; refusing to inject Feishu message ${message.messageId}.`)
       return { outcome: 'failed', reason, ...ids }
     }
+
+    // Ticket 17: acknowledge reception on the human message itself.  It is
+    // started after the claim above (so a duplicate delivery, including one
+    // redelivered after a Host restart, never reacts twice) and before the
+    // attachment / command / queue work below, and it is never awaited: a slow
+    // or failing reaction never delays, blocks or rolls back that work.
+    this.startReaction(message)
 
     let content: readonly PromptContentPart[]
     if (attachments.length > 0) {
