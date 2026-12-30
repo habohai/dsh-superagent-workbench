@@ -29,6 +29,7 @@ import { Config as ConfigSchema } from './config.js'
 import {
   completeDeferredRegistrations,
   createRegisterShared,
+  requirePortfolioRegistration,
   requireTasksRegistration,
   requireWorkspaceRegistration,
 } from './register/shared.js'
@@ -348,6 +349,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }, signal),
       },
       controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      // authorization-card-run/02: the "act" choice of a current authorization
+      // request is relayed as a Host requirement-handoff evidence card to the
+      // Portfolio Controller instead of the ordinary user choice reply. The 01
+      // entry lives on the portfolio operations published by registerPortfolio.
+      handoffAuthorizationCardClick: input => (
+        requirePortfolioRegistration(shared).portfolioControllerOperations.handoffAuthorizationCardClick(input)
+      ),
       updateCard: createLarkCliCardUpdater({
         subprocess: ctx.get('subprocess'),
         command: larkCliConfig.command,

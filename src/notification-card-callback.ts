@@ -41,6 +41,17 @@
  * per callback event id, and it is refused once the request text moved on
  * (`action-superseded`), so an old card can never answer or describe a newer
  * request.
+ *
+ * authorization-card-run/02 adds one Host handoff for the "act" choice of a
+ * current authorization request: when the stored request is the one this card
+ * was rendered from (same workspace / feature / decision id / version, and its
+ * source is `authorization`), the click is relayed as a Host
+ * `requirement-handoff` notification card to the Portfolio Controller (the
+ * entry 01 added) instead of injecting the ordinary user choice reply. Other
+ * sources and choices keep that reply path. `consumed.injected` is only set
+ * after the relay reported `delivered`; a missing entry or a failed delivery
+ * warns, leaves the claim consumed and the card un-updated, and writes no
+ * authority / batch / grant / ticket / run.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -52,8 +63,9 @@ import {
   invokeLarkCli,
 } from './notification-card.js'
 import type { FeishuCardJson } from './notification-card.js'
-import { humanDecisionDetailFacts } from './human-decisions.js'
+import { HUMAN_DECISION_AUTHORIZATION_KIND, humanDecisionDetailFacts } from './human-decisions.js'
 import type { HumanDecisionRequest } from './human-decisions.js'
+import type { AuthorizationCardHandoffResult } from './portfolio-controller.js'
 import { renderHumanDecisionDetail } from './notification-render.js'
 import { NOTIFICATION_CARD_CHOICES } from './notification-store.js'
 import type {
@@ -214,6 +226,27 @@ export interface NeedsHumanCardDetailMessage {
   idempotencyKey: string
 }
 
+/** Input of the Host authorization-card requirement handoff (01). */
+export interface NeedsHumanCardAuthorizationHandoffInput {
+  workspace: string
+  feature: string
+  controllerSessionId: string
+  decisionId: string
+  version: number
+  eventId: string
+  signal?: AbortSignal
+}
+
+/**
+ * The Host relay entry of authorization-card-run/01: deliver this one
+ * authorization-card `act` click to the Portfolio Controller as a Host
+ * `requirement-handoff` notification card. Its `delivered` flag is the only
+ * proof that the evidence card reached the controller Session.
+ */
+export type NeedsHumanCardAuthorizationHandoff = (
+  input: NeedsHumanCardAuthorizationHandoffInput,
+) => Promise<AuthorizationCardHandoffResult> | AuthorizationCardHandoffResult
+
 /** Dependencies of the callback handler. */
 export interface NeedsHumanCardCallbackHandlerDeps {
   store: NotificationStore
@@ -231,6 +264,13 @@ export interface NeedsHumanCardCallbackHandlerDeps {
   readDecision?: (
     requestId: string,
   ) => Promise<HumanDecisionRequest | undefined> | HumanDecisionRequest | undefined
+  /**
+   * Relay one current authorization-card `act` click to the Portfolio
+   * Controller as a Host requirement-handoff notification (01). Absent means
+   * this Host cannot deliver the evidence card: such a click fails instead of
+   * falling back to the ordinary user reply.
+   */
+  handoffAuthorizationCardClick?: NeedsHumanCardAuthorizationHandoff
   /**
    * Deliver the detail message into the same chat (the text transport).
    * Absent means the Host cannot answer a detail click at all.
@@ -395,10 +435,25 @@ export function createNeedsHumanCardCallbackHandler(
     return latest === undefined ? {} : { latest }
   }
 
-  /** The `action-superseded` reason of one recorded decision card, when stale. */
-  const decisionMovedOn = async (
+  /**
+   * The current decision request when this click is the `act` choice of a
+   * readable, unchanged, matching authorization request. Undefined means the
+   * click keeps the ordinary user-reply path (other sources / choices, or a
+   * missing / unreadable / mismatched request).
+   */
+  const authorizationHandoffRequest = (
     record: NotificationCardActionRecord,
-  ): Promise<string | undefined> => (await readDecisionState(record)).reason
+    event: { choice: NotificationCardChoice },
+    latest: HumanDecisionRequest | undefined,
+  ): HumanDecisionRequest | undefined => {
+    const detail = record.detail
+    if (event.choice !== 'act' || detail === undefined || latest === undefined) return undefined
+    if (latest.id !== detail.requestId) return undefined
+    if (latest.version !== detail.version) return undefined
+    if (latest.workspace !== record.workspace || latest.feature !== record.feature) return undefined
+    if (latest.source.kind !== HUMAN_DECISION_AUTHORIZATION_KIND) return undefined
+    return latest
+  }
 
   /**
    * Answer a "see details" click: send the detailed version into the card's
@@ -533,8 +588,8 @@ export function createNeedsHumanCardCallbackHandler(
 
       const existing = await readRecord(event.actionId)
       if (existing === undefined) return ignored(event, 'unknown-action')
-      const superseded = await decisionMovedOn(existing)
-      if (superseded !== undefined) return ignored(event, superseded)
+      const decisionState = await readDecisionState(existing)
+      if (decisionState.reason !== undefined) return ignored(event, decisionState.reason)
 
       let claim: ClaimResult
       try {
@@ -587,20 +642,76 @@ export function createNeedsHumanCardCallbackHandler(
         return { outcome: 'failed', reason: 'no-controller-session', actionId: event.actionId, eventId: event.eventId }
       }
 
-      const text = buildNeedsHumanCardChoiceMessage(record, event)
-      try {
-        await deps.sessionController.prompt({
-          requestId: deps.newRequestId?.() ?? randomUUID(),
-          sessionId: sessionId.trim(),
-          mode: 'queue',
-          content: [{ type: 'text', text }],
-        }, new AbortController().signal)
-      } catch (error) {
-        warn(
-          `superagent-workbench: injecting the needs-human card choice for action ${event.actionId} into the `
-            + `Portfolio Controller Session failed: ${errorText(error)}. The action stays consumed.`,
-        )
-        return { outcome: 'failed', reason: 'injection-failed', actionId: event.actionId, eventId: event.eventId }
+      const authorization = authorizationHandoffRequest(record, event, decisionState.latest)
+      if (authorization !== undefined) {
+        // The click is the "act" choice of the current authorization request:
+        // relay it as a Host requirement-handoff card instead of injecting the
+        // ordinary user choice reply. The claim above already holds, so a
+        // replay can never deliver a second evidence card.
+        const relay = deps.handoffAuthorizationCardClick
+        if (relay === undefined) {
+          warn(
+            `superagent-workbench: the authorization card action ${event.actionId} cannot be relayed because the `
+              + 'Host has no authorization-card handoff entry; the action stays consumed and no user reply was injected.',
+          )
+          return {
+            outcome: 'failed',
+            reason: 'authorization-handoff-unavailable',
+            actionId: event.actionId,
+            eventId: event.eventId,
+          }
+        }
+        let relayed: AuthorizationCardHandoffResult
+        try {
+          relayed = await relay({
+            workspace: record.workspace,
+            feature: record.feature,
+            controllerSessionId: sessionId.trim(),
+            decisionId: authorization.id,
+            version: authorization.version,
+            eventId: event.eventId,
+          })
+        } catch (error) {
+          warn(
+            `superagent-workbench: relaying the authorization card action ${event.actionId} to the Portfolio Controller `
+              + `failed: ${errorText(error)}. The action stays consumed and no user reply was injected.`,
+          )
+          return {
+            outcome: 'failed',
+            reason: 'authorization-handoff-failed',
+            actionId: event.actionId,
+            eventId: event.eventId,
+          }
+        }
+        if (relayed?.delivered !== true) {
+          warn(
+            `superagent-workbench: relaying the authorization card action ${event.actionId} to the Portfolio Controller `
+              + `did not deliver the requirement handoff: ${relayed?.message ?? 'unknown error'}. `
+              + 'The action stays consumed and no user reply was injected.',
+          )
+          return {
+            outcome: 'failed',
+            reason: 'authorization-handoff-failed',
+            actionId: event.actionId,
+            eventId: event.eventId,
+          }
+        }
+      } else {
+        const text = buildNeedsHumanCardChoiceMessage(record, event)
+        try {
+          await deps.sessionController.prompt({
+            requestId: deps.newRequestId?.() ?? randomUUID(),
+            sessionId: sessionId.trim(),
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+          }, new AbortController().signal)
+        } catch (error) {
+          warn(
+            `superagent-workbench: injecting the needs-human card choice for action ${event.actionId} into the `
+              + `Portfolio Controller Session failed: ${errorText(error)}. The action stays consumed.`,
+          )
+          return { outcome: 'failed', reason: 'injection-failed', actionId: event.actionId, eventId: event.eventId }
+        }
       }
 
       try {

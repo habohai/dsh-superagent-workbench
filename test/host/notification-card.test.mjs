@@ -11,7 +11,10 @@
  *
  * It also proves the detail send is idempotent across a redelivered event and a
  * consumer reconnect, that the detail click never prompts the controller, and
- * that Host dispose stops the persistent consumer.
+ * that Host dispose stops the persistent consumer. authorization-card-run/02
+ * adds the real-observer authorization card: its "act" click relays one Host
+ * `requirement-handoff` notification card to the controller (no user reply, no
+ * authority / batch / grant write, no second evidence card on replay).
  */
 
 import assert from 'node:assert/strict'
@@ -92,6 +95,14 @@ async function controllerChoiceMessages(actionId) {
   return snapshot.events
     .filter(event => event.type === 'user/message' && eventText(event).includes(actionId))
     .map(event => eventText(event))
+}
+
+/** Controller messages that carry a Host `requirement-handoff` notification card. */
+async function controllerHandoffMessages() {
+  const snapshot = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
+  return snapshot.events.filter(event => event.type === 'user/message'
+    && event.data.source?.kind === 'superagent-session-notification'
+    && event.data.source?.notification === 'requirement-handoff')
 }
 
 /** Every `lark-cli` card send (`--msg-type interactive`). */
@@ -256,6 +267,21 @@ before(async () => {
     requests: {
       'hd-host-01': decisionRecord('hd-host-01', '01-first', 'Choose the write scope'),
       'hd-host-02': decisionRecord('hd-host-02', '02-second', 'Choose the second scope'),
+    },
+  }), 'utf8')
+  // The authorization-card handoff entry looks the Workspace up in the plugin's
+  // own records; this observer-only fixture was not bound through the panel.
+  await writeFile(join(dataDir, 'workspaces.json'), JSON.stringify({
+    version: 1,
+    workspaces: {
+      [workspace]: {
+        root: workspace,
+        title: 'Card Host Workbench',
+        initEligible: false,
+        origin: 'imported',
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
     },
   }), 'utf8')
   await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
@@ -627,7 +653,7 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   )
 })
 
-test('the real observer turns an unauthorized feature into one authorization card; buttons only reply', async () => {
+test('the real observer turns an unauthorized feature into one authorization card; act relays a Host handoff', async () => {
   const observer = ctx.get('superagentNotifyObserver')
   assert.ok(observer, 'the Host provides the notification observer service')
   const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
@@ -685,14 +711,34 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.deepEqual((await observer.observe(workspace, FEATURE)).results.map(result => result.outcome), ['suppressed'])
   assert.equal((await cardSends()).length, cardsBefore + 1)
 
-  // Clicking the recommendation only injects a conversation reply. It must not
-  // authorize, write a batch / grant, or change the ticket.
+  // Clicking the recommendation is the authorization card's "act" click: it
+  // relays one Host requirement-handoff evidence card to the Portfolio
+  // Controller instead of injecting the ordinary user choice reply.
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+  const handoffsBefore = (await controllerHandoffMessages()).length
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
-  await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the authorization choice message')
-  const [choiceText] = await controllerChoiceMessages(actionId)
-  assert.match(choiceText, /choice=act/u)
-  assert.match(choiceText, /Act on my recommendation/u)
+  await waitFor(
+    async () => (await controllerHandoffMessages()).length === handoffsBefore + 1,
+    'the authorization requirement-handoff card',
+  )
+  const handoffMessage = (await controllerHandoffMessages()).at(-1)
+  assert.equal(handoffMessage.data.source?.kind, 'superagent-session-notification',
+    'the controller received a Host notification, not a user choice reply')
+  const handoffCard = JSON.parse(eventText(handoffMessage))
+  assert.equal(handoffCard.k, 'requirement-handoff')
+  assert.equal(handoffCard.a.by, 'human-authorization-card')
+  assert.equal(handoffCard.a.ws, workspace, 'the handoff card names the Workspace')
+  assert.equal(handoffCard.a.wt, 'Card Host Workbench', 'the handoff card names the Workspace title')
+  assert.equal(handoffCard.a.f, FEATURE, 'the handoff card names the feature')
+  assert.equal(handoffCard.r.t, 'superagent_portfolio')
+  assert.equal(handoffCard.r.a, 'status')
+  assert.match(handoffCard.n, /batch_authorize/u, 'the controller is told to authorize only this pair')
+  assert.match(handoffCard.ver, /^[0-9a-f]{64}$/u, 'the handoff version carries the click identity')
+  assert.equal(
+    (await controllerChoiceMessages(actionId)).length,
+    0,
+    'the authorization act click no longer injects the ordinary user choice reply',
+  )
   for (const file of ['portfolio-run-authority.json', 'batches.json', 'run-grants.json']) {
     await assert.rejects(
       () => readFile(join(dataDir, file), 'utf8'),
@@ -701,6 +747,39 @@ test('the real observer turns an unauthorized feature into one authorization car
     )
   }
   assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'a card click never changes the ticket')
+
+  // The selected card is still updated, and only after the evidence card was
+  // delivered is the action recorded as injected.
+  await waitFor(async () => {
+    const consumed = (await readState()).cardActions[actionId].consumed
+    return consumed?.injected === true && consumed?.cardUpdated === true
+  }, 'the authorization action consumed and its card updated')
+  const updateCalls = (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'api' && entry.stdin.includes(actionId))
+  assert.equal(updateCalls.length, 1, 'the selected authorization card was updated once')
+  const updatedCard = JSON.parse(updateCalls[0].stdin).card
+  assert.match(JSON.stringify(updatedCard), /✓ Act on the suggestion/u)
+
+  // A repeated callback is ignored from durable state; a reconnect replays the
+  // whole events file and must not deliver a second evidence card either.
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal((await controllerHandoffMessages()).length, handoffsBefore + 1, 'a repeated callback never relays again')
+  assert.equal((await controllerChoiceMessages(actionId)).length, 0)
+
+  const startsBeforeAuthReplay = await lineCount(consumeStartsFile)
+  const pidBeforeAuthReplay = Number((await readText(consumePidFile)).trim())
+  assert.ok(pidBeforeAuthReplay > 0)
+  process.kill(pidBeforeAuthReplay, 'SIGTERM')
+  await waitFor(
+    async () => (await lineCount(consumeStartsFile)) > startsBeforeAuthReplay,
+    'the authorization reconnect replay start',
+  )
+  await waitFor(() => consumer.isReady(), 'the authorization reconnect replay ready marker')
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal((await controllerHandoffMessages()).length, handoffsBefore + 1,
+    'a reconnect replay never relays a second evidence card')
+  assert.equal((await controllerChoiceMessages(actionId)).length, 0)
 
   // "See details" answers with the authorization scope and the ready Task in
   // the same chat, once.
