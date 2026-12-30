@@ -132,6 +132,19 @@ async function consumeStarts() {
   return readJsonLines(startsFile)
 }
 
+/** The text of every real human prompt in the controller Session. */
+async function controllerHumanMessageTexts() {
+  const snapshot = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
+  return snapshot.events
+    .filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
+    .map(event => {
+      const content = event.data?.content
+      if (typeof content === 'string') return content
+      if (!Array.isArray(content)) return ''
+      return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+    })
+}
+
 /** Every `lark-cli` card send (`--msg-type interactive`). */
 async function cardSends() {
   return (await readJsonLines(invocationsFile))
@@ -720,6 +733,63 @@ test('a multi-question ask_user_question sends one card per question and returns
       { id: 'third-question', selected: ['One'] },
     ],
   }, 'the DSH tool receives the complete answer batch in question order')
+
+  await finishFeishuTurn()
+})
+
+test('a waiting ask_user_question takes a bound p2p text as its custom answer, not an ordinary human message', async () => {
+  await startFeishuTurn('om_question_trigger_custom_1', 'Please ask me for a free-form answer')
+  const id = 'custom-answer'
+  const text = 'Which database should I use?'
+  const before = (await cardSends()).length
+  const asked = callAskUserQuestion([{
+    id,
+    question: text,
+    header: 'Database',
+    options: [
+      { label: 'Postgres', description: 'A managed Postgres cluster.' },
+      { label: 'SQLite', description: 'A local file.' },
+    ],
+  }])
+  await waitFor(async () => (await cardSends()).length === before + 1, 'the custom-answer question card')
+  const send = (await cardSends()).at(-1)
+  assert.ok(send.stdin.includes(text))
+  const card = JSON.parse(send.stdin)
+  assert.deepEqual(cardButtons(card).map(button => button.value.label), ['Postgres', 'SQLite'])
+  let settled = false
+  void asked.then(() => { settled = true })
+  await pause(150)
+  assert.equal(settled, false, 'the question is not answered before the human replies')
+
+  const messagesBefore = await controllerHumanMessageTexts()
+  const customText = 'Use the managed Postgres cluster in the staging account'
+  await appendEvent(INBOUND_EVENT, inboundTextEvent('om_question_custom_answer_1', customText))
+
+  const result = await asked
+  assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+  assert.deepEqual(JSON.parse(result.text), {
+    answers: [{ id, selected: [], custom: customText }],
+  }, 'the DSH ask_user_question tool received the Feishu text as the custom answer')
+
+  // The channel owns the message: it is settled as handled and never queued as
+  // an ordinary human message into the controller session.
+  const ledgerPath = join(dataDir, 'controller-feishu-inbound.json')
+  await waitFor(async () => {
+    try {
+      const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+      return ledger.messages?.om_question_custom_answer_1?.state === 'handled'
+    } catch {
+      return false
+    }
+  }, 'the custom-answer message to settle as handled')
+  const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.equal(ledger.messages.om_question_custom_answer_1.state, 'handled')
+  assert.equal(ledger.messages.om_question_custom_answer_1.requestId, undefined,
+    'a handled custom answer gets no ordinary prompt request')
+
+  await pause(150)
+  assert.deepEqual(await controllerHumanMessageTexts(), messagesBefore,
+    'the custom answer is not injected as an ordinary human message')
 
   await finishFeishuTurn()
 })

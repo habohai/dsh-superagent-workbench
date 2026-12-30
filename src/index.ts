@@ -504,6 +504,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next))
     ctx.effect(() => () => questionBridge.dispose(), 'superagent: controller Feishu question bridge')
     consumer.start()
+    // controller-feishu-channel/09: while a controller question is waiting, a
+    // text message of the bound p2p is that question's `custom` answer, not an
+    // ordinary human message. The channel owns it when the bridge returns true;
+    // anything else still falls through to the normal queue prompt.
+    ctx.effect(
+      () => controllerFeishuChannel.registerInboundTextHandler(inbound => questionBridge.handleInboundText(inbound)),
+      'superagent: controller Feishu question inbound text',
+    )
   }
   // controller-feishu-channel/05: the Workbench-owned inbound channel for the
   // dedicated bot's bound owner p2p. It starts one persistent
