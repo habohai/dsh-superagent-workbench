@@ -1252,3 +1252,57 @@ test('a fixed orchestrator that only receives the new first-finalisation and sta
     'the Host produced no orchestrator-report-missing need_you row',
   )
 })
+
+test('a report-bearing subagent-settled notice is removed before it can enter the controller model input', async () => {
+  const provider = nextProvider('settled-notice-leak')
+  registerAdapter(provider, {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+  })
+  const controller = await newAgent('settled-notice-leak-controller', host.home, provider)
+  const senderSessionId = 'orchestrator-settled-notice-leak'
+  orchestratorModule.orchestratorScopes.register({
+    sessionId: senderSessionId,
+    workspace: host.home,
+    feature: 'demo',
+    grantId: 'grant-settled-notice-leak',
+    authorizedBy: String(controller.id),
+    name: 'orchestrator-settled-notice-leak',
+    plan: [],
+    startedAt: new Date().toISOString(),
+    started: true,
+  })
+  try {
+    const message = {
+      id: 'msg-settled-notice-leak',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Background subagent orchestrator-settled-notice-leak finished and will do no further work unless you send it more.' },
+        { type: 'text', text: 'Its closing message:' },
+        { type: 'text', text: 'SUPERAGENT_REPORT completed\nRun completed under grant grant-settled-notice-leak.' },
+      ],
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        summary: 'Background subagent orchestrator-settled-notice-leak finished',
+        stopReason: 'completed',
+        senderSessionId,
+      },
+    }
+    controller.inbox.append('next-step', message)
+    assert.equal(
+      controller.inbox.nextStep.some(entry => entry.id === message.id),
+      false,
+      'the duplicate settlement notice is removed at insertion, not left for next-step',
+    )
+    assert.equal(
+      controller.inbox.nextTurn.some(entry => entry.id === message.id),
+      false,
+      'the duplicate settlement notice never reaches the next-turn queue',
+    )
+  } finally {
+    orchestratorModule.orchestratorScopes.release(senderSessionId)
+  }
+})

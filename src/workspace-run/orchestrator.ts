@@ -952,7 +952,7 @@ export function createOrchestratorOperations(
   // only the marked notice at the step boundary before it becomes a
   // `user/message`. A report-less closing answer keeps its DSH notice.
   const duplicatedOrchestratorNotices = new WeakSet<UserMessage>()
-  ctx.on('agent/inbox/inserted', ({ message }) => {
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (message.source.kind !== 'subagent-settled') return
     const scope = orchestratorScopes.get(String(message.source.senderSessionId))
     if (scope === undefined || scope.grantId === '') return
@@ -964,7 +964,15 @@ export function createOrchestratorOperations(
       .join('\n')
     if (parseOrchestratorReport(closingText) === undefined) return
     duplicatedOrchestratorNotices.add(message)
-  }, { global: true })
+    // When the controller is busy the runtime steers the notice into
+    // next-step. Drop that copy at insertion; waiting for `agent/pre-step`
+    // leaves a window where the in-flight turn consumes the raw report before
+    // the structured Host card arrives. A next-turn notice keeps the existing
+    // pre-step filter, which also covers removal losing to a claim.
+    if (agent.inbox.nextStep.some(candidate => candidate.id === message.id)) {
+      agent.inbox.remove(message.id)
+    }
+  }, { global: true, prepend: true })
 
   ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
     const decision = await next()
