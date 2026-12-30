@@ -64,6 +64,7 @@ import {
   createControllerFeishuConversationDirectory,
   initializeControllerFeishuBinding,
 } from './controller-feishu-binding.js'
+import { migrateControllerFeishuNotificationTargets } from './controller-feishu-binding-migration.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
@@ -114,6 +115,7 @@ export * from './notification-card-callback.js'
 export * from './session-notifications.js'
 export * from './delivery-notes.js'
 export * from './controller-feishu-binding.js'
+export * from './controller-feishu-binding-migration.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -279,6 +281,35 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.logger.warn('superagent: controller Feishu initial binding failed: %o', error)
   }
   const notificationStore = new NotificationStore()
+  // controller-feishu-channel/02: once the Workbench-owned controller binding
+  // is usable for the configured dedicated-bot profile, move the stored
+  // notification targets (subscriptions and the workspace-switch chat /
+  // thread) to the bound p2p. Dedupe memory and pending entries are re-keyed
+  // / re-targeted with it so a state version already sent is not sent again
+  // and a waiting notification is not lost. With no profile, no binding or a
+  // binding for another profile the notification data is not touched. Old
+  // main-bot `cardActions` are deliberately not migrated. The migration is
+  // idempotent: an already migrated state is a strict no-op.
+  try {
+    const targetMigration = await migrateControllerFeishuNotificationTargets({
+      notificationStore,
+      bindingStore: controllerFeishuBindingStore,
+      profile: larkCliConfig.profile,
+    })
+    if (targetMigration.changed) {
+      ctx.logger.info(
+        'superagent: migrated notification targets to the controller Feishu p2p chat %s '
+          + '(%d subscription(s), %d workspace switch(es), %d dedupe slot(s), %d pending notification(s))',
+        targetMigration.targetChatId,
+        targetMigration.subscriptions,
+        targetMigration.workspaceSwitches,
+        targetMigration.lastSent,
+        targetMigration.pending,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: migrating notification targets to the controller Feishu binding failed: %o', error)
+  }
   // The decision ledger is read only by the "see details" callback: the main
   // card is rendered from the event alone, and the detail view may name the
   // ticket number and the escalation's handling record.
