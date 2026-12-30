@@ -3,9 +3,14 @@ import { test } from 'node:test'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
 import {
   CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
+  CONTROLLER_FEISHU_QUESTION_FORM_FIELD_PREFIX,
+  CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX,
   composeCardCallbackHandlers,
   controllerFeishuQuestionActionId,
+  controllerFeishuQuestionFormFieldName,
   controllerFeishuQuestionIdempotencyKey,
+  controllerFeishuQuestionIntentRole,
+  controllerFeishuQuestionSubmitName,
   controllerFeishuQuestionUnsupportedReason,
   createControllerFeishuQuestionBridge,
   isSupportedControllerFeishuQuestion,
@@ -79,6 +84,13 @@ function tick(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve))
 }
 
+/** A function reporting whether a promise has settled (resolved or rejected). */
+function track(promise: Promise<unknown>): () => boolean {
+  let done = false
+  void promise.then(() => { done = true }, () => { done = true })
+  return () => done
+}
+
 interface Harness {
   bridge: ControllerFeishuQuestionBridge
   sent: ControllerFeishuQuestionCardMessage[]
@@ -121,7 +133,8 @@ interface CardButton {
 
 /** Every option button of a rendered card, in card element order. */
 function cardButtons(card: Record<string, unknown>): CardButton[] {
-  const elements = card.elements as Record<string, unknown>[]
+  const body = card.body as { elements?: Record<string, unknown>[] } | undefined
+  const elements = (card.elements ?? body?.elements ?? []) as Record<string, unknown>[]
   return elements
     .filter(element => element.tag === 'action')
     .flatMap(element => element.actions as CardButton[])
@@ -153,20 +166,38 @@ async function startQuestion(h: Harness, req: ReturnType<typeof request> = reque
 /* Support check and pure rendering                                           */
 /* -------------------------------------------------------------------------- */
 
-test('only a single, single-select question with options and no intent is supported', () => {
-  assert.equal(isSupportedControllerFeishuQuestion([question() as never]), true)
-  assert.equal(controllerFeishuQuestionUnsupportedReason([question() as never]), undefined)
+test('the support check accepts the full question shapes and rejects malformed ones', () => {
+  const supported: Array<[string, Question[]]> = [
+    ['a single-select question', [question() as never]],
+    ['a multi-select question', [question({ multiSelect: true }) as never]],
+    ['an optionless free-text question', [question({ options: undefined }) as never]],
+    ['an empty-options free-text question', [question({ options: [] }) as never]],
+    ['an ordered batch of questions', [question() as never, question({ id: 'q-2' }) as never]],
+    ['a plan-review intent', [question({
+      detail: '# Plan', intent: { kind: 'plan-review', approve: 'Stable' },
+    }) as never]],
+    ['an approval intent', [question({
+      detail: 'Scope',
+      options: [{ label: 'Allow' }, { label: 'Deny' }],
+      intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+    }) as never]],
+  ]
+  for (const [label, questions] of supported) {
+    assert.equal(controllerFeishuQuestionUnsupportedReason(questions as never), undefined, label)
+    assert.equal(isSupportedControllerFeishuQuestion(questions as never), true, label)
+  }
+
   assert.equal(controllerFeishuQuestionUnsupportedReason([]), 'no-questions')
+  assert.equal(controllerFeishuQuestionUnsupportedReason(undefined), 'no-questions')
+  assert.equal(controllerFeishuQuestionUnsupportedReason([question({ id: '  ' }) as never]), 'invalid-question')
+  assert.equal(controllerFeishuQuestionUnsupportedReason([question({ question: '' }) as never]), 'invalid-question')
   assert.equal(
-    controllerFeishuQuestionUnsupportedReason([question() as never, question({ id: 'q-2' }) as never]),
-    'multiple-questions',
+    controllerFeishuQuestionUnsupportedReason([question() as never, question() as never]),
+    'duplicate-question-id',
   )
-  assert.equal(controllerFeishuQuestionUnsupportedReason([question({ multiSelect: true }) as never]), 'multi-select')
-  assert.equal(controllerFeishuQuestionUnsupportedReason([question({ options: undefined }) as never]), 'no-options')
-  assert.equal(controllerFeishuQuestionUnsupportedReason([question({ options: [] }) as never]), 'no-options')
   assert.equal(
-    controllerFeishuQuestionUnsupportedReason([question({ intent: { kind: 'plan-review', approve: 'Stable' } }) as never]),
-    'intent-unsupported',
+    controllerFeishuQuestionUnsupportedReason([question({ options: 'Stable' as never }) as never]),
+    'invalid-options',
   )
   assert.equal(
     controllerFeishuQuestionUnsupportedReason([question({ options: [{ label: 'Same' }, { label: 'Same' }] }) as never]),
@@ -175,6 +206,30 @@ test('only a single, single-select question with options and no intent is suppor
   assert.equal(
     controllerFeishuQuestionUnsupportedReason([question({ options: [{ label: '  ' }] }) as never]),
     'invalid-option-label',
+  )
+  assert.equal(
+    controllerFeishuQuestionUnsupportedReason([question({
+      intent: { kind: 'plan-review', approve: 'Not an option' },
+    }) as never]),
+    'invalid-intent',
+  )
+  assert.equal(
+    controllerFeishuQuestionUnsupportedReason([question({
+      multiSelect: true, intent: { kind: 'plan-review', approve: 'Stable' },
+    }) as never]),
+    'intent-unsupported',
+  )
+  assert.equal(
+    controllerFeishuQuestionUnsupportedReason([question({
+      intent: { kind: 'approval', approve: 'Stable' },
+    }) as never]),
+    'invalid-intent',
+  )
+  assert.equal(
+    controllerFeishuQuestionUnsupportedReason([question({
+      intent: { kind: 'something-else', approve: 'Stable' },
+    }) as never]),
+    'intent-unsupported',
   )
 })
 
@@ -312,23 +367,33 @@ test('every non-Feishu origin, unbound state, unready consumer and unsupported q
   }
 })
 
-test('multi-select, no options, multiple questions and special intents are handed back to DSH', async () => {
-  const unsupported: Array<[string, Question[]]> = [
+test('multi-select, optionless, multi-question and intent requests are now taken over', async () => {
+  const supported: Array<[string, Question[]]> = [
     ['multi-select', [question({ multiSelect: true }) as never]],
     ['no options', [question({ options: undefined }) as never]],
     ['multiple questions', [question() as never, question({ id: 'q-two' }) as never]],
-    ['plan-review intent', [question({ intent: { kind: 'plan-review', approve: 'Stable' } }) as never]],
-    ['approval intent', [question({ intent: { kind: 'approval', approve: 'Stable', reject: 'Canary' } }) as never]],
+    ['plan-review intent', [question({
+      detail: '# Plan', intent: { kind: 'plan-review', approve: 'Stable' },
+    }) as never]],
+    ['approval intent', [question({
+      detail: 'Scope',
+      options: [{ label: 'Allow' }, { label: 'Deny' }],
+      intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+    }) as never]],
   ]
-  for (const [label, questions] of unsupported) {
+  for (const [label, questions] of supported) {
     const h = harness()
     const called = nextSpy()
-    await h.bridge.handleRequest(
+    const pending = h.bridge.handleRequest(
       { questions, agent: { session: { id: SESSION } } } as never,
       called.next as never,
     )
-    assert.equal(called.calls(), 1, `${label}: next() called`)
-    assert.equal(h.sent.length, 0, `${label}: no card sent`)
+    await tick()
+    assert.equal(called.calls(), 0, `${label}: next() was not called`)
+    assert.equal(h.sent.length, 1, `${label}: a card was sent`)
+    assert.equal(h.bridge.pendingCount(), 1, `${label}: one question is pending`)
+    h.bridge.dispose()
+    await assert.rejects(pending, /disposed/u)
   }
 })
 
@@ -548,4 +613,429 @@ test('the composed handler gives question callbacks to the bridge and keeps need
   const ignored = await composed2.handleEvent(clickEvent(buttons2[0]!, { chat_id: OTHER_CHAT }))
   assert.equal(ignored.outcome, 'ignored')
   assert.deepEqual(seen2, [], 'an owned question callback does not fall through to needs-human')
+})
+
+/* -------------------------------------------------------------------------- */
+/* 09: full ask_user_question semantics                                       */
+/* -------------------------------------------------------------------------- */
+
+interface FormCardField {
+  tag: string
+  name: string
+  checked?: boolean
+  text: { tag: string; content: string }
+}
+
+interface FormCardView {
+  form: Record<string, unknown>
+  fields: FormCardField[]
+  submit: { name: string; text: { content: string }; type: string; form_action_type: string }
+}
+
+/** The one form of a Card 2.0 multi-select question card. */
+function formView(card: Record<string, unknown>): FormCardView {
+  const body = card.body as { elements: Record<string, unknown>[] }
+  assert.ok(body && Array.isArray(body.elements), 'a Card 2.0 body with elements')
+  const form = body.elements.find(element => element.tag === 'form') as Record<string, unknown> | undefined
+  assert.ok(form, 'the card has the form container')
+  const elements = form.elements as Record<string, unknown>[]
+  const fields = elements.filter(element => element.tag === 'checker') as unknown as FormCardField[]
+  const submit = elements.find(element => element.tag === 'button') as unknown as FormCardView['submit'] | undefined
+  assert.ok(submit, 'the form has its submit button')
+  return { form, fields, submit }
+}
+
+/** One `card.action.trigger` for the submit button of a multi-select form. */
+function submitEvent(
+  submit: { name: string },
+  formValues: Record<string, unknown>,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    type: 'card.action.trigger',
+    event_id: 'evt-submit-1',
+    operator_id: 'ou_bound_owner',
+    chat_id: CHAT,
+    message_id: 'om_question_card',
+    action_tag: 'button',
+    action_name: submit.name,
+    form_value: JSON.stringify(formValues),
+    ...overrides,
+  }
+}
+
+function inbound(overrides: Record<string, unknown> = {}) {
+  return {
+    chatId: CHAT,
+    sessionId: SESSION,
+    messageId: 'om_custom_1',
+    text: 'Use Nightly instead',
+    ...overrides,
+  }
+}
+
+test('a multi-select card is a Card 2.0 form: checkers toggle locally and only submit answers all selected labels', async () => {
+  const h = harness()
+  const { answer, send } = await startQuestion(h, request({
+    questions: [question({
+      multiSelect: true,
+      options: [
+        { label: 'Stable' },
+        { label: 'Canary', description: 'Early access.' },
+        { label: 'Nightly' },
+      ],
+    })],
+  }))
+  const card = send.card
+  assert.equal(card.schema, '2.0')
+  const view = formView(card)
+  assert.deepEqual(view.fields.map(field => field.text.content), ['Stable', 'Canary', 'Nightly'])
+  assert.deepEqual(view.fields.map(field => field.name), [
+    controllerFeishuQuestionFormFieldName(0),
+    controllerFeishuQuestionFormFieldName(1),
+    controllerFeishuQuestionFormFieldName(2),
+  ])
+  assert.equal(view.fields.every(field => field.checked === false), true)
+  assert.equal(view.submit.text.content, 'Submit')
+  assert.equal(view.submit.form_action_type, 'submit')
+  assert.ok(view.submit.name.startsWith(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX))
+  const actionId = view.submit.name.slice(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX.length)
+  assert.equal(send.idempotencyKey, controllerFeishuQuestionIdempotencyKey(actionId))
+  assert.ok(view.fields.every(field => field.name.startsWith(CONTROLLER_FEISHU_QUESTION_FORM_FIELD_PREFIX)))
+  assert.equal(JSON.stringify(card).includes('superagent-needs-human'), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  const settled = track(answer)
+  // Toggling a checker is not a card action of this bridge and never answers.
+  const toggle = await h.bridge.handleEvent({
+    type: 'card.action.trigger',
+    event_id: 'evt-checker-toggle',
+    chat_id: CHAT,
+    operator_id: 'ou_bound_owner',
+    action_tag: 'checker',
+    action_name: view.fields[0]!.name,
+    checked: true,
+  })
+  assert.equal(toggle, undefined, 'a checker toggle is offered to the next handler, not owned')
+  await tick()
+  assert.equal(settled(), false, 'nothing is answered before submit')
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  // Submitting with nothing chosen is ignored and leaves the question answerable.
+  const empty = await h.bridge.handleEvent(submitEvent(
+    view.submit,
+    { [view.fields[0]!.name]: false, [view.fields[1]!.name]: false, [view.fields[2]!.name]: false },
+    { event_id: 'evt-submit-empty' },
+  ))
+  assert.equal(empty?.outcome, 'ignored')
+  assert.equal((empty as { reason: string }).reason, 'no-selection')
+  assert.equal(settled(), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  // The chosen labels are returned in option order, not form-key order.
+  const outcome = await h.bridge.handleEvent(submitEvent(view.submit, {
+    [view.fields[2]!.name]: true,
+    [view.fields[0]!.name]: true,
+    [view.fields[1]!.name]: false,
+  }, { event_id: 'evt-submit-ok' }))
+  assert.equal(outcome?.outcome, 'answered')
+  assert.deepEqual((outcome as { labels: string[] }).labels, ['Stable', 'Nightly'])
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Stable', 'Nightly'] }] })
+  assert.equal(h.bridge.pendingCount(), 0)
+
+  // A redelivered submit event and a second event for the consumed action do nothing.
+  const replay = await h.bridge.handleEvent(submitEvent(
+    view.submit,
+    { [view.fields[0]!.name]: true },
+    { event_id: 'evt-submit-ok' },
+  ))
+  assert.equal(replay?.outcome, 'ignored')
+  assert.equal((replay as { reason: string }).reason, 'event-already-consumed')
+  const second = await h.bridge.handleEvent(submitEvent(
+    view.submit,
+    { [view.fields[0]!.name]: true },
+    { event_id: 'evt-submit-second' },
+  ))
+  assert.equal(second?.outcome, 'ignored')
+  assert.equal((second as { reason: string }).reason, 'action-already-consumed')
+})
+
+test('a bound p2p text answers the waiting question as its custom answer, and is owned rather than injected', async () => {
+  const h = harness()
+  const { answer, buttons } = await startQuestion(h)
+  const settled = track(answer)
+
+  // Another chat or another session never claims the text.
+  assert.equal(await h.bridge.handleInboundText(inbound({ chatId: OTHER_CHAT, messageId: 'om_custom_other_chat' })), false)
+  assert.equal(await h.bridge.handleInboundText(inbound({ sessionId: OTHER_SESSION, messageId: 'om_custom_other_session' })), false)
+  assert.equal(settled(), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  assert.equal(await h.bridge.handleInboundText(inbound({
+    messageId: 'om_custom_ok',
+    text: '  Use Nightly instead  ',
+  })), true)
+  assert.deepEqual(await answer, {
+    answers: [{ id: 'q-choice', selected: [], custom: 'Use Nightly instead' }],
+  })
+  assert.equal(h.bridge.pendingCount(), 0)
+
+  // Replaying the claimed message keeps it owned; the card is dead after it.
+  assert.equal(await h.bridge.handleInboundText(inbound({ messageId: 'om_custom_ok' })), true)
+  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-after-custom' }))
+  assert.equal(late?.outcome, 'ignored')
+  assert.equal((late as { reason: string }).reason, 'action-already-consumed')
+
+  // With no waiting question, ordinary text is not claimed.
+  assert.equal(await h.bridge.handleInboundText(inbound({
+    messageId: 'om_custom_ordinary',
+    text: 'just chatting',
+  })), false)
+})
+
+test('optionless and multi-select questions both take a custom text answer', async () => {
+  const free = harness()
+  const freeQuestion = await startQuestion(free, request({
+    questions: [question({ id: 'q-free', question: 'What should I call it?', options: undefined })],
+  }))
+  assert.deepEqual(cardButtons(freeQuestion.send.card), [], 'an optionless card has no option buttons')
+  assert.equal(await free.bridge.handleInboundText(inbound({
+    messageId: 'om_free_text', text: 'Call it Aurora',
+  })), true)
+  assert.deepEqual(await freeQuestion.answer, {
+    answers: [{ id: 'q-free', selected: [], custom: 'Call it Aurora' }],
+  })
+
+  const multi = harness()
+  const multiQuestion = await startQuestion(multi, request({
+    questions: [question({ id: 'q-multi', multiSelect: true })],
+  }))
+  assert.equal(await multi.bridge.handleInboundText(inbound({
+    messageId: 'om_multi_text', text: 'plus this note',
+  })), true)
+  assert.deepEqual(await multiQuestion.answer, {
+    answers: [{ id: 'q-multi', selected: [], custom: 'plus this note' }],
+  })
+})
+
+test('a multi-question request sends one card at a time and returns all answers in question order', async () => {
+  const h = harness()
+  const answer = h.bridge.handleRequest(request({
+    questions: [
+      question({ id: 'q-first', question: 'First question?', options: [{ label: 'A1' }, { label: 'A2' }] }),
+      question({
+        id: 'q-second',
+        question: 'Second question?',
+        multiSelect: true,
+        options: [{ label: 'B1' }, { label: 'B2' }, { label: 'B3' }],
+      }),
+      question({ id: 'q-third', question: 'Third question?', options: [{ label: 'C1' }, { label: 'C2' }] }),
+    ],
+  }) as never, h.next as never)
+  const settled = track(answer)
+  await tick()
+  assert.equal(h.sent.length, 1, 'only the first question card is sent')
+  assert.ok(JSON.stringify(h.sent[0]!.card).includes('First question?'))
+  assert.ok(JSON.stringify(h.sent[0]!.card).includes('Question 1 of 3'))
+  assert.equal(h.bridge.pendingCount(), 1)
+  assert.equal(settled(), false)
+
+  const firstButtons = cardButtons(h.sent[0]!.card)
+  await h.bridge.handleEvent(clickEvent(firstButtons[0]!, { event_id: 'evt-mq-1' }))
+  await tick()
+  assert.equal(h.sent.length, 2, 'the second card is sent only after the first answer')
+  assert.ok(JSON.stringify(h.sent[1]!.card).includes('Second question?'))
+  assert.ok(JSON.stringify(h.sent[1]!.card).includes('Question 2 of 3'))
+  assert.equal(settled(), false, 'the request is not answered until every question is')
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  // A stale option button from the answered first card never answers again.
+  const stale = await h.bridge.handleEvent(clickEvent(firstButtons[1]!, { event_id: 'evt-mq-stale' }))
+  assert.equal(stale?.outcome, 'ignored')
+  assert.equal((stale as { reason: string }).reason, 'action-already-consumed')
+
+  const second = formView(h.sent[1]!.card)
+  const submitted = await h.bridge.handleEvent(submitEvent(second.submit, {
+    [second.fields[0]!.name]: true,
+    [second.fields[2]!.name]: true,
+  }, { event_id: 'evt-mq-2' }))
+  assert.equal(submitted?.outcome, 'answered')
+  await tick()
+  assert.equal(h.sent.length, 3)
+  assert.ok(JSON.stringify(h.sent[2]!.card).includes('Third question?'))
+  assert.ok(JSON.stringify(h.sent[2]!.card).includes('Question 3 of 3'))
+  assert.equal(settled(), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  const thirdButtons = cardButtons(h.sent[2]!.card)
+  await h.bridge.handleEvent(clickEvent(thirdButtons[1]!, { event_id: 'evt-mq-3' }))
+  assert.deepEqual(await answer, {
+    answers: [
+      { id: 'q-first', selected: ['A1'] },
+      { id: 'q-second', selected: ['B1', 'B3'] },
+      { id: 'q-third', selected: ['C2'] },
+    ],
+  })
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(h.nextCalls(), 0)
+  assert.equal(settled(), true)
+})
+
+test('plan-review intent renders approve/reject controls while the answer stays the verbatim option label', async () => {
+  const h = harness()
+  const planQuestion = {
+    id: 'plan-review',
+    question: 'Do you approve this plan?',
+    detail: '# The plan\n1. Do the thing.',
+    options: [{ label: 'Approve plan' }, { label: 'Request changes' }],
+    intent: { kind: 'plan-review' as const, approve: 'Approve plan' },
+  }
+  const { answer, buttons } = await startQuestion(h, request({ questions: [planQuestion] }))
+  const card = h.sent[0]!.card
+  assert.equal((card.header as { title: { content: string } }).title.content, 'Plan ready for review')
+  assert.deepEqual(buttons.map(button => controllerFeishuQuestionIntentRole(
+    planQuestion as never,
+    button.value.label,
+  )), ['approve', 'reject'])
+  assert.equal(buttons[0]!.value.label, 'Approve plan')
+  assert.equal(buttons[1]!.value.label, 'Request changes')
+  assert.match(buttons[0]!.text.content, /Approve/u)
+  assert.match(buttons[1]!.text.content, /Reject/u)
+  assert.equal(
+    buttons[0]!.text.content === buttons[0]!.value.label,
+    false,
+    'the display text is decorated, the value is raw',
+  )
+  assert.equal(buttons[0]!.type, 'primary')
+  assert.equal(buttons[1]!.type, 'danger')
+  assert.ok(JSON.stringify(card).includes('# The plan'))
+
+  const outcome = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-plan-approve' }))
+  assert.equal(outcome?.outcome, 'answered')
+  assert.deepEqual(await answer, {
+    answers: [{ id: 'plan-review', selected: ['Approve plan'] }],
+  })
+})
+
+test('approval intent renders approve/reject roles with its display copy; free text is not an approval answer', async () => {
+  const h = harness()
+  const { answer, buttons } = await startQuestion(h, request({
+    questions: [question({
+      id: 'approval-q',
+      question: 'Allow this access?',
+      detail: 'Read /tmp/x.',
+      options: [
+        { label: 'Allow once' },
+        { label: 'Deny once' },
+        { label: 'Always allow' },
+        { label: 'Never allow' },
+      ],
+      intent: {
+        kind: 'approval',
+        approve: 'Allow once',
+        reject: 'Deny once',
+        remember: { approve: 'Always allow', reject: 'Never allow' },
+        display: {
+          question: { en: 'Allow reading /tmp/x?', zh: '允许读取 /tmp/x 吗？' },
+          detail: { en: 'The tool needs read access.', zh: '工具需要读取权限。' },
+          approve: { en: 'Allow once', zh: '允许一次' },
+        },
+      },
+    })],
+  }))
+  const card = h.sent[0]!.card
+  assert.equal((card.header as { title: { content: string } }).title.content, 'Approval needed')
+  const approvalQuestion = {
+    id: 'approval-q',
+    question: 'Allow this access?',
+    detail: 'Read /tmp/x.',
+    options: [
+      { label: 'Allow once' },
+      { label: 'Deny once' },
+      { label: 'Always allow' },
+      { label: 'Never allow' },
+    ],
+    intent: {
+      kind: 'approval' as const,
+      approve: 'Allow once',
+      reject: 'Deny once',
+      remember: { approve: 'Always allow', reject: 'Never allow' },
+    },
+  }
+  assert.deepEqual(buttons.map(button => controllerFeishuQuestionIntentRole(approvalQuestion, button.value.label)), [
+    'approve', 'reject', 'remember-approve', 'remember-reject',
+  ])
+  assert.deepEqual(buttons.map(button => button.value.label), [
+    'Allow once', 'Deny once', 'Always allow', 'Never allow',
+  ])
+  const cardText = JSON.stringify(card)
+  assert.ok(cardText.includes('Allow reading /tmp/x?'), 'the approval display question is shown')
+  assert.ok(cardText.includes('The tool needs read access.'), 'the approval display detail is shown')
+  assert.match(buttons[1]!.text.content, /Reject/u)
+  assert.match(buttons[2]!.text.content, /Always approve/u)
+  assert.match(buttons[3]!.text.content, /Always reject/u)
+  assert.equal(buttons[0]!.type, 'primary')
+  assert.equal(buttons[1]!.type, 'danger')
+  assert.equal(buttons[2]!.type, 'primary')
+  assert.equal(buttons[3]!.type, 'danger')
+
+  // An approval intent is a fixed action question: text is not claimed and
+  // stays an ordinary human message.
+  assert.equal(await h.bridge.handleInboundText(inbound({
+    messageId: 'om_approval_text', text: 'let me think about it',
+  })), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+
+  const outcome = await h.bridge.handleEvent(clickEvent(buttons[1]!, { event_id: 'evt-approval-reject' }))
+  assert.equal(outcome?.outcome, 'answered')
+  assert.deepEqual(await answer, {
+    answers: [{ id: 'approval-q', selected: ['Deny once'] }],
+  })
+})
+
+test('abort after the first answer invalidates the next card and returns no partial answer', async () => {
+  const controller = new AbortController()
+  const h = harness()
+  const answer = h.bridge.handleRequest(request({
+    signal: controller.signal,
+    questions: [question({ id: 'q-one' }), question({ id: 'q-two', question: 'Second question?' })],
+  }) as never, h.next as never)
+  const settled = track(answer)
+  await tick()
+  const firstButtons = cardButtons(h.sent[0]!.card)
+  await h.bridge.handleEvent(clickEvent(firstButtons[0]!, { event_id: 'evt-abort-1' }))
+  await tick()
+  assert.equal(h.sent.length, 2)
+  const secondButtons = cardButtons(h.sent[1]!.card)
+
+  const reason = new Error('the user question timed out')
+  controller.abort(reason)
+  await assert.rejects(answer, error => error === reason)
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(settled(), true)
+
+  const late = await h.bridge.handleEvent(clickEvent(secondButtons[0]!, { event_id: 'evt-abort-late' }))
+  assert.equal(late?.outcome, 'ignored')
+  assert.equal(h.sent.length, 2, 'no question card is sent after the abort')
+  assert.equal(h.nextCalls(), 0)
+})
+
+test('dispose in the middle of a multi-question request rejects and sends no further card', async () => {
+  const h = harness()
+  const answer = h.bridge.handleRequest(request({
+    questions: [question({ id: 'q-a' }), question({ id: 'q-b', question: 'Second question?' })],
+  }) as never, h.next as never)
+  const settled = track(answer)
+  await tick()
+  await h.bridge.handleEvent(clickEvent(cardButtons(h.sent[0]!.card)[0]!, { event_id: 'evt-dispose-1' }))
+  await tick()
+  assert.equal(h.sent.length, 2)
+  assert.equal(settled(), false)
+
+  h.bridge.dispose()
+  await assert.rejects(answer, /disposed/u)
+  assert.equal(h.bridge.pendingCount(), 0)
+  const late = await h.bridge.handleEvent(clickEvent(cardButtons(h.sent[1]!.card)[0]!, { event_id: 'evt-dispose-late' }))
+  assert.equal(late?.outcome, 'ignored')
+  assert.equal(h.sent.length, 2)
 })

@@ -1,20 +1,23 @@
 /**
- * Real Host acceptance for controller-feishu-channel/08.
+ * Real Host acceptance for controller-feishu-channel/08 and /09.
  *
- * A fake `lark-cli` executable proves the whole single-select native-question
- * loop over the real Host seams:
+ * A fake `lark-cli` executable proves the native-question loops over the real
+ * Host seams:
  *
  *   im.message.receive_v1 (the bound controller p2p) opens a Feishu turn
  *   -> the real `ask_user_question` tool calls ctx.userQuestions.ask
- *   -> the bridge renders the single-select question as an interactive card
+ *   -> the bridge renders the question as an interactive card
  *   -> the fake lark-cli `im +messages-send --msg-type interactive` records it
  *   -> the same existing `card.action.trigger` consumer carries the click
  *   -> the composed handler resolves the pending answer with the clicked label
  *   -> the DSH tool receives AskUserQuestionAnswer { answers: [...selected] }
  *
- * The same Host also proves that a DSH-origin question (no Feishu turn) is
- * left to the ordinary DSH answerer, and that the existing needs-human card
- * path still runs through the composed handler.
+ * /09 adds a multi-select Card 2.0 form submit, an ordered one-card-at-a-time
+ * multi-question batch, and the plan-review / approval intents (driven
+ * through the real ctx.userQuestions.ask, because the model-facing tool does
+ * not carry intent fields). The same Host also proves that a DSH-origin
+ * question (no Feishu turn) is left to the ordinary DSH answerer, and that
+ * the existing needs-human card path still runs through the composed handler.
  */
 
 import assert from 'node:assert/strict'
@@ -60,8 +63,8 @@ let startsFile
 let controlDir
 let adapterDispose
 let controllerHandle
-let gate
 let gateCount = 0
+const waitingSteps = []
 
 function hostFlagValue(argv, flag) {
   const index = argv.indexOf(flag)
@@ -92,6 +95,29 @@ async function waitFor(predicate, label, timeoutMs = 30_000) {
 
 function pause(ms = 50) {
   return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/** Release the one scripted model step that is waiting on the gate. */
+async function releaseStep(timeoutMs = 30_000) {
+  await waitFor(() => waitingSteps.length > 0, 'a waiting model step', timeoutMs)
+  const resolve = waitingSteps.shift()
+  resolve?.()
+}
+
+/** Open a Feishu-originated turn whose first model step is held at the gate. */
+async function startFeishuTurn(messageId, text) {
+  const before = gateCount
+  await appendEvent(INBOUND_EVENT, inboundTextEvent(messageId, text))
+  await waitFor(() => gateCount > before, 'the Feishu-triggered model step')
+  await waitFor(() => channel.isFeishuTurn(CONTROLLER_SESSION) === true, 'the controller Feishu turn origin')
+}
+
+/** Let the held model step finish and wait for the Feishu turn to close. */
+async function finishFeishuTurn() {
+  await releaseStep()
+  await waitFor(() => channel.isFeishuTurn(CONTROLLER_SESSION) === false, 'the Feishu turn to close')
+  await channel.whenRepliesSettled()
+  await controllerHandle.agent.whenIdle()
 }
 
 function eventsPath(eventKey) {
@@ -127,6 +153,51 @@ function cardButtons(card) {
   return (card.elements ?? [])
     .filter(element => element.tag === 'action')
     .flatMap(element => element.actions ?? [])
+}
+
+/** The checkers and submit button of a Card 2.0 multi-select question card. */
+function formOf(card) {
+  const form = (card.body?.elements ?? []).find(element => element.tag === 'form')
+  assert.ok(form, 'the multi-select card has a form container')
+  const fields = form.elements.filter(element => element.tag === 'checker')
+  const submit = form.elements.find(element => element.tag === 'button')
+  assert.ok(submit, 'the form has a submit button')
+  return { fields, submit }
+}
+
+/** A card.action.trigger for one option button of an option-button card. */
+function optionClickEvent(button, eventId) {
+  return {
+    type: CARD_EVENT,
+    event_id: eventId,
+    operator_id: OWNER,
+    chat_id: CHAT,
+    message_id: 'om_question_card_sent',
+    token: 'question-callback-token',
+    action_tag: 'button',
+    action_value: JSON.stringify(button.value),
+  }
+}
+
+/** A card.action.trigger for a form submit, choosing the named checker labels. */
+async function appendFormSubmit(card, selectedLabels, eventId) {
+  const { fields, submit } = formOf(card)
+  const formValue = {}
+  for (const field of fields) {
+    formValue[field.name] = selectedLabels.includes(field.text.content)
+  }
+  await appendEvent(CARD_EVENT, {
+    type: CARD_EVENT,
+    event_id: eventId,
+    operator_id: OWNER,
+    chat_id: CHAT,
+    message_id: 'om_question_card_sent',
+    token: 'question-callback-token',
+    action_tag: 'button',
+    action_name: submit.name,
+    form_value: JSON.stringify(formValue),
+  })
+  return { fields, submit, formValue }
 }
 
 function inboundTextEvent(messageId, content, overrides = {}) {
@@ -307,7 +378,7 @@ before(async () => {
         return
       }
       gateCount += 1
-      await new Promise(resolve => { gate = resolve })
+      await new Promise(resolve => { waitingSteps.push(resolve) })
       yield* emitText('acknowledged')
     }
   }
@@ -437,8 +508,7 @@ test('a Feishu-triggered controller ask_user_question is answered by a Feishu ca
   assert.equal((await questionCardSends()).length, 1, 'a duplicate callback sends no second question card')
 
   // Let the Feishu turn finish and close.
-  gate?.()
-  gate = undefined
+  await releaseStep()
   await waitFor(() => channel.isFeishuTurn(CONTROLLER_SESSION) === false, 'the Feishu turn to close')
   await channel.whenRepliesSettled()
 })
@@ -526,7 +596,195 @@ test('the existing needs-human card callback still runs through the composed han
     })
     .join('\n')
   assert.ok(text.includes(choiceActionId), 'the needs-human choice reached the controller session')
-  gate?.()
-  gate = undefined
+  await releaseStep()
   await controllerHandle.agent.whenIdle()
+})
+
+test('a multi-select ask_user_question is answered by one Feishu form submit with several labels', async () => {
+  await startFeishuTurn('om_question_trigger_multi_1', 'Please ask me which release channels I want')
+  const id = 'release-channels'
+  const text = 'Which release channels should I enable?'
+  const before = (await cardSends()).length
+  const asked = callAskUserQuestion([{
+    id,
+    question: text,
+    header: 'Channels',
+    multi_select: true,
+    options: [
+      { label: 'Stable', description: 'The already shipped channel.' },
+      { label: 'Canary', description: 'Early access to the next release.' },
+      { label: 'Nightly', description: 'The newest build.' },
+    ],
+  }])
+  await waitFor(async () => (await cardSends()).length === before + 1, 'the multi-select question card send')
+  const send = (await cardSends()).at(-1)
+  assert.ok(send)
+  assert.ok(send.stdin.includes(text))
+  const card = JSON.parse(send.stdin)
+  assert.equal(card.schema, '2.0', 'a multi-select question is a Card 2.0 form')
+  const { fields, submit } = formOf(card)
+  assert.deepEqual(fields.map(field => field.text.content), ['Stable', 'Canary', 'Nightly'])
+  assert.equal(submit.text.content, 'Submit')
+  assert.ok(submit.name.startsWith('sa_cq_submit_'), 'the submit name carries the opaque action id')
+  assert.equal(JSON.stringify(card).includes('superagent-needs-human'), false)
+  assert.equal(JSON.stringify(card).includes('superagent-controller-question'), false,
+    'a form submit does not rely on an action_value kind')
+
+  let settled = false
+  void asked.then(() => { settled = true })
+  await pause(200)
+  assert.equal(settled, false, 'a multi-select question is not answered before the user submits')
+
+  await appendFormSubmit(card, ['Canary', 'Nightly'], 'evt-question-multiselect-submit-1')
+  const result = await asked
+  assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+  assert.deepEqual(JSON.parse(result.text), {
+    answers: [{ id, selected: ['Canary', 'Nightly'] }],
+  }, 'the DSH tool receives the multiple submitted labels in option order')
+
+  // A redelivered submit callback answers nothing a second time.
+  await appendFormSubmit(card, ['Stable'], 'evt-question-multiselect-submit-1')
+  await pause(300)
+  assert.equal((await cardSends()).length, before + 1, 'a duplicate submit sends no second question card')
+
+  await finishFeishuTurn()
+})
+
+test('a multi-question ask_user_question sends one card per question and returns the whole ordered answer batch', async () => {
+  await startFeishuTurn('om_question_trigger_multi_2', 'Please ask me three questions in order')
+  const before = (await cardSends()).length
+  const asked = callAskUserQuestion([
+    {
+      id: 'first-question',
+      question: 'First question?',
+      header: 'First',
+      options: [{ label: 'Alpha' }, { label: 'Beta' }],
+    },
+    {
+      id: 'second-question',
+      question: 'Second question?',
+      header: 'Second',
+      multi_select: true,
+      options: [{ label: 'Red' }, { label: 'Blue' }, { label: 'Green' }],
+    },
+    {
+      id: 'third-question',
+      question: 'Third question?',
+      header: 'Third',
+      options: [{ label: 'One' }, { label: 'Two' }],
+    },
+  ])
+
+  await waitFor(async () => (await cardSends()).length === before + 1, 'the first question card')
+  const firstSend = (await cardSends()).at(-1)
+  assert.ok(firstSend.stdin.includes('First question?'))
+  assert.ok(firstSend.stdin.includes('Question 1 of 3'))
+  assert.equal(firstSend.stdin.includes('Second question?'), false, 'only one question is on the first card')
+  const firstCard = JSON.parse(firstSend.stdin)
+  const firstButtons = cardButtons(firstCard)
+  assert.deepEqual(firstButtons.map(button => button.value.label), ['Alpha', 'Beta'])
+
+  let settled = false
+  void asked.then(() => { settled = true })
+  await pause(150)
+  assert.equal((await cardSends()).length, before + 1, 'the second question waits for the first answer')
+  assert.equal(settled, false)
+
+  await appendEvent(CARD_EVENT, optionClickEvent(firstButtons[1], 'evt-question-multi-1'))
+  await waitFor(async () => (await cardSends()).length === before + 2, 'the second question card')
+  const secondSend = (await cardSends()).at(-1)
+  assert.ok(secondSend.stdin.includes('Second question?'))
+  assert.ok(secondSend.stdin.includes('Question 2 of 3'))
+  const secondCard = JSON.parse(secondSend.stdin)
+  assert.equal(secondCard.schema, '2.0')
+  assert.deepEqual(formOf(secondCard).fields.map(field => field.text.content), ['Red', 'Blue', 'Green'])
+  await pause(150)
+  assert.equal((await cardSends()).length, before + 2, 'the third question waits for the second answer')
+  assert.equal(settled, false, 'a multi-question request returns nothing before all questions are answered')
+
+  await appendFormSubmit(secondCard, ['Blue', 'Green'], 'evt-question-multi-2')
+  await waitFor(async () => (await cardSends()).length === before + 3, 'the third question card')
+  const thirdSend = (await cardSends()).at(-1)
+  assert.ok(thirdSend.stdin.includes('Third question?'))
+  assert.ok(thirdSend.stdin.includes('Question 3 of 3'))
+  const thirdCard = JSON.parse(thirdSend.stdin)
+  const thirdButtons = cardButtons(thirdCard)
+
+  await appendEvent(CARD_EVENT, optionClickEvent(thirdButtons[0], 'evt-question-multi-3'))
+  const result = await asked
+  assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+  assert.deepEqual(JSON.parse(result.text), {
+    answers: [
+      { id: 'first-question', selected: ['Beta'] },
+      { id: 'second-question', selected: ['Blue', 'Green'] },
+      { id: 'third-question', selected: ['One'] },
+    ],
+  }, 'the DSH tool receives the complete answer batch in question order')
+
+  await finishFeishuTurn()
+})
+
+test('plan-review and approval intents present approve/reject controls and return the chosen label', async () => {
+  await startFeishuTurn('om_question_trigger_intent_1', 'Please ask me about the plan')
+
+  const planBefore = (await cardSends()).length
+  const planAsked = ctx.userQuestions.ask({
+    questions: [{
+      id: 'plan-host-review',
+      question: 'Do you approve this plan?',
+      header: 'Plan review',
+      detail: '# The plan\n- one step',
+      options: [{ label: 'Approve plan' }, { label: 'Request changes' }],
+      intent: { kind: 'plan-review', approve: 'Approve plan' },
+    }],
+    agent: controllerHandle.agent,
+    signal: new AbortController().signal,
+  })
+  await waitFor(async () => (await cardSends()).length === planBefore + 1, 'the plan-review question card')
+  const planSend = (await cardSends()).at(-1)
+  assert.ok(planSend.stdin.includes('Do you approve this plan?'))
+  assert.ok(planSend.stdin.includes('# The plan'))
+  const planCard = JSON.parse(planSend.stdin)
+  const planButtons = cardButtons(planCard)
+  assert.deepEqual(planButtons.map(button => button.value.label), ['Approve plan', 'Request changes'])
+  assert.match(planButtons[0].text.content, /Approve/u)
+  assert.match(planButtons[1].text.content, /Reject/u)
+  assert.equal(planButtons[0].type, 'primary')
+  assert.equal(planButtons[1].type, 'danger')
+
+  await appendEvent(CARD_EVENT, optionClickEvent(planButtons[0], 'evt-question-intent-plan-1'))
+  assert.deepEqual(await planAsked, {
+    answers: [{ id: 'plan-host-review', selected: ['Approve plan'] }],
+  })
+
+  const approvalBefore = (await cardSends()).length
+  const approvalAsked = ctx.userQuestions.ask({
+    questions: [{
+      id: 'approval-host-request',
+      question: 'Allow this access?',
+      header: 'Approval',
+      detail: 'Read /tmp/host-approval.txt.',
+      options: [{ label: 'Allow once' }, { label: 'Deny once' }],
+      intent: { kind: 'approval', approve: 'Allow once', reject: 'Deny once' },
+    }],
+    agent: controllerHandle.agent,
+    signal: new AbortController().signal,
+  })
+  await waitFor(async () => (await cardSends()).length === approvalBefore + 1, 'the approval question card')
+  const approvalSend = (await cardSends()).at(-1)
+  assert.ok(approvalSend.stdin.includes('Allow this access?'))
+  const approvalCard = JSON.parse(approvalSend.stdin)
+  const approvalButtons = cardButtons(approvalCard)
+  assert.deepEqual(approvalButtons.map(button => button.value.label), ['Allow once', 'Deny once'])
+  assert.match(approvalButtons[0].text.content, /Approve/u)
+  assert.match(approvalButtons[1].text.content, /Reject/u)
+  assert.equal(approvalButtons[0].type, 'primary')
+  assert.equal(approvalButtons[1].type, 'danger')
+
+  await appendEvent(CARD_EVENT, optionClickEvent(approvalButtons[1], 'evt-question-intent-approval-1'))
+  assert.deepEqual(await approvalAsked, {
+    answers: [{ id: 'approval-host-request', selected: ['Deny once'] }],
+  })
+
+  await finishFeishuTurn()
 })
