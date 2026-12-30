@@ -14,6 +14,7 @@ import {
 } from '../src/notification-card.js'
 import {
   buildNeedsHumanCardChoiceMessage,
+  createLarkCliOperatorNameResolver,
   createNeedsHumanCardCallbackConsumer,
   createNeedsHumanCardCallbackHandler,
   humanDecisionDetailIdempotencyKey,
@@ -21,7 +22,13 @@ import {
   renderNeedsHumanCardSelected,
 } from '../src/notification-card-callback.js'
 import type {
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from '../src/notification-lark.js'
+import type {
   NeedsHumanCardDetailMessage,
+  NeedsHumanCardOperatorNameResolver,
   NeedsHumanCardPromptRequest,
   NeedsHumanCardUpdateResult,
 } from '../src/notification-card-callback.js'
@@ -153,6 +160,9 @@ async function createHarness(options: {
   /** False leaves the Host without a detail transport. */
   detailTransport?: boolean
   sendDetail?: (message: NeedsHumanCardDetailMessage) => NotifyTransportResult
+  /** Optional operator display-name resolution seam for the selected card. */
+  resolveOperatorName?: NeedsHumanCardOperatorNameResolver
+  operatorNameTimeoutMs?: number
 } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-card-callback-'))
   const store = new NotificationStore(join(root, 'notifications.json'))
@@ -208,6 +218,12 @@ async function createHarness(options: {
       : options.latestDecision === undefined
         ? {}
         : { readDecision: async () => options.latestDecision }),
+    ...(options.resolveOperatorName === undefined
+      ? {}
+      : { resolveOperatorName: options.resolveOperatorName }),
+    ...(options.operatorNameTimeoutMs === undefined
+      ? {}
+      : { operatorNameTimeoutMs: options.operatorNameTimeoutMs }),
     now: () => NOW,
     warn: (message) => {
       warnings.push(message)
@@ -361,7 +377,9 @@ test('a valid callback injects the choice semantics into the controller session 
     const body = (updated.elements as Array<{ tag: string; content?: string }>)[0].content ?? ''
     assert.match(body, /Selected:/u)
     assert.match(body, /Act on the suggestion/u)
-    assert.match(body, /operator_id/u)
+    assert.match(body, /Operator: you/u, 'without a resolved name the body uses the localized fallback')
+    assert.equal(body.includes(OPERATOR), false, 'the raw open_id never appears in the selected card body')
+    assert.equal(body.includes('operator_id'), false)
     assert.ok(body.includes(action.choiceSemantics.act))
     const buttons = (updated.elements as Array<{ tag: string; actions?: Array<Record<string, unknown>> }>)[1].actions ?? []
     assert.equal(buttons.length, 3)
@@ -1110,4 +1128,296 @@ test('a consumer exit after ready reconnects and becomes ready again', async () 
   } finally {
     consumer.stop()
   }
+})
+
+/* -------------------------------------------------------------------------- */
+/* operator display name on the selected card                                 */
+/* -------------------------------------------------------------------------- */
+
+function selectedBody(card: FeishuCardJson): string {
+  return (card.elements as Array<{ tag?: string; content?: string }>)[0]?.content ?? ''
+}
+
+test('a valid click renders the resolved operator name on the English selected card and never the open_id', async () => {
+  const asked: string[] = []
+  const h = await createHarness({
+    language: 'en',
+    resolveOperatorName: async (operatorId) => {
+      asked.push(operatorId)
+      return 'Alice Example'
+    },
+  })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.deepEqual(asked, [OPERATOR], 'the display name is resolved from the clicking operator_id')
+
+    assert.equal(h.updates.length, 1)
+    const update = h.updates[0]
+    assert.equal(update.operatorId, OPERATOR, 'the updater still receives the raw operator_id')
+    assert.deepEqual(update.card.open_ids, [OPERATOR], 'open_ids still limits the card to the clicker')
+    const body = selectedBody(update.card)
+    assert.match(body, /^Operator: Alice Example · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false, 'the selected card body never shows the raw open_id')
+    assert.equal(body.includes('ou_'), false)
+    assert.equal(body.includes('operator_id'), false)
+    assert.ok(body.includes(action.choiceSemantics.act), 'the choice semantics are unchanged')
+
+    const text = h.prompts[0].content[0].text
+    assert.match(text, /operator_id=ou_operator_1/u, 'the controller audit message still carries operator_id')
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+    assert.equal(h.warnings.some(message => /display name/u.test(message)), false, 'a good lookup does not warn')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a valid click renders the resolved operator name on the Chinese selected card and never the open_id', async () => {
+  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '海振国' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'hold'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    const update = h.updates[0]
+    assert.deepEqual(update.card.open_ids, [OPERATOR])
+    assert.equal(update.operatorId, OPERATOR)
+    const body = selectedBody(update.card)
+    assert.match(body, /^操作人：海振国 · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.equal(body.includes('ou_'), false)
+    assert.equal(body.includes('operator_id'), false)
+    assert.ok(body.includes(action.choiceSemantics.hold))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an empty operator-name lookup warns and falls back to 你 without skipping the injection or card update', async () => {
+  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '   ' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.prompts.length, 1, 'the controller injection still happened')
+    assert.equal(h.updates.length, 1, 'the card update was not skipped')
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^操作人：你 · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /display name/u.test(message) && /fallback/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a throwing operator-name lookup only warns and the card still updates with the you fallback', async () => {
+  const h = await createHarness({
+    language: 'en',
+    resolveOperatorName: () => {
+      throw new Error('contact permission denied')
+    },
+  })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'decline'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.updates.length, 1)
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /contact permission denied/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a hanging operator-name lookup times out, warns and falls back to you without blocking injection or update', async () => {
+  const h = await createHarness({
+    language: 'en',
+    operatorNameTimeoutMs: 20,
+    resolveOperatorName: () => new Promise<string>(() => undefined),
+  })
+  try {
+    const action = h.actions[0]
+    const started = Date.now()
+    const outcome = await h.handle(h.callback(action.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.ok(Date.now() - started < 2_000, 'the lookup timeout does not hang the handler')
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.updates.length, 1)
+    const body = selectedBody(h.updates[0].card)
+    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
+    assert.equal(body.includes(OPERATOR), false)
+    assert.ok(h.warnings.some(message => /timed out/u.test(message)))
+    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
+    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
+    assert.equal(consumed?.injected, true)
+    assert.equal(consumed?.cardUpdated, true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('renderNeedsHumanCardSelected names the operator and falls back without ever exposing the open_id', async () => {
+  const h = await createHarness({ language: 'zh' })
+  try {
+    const record = h.actions[0]
+    const at = '2026-12-29T10:01:00.000Z'
+    const zh = renderNeedsHumanCardSelected(record, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: '张伟',
+      at,
+    })
+    assert.match(selectedBody(zh), /^操作人：张伟 · 2026-12-29T10:01:00\.000Z$/mu)
+    assert.equal(selectedBody(zh).includes(OPERATOR), false)
+    assert.deepEqual(zh.open_ids, [OPERATOR])
+    assert.deepEqual(zh.config, { wide_screen_mode: false, update_multi: true })
+
+    const zhFallback = renderNeedsHumanCardSelected(record, { choice: 'act', operatorId: OPERATOR, at })
+    assert.match(selectedBody(zhFallback), /^操作人：你 · /mu)
+    assert.equal(selectedBody(zhFallback).includes(OPERATOR), false)
+
+    const zhOpenIdAsName = renderNeedsHumanCardSelected(record, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: OPERATOR,
+      at,
+    })
+    assert.match(selectedBody(zhOpenIdAsName), /^操作人：你 · /mu,
+      'an open_id passed as a name is refused and the fallback is used')
+    assert.equal(selectedBody(zhOpenIdAsName).includes(OPERATOR), false)
+
+    const enRecord: NotificationCardActionRecord = { ...record, language: 'en' }
+    const en = renderNeedsHumanCardSelected(enRecord, {
+      choice: 'act',
+      operatorId: OPERATOR,
+      operatorName: 'Alice Example',
+      at,
+    })
+    assert.match(selectedBody(en), /^Operator: Alice Example · 2026-12-29T10:01:00\.000Z$/mu)
+    assert.equal(selectedBody(en).includes(OPERATOR), false)
+    const enFallback = renderNeedsHumanCardSelected(enRecord, { choice: 'act', operatorId: OPERATOR, at })
+    assert.match(selectedBody(enFallback), /^Operator: you · /mu)
+    assert.deepEqual(enFallback.open_ids, [OPERATOR])
+
+    const buttons = (zh.elements as Array<{ actions?: Array<Record<string, unknown>> }>)[1]?.actions ?? []
+    assert.equal(buttons.length, 3)
+    assert.equal(buttons.every(button => button.disabled === true), true)
+    assert.equal(buttons.every(button => (button.value as Record<string, unknown>).actionId === record.actionId), true)
+    assert.match(JSON.stringify(buttons), /✓/u)
+  } finally {
+    await h.close()
+  }
+})
+
+interface OperatorNameSubprocessReply {
+  stdout?: string
+  stderr?: string
+  exitCode?: number | null
+  hang?: boolean
+}
+
+class OperatorNameSubprocess implements NotifySubprocessRuntime {
+  readonly calls: NotifySubprocessSpawnSpec[] = []
+  readonly reply: OperatorNameSubprocessReply
+
+  constructor(reply: OperatorNameSubprocessReply = {}) {
+    this.reply = reply
+  }
+
+  spawn(spec: NotifySubprocessSpawnSpec): NotifySubprocessHandle {
+    this.calls.push(spec)
+    const stdout = this.reply.stdout ?? ''
+    const stderr = this.reply.stderr ?? ''
+    const reader = (text: string) => ({
+      readFrom: () => ({ text, nextOffset: text.length, lossy: false }),
+    })
+    return {
+      collected: { stdout: reader(stdout), stderr: reader(stderr) },
+      done: this.reply.hang === true
+        ? new Promise<{ exitCode: number | null }>(() => undefined)
+        : Promise.resolve({ exitCode: this.reply.exitCode ?? 0, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
+
+test('createLarkCliOperatorNameResolver runs contact +get-user with the user identity and reads the name', async () => {
+  const fake = new OperatorNameSubprocess({
+    stdout: JSON.stringify({
+      ok: true,
+      identity: 'user',
+      data: { user: { name: '海振国', user_id: OPERATOR } },
+    }),
+  })
+  const resolve = createLarkCliOperatorNameResolver({
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: 'superagent',
+  })
+  assert.equal(await resolve(OPERATOR), '海振国')
+  assert.equal(fake.calls.length, 1)
+  const argv = fake.calls[0].argv
+  assert.deepEqual([...argv].slice(0, 3), ['lark-cli', '--profile', 'superagent'])
+  assert.equal(argv.includes('contact'), true)
+  assert.equal(argv.includes('+get-user'), true)
+  assert.equal(argv[argv.indexOf('--as') + 1], 'user', 'the contact lookup uses the user identity')
+  assert.equal(argv[argv.indexOf('--user-id') + 1], OPERATOR)
+  assert.equal(argv[argv.indexOf('--user-id-type') + 1], 'open_id')
+  assert.equal(argv[argv.indexOf('--format') + 1], 'json')
+  assert.equal(argv.includes('bot'), false, 'no bot identity is used for the name lookup')
+})
+
+test('createLarkCliOperatorNameResolver returns undefined for every failed or unusable contact lookup', async () => {
+  const cases: Array<[string, OperatorNameSubprocessReply]> = [
+    ['non-zero exit', { exitCode: 1, stderr: 'permission denied' }],
+    ['ok:false envelope', { stdout: JSON.stringify({ ok: false, error: 'permission denied' }) }],
+    ['invalid JSON', { stdout: 'not json' }],
+    ['empty name', { stdout: JSON.stringify({ ok: true, data: { user: { name: '   ' } } }) }],
+    ['open_id returned as a name', {
+      stdout: JSON.stringify({ ok: true, data: { user: { name: OPERATOR } } }),
+    }],
+    ['missing user', { stdout: JSON.stringify({ ok: true, data: {} }) }],
+  ]
+  for (const [label, reply] of cases) {
+    const fake = new OperatorNameSubprocess(reply)
+    const resolve = createLarkCliOperatorNameResolver({ subprocess: fake })
+    assert.equal(await resolve(OPERATOR), undefined, label)
+    assert.equal(fake.calls.length, 1, label)
+    assert.equal(fake.calls[0].argv.includes('+get-user'), true, label)
+  }
+})
+
+test('createLarkCliOperatorNameResolver returns undefined on timeout instead of throwing', async () => {
+  const fake = new OperatorNameSubprocess({ hang: true })
+  const resolve = createLarkCliOperatorNameResolver({ subprocess: fake, timeoutMs: 20 })
+  const started = Date.now()
+  assert.equal(await resolve(OPERATOR), undefined)
+  assert.ok(Date.now() - started < 1_000, 'the resolver timeout settles quickly')
+  assert.equal(fake.calls.length, 1)
+  assert.equal(fake.calls[0].argv.includes('contact'), true)
 })

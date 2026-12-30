@@ -26,6 +26,8 @@ const CHAT = 'oc_card_host_chat'
 const FEATURE = 'demo'
 const CONTROLLER_SESSION = 'card-host-controller'
 const OPERATOR = 'ou_card_operator'
+const OPERATOR_NAME = 'Card Operator'
+const UNKNOWN_OPERATOR = 'ou_card_operator_unknown'
 const NOW = '2026-12-29T00:00:00.000Z'
 const EVENT_ID = 'evt-card-host-1'
 const DETAIL_EVENT_ID = 'evt-card-host-detail-1'
@@ -102,6 +104,12 @@ async function cardSends() {
 async function postSends() {
   return (await readJsonLines(invocationsFile))
     .filter(entry => entry.kind === 'send' && hostFlagValue(entry.args, '--msg-type') === 'post')
+}
+
+/** Every operator display-name lookup through `lark-cli contact +get-user`. */
+async function contactLookups() {
+  return (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'contact-get-user')
 }
 
 /** One escalated human decision request: the only production needs-human event. */
@@ -306,6 +314,15 @@ before(async () => {
     "} else if (args.includes('+threads-messages-list')) {",
     "  log({ kind: 'thread-lookup', args })",
     "  process.stdout.write(JSON.stringify({ items: [] }))",
+    "} else if (args.includes('contact') && args.includes('+get-user')) {",
+    "  log({ kind: 'contact-get-user', args })",
+    "  const userId = args[args.indexOf('--user-id') + 1]",
+    `  if (userId === ${JSON.stringify(OPERATOR)}) {`,
+    `    process.stdout.write(JSON.stringify({ ok: true, identity: 'user', data: { user: { name: ${JSON.stringify(OPERATOR_NAME)}, user_id: userId } } }))`,
+    '  } else {',
+    "    process.stderr.write('permission denied: the user cannot read this contact\\n')",
+    '    process.exitCode = 1',
+    '  }',
     "} else if (args.includes('api')) {",
     "  log({ kind: 'api', args, stdin: stdin() })",
     "  process.stdout.write(JSON.stringify({ code: 0, msg: 'ok' }))",
@@ -446,6 +463,14 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   )
   const apiCalls = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api')
   assert.equal(apiCalls.length, 1)
+  const lookups = await contactLookups()
+  assert.equal(lookups.length, 1, 'the click resolved the operator display name with one contact +get-user call')
+  assert.equal(lookups[0].args.includes('contact'), true)
+  assert.equal(lookups[0].args.includes('+get-user'), true)
+  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user', 'the contact lookup uses the user identity')
+  assert.equal(hostFlagValue(lookups[0].args, '--user-id'), OPERATOR)
+  assert.equal(hostFlagValue(lookups[0].args, '--user-id-type'), 'open_id')
+
   const api = apiCalls[0]
   assert.equal(api.args.includes('POST'), true)
   assert.equal(api.args.includes('/open-apis/interactive/v1/card/update'), true)
@@ -456,6 +481,14 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.deepEqual(update.card.open_ids, [OPERATOR])
   assert.match(update.card.elements[0].content, /Selected:/u)
   assert.match(update.card.elements[0].content, /Act on the suggestion/u)
+  assert.match(
+    update.card.elements[0].content,
+    new RegExp(`^Operator: ${OPERATOR_NAME} · `, 'mu'),
+    'the selected card body shows the resolved display name',
+  )
+  assert.equal(update.card.elements[0].content.includes(OPERATOR), false,
+    'the selected card body never shows the raw open_id')
+  assert.equal(update.card.elements[0].content.includes('operator_id'), false)
   const updatedRows = update.card.elements.filter(element => element.tag === 'action')
   assert.deepEqual(updatedRows.map(row => row.layout), ['bisected', 'bisected'], 'the answered card keeps 2x2')
   const updatedButtons = updatedRows.flatMap(row => row.actions ?? [])
@@ -702,6 +735,63 @@ test('the real observer turns an unauthorized feature into one authorization car
   const authorized = await observer.observe(workspace, FEATURE)
   assert.deepEqual(authorized.events, [], 'an authorized feature has nothing to ask')
   assert.equal((await cardSends()).length, cardsBefore + 1, 'no new card after authorizing')
+})
+
+test('fake lark-cli: a failed contact lookup still injects and shows the localized you fallback on the selected card', async () => {
+  const sendsBefore = (await cardSends()).length
+  const apiBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
+  const event = decisionEvent('hd-host-03', 1, 'Choose the fallback scope')
+  const published = await sender.publish(event)
+  assert.equal(published.results[0].outcome, 'sent')
+
+  const sends = await cardSends()
+  assert.equal(sends.length, sendsBefore + 1, 'the third decision card is its own message')
+  const card = JSON.parse(sends.at(-1).stdin)
+  const buttons = card.elements
+    .filter(element => element.tag === 'action')
+    .flatMap(element => element.actions ?? [])
+  const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+
+  // The fake contact lookup fails for this operator (non-zero exit), so the
+  // handler must warn, fall back and still finish the injection and update.
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', {
+    event_id: 'evt-card-host-fallback-1',
+    operator_id: UNKNOWN_OPERATOR,
+  }))}\n`, 'utf8')
+  await waitFor(
+    async () => (await controllerChoiceMessages(actionId)).length === 1,
+    'the fallback choice message',
+  )
+  const [choiceText] = await controllerChoiceMessages(actionId)
+  assert.match(choiceText, new RegExp(`operator_id=${UNKNOWN_OPERATOR}`, 'u'),
+    'the controller audit message keeps the operator_id even though the card body uses the fallback')
+
+  await waitFor(
+    async () => (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length === apiBefore + 1,
+    'the fallback selected-card update',
+  )
+  const api = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').at(-1)
+  assert.equal(hostFlagValue(api.args, '--as'), 'bot', 'the card update outbound identity is still the bot')
+  const update = JSON.parse(api.stdin)
+  assert.deepEqual(update.card.open_ids, [UNKNOWN_OPERATOR])
+  const body = update.card.elements[0].content
+  assert.match(body, /^Operator: you · /mu, 'a failed lookup falls back to the localized you')
+  assert.equal(body.includes(UNKNOWN_OPERATOR), false, 'the selected card body never shows the open_id')
+  assert.equal(body.includes('operator_id'), false)
+
+  await waitFor(async () => {
+    const state = await readState()
+    const consumed = state.cardActions[actionId].consumed
+    return consumed?.injected === true && consumed?.cardUpdated === true
+  }, 'the fallback consumed action mapping')
+  const consumed = (await readState()).cardActions[actionId].consumed
+  assert.equal(consumed.operatorId, UNKNOWN_OPERATOR)
+  assert.equal(consumed.choice, 'act')
+
+  const lookups = (await contactLookups())
+    .filter(entry => hostFlagValue(entry.args, '--user-id') === UNKNOWN_OPERATOR)
+  assert.equal(lookups.length, 1, 'the failed lookup still went through contact +get-user')
+  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user')
 })
 
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {

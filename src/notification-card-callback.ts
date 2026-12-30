@@ -27,6 +27,12 @@
  * update uses the callback token through
  * `lark-cli api POST /open-apis/interactive/v1/card/update --as bot`; a failed
  * update only logs one warning and never rolls back a successful injection.
+ * The selected card body names the operator by their Feishu display name,
+ * resolved from operator_id with `lark-cli contact +get-user --as user`
+ * (user identity; the bot identity cannot read it). An empty result, an
+ * error or a timeout only warns and falls back to the localized "you"; the
+ * open_id is never shown in the card body, only in the audit message and
+ * `open_ids:[operator_id]`.
  *
  * A human decision card (human-friendly-notifications/03) adds a second action
  * kind, `superagent-human-decision-detail`: clicking "see details" sends the
@@ -56,6 +62,7 @@ import type {
   NotificationStore,
 } from './notification-store.js'
 import type { NotifyTransportResult } from './notification-transport.js'
+import type { NotifySubprocessRuntime } from './notification-lark.js'
 
 /** EventKey the persistent consumer subscribes to. */
 export const NEEDS_HUMAN_CARD_CALLBACK_EVENT_TYPE = 'card.action.trigger'
@@ -187,6 +194,18 @@ export type NeedsHumanCardUpdater = (input: {
   operatorId: string
 }) => Promise<NeedsHumanCardUpdateResult> | NeedsHumanCardUpdateResult
 
+/** Timeout of one operator display-name resolution attempt. */
+export const NEEDS_HUMAN_CARD_OPERATOR_NAME_TIMEOUT_MS = 5_000
+
+/**
+ * Resolve the clicking operator's Feishu display name for the selected card.
+ * Returning an empty value, throwing or timing out all fall back to the
+ * localized "you" without ever blocking the injection or the card update.
+ */
+export type NeedsHumanCardOperatorNameResolver = (
+  operatorId: string,
+) => Promise<string | undefined> | string | undefined
+
 /** One detail message to deliver into the card's own chat. */
 export interface NeedsHumanCardDetailMessage {
   chatId: string
@@ -223,6 +242,13 @@ export interface NeedsHumanCardCallbackHandlerDeps {
   warn?: (message: string, detail?: unknown) => void
   /** Injectable request-id factory for tests. */
   newRequestId?: () => string
+  /**
+   * Resolve the clicking operator's display name for the selected card body.
+   * Absent, empty, throwing or timing out means the localized "you" fallback.
+   */
+  resolveOperatorName?: NeedsHumanCardOperatorNameResolver
+  /** Timeout of one display-name resolution (test seam). */
+  operatorNameTimeoutMs?: number
 }
 
 /** What one callback did, for logging and tests. */
@@ -260,6 +286,10 @@ export function createNeedsHumanCardCallbackHandler(
 ): NeedsHumanCardCallbackHandler {
   const warn = deps.warn ?? (() => undefined)
   const now = deps.now ?? (() => Date.now())
+  const operatorNameTimeoutMs = positiveMs(
+    deps.operatorNameTimeoutMs,
+    NEEDS_HUMAN_CARD_OPERATOR_NAME_TIMEOUT_MS,
+  )
   const allowlist = new Set(
     deps.chatAllowlist
       .filter((entry): entry is string => typeof entry === 'string')
@@ -291,6 +321,48 @@ export function createNeedsHumanCardCallbackHandler(
     } catch (error) {
       warn(`superagent-workbench: reading the recorded card action ${actionId} failed: ${errorText(error)}`)
       return undefined
+    }
+  }
+
+  /**
+   * The clicking operator's display name for the selected card, or undefined
+   * when the lookup returned nothing usable, threw or timed out. Resolution is
+   * best-effort: it runs after the injection and only ever adds a warning.
+   */
+  const resolveOperatorDisplayName = async (operatorId: string): Promise<string | undefined> => {
+    const resolver = deps.resolveOperatorName
+    if (resolver === undefined) return undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    try {
+      const resolved = await Promise.race([
+        Promise.resolve().then(() => resolver(operatorId)),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            resolve(undefined)
+          }, operatorNameTimeoutMs)
+        }),
+      ])
+      const name = normalizeOperatorDisplayName(resolved, operatorId)
+      if (name === undefined) {
+        warn(
+          `superagent-workbench: could not resolve the Feishu display name of operator_id=${operatorId} for the `
+            + `selected card: ${timedOut
+              ? `the lookup timed out after ${operatorNameTimeoutMs}ms`
+              : 'the lookup returned no usable name'}. `
+            + 'Using the localized "you" fallback.',
+        )
+      }
+      return name
+    } catch (error) {
+      warn(
+        `superagent-workbench: resolving the Feishu display name of operator_id=${operatorId} for the selected card `
+          + `failed: ${errorText(error)}. Using the localized "you" fallback.`,
+      )
+      return undefined
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
   }
 
@@ -550,9 +622,11 @@ export function createNeedsHumanCardCallbackHandler(
             + 'injected but the card was not updated.',
         )
       } else {
+        const operatorName = await resolveOperatorDisplayName(event.operatorId)
         const card = renderNeedsHumanCardSelected(record, {
           choice: event.choice,
           operatorId: event.operatorId,
+          operatorName,
           at: new Date(now()).toISOString(),
         })
         try {
@@ -679,15 +753,24 @@ export function buildNeedsHumanCardChoiceMessage(
 /**
  * Render the card update shown after a valid click: the chosen option is
  * named, the recorded semantics are repeated and all three buttons are
- * disabled. `open_ids` (Card 1.0 delayed-update requirement) limits the
- * update to the clicking operator.
+ * disabled. The body names the operator by `operatorName` (or the localized
+ * "you" / "你" fallback); the raw `operatorId` is never shown there.
+ * `open_ids` (Card 1.0 delayed-update requirement) still limits the update to
+ * the clicking operator.
  */
 export function renderNeedsHumanCardSelected(
   record: NotificationCardActionRecord,
-  selection: { choice: NotificationCardChoice; operatorId: string; at: string },
+  selection: {
+    choice: NotificationCardChoice
+    operatorId: string
+    at: string
+    operatorName?: string
+  },
 ): FeishuCardJson {
   const zh = record.language === 'zh'
   const label = record.choiceLabels[selection.choice]
+  const operatorName = normalizeOperatorDisplayName(selection.operatorName, selection.operatorId)
+    ?? (zh ? '你' : 'you')
   const detail = record.detail
   if (detail !== undefined) {
     // A human decision card keeps its two-column phone layout after a click:
@@ -695,10 +778,10 @@ export function renderNeedsHumanCardSelected(
     // chosen one is marked.
     const selectedBody = zh
       ? `**已选择：** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
-        + `operator_id：\`${selection.operatorId}\` · ${selection.at}\n`
+        + `操作人：${operatorName} · ${selection.at}\n`
         + '这张卡片的按钮已禁用；同一个选择不会重复注入总控会话。'
       : `**Selected:** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
-        + `operator_id: \`${selection.operatorId}\` · ${selection.at}\n`
+        + `Operator: ${operatorName} · ${selection.at}\n`
         + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
     return {
       config: { wide_screen_mode: false, update_multi: true },
@@ -715,10 +798,10 @@ export function renderNeedsHumanCardSelected(
   }
   const body = zh
     ? `**已选择：** ${label}（${record.itemLabel}）\n${record.choiceSemantics[selection.choice]}\n\n`
-      + `operator_id：\`${selection.operatorId}\` · ${selection.at}\n`
+      + `操作人：${operatorName} · ${selection.at}\n`
       + '这张卡片的按钮已禁用；同一个选择不会重复注入总控会话。'
     : `**Selected:** ${label} (${record.itemLabel})\n${record.choiceSemantics[selection.choice]}\n\n`
-      + `operator_id: \`${selection.operatorId}\` · ${selection.at}\n`
+      + `Operator: ${operatorName} · ${selection.at}\n`
       + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
   const actions = NOTIFICATION_CARD_CHOICES.map(choice => ({
     tag: 'button',
@@ -784,6 +867,85 @@ export function createLarkCliCardUpdater(deps: LarkCliCardUpdaterDeps): NeedsHum
     if (outcome.ok) return { updated: true }
     return { updated: false, detail: outcome.detail ?? outcome.code ?? 'the card update call failed' }
   }
+}
+
+/** Dependencies of {@link createLarkCliOperatorNameResolver}. */
+export interface LarkCliOperatorNameResolverDeps {
+  subprocess: NotifySubprocessRuntime
+  command?: string
+  profile?: string
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
+/**
+ * Build the operator display-name resolver that runs
+ * `lark-cli contact +get-user --as user --user-id <open_id> --format json`.
+ * The user identity is required because the bot identity cannot read a
+ * colleague's name. Every failure (spawn error, non-zero exit, timeout,
+ * non-JSON output, an empty name) is `undefined`, never an exception, so the
+ * handler falls back to the localized "you" and still updates the card.
+ */
+export function createLarkCliOperatorNameResolver(
+  deps: LarkCliOperatorNameResolverDeps,
+): NeedsHumanCardOperatorNameResolver {
+  const command = typeof deps.command === 'string' && deps.command.trim() !== ''
+    ? deps.command.trim()
+    : 'lark-cli'
+  const profile = typeof deps.profile === 'string' ? deps.profile.trim() : ''
+  const timeoutMs = positiveMs(deps.timeoutMs, NEEDS_HUMAN_CARD_OPERATOR_NAME_TIMEOUT_MS)
+  return async (operatorId) => {
+    const outcome = await invokeLarkCli({
+      subprocess: deps.subprocess,
+      argv: [
+        command,
+        ...(profile === '' ? [] : ['--profile', profile]),
+        'contact',
+        '+get-user',
+        '--as',
+        'user',
+        '--user-id',
+        operatorId,
+        '--user-id-type',
+        'open_id',
+        '--format',
+        'json',
+      ],
+      ...(deps.cwd === undefined ? {} : { cwd: deps.cwd }),
+      ...(deps.env === undefined ? {} : { env: deps.env }),
+      timeoutMs,
+    })
+    if (!outcome.ok) return undefined
+    return operatorNameFromGetUserOutput(outcome.stdout, operatorId)
+  }
+}
+
+/**
+ * Pull the display name out of `lark-cli contact +get-user --format json`
+ * (`{ ok: true, data: { user: { name } } }`). Any other shape is no name.
+ */
+function operatorNameFromGetUserOutput(stdout: string, operatorId: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout) as unknown
+  } catch {
+    return undefined
+  }
+  if (!isRecord(parsed) || parsed.ok === false) return undefined
+  const data = isRecord(parsed.data) ? parsed.data : parsed
+  const user = isRecord(data.user) ? data.user : data
+  return normalizeOperatorDisplayName(user.name, operatorId)
+    ?? normalizeOperatorDisplayName(user.en_name, operatorId)
+}
+
+/** Trim a display name; reject empty values and bare open_ids. */
+function normalizeOperatorDisplayName(value: unknown, operatorId: string): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const name = value.replace(/\s+/gu, ' ').trim()
+  if (name === '' || name === operatorId) return undefined
+  if (/^ou_[0-9A-Za-z_-]+$/u.test(name)) return undefined
+  return name
 }
 
 /* -------------------------------------------------------------------------- */
