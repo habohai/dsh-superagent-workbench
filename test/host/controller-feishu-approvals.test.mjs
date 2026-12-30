@@ -113,11 +113,24 @@ async function cardSends() {
     .filter(entry => entry.kind === 'send' && hostFlagValue(entry.args, '--msg-type') === 'interactive')
 }
 
-/** Every card's buttons (one action element carries both approval choices). */
+/** Every button of a Card 2.0 card, across its column_set rows. */
 function cardButtons(card) {
-  return (card.elements ?? [])
-    .filter(element => element.tag === 'action')
-    .flatMap(element => element.actions ?? [])
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column => column.elements ?? []))
+}
+
+/** The callback value a Card 2.0 button carries in its single behavior. */
+function buttonValue(button) {
+  return (button.behaviors ?? [])[0]?.value
+}
+
+/** A human decision card's buttons (Card 2.0: body.elements → column_set → column). */
+function decisionCardButtons(card) {
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column => column.elements ?? []))
+    .filter(element => element.tag === 'button')
 }
 
 /** A human decision card's buttons (Card 2.0: body.elements → column_set → column). */
@@ -139,7 +152,7 @@ async function approvalCardSends() {
       continue
     }
     const buttons = cardButtons(card)
-    if (buttons.some(button => button.value?.kind === APPROVAL_ACTION_KIND)) {
+    if (buttons.some(button => buttonValue(button)?.kind === APPROVAL_ACTION_KIND)) {
       sends.push({ ...send, card, buttons })
     }
   }
@@ -171,7 +184,7 @@ function approvalClick(button, overrides = {}) {
     message_id: 'om_approval_card_sent',
     token: 'approval-callback-token',
     action_tag: 'button',
-    action_value: JSON.stringify(button.value),
+    action_value: JSON.stringify(buttonValue(button)),
     ...overrides,
   }
 }
@@ -468,15 +481,30 @@ test('a Feishu-triggered tool approval is answered by an Allow once card click a
   assert.equal(cardText.toLowerCase().includes('always'), false)
   assert.equal(cardText.toLowerCase().includes('permanent'), false)
   assert.equal(cardText.includes('永久'), false)
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(card.elements, undefined, 'Card 2.0 keeps its elements in body.elements')
+  const row = (card.body?.elements ?? []).find(element => element.tag === 'column_set')
+  assert.ok(row, 'the choices share one column_set row')
+  assert.equal(row.flex_mode, 'none')
+  assert.deepEqual(row.columns.map(column => [column.width, column.weight]),
+    [['weighted', 1], ['weighted', 1]])
 
   const buttons = send.buttons
   assert.equal(buttons.length, 2, 'the card offers exactly Allow once and Reject')
   assert.deepEqual(buttons.map(button => button.text.content), ['Allow once', 'Reject'])
-  assert.deepEqual(buttons.map(button => button.value.choice), ['allow-once', 'reject'])
-  assert.equal(buttons[0].value.kind, APPROVAL_ACTION_KIND)
-  assert.equal(buttons[0].value.actionId, buttons[1].value.actionId,
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'default'])
+  assert.deepEqual(buttons.map(button => button.width), ['fill', 'fill'])
+  assert.deepEqual(buttons.map(button => buttonValue(button).choice), ['allow-once', 'reject'])
+  for (const button of buttons) {
+    assert.equal(button.value, undefined, 'Card 2.0 carries the callback in behaviors, not a top-level value')
+    assert.equal(button.behaviors.length, 1)
+    assert.equal(button.behaviors[0].type, 'callback')
+  }
+  assert.equal(buttonValue(buttons[0]).kind, APPROVAL_ACTION_KIND)
+  assert.equal(buttonValue(buttons[0]).actionId, buttonValue(buttons[1]).actionId,
     'one action id covers the whole approval so only the first click can decide')
-  assert.match(buttons[0].value.actionId, /^ca_[0-9a-f]{32}$/u)
+  assert.match(buttonValue(buttons[0]).actionId, /^ca_[0-9a-f]{32}$/u)
   const idempotencyKey = hostFlagValue(send.args, '--idempotency-key')
   assert.ok(typeof idempotencyKey === 'string' && idempotencyKey.length > 0 && idempotencyKey.length <= 50)
 
@@ -553,7 +581,7 @@ test('a Reject click returns rejected and an aborted request returns cancelled, 
   await waitFor(async () => (await approvalCardSends()).length === cardsBefore + 2, 'the cancelled approval card')
   send = (await approvalCardSends()).at(-1)
   assert.ok(send)
-  const cancelledActionId = send.buttons[0].value.actionId
+  const cancelledActionId = buttonValue(send.buttons[0]).actionId
   abort.abort(new Error('the approval timed out'))
   const cancelled = await cancelledCall
   assert.equal(cancelled.isError, true, 'a cancelled approval never allows the tool')
