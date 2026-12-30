@@ -115,6 +115,54 @@ function withButtonValue(button: Record<string, unknown>): Record<string, unknow
   return { ...button, value: behaviors[0]?.value }
 }
 
+/**
+ * Read a legacy per-ticket selected card: Card 2.0, default width, a markdown
+ * body then one `column_set` row of three equal-weight columns with one
+ * `width: 'fill'` button per column. The buttons carry their callback payload
+ * in `behaviors[0].value` and the card no longer has the Card 1.0 `open_ids`.
+ */
+function legacySelectedCard(card: FeishuCardJson): {
+  body: string
+  buttons: Array<Record<string, unknown>>
+} {
+  const root = card as Record<string, unknown>
+  assert.equal(root.schema, '2.0')
+  assert.deepEqual(root.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(root.open_ids, undefined, 'Card 2.0 no longer carries open_ids')
+  assert.equal(root.elements, undefined, 'Card 2.0 elements live in body.elements')
+  const elements = (root.body as { elements?: Array<Record<string, unknown>> } | undefined)?.elements ?? []
+  assert.equal(elements[0]?.tag, 'markdown')
+  const rows = elements.filter(element => element.tag === 'column_set') as Array<{
+    flex_mode?: string
+    columns?: Array<{ width?: string; weight?: number; elements?: Array<Record<string, unknown>> }>
+  }>
+  assert.equal(rows.length, 1, 'one three-button row')
+  const row = rows[0]
+  assert.equal(row.flex_mode, 'none', 'weighted widths stay in effect')
+  assert.deepEqual((row.columns ?? []).map(column => column.width), ['weighted', 'weighted', 'weighted'])
+  assert.deepEqual((row.columns ?? []).map(column => column.weight), [1, 1, 1])
+  assert.deepEqual(
+    (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
+    [['button'], ['button'], ['button']],
+    'one direct button per column',
+  )
+  assert.deepEqual(
+    (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
+    [['fill'], ['fill'], ['fill']],
+    'every button fills its equal-width column',
+  )
+  const rawButtons = (row.columns ?? []).flatMap(column => column.elements ?? [])
+  assert.equal(rawButtons.length, 3)
+  for (const button of rawButtons) {
+    assert.equal(button.value, undefined, 'Card 2.0 buttons use behaviors instead of a top-level value')
+    const behaviors = button.behaviors as Array<{ type?: string; value?: unknown }> | undefined
+    assert.equal(behaviors?.[0]?.type, 'callback')
+    assert.notEqual(behaviors?.[0]?.value, undefined, 'callback payload lives in behaviors[0].value')
+    assert.equal(button.disabled, true)
+  }
+  return { body: String(elements[0]?.content ?? ''), buttons: rawButtons.map(withButtonValue) }
+}
+
 function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
   return {
     id: '01-first',
@@ -496,15 +544,15 @@ test('a valid callback injects the choice semantics into the controller session 
     assert.equal(update.token, 'callback-token-1')
     assert.equal(update.operatorId, OPERATOR)
     const updated = update.card
-    assert.deepEqual(updated.open_ids, [OPERATOR])
-    const body = (updated.elements as Array<{ tag: string; content?: string }>)[0].content ?? ''
+    const legacySelected = legacySelectedCard(updated)
+    const body = legacySelected.body
     assert.match(body, /Selected:/u)
     assert.match(body, /Act on the suggestion/u)
     assert.match(body, /Operator: you/u, 'without a resolved name the body uses the localized fallback')
     assert.equal(body.includes(OPERATOR), false, 'the raw open_id never appears in the selected card body')
     assert.equal(body.includes('operator_id'), false)
     assert.ok(body.includes(action.choiceSemantics.act))
-    const buttons = (updated.elements as Array<{ tag: string; actions?: Array<Record<string, unknown>> }>)[1].actions ?? []
+    const buttons = legacySelected.buttons
     assert.equal(buttons.length, 3)
     for (const button of buttons) {
       assert.equal(button.disabled, true)
@@ -512,6 +560,14 @@ test('a valid callback injects the choice semantics into the controller session 
       assert.equal((button.value as Record<string, unknown>).actionId, action.actionId)
     }
     assert.match(JSON.stringify(buttons), /✓/u)
+    assert.deepEqual(
+      buttons.map(button => (button.value as Record<string, unknown>).choice),
+      ['act', 'decline', 'hold'],
+      'the selected card keeps the three choices in order',
+    )
+    assert.equal((buttons[0].value as Record<string, unknown>).choice, 'act')
+    assert.equal(buttons[0].type, 'primary')
+    assert.deepEqual(buttons.slice(1).map(button => button.type), ['default', 'default'])
 
     const state = await h.store.read()
     const consumed = state.cardActions[action.actionId].consumed
@@ -790,10 +846,10 @@ test('the injected message and selected card expose the full choice semantics', 
     operatorId: OPERATOR,
     at: '2026-12-29T10:01:00.000Z',
   })
-  assert.deepEqual(selected.open_ids, [OPERATOR])
-  const body = (selected.elements as Array<{ content?: string }>)[0].content ?? ''
+  const selectedCard = legacySelectedCard(selected)
+  const body = selectedCard.body
   assert.ok(body.includes(record.choiceSemantics.decline))
-  const buttons = (selected.elements as Array<{ actions?: Array<Record<string, unknown>> }>)[1].actions ?? []
+  const buttons = selectedCard.buttons
   assert.equal(buttons.every(button => button.disabled === true), true)
 })
 
@@ -1533,7 +1589,10 @@ test('a consumer exit after ready reconnects and becomes ready again', async () 
 /* -------------------------------------------------------------------------- */
 
 function selectedBody(card: FeishuCardJson): string {
-  return (card.elements as Array<{ tag?: string; content?: string }>)[0]?.content ?? ''
+  const root = card as { elements?: unknown; body?: { elements?: unknown } }
+  const raw = root.body?.elements ?? root.elements
+  const elements = Array.isArray(raw) ? raw as Array<{ tag?: string; content?: string }> : []
+  return elements[0]?.content ?? ''
 }
 
 test('a valid click renders the resolved operator name on the English selected card and never the open_id', async () => {
@@ -1555,8 +1614,8 @@ test('a valid click renders the resolved operator name on the English selected c
     assert.equal(h.updates.length, 1)
     const update = h.updates[0]
     assert.equal(update.operatorId, OPERATOR, 'the updater still receives the raw operator_id')
-    assert.deepEqual(update.card.open_ids, [OPERATOR], 'open_ids still limits the card to the clicker')
-    const body = selectedBody(update.card)
+    const legacySelected = legacySelectedCard(update.card)
+    const body = legacySelected.body
     assert.match(body, /^Operator: Alice Example · 2026-12-29T10:00:00\.000Z$/mu)
     assert.equal(body.includes(OPERATOR), false, 'the selected card body never shows the raw open_id')
     assert.equal(body.includes('ou_'), false)
@@ -1583,7 +1642,7 @@ test('a valid click renders the resolved operator name on the Chinese selected c
     assert.equal(outcome.outcome, 'injected')
     if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
     const update = h.updates[0]
-    assert.deepEqual(update.card.open_ids, [OPERATOR])
+    legacySelectedCard(update.card)
     assert.equal(update.operatorId, OPERATOR)
     const body = selectedBody(update.card)
     assert.match(body, /^操作人：海振国 · 2026-12-29T10:00:00\.000Z$/mu)
@@ -1692,8 +1751,10 @@ test('renderNeedsHumanCardSelected names the operator and falls back without eve
     })
     assert.match(selectedBody(zh), /^操作人：张伟 · 2026-12-29T10:01:00\.000Z$/mu)
     assert.equal(selectedBody(zh).includes(OPERATOR), false)
-    assert.deepEqual(zh.open_ids, [OPERATOR])
-    assert.deepEqual(zh.config, { wide_screen_mode: false, update_multi: true })
+    const zhSelected = legacySelectedCard(zh)
+    assert.equal(zh.schema, '2.0')
+    assert.deepEqual(zh.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(zh.open_ids, undefined)
 
     const zhFallback = renderNeedsHumanCardSelected(record, { choice: 'act', operatorId: OPERATOR, at })
     assert.match(selectedBody(zhFallback), /^操作人：你 · /mu)
@@ -1720,9 +1781,9 @@ test('renderNeedsHumanCardSelected names the operator and falls back without eve
     assert.equal(selectedBody(en).includes(OPERATOR), false)
     const enFallback = renderNeedsHumanCardSelected(enRecord, { choice: 'act', operatorId: OPERATOR, at })
     assert.match(selectedBody(enFallback), /^Operator: you · /mu)
-    assert.deepEqual(enFallback.open_ids, [OPERATOR])
+    legacySelectedCard(enFallback)
 
-    const buttons = (zh.elements as Array<{ actions?: Array<Record<string, unknown>> }>)[1]?.actions ?? []
+    const buttons = zhSelected.buttons
     assert.equal(buttons.length, 3)
     assert.equal(buttons.every(button => button.disabled === true), true)
     assert.equal(buttons.every(button => (button.value as Record<string, unknown>).actionId === record.actionId), true)

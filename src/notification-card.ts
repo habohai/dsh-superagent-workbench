@@ -646,7 +646,15 @@ export function renderNeedsHumanCardGroup(
   }
 }
 
-/** Build the classic Feishu interactive card JSON from the 04 content pieces. */
+/**
+ * Build the legacy per-ticket needs-human card JSON from the 04 content pieces
+ * as a Card 2.0 default-width card.
+ *
+ * Each actionable item gets one `column_set` row of three equal-width
+ * `weighted` columns (weight 1) behind `flex_mode: 'none'`; every button
+ * carries `width: 'fill'` so it spans its column, and its callback payload
+ * lives in `behaviors: [{ type: 'callback', value }]` as Card 2.0 requires.
+ */
 function buildNeedsHumanCardJson(
   title: string,
   rows: readonly string[],
@@ -666,26 +674,37 @@ function buildNeedsHumanCardJson(
   elements.push({ tag: 'markdown', content: nextStepLine })
   for (const action of actions) {
     elements.push({
-      tag: 'action',
-      actions: NOTIFICATION_CARD_CHOICES.map(choice => ({
-        tag: 'button',
-        text: { tag: 'plain_text', content: action.choiceLabels[choice] },
-        type: CHOICE_BUTTON_TYPE[choice],
-        value: {
-          kind: NEEDS_HUMAN_CARD_ACTION_KIND,
-          actionId: action.actionId,
-          choice,
-        },
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns: NOTIFICATION_CARD_CHOICES.map(choice => ({
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        elements: [{
+          tag: 'button',
+          text: { tag: 'plain_text', content: action.choiceLabels[choice] },
+          type: CHOICE_BUTTON_TYPE[choice],
+          width: 'fill',
+          behaviors: [{
+            type: 'callback',
+            value: {
+              kind: NEEDS_HUMAN_CARD_ACTION_KIND,
+              actionId: action.actionId,
+              choice,
+            },
+          }],
+        }],
       })),
     })
   }
   return {
-    config: { wide_screen_mode: true, update_multi: true },
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
     header: {
       template: 'orange',
       title: { tag: 'plain_text', content: title },
     },
-    elements,
+    body: { elements },
   }
 }
 

@@ -114,6 +114,44 @@ function columnButtons(columns: DecisionColumn[][]): DecisionButton[] {
       : button)
 }
 
+
+/**
+ * The legacy per-ticket card's three-button rows: one Card 2.0 `column_set`
+ * per actionable item with `flex_mode: 'none'`, three `weighted` columns of
+ * weight 1 and one `width: 'fill'` button per column. Callback payloads are
+ * read from `behaviors[0].value` by `columnButtons`.
+ */
+function assertNeedsHumanButtonRows(
+  elements: readonly DecisionColumnSet[],
+  expectedRows: number,
+  message: string,
+): DecisionButton[] {
+  const rows = elements.filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, expectedRows, `${message}: one row per actionable item`)
+  assert.equal(elements.some(element => element.tag === 'action'), false, `${message}: no Card 1.0 action row`)
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted', 'weighted'], `${message}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1, 1], `${message}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button'], ['button']],
+      `${message}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill'], ['fill']],
+      `${message}: every button fills its equal-width column`,
+    )
+    for (const button of (row.columns ?? []).flatMap(column => column.elements ?? [])) {
+      assert.equal(button.value, undefined, `${message}: Card 2.0 buttons use behaviors, not a top-level value`)
+      assert.equal(button.behaviors?.[0]?.type, 'callback', `${message}: callback behaviors`)
+      assert.notEqual(button.behaviors?.[0]?.value, undefined, `${message}: callback payload in behaviors[0].value`)
+    }
+  }
+  return columnButtons(rows.map(row => row.columns ?? []))
+}
+
 interface Harness {
   root: string
   workspace: string
@@ -1467,10 +1505,11 @@ test('a ready card callback sends the needs-human card and records its action ma
     const card = message.card as Record<string, unknown>
     const header = card.header as { title: { content: string } }
     assert.equal(header.title.content, '[Superagent needs a human] demo')
-    const actions = (card.elements as Array<{ tag: string; actions?: Array<{ value: Record<string, unknown> }> }>)
-      .filter(element => element.tag === 'action')
-    assert.equal(actions.length, 1)
-    const buttons = actions[0].actions ?? []
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
+    const cardBody = (card.body as { elements?: DecisionColumnSet[] } | undefined)?.elements ?? []
+    const buttons = assertNeedsHumanButtonRows(cardBody, 1, 'needs-human card')
     assert.equal(buttons.length, 3)
     assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
     assert.equal(buttons.every(button => button.value.kind === 'superagent-needs-human'), true)
@@ -1634,11 +1673,15 @@ test('an all-needs-human group uses one card; a mixed group keeps the 04 coalesc
     assert.equal(grouped.outcome, 'sent')
     assert.equal(cardTransport.sent.length, 1)
     assert.ok(cardTransport.sent[0].card !== undefined, 'an all-needs-human group renders one card')
-    const groupButtons = (cardTransport.sent[0].card as {
-      elements: Array<{ tag: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }>
-    }).elements
-      .filter(element => element.tag === 'action')
-      .flatMap(element => element.actions ?? [])
+    const groupedCard = cardTransport.sent[0].card as Record<string, unknown>
+    assert.equal(groupedCard.schema, '2.0')
+    assert.deepEqual(groupedCard.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(groupedCard.elements, undefined, 'Card 2.0 elements live in body.elements')
+    const groupButtons = assertNeedsHumanButtonRows(
+      (groupedCard.body as { elements?: DecisionColumnSet[] } | undefined)?.elements ?? [],
+      2,
+      'grouped needs-human card',
+    )
     assert.equal(groupButtons.length, 6, 'two actionable tickets give two rows of three buttons')
     assert.equal(groupButtons.some(button => button.text.content.startsWith('01-first · ')), true)
     assert.equal(groupButtons.some(button => button.text.content.startsWith('02-second · ')), true)

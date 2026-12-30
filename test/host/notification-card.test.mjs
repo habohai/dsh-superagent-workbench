@@ -222,6 +222,22 @@ function repairEvent(id, version, title) {
   }
 }
 
+/** One legacy per-ticket needs-human event (a non-`humanDecision` card). */
+function legacyNeedsHumanEvent(id, stateVersion) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion,
+    tickets: [{
+      id,
+      title: 'Legacy ticket',
+      execution: 'blocked',
+      file: `.scratch/${FEATURE}/issues/${id}.md`,
+    }],
+  }
+}
+
 function callbackEvent(actionId, choice = 'act', overrides = {}) {
   return {
     type: 'card.action.trigger',
@@ -917,6 +933,115 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
     .filter(entry => hostFlagValue(entry.args, '--user-id') === UNKNOWN_OPERATOR)
   assert.equal(lookups.length, 1, 'the failed lookup still went through contact +get-user')
   assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user')
+})
+
+test('fake lark-cli: the legacy per-ticket card is Card 2.0 and its selected update drops open_ids', async () => {
+  const sendsBefore = (await cardSends()).length
+  const apiBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
+  const event = legacyNeedsHumanEvent('01-first', 'needs-human:01-first@blocked#host-legacy-1')
+  const published = await sender.publish(event)
+  assert.equal(published.results.length, 1)
+  assert.equal(published.results[0].outcome, 'sent')
+
+  const sends = await cardSends()
+  assert.equal(sends.length, sendsBefore + 1, 'the legacy needs-human event is one card')
+  const card = JSON.parse(sends.at(-1).stdin)
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
+  assert.equal(card.header.template, 'orange')
+  assert.equal(card.header.title.content, '[Superagent needs a human] demo')
+  assert.equal(card.open_ids, undefined)
+  const elements = card.body.elements
+  assert.equal(elements[0].tag, 'markdown')
+  assert.match(elements[0].content, /^- `01-first` · Legacy ticket — blocked: /mu)
+  assert.equal(elements[1].tag, 'markdown')
+  assert.match(elements[1].content, /^\*\*Next step:\*\* /u)
+  assert.equal(elements.some(element => element.tag === 'action'), false, 'no Card 1.0 action element')
+
+  const rows = elements.filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 1, 'one actionable item has one three-button row')
+  assert.equal(rows[0].flex_mode, 'none')
+  assert.deepEqual(rows[0].columns.map(column => column.width), ['weighted', 'weighted', 'weighted'])
+  assert.deepEqual(rows[0].columns.map(column => column.weight), [1, 1, 1])
+  assert.deepEqual(
+    rows[0].columns.map(column => column.elements.map(element => element.tag)),
+    [['button'], ['button'], ['button']],
+    'one direct button per equal-width column',
+  )
+  const buttons = rows[0].columns.flatMap(column => column.elements)
+  assert.deepEqual(buttons.map(button => button.text.content), ['Act on the suggestion', 'Decline', 'Hold'])
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'default', 'default'])
+  assert.equal(buttons.every(button => button.width === 'fill'), true)
+  assert.equal(buttons.every(button => button.value === undefined), true, 'Card 2.0 buttons use behaviors')
+  assert.equal(buttons.every(button => button.behaviors?.[0]?.type === 'callback'), true)
+  const actionIds = buttons.map(button => button.behaviors?.[0]?.value?.actionId)
+  assert.equal(new Set(actionIds).size, 1, 'the three choices share one actionId')
+  assert.deepEqual(buttons.map(button => button.behaviors?.[0]?.value?.choice), ['act', 'decline', 'hold'])
+  assert.equal(buttons.every(button => button.behaviors?.[0]?.value?.kind === 'superagent-needs-human'), true)
+  const actionId = actionIds[0]
+  assert.match(actionId, /^nh_[0-9a-f]{32}$/u)
+
+  const action = (await readState()).cardActions[actionId]
+  assert.ok(action, 'the delivered card recorded its action mapping')
+  assert.equal(action.itemKind, 'ticket')
+  assert.equal(action.ticketId, '01-first')
+  assert.equal(action.stateVersion, event.stateVersion)
+  assert.equal(action.consumed, undefined)
+
+  await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', {
+    event_id: 'evt-card-host-legacy-1',
+  }))}\n`, 'utf8')
+  await waitFor(async () => (await controllerChoiceMessages(actionId)).length === 1, 'the legacy choice message')
+  const [choiceText] = await controllerChoiceMessages(actionId)
+  assert.match(choiceText, /^\[Superagent Feishu card choice\]/u)
+  assert.match(choiceText, /feature: demo/u)
+  assert.match(choiceText, /ticket 01-first/u)
+  assert.match(choiceText, /choice=act/u)
+  assert.ok(choiceText.includes(action.choiceSemantics.act))
+
+  await waitFor(
+    async () => (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length === apiBefore + 1,
+    'the legacy selected-card update',
+  )
+  const api = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').at(-1)
+  assert.equal(hostFlagValue(api.args, '--as'), 'bot')
+  const update = JSON.parse(api.stdin)
+  assert.equal(update.token, CALLBACK_TOKEN)
+  assert.equal(update.card.schema, '2.0')
+  assert.deepEqual(update.card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(update.card.open_ids, undefined, 'Card 2.0 update no longer carries open_ids')
+  assert.equal(update.card.elements, undefined, 'Card 2.0 elements live in body.elements')
+  assert.equal(update.card.header.template, 'grey')
+  assert.equal(update.card.header.title.content, '[Superagent needs a human] demo')
+  const updatedElements = update.card.body.elements
+  assert.equal(updatedElements[0].tag, 'markdown')
+  assert.match(updatedElements[0].content, /^\*\*Selected:\*\* /mu)
+  assert.match(updatedElements[0].content, /^Operator: Card Operator · /mu)
+  const updatedRows = updatedElements.filter(element => element.tag === 'column_set')
+  assert.equal(updatedRows.length, 1)
+  assert.equal(updatedRows[0].flex_mode, 'none')
+  assert.deepEqual(updatedRows[0].columns.map(column => column.width), ['weighted', 'weighted', 'weighted'])
+  assert.deepEqual(updatedRows[0].columns.map(column => column.weight), [1, 1, 1])
+  assert.deepEqual(
+    updatedRows[0].columns.map(column => column.elements.map(element => element.tag)),
+    [['button'], ['button'], ['button']],
+  )
+  const updatedButtons = updatedRows[0].columns.flatMap(column => column.elements)
+  assert.equal(updatedButtons.length, 3)
+  assert.equal(updatedButtons.every(button => button.disabled === true), true)
+  assert.equal(updatedButtons.every(button => button.width === 'fill'), true)
+  assert.equal(updatedButtons.every(button => button.value === undefined), true)
+  assert.deepEqual(updatedButtons.map(button => button.behaviors?.[0]?.value?.choice), ['act', 'decline', 'hold'])
+  assert.equal(updatedButtons.every(button => button.behaviors?.[0]?.value?.actionId === actionId), true)
+  assert.match(JSON.stringify(updatedButtons), /✓ Act on the suggestion/u)
+  assert.deepEqual(updatedButtons.map(button => button.type), ['primary', 'default', 'default'])
+
+  await waitFor(async () => {
+    const state = await readState()
+    const consumed = state.cardActions[actionId].consumed
+    return consumed?.injected === true && consumed?.cardUpdated === true
+  }, 'the legacy consumed action mapping')
 })
 
 test('a duplicated callback and a reconnect replay never inject twice; Host dispose stops the consumer', async () => {
