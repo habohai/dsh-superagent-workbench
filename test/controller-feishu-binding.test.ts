@@ -7,12 +7,15 @@ import {
   CONTROLLER_FEISHU_BINDING_VERSION,
   ControllerFeishuBindingError,
   ControllerFeishuBindingStore,
+  createControllerFeishuBindingManagement,
   createControllerFeishuConversationDirectory,
   discoverControllerFeishuP2pCandidates,
   initializeControllerFeishuBinding,
   readControllerFeishuBinding,
   validateControllerFeishuBindingState,
 } from '../src/controller-feishu-binding.js'
+import type { ControllerFeishuBindingManagementOptions } from '../src/controller-feishu-binding.js'
+import { parseWorkspaceCommandInput } from '../src/command.js'
 import type {
   NotifySubprocessHandle,
   NotifySubprocessRuntime,
@@ -485,5 +488,338 @@ test('binding state validation refuses non-p2p targets, threads and unknown vers
   assert.throws(
     () => validateControllerFeishuBindingState({ ...bound, role: 'worker' }),
     /controller role/,
+  )
+})
+
+function bindingManager(
+  store: ControllerFeishuBindingStore,
+  subprocess: NotifySubprocessRuntime | undefined,
+  overrides: Partial<ControllerFeishuBindingManagementOptions> = {},
+): ReturnType<typeof createControllerFeishuBindingManagement> {
+  return createControllerFeishuBindingManagement({
+    store,
+    profile: PROFILE,
+    controllerSessionId: 'controller-1',
+    command: 'lark-cli-test',
+    now: () => NOW,
+    ...(subprocess === undefined ? {} : { subprocess }),
+    ...overrides,
+  })
+}
+
+function isBindingError(code: string): (error: unknown) => boolean {
+  return error => error instanceof ControllerFeishuBindingError && error.code === code
+}
+
+
+test('binding status returns the current binding and only the dedicated bot owner p2p candidates', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    const subprocess = discoverySubprocess([
+      p2pChat(CHAT),
+      p2pChat('oc_group', { chat_mode: 'group' }),
+      p2pChat('oc_other_bot', { p2p_target_id: OTHER_BOT }),
+      p2pChat('oc_person', { p2p_target_type: 'user', p2p_target_id: 'ou_person' }),
+    ])
+    const manager = bindingManager(store, subprocess)
+
+    const unset = await manager.status({ sessionId: 'controller-1' })
+    assert.equal(unset.action, 'controller-feishu-binding-status')
+    assert.equal(unset.bound, false)
+    assert.equal(unset.state, 'unset')
+    assert.equal(unset.binding, undefined)
+    assert.match(unset.unboundReason ?? '', /No controller Feishu binding/)
+    assert.deepEqual(unset.candidates, [{ chatId: CHAT, name: 'Dedicated bot' }],
+      'status already lists the dedicated bot owner p2p candidates before any binding exists')
+
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const status = await manager.status({ sessionId: 'controller-1' })
+    assert.equal(status.bound, true)
+    assert.equal(status.state, 'bound')
+    assert.deepEqual(status.binding, {
+      chatId: CHAT,
+      profile: PROFILE,
+      botOpenId: BOT,
+      source: 'manual',
+      boundAt: NOW,
+    })
+    assert.equal(status.profile, PROFILE)
+    assert.equal(status.botOpenId, BOT)
+    assert.deepEqual(status.candidates, [{ chatId: CHAT, name: 'Dedicated bot' }],
+      'groups, other bots and user p2p chats are filtered out of the candidate list')
+    assert.equal(status.candidatesError, undefined)
+    assert.match(status.message, /oc_owner_p2p/)
+    assert.match(status.message, /Candidates: oc_owner_p2p/)
+
+    // A binding saved for another dedicated-bot profile is not usable here.
+    const otherProfile = await bindingManager(store, subprocess, { profile: 'another-bot' })
+      .status({ sessionId: 'controller-1' })
+    assert.equal(otherProfile.bound, false)
+    assert.equal(otherProfile.state, 'bound')
+    assert.equal(otherProfile.binding, undefined)
+    assert.match(otherProfile.unboundReason ?? '', /another-bot/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('binding bind persists the chosen candidate chatId and a rebind replaces the previous target', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    const second = p2pChat('oc_second_p2p', { name: 'Second chat' })
+    const manager = bindingManager(store, discoverySubprocess([p2pChat(CHAT), second]))
+
+    const bound = await manager.bind({ sessionId: 'controller-1', chatId: 'oc_second_p2p' })
+    assert.equal(bound.action, 'controller-feishu-binding-bind')
+    assert.equal(bound.bound, true)
+    assert.equal(bound.state, 'bound')
+    assert.deepEqual(bound.binding, {
+      chatId: 'oc_second_p2p',
+      profile: PROFILE,
+      botOpenId: BOT,
+      source: 'manual',
+      boundAt: NOW,
+    })
+    assert.deepEqual(bound.candidates.map(candidate => candidate.chatId), [CHAT, 'oc_second_p2p'])
+    assert.equal(bound.botOpenId, BOT)
+
+    const persisted = await new ControllerFeishuBindingStore(file).read()
+    assert.equal(persisted?.status, 'bound')
+    if (persisted?.status === 'bound') {
+      assert.equal(persisted.binding.conversation.chatId, 'oc_second_p2p')
+      assert.equal(persisted.binding.source, 'manual')
+    }
+
+    const rebound = await manager.bind({ sessionId: 'controller-1', chatId: CHAT })
+    assert.equal(rebound.binding.chatId, CHAT, 'rebind replaces the previously bound chat')
+    const reread = await new ControllerFeishuBindingStore(file).read()
+    assert.equal(reread?.status, 'bound')
+    if (reread?.status === 'bound') assert.equal(reread.binding.conversation.chatId, CHAT)
+
+    const status = await manager.status({ sessionId: 'controller-1' })
+    assert.equal(status.bound, true)
+    assert.equal(status.binding?.chatId, CHAT)
+
+    // A group chat is not a candidate even if it is in the raw chat list.
+    const withGroup = bindingManager(store, discoverySubprocess([
+      p2pChat(CHAT),
+      p2pChat('oc_group', { chat_mode: 'group' }),
+    ]))
+    await assert.rejects(
+      () => withGroup.bind({ sessionId: 'controller-1', chatId: 'oc_group' }),
+      isBindingError('candidate-not-found'),
+    )
+    const afterRefusal = await new ControllerFeishuBindingStore(file).read()
+    assert.equal(afterRefusal?.status, 'bound')
+    if (afterRefusal?.status === 'bound') assert.equal(afterRefusal.binding.conversation.chatId, CHAT,
+      'a refused chatId leaves the previous binding untouched')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('binding unbind saves the explicit unbound marker and a restart keeps it unbound', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const manager = bindingManager(store, discoverySubprocess([p2pChat(CHAT)]))
+
+    const unbound = await manager.unbind({ sessionId: 'controller-1' })
+    assert.equal(unbound.action, 'controller-feishu-binding-unbind')
+    assert.equal(unbound.bound, false)
+    assert.equal(unbound.state, 'unbound')
+    assert.equal(unbound.unboundAt, NOW)
+
+    const onDisk = await new ControllerFeishuBindingStore(file).read()
+    assert.equal(onDisk?.status, 'unbound')
+    assert.equal(onDisk?.role, 'controller')
+
+    const restartSubprocess = discoverySubprocess([p2pChat(CHAT)])
+    const restarted = await initializeControllerFeishuBinding({
+      store: new ControllerFeishuBindingStore(file),
+      profile: PROFILE,
+      subprocess: restartSubprocess,
+    })
+    assert.equal(restarted.status, 'already-unbound')
+    assert.equal(restartSubprocess.spawns.length, 0, 'an explicit unbind is not re-discovered after a restart')
+
+    const status = await bindingManager(
+      new ControllerFeishuBindingStore(file),
+      discoverySubprocess([p2pChat(CHAT)]),
+    ).status({ sessionId: 'controller-1' })
+    assert.equal(status.bound, false)
+    assert.equal(status.state, 'unbound')
+    assert.equal(status.binding, undefined)
+    assert.match(status.unboundReason ?? '', /explicitly unbound/)
+    assert.deepEqual(status.candidates, [{ chatId: CHAT, name: 'Dedicated bot' }],
+      'status still lists candidates after an unbind so the panel can offer a rebind')
+
+    const rebound = await bindingManager(
+      new ControllerFeishuBindingStore(file),
+      discoverySubprocess([p2pChat(CHAT)]),
+    ).bind({ sessionId: 'controller-1', chatId: CHAT })
+    assert.equal(rebound.binding.chatId, CHAT, 'an explicit bind after an unbind is allowed again')
+    assert.equal((await new ControllerFeishuBindingStore(file).read())?.status, 'bound')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('binding management refuses non-controller Sessions and subagent human-command claims', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const before = await readFile(file, 'utf8')
+    const subprocess = discoverySubprocess([p2pChat(CHAT)])
+    const manager = bindingManager(store, subprocess)
+
+    await assert.rejects(() => manager.status({ sessionId: 'domain-lead-1' }), isBindingError('not-main-session'))
+    await assert.rejects(
+      () => manager.bind({ sessionId: 'domain-lead-1', chatId: CHAT }),
+      isBindingError('not-main-session'),
+    )
+    await assert.rejects(() => manager.unbind({ sessionId: 'domain-lead-1' }), isBindingError('not-main-session'))
+    assert.equal(subprocess.spawns.length, 0, 'a refused Session spawns no lark-cli discovery')
+
+    // The controller Session comes from a fresh read: a rebuilt controller
+    // leaves the old Session with no access.
+    let controller = 'controller-1'
+    const dynamic = bindingManager(store, subprocess, { controllerSessionId: () => controller })
+    await dynamic.status({ sessionId: 'controller-1' })
+    controller = 'controller-2'
+    await assert.rejects(() => dynamic.status({ sessionId: 'controller-1' }), isBindingError('not-main-session'))
+    const allowed = await dynamic.status({ sessionId: 'controller-2' })
+    assert.equal(allowed.bound, true)
+
+    const spawnsBefore = subprocess.spawns.length
+    await assert.rejects(
+      () => dynamic.status({ sessionId: 'controller-2', callerOrigin: 'subagent' }),
+      isBindingError('not-human-source'),
+    )
+    await assert.rejects(
+      () => dynamic.bind({ sessionId: 'controller-2', chatId: CHAT, callerOrigin: 'subagent' }),
+      isBindingError('not-human-source'),
+    )
+    await assert.rejects(
+      () => dynamic.unbind({ sessionId: 'controller-2', callerOrigin: 'subagent' }),
+      isBindingError('not-human-source'),
+    )
+    assert.equal(subprocess.spawns.length, spawnsBefore, 'a subagent claim never spawns discovery')
+
+    // No durable controller Session at all is also refused.
+    const noController = bindingManager(store, subprocess, { controllerSessionId: '' })
+    await assert.rejects(() => noController.status({ sessionId: 'controller-1' }), isBindingError('not-main-session'))
+
+    assert.equal(await readFile(file, 'utf8'), before, 'refused calls never change the persisted binding')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('binding management reports lark-cli failures readably and never changes the binding', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const before = await readFile(file, 'utf8')
+
+    const failing = new FakeSubprocess(() => ({ stderr: 'not logged in', exitCode: 1 }))
+    const manager = bindingManager(store, failing)
+
+    const status = await manager.status({ sessionId: 'controller-1' })
+    assert.equal(status.bound, true, 'the current binding is still shown when candidates fail')
+    assert.equal(status.binding?.chatId, CHAT)
+    assert.deepEqual(status.candidates, [])
+    assert.equal(status.candidatesError?.code, 'command-failed')
+    assert.match(status.candidatesError?.message ?? '', /not logged in/)
+    assert.match(status.message, /Candidates unavailable/)
+
+    await assert.rejects(
+      () => manager.bind({ sessionId: 'controller-1', chatId: CHAT }),
+      (error: unknown) => error instanceof ControllerFeishuBindingError
+        && error.code === 'discovery-failed' && /not logged in/.test(error.message),
+    )
+    assert.equal(await readFile(file, 'utf8'), before, 'a failed discovery writes nothing')
+
+    const missing = {
+      spawn: () => {
+        throw Object.assign(new Error('spawn lark-cli MIA ENOENT'), { code: 'ENOENT' })
+      },
+    } as unknown as NotifySubprocessRuntime
+    const missingStatus = await bindingManager(store, missing).status({ sessionId: 'controller-1' })
+    assert.equal(missingStatus.candidatesError?.code, 'command-not-found')
+    assert.equal(missingStatus.bound, true)
+    await assert.rejects(
+      () => bindingManager(store, missing).bind({ sessionId: 'controller-1', chatId: CHAT }),
+      isBindingError('discovery-failed'),
+    )
+
+    const noSubprocess = await bindingManager(store, undefined).status({ sessionId: 'controller-1' })
+    assert.equal(noSubprocess.candidatesError?.code, 'subprocess-unavailable')
+    assert.match(noSubprocess.candidatesError?.message ?? '', /subprocess/i)
+
+    const noProfile = bindingManager(store, failing, { profile: '   ' })
+    const noProfileStatus = await noProfile.status({ sessionId: 'controller-1' })
+    assert.equal(noProfileStatus.bound, false, 'an unconfigured dedicated-bot profile leaves the binding unusable')
+    assert.equal(noProfileStatus.binding, undefined)
+    assert.equal(noProfileStatus.candidatesError?.code, 'profile-unconfigured')
+    assert.match(noProfileStatus.candidatesError?.message ?? '', /profile/)
+    await assert.rejects(
+      () => noProfile.bind({ sessionId: 'controller-1', chatId: CHAT }),
+      isBindingError('profile-unconfigured'),
+    )
+    assert.equal(await readFile(file, 'utf8'), before, 'no path changes the binding on failure')
+
+    await assert.rejects(
+      () => manager.bind({ sessionId: 'controller-1', chatId: '   ' }),
+      (error: unknown) => error instanceof ControllerFeishuBindingError && error.code === 'invalid-request',
+    )
+    assert.equal(await readFile(file, 'utf8'), before)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('superagent-workspace command grammar accepts only the three binding actions and their chatId shape', () => {
+  assert.deepEqual(
+    parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-status' })),
+    { action: 'controller-feishu-binding-status' },
+  )
+  assert.deepEqual(
+    parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-bind', chatId: CHAT })),
+    { action: 'controller-feishu-binding-bind', chatId: CHAT },
+  )
+  assert.deepEqual(
+    parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-unbind' })),
+    { action: 'controller-feishu-binding-unbind' },
+  )
+
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-bind' })),
+    /chatId is required for controller-feishu-binding-bind/,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-status', chatId: CHAT })),
+    /chatId is only supported for controller-feishu-binding-bind/,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-unbind', chatId: CHAT })),
+    /chatId is only supported for controller-feishu-binding-bind/,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-bind', chatId: CHAT, threadId: 'omt_1' })),
+    /accepts only chatId/,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-status', workspace: '/tmp/w' })),
+    /accepts only chatId/,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput(JSON.stringify({ action: 'controller-feishu-binding-bind', chatId: '   ' })),
+    /chatId must be a non-empty string/,
   )
 })

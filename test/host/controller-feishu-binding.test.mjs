@@ -25,6 +25,7 @@ const load = name => import(pathToFileURL(join(ROOT, 'lib', name)).href)
 const PROFILE = 'free-bot'
 const BOT_OPEN_ID = 'ou_host_dedicated_bot'
 const CHAT_ID = 'oc_host_controller_p2p'
+const SECOND_CHAT_ID = 'oc_host_controller_p2p_2'
 const HABO_CHAT_ID = 'oc_host_habo_gateway_p2p'
 const CONTROLLER_ID = 'controller-binding-host-controller'
 const CONTROLLER_ID_2 = 'controller-binding-host-controller-2'
@@ -192,6 +193,50 @@ async function notifyStatus(ctx, agent, workspace, feature) {
   })
 }
 
+/** One dedicated-bot owner p2p chat record in the fake lark-cli chat list. */
+function p2pChatRecord(chatId, name = 'Dedicated bot') {
+  return {
+    chat_id: chatId,
+    chat_mode: 'p2p',
+    chat_status: 'normal',
+    name,
+    p2p_target_type: 'bot',
+    p2p_target_id: BOT_OPEN_ID,
+  }
+}
+
+/**
+ * A fake lark-cli whose owner p2p chat list can change between command calls.
+ * The chat list is read from a JSON file so a Host test can add a second
+ * dedicated-bot owner p2p candidate before a rebind.
+ */
+async function installDynamicFakeLarkCli(home, chats) {
+  const scriptDir = await mkdtemp(join(home, 'fake-lark-dynamic-'))
+  const logPath = join(scriptDir, 'invocations.jsonl')
+  const chatsPath = join(scriptDir, 'chats.json')
+  const scriptPath = join(scriptDir, 'lark-cli.mjs')
+  await writeFile(chatsPath, JSON.stringify(chats), 'utf8')
+  await writeFile(scriptPath, [
+    '#!/usr/bin/env node',
+    "import { appendFileSync, readFileSync } from 'node:fs'",
+    `const logPath = ${JSON.stringify(logPath)}`,
+    `const chatsPath = ${JSON.stringify(chatsPath)}`,
+    'const args = process.argv.slice(2)',
+    'appendFileSync(logPath, JSON.stringify({ args }) + "\\n")',
+    `const botOpenId = ${JSON.stringify(BOT_OPEN_ID)}`,
+    "if (args.includes('/open-apis/bot/v3/info')) {",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'bot', data: { open_id: botOpenId } }))",
+    "} else if (args.includes('+chat-list')) {",
+    "  const chats = JSON.parse(readFileSync(chatsPath, 'utf8'))",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'user', data: { has_more: false, chats } }))",
+    '} else {',
+    "  process.stdout.write(JSON.stringify({ ok: true }))",
+    '}',
+  ].join('\n') + '\n', 'utf8')
+  await chmod(scriptPath, 0o755)
+  return { scriptPath, logPath, chatsPath }
+}
+
 test('a real Host seeds the own controller binding from the dedicated bot owner p2p and resolves the notification target from it', async () => {
   const fixture = await seedHome('seed')
   const fake = await installFakeLarkCli(fixture.home)
@@ -350,6 +395,268 @@ test('without a dedicated-bot profile a real Host starts no discovery and stays 
       assert.equal(status.value.bound, false)
     } finally {
       await controllerHandle.dispose()
+    }
+  } finally {
+    await host.close()
+    await rm(fixture.home, { recursive: true, force: true })
+  }
+})
+
+test('a real Host serves controller Feishu binding status, bind, rebind and unbind through superagent-workspace', async () => {
+  const fixture = await seedHome('manage')
+  const fake = await installDynamicFakeLarkCli(fixture.home, [p2pChatRecord(CHAT_ID)])
+  let host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
+  try {
+    assert.equal((await readInvocations(fake.logPath)).length, 2, 'the first boot seeded the binding from the dedicated bot owner p2p')
+    const { controllerHandle, dlHandle } = await createAgents(host.ctx, fixture.workspace)
+    try {
+      // The model-facing workspace tool does not expose the binding actions:
+      // only the human superagent-workspace command can read or change them.
+      const workspaceTool = host.ctx.tools.get('superagent_workspace')
+      const toolActions = workspaceTool.parameters.properties.action.enum
+      for (const action of [
+        'controller-feishu-binding-status',
+        'controller-feishu-binding-bind',
+        'controller-feishu-binding-unbind',
+      ]) {
+        assert.equal(toolActions.includes(action), false, `${action} is not a model-facing tool action`)
+      }
+
+      const status = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(status.ok, true, status.text)
+      assert.equal(status.value.action, 'controller-feishu-binding-status')
+      assert.equal(status.value.bound, true)
+      assert.equal(status.value.state, 'bound')
+      assert.equal(status.value.binding.chatId, CHAT_ID)
+      assert.equal(status.value.binding.profile, PROFILE)
+      assert.equal(status.value.binding.botOpenId, BOT_OPEN_ID)
+      assert.equal(status.value.binding.source, 'initial')
+      assert.equal(status.value.profile, PROFILE)
+      assert.deepEqual(status.value.candidates, [{ chatId: CHAT_ID, name: 'Dedicated bot' }])
+      assert.equal(status.value.candidatesError, undefined)
+      assert.equal((await readInvocations(fake.logPath)).length, 4, 'status discovers the dedicated bot p2p list')
+
+      // A Domain Lead Session is not the controller: a readable refusal and
+      // no lark-cli call, no write.
+      const bindingBefore = await readFile(bindingFile(fixture.dataDir), 'utf8')
+      const spawnsBeforeRefusal = (await readInvocations(fake.logPath)).length
+      const refusedStatus = await callPanel(host.ctx, dlHandle.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(refusedStatus.ok, false)
+      assert.match(refusedStatus.text, /not-main-session/)
+      const refusedBind = await callPanel(host.ctx, dlHandle.agent, {
+        action: 'controller-feishu-binding-bind',
+        chatId: CHAT_ID,
+      })
+      assert.equal(refusedBind.ok, false)
+      assert.match(refusedBind.text, /not-main-session/)
+      const refusedUnbind = await callPanel(host.ctx, dlHandle.agent, {
+        action: 'controller-feishu-binding-unbind',
+      })
+      assert.equal(refusedUnbind.ok, false)
+      assert.match(refusedUnbind.text, /not-main-session/)
+      assert.equal((await readInvocations(fake.logPath)).length, spawnsBeforeRefusal, 'refused Sessions never spawn discovery')
+      assert.equal(await readFile(bindingFile(fixture.dataDir), 'utf8'), bindingBefore, 'refused Sessions never change the binding')
+
+      // A chat that is not a dedicated-bot owner p2p candidate is refused.
+      const refusedChat = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-bind',
+        chatId: 'oc_host_not_a_candidate',
+      })
+      assert.equal(refusedChat.ok, false)
+      assert.match(refusedChat.text, /not an owner p2p chat/)
+      assert.equal(await readFile(bindingFile(fixture.dataDir), 'utf8'), bindingBefore)
+
+      const unbound = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-unbind',
+      })
+      assert.equal(unbound.ok, true, unbound.text)
+      assert.equal(unbound.value.action, 'controller-feishu-binding-unbind')
+      assert.equal(unbound.value.bound, false)
+      assert.equal(unbound.value.state, 'unbound')
+      assert.equal(typeof unbound.value.unboundAt, 'string')
+      const unboundState = JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8'))
+      assert.equal(unboundState.status, 'unbound')
+      assert.equal(unboundState.role, 'controller')
+
+      const afterUnbind = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(afterUnbind.ok, true, afterUnbind.text)
+      assert.equal(afterUnbind.value.bound, false)
+      assert.equal(afterUnbind.value.state, 'unbound')
+      assert.equal(afterUnbind.value.binding, undefined)
+      assert.match(afterUnbind.value.unboundReason, /explicitly unbound/)
+      assert.deepEqual(afterUnbind.value.candidates, [{ chatId: CHAT_ID, name: 'Dedicated bot' }],
+        'after an unbind the candidates are still listed so the panel can offer a rebind')
+
+      // A second dedicated-bot owner p2p chat becomes a rebind candidate.
+      await writeFile(fake.chatsPath, JSON.stringify([
+        p2pChatRecord(CHAT_ID),
+        p2pChatRecord(SECOND_CHAT_ID, 'Second dedicated bot chat'),
+      ]), 'utf8')
+      const twoCandidates = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(twoCandidates.ok, true, twoCandidates.text)
+      assert.deepEqual(twoCandidates.value.candidates, [
+        { chatId: CHAT_ID, name: 'Dedicated bot' },
+        { chatId: SECOND_CHAT_ID, name: 'Second dedicated bot chat' },
+      ])
+
+      const rebound = await callPanel(host.ctx, controllerHandle.agent, {
+        action: 'controller-feishu-binding-bind',
+        chatId: SECOND_CHAT_ID,
+      })
+      assert.equal(rebound.ok, true, rebound.text)
+      assert.equal(rebound.value.action, 'controller-feishu-binding-bind')
+      assert.equal(rebound.value.bound, true)
+      assert.equal(rebound.value.binding.chatId, SECOND_CHAT_ID)
+      assert.equal(rebound.value.binding.profile, PROFILE)
+      assert.equal(rebound.value.binding.source, 'manual')
+      assert.equal(typeof rebound.value.binding.boundAt, 'string')
+      const reboundState = JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8'))
+      assert.equal(reboundState.status, 'bound')
+      assert.equal(reboundState.binding.conversation.chatId, SECOND_CHAT_ID)
+      assert.equal(reboundState.binding.source, 'manual')
+    } finally {
+      await dlHandle.dispose()
+      await controllerHandle.dispose()
+    }
+
+    const beforeRestart = (await readInvocations(fake.logPath)).length
+    await host.close()
+    await setControllerSession(fixture.dataDir, CONTROLLER_ID_2)
+    host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
+    assert.equal((await readInvocations(fake.logPath)).length, beforeRestart,
+      'a restart with a persisted binding does not rediscover the dedicated bot chats')
+    const restartedController = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID_2)
+    try {
+      const restartedStatus = await callPanel(host.ctx, restartedController.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(restartedStatus.ok, true, restartedStatus.text)
+      assert.equal(restartedStatus.value.bound, true)
+      assert.equal(restartedStatus.value.binding.chatId, SECOND_CHAT_ID,
+        'the rebind survives a Host restart')
+
+      const unboundAgain = await callPanel(host.ctx, restartedController.agent, {
+        action: 'controller-feishu-binding-unbind',
+      })
+      assert.equal(unboundAgain.ok, true, unboundAgain.text)
+      assert.equal(JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8')).status, 'unbound')
+    } finally {
+      await restartedController.dispose()
+    }
+    await host.close()
+    await setControllerSession(fixture.dataDir, CONTROLLER_ID_3)
+    host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
+    const afterUnbindRestart = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID_3)
+    try {
+      assert.equal(JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8')).status, 'unbound')
+      const stillUnbound = await callPanel(host.ctx, afterUnbindRestart.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(stillUnbound.ok, true, stillUnbound.text)
+      assert.equal(stillUnbound.value.bound, false)
+      assert.equal(stillUnbound.value.state, 'unbound')
+    } finally {
+      await afterUnbindRestart.dispose()
+    }
+  } finally {
+    await host.close()
+    await rm(fixture.home, { recursive: true, force: true })
+  }
+})
+
+test('a real Host reports an unavailable lark-cli readably and keeps the binding until an explicit unbind', async () => {
+  const fixture = await seedHome('manage-fail')
+  const fake = await installDynamicFakeLarkCli(fixture.home, [p2pChatRecord(CHAT_ID)])
+  let host = await bootHost(fixture.home, fake.scriptPath, PROFILE, true)
+  try {
+    assert.equal(JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8')).status, 'bound')
+  } finally {
+    await host.close()
+  }
+
+  // Boot again with the dedicated-bot profile configured but a lark-cli that
+  // does not exist: the persisted binding is still shown, discovery fails
+  // readably, and a bind attempt changes nothing.
+  const missingCommand = join(fixture.home, 'no-such-lark-cli')
+  host = await bootHost(fixture.home, missingCommand, PROFILE, true)
+  try {
+    const controller = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID)
+    try {
+      const bindingBefore = await readFile(bindingFile(fixture.dataDir), 'utf8')
+      const status = await callPanel(host.ctx, controller.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(status.ok, true, status.text)
+      assert.equal(status.value.bound, true, 'the current binding is still readable when lark-cli is missing')
+      assert.equal(status.value.binding.chatId, CHAT_ID)
+      assert.deepEqual(status.value.candidates, [])
+      assert.ok(
+        status.value.candidatesError.code === 'command-not-found'
+          || status.value.candidatesError.code === 'command-failed',
+        `unexpected discovery failure code ${status.value.candidatesError.code}`,
+      )
+      assert.ok(status.value.candidatesError.message.length > 0, 'the discovery failure has a readable message')
+      assert.match(status.value.message, /Candidates unavailable/)
+
+      const failedBind = await callPanel(host.ctx, controller.agent, {
+        action: 'controller-feishu-binding-bind',
+        chatId: CHAT_ID,
+      })
+      assert.equal(failedBind.ok, false)
+      assert.ok(failedBind.text.length > 0, 'the failed bind returns a readable error')
+      assert.equal(await readFile(bindingFile(fixture.dataDir), 'utf8'), bindingBefore,
+        'a bind failure never changes the persisted binding')
+
+      const unbound = await callPanel(host.ctx, controller.agent, {
+        action: 'controller-feishu-binding-unbind',
+      })
+      assert.equal(unbound.ok, true, unbound.text)
+      assert.equal(unbound.value.state, 'unbound')
+      assert.equal(JSON.parse(await readFile(bindingFile(fixture.dataDir), 'utf8')).status, 'unbound')
+    } finally {
+      await controller.dispose()
+    }
+  } finally {
+    await host.close()
+    await rm(fixture.home, { recursive: true, force: true })
+  }
+})
+
+test('a real Host reports an unconfigured dedicated-bot profile and writes no binding', async () => {
+  const fixture = await seedHome('manage-no-profile')
+  const fake = await installDynamicFakeLarkCli(fixture.home, [p2pChatRecord(CHAT_ID)])
+  const host = await bootHost(fixture.home, fake.scriptPath, '')
+  try {
+    const controller = await createControllerAgent(host.ctx, fixture.workspace, CONTROLLER_ID)
+    try {
+      const status = await callPanel(host.ctx, controller.agent, {
+        action: 'controller-feishu-binding-status',
+      })
+      assert.equal(status.ok, true, status.text)
+      assert.equal(status.value.bound, false)
+      assert.equal(status.value.state, 'unset')
+      assert.equal(status.value.candidatesError.code, 'profile-unconfigured')
+      assert.match(status.value.candidatesError.message, /profile/)
+
+      const failedBind = await callPanel(host.ctx, controller.agent, {
+        action: 'controller-feishu-binding-bind',
+        chatId: CHAT_ID,
+      })
+      assert.equal(failedBind.ok, false)
+      assert.match(failedBind.text, /profile/)
+      await assert.rejects(readFile(bindingFile(fixture.dataDir), 'utf8'), /ENOENT/,
+        'no binding is written when the dedicated-bot profile is not configured')
+      assert.equal((await readInvocations(fake.logPath)).length, 0, 'an unconfigured profile never spawns lark-cli')
+    } finally {
+      await controller.dispose()
     }
   } finally {
     await host.close()

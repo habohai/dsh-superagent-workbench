@@ -15,6 +15,13 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import type { DomainLeadChoice } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
+import {
+  ControllerFeishuBindingError,
+  ControllerFeishuBindingStore,
+  controllerFeishuBindingHostSettings,
+  createControllerFeishuBindingManagement,
+} from './controller-feishu-binding.js'
 import { RepositoryRemovalError } from './repository-removal.js'
 import type { RepositoryRemovalOperations } from './repository-removal.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
@@ -39,7 +46,7 @@ import { NotificationQuietHoursStore } from './notification-store.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，读取 / 开关 feature 的飞书通知订阅开关或 workspace 的通知总开关，或设置全局勿扰时段"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，把一条可运行需求交给总控，读取 / 开关 feature 的飞书通知订阅开关或 workspace 的通知总开关，设置全局勿扰时段，或查看 / 绑定 / 解绑总控的飞书私聊绑定"
 
 type WorkspaceAction =
   | 'list'
@@ -71,6 +78,9 @@ type WorkspaceAction =
   | 'notify-workspace'
   | 'notify-quiet-hours'
   | 'notify-quiet-hours-set'
+  | 'controller-feishu-binding-status'
+  | 'controller-feishu-binding-bind'
+  | 'controller-feishu-binding-unbind'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -102,6 +112,9 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'notify-workspace',
   'notify-quiet-hours',
   'notify-quiet-hours-set',
+  'controller-feishu-binding-status',
+  'controller-feishu-binding-bind',
+  'controller-feishu-binding-unbind',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -114,6 +127,13 @@ const NOTIFY_WORKSPACE_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['notify-
 const QUIET_HOURS_ACTIONS: ReadonlySet<WorkspaceAction> = new Set([
   'notify-quiet-hours',
   'notify-quiet-hours-set',
+])
+
+/** The controller Feishu binding-management actions; human command only. */
+const CONTROLLER_FEISHU_BINDING_ACTIONS: ReadonlySet<WorkspaceAction> = new Set([
+  'controller-feishu-binding-status',
+  'controller-feishu-binding-bind',
+  'controller-feishu-binding-unbind',
 ])
 
 interface WorkspaceCommandRequest {
@@ -471,6 +491,23 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     } else if (quietHoursEnabled !== undefined || quietHoursStart !== undefined || quietHoursEnd !== undefined) {
       throw requestError('notify-quiet-hours accepts no request fields.')
     }
+  } else if (CONTROLLER_FEISHU_BINDING_ACTIONS.has(typedAction)) {
+    // Binding management is global (the controller role, not one Workspace
+    // path).  Only bind takes a chatId; every other field stays refused.
+    if (typedAction === 'controller-feishu-binding-bind') {
+      if (chatId === undefined) throw requestError('chatId is required for controller-feishu-binding-bind.')
+    } else if (chatId !== undefined) {
+      throw requestError(`chatId is only supported for controller-feishu-binding-bind, not ${typedAction}.`)
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || feature !== undefined || task !== undefined || answer !== undefined
+      || reason !== undefined || workspace !== undefined || target !== undefined || confirmed !== undefined
+      || approvalToken !== undefined || requestId !== undefined || repairStatus !== undefined
+      || resolution !== undefined || threadId !== undefined || quietHoursEnabled !== undefined
+      || quietHoursStart !== undefined || quietHoursEnd !== undefined) {
+      throw requestError(`${typedAction} accepts only chatId for controller-feishu-binding-bind.`)
+    }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
@@ -502,7 +539,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
     throw requestError(`workspace is only supported for answer-task, finalise-ticket, cancel-ticket or a notify action, not ${typedAction}.`)
   }
-  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
+  if (chatId !== undefined && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)
+    && typedAction !== 'controller-feishu-binding-bind') {
     throw requestError(`chatId is only supported for notify-status, notify-on, notify-off or notify-workspace, not ${typedAction}.`)
   }
   if (threadId !== undefined && !NOTIFY_ACTIONS.has(typedAction) && !NOTIFY_WORKSPACE_ACTIONS.has(typedAction)) {
@@ -762,6 +800,10 @@ async function executeRequest(
     case 'notify-quiet-hours':
     case 'notify-quiet-hours-set':
       return await executeQuietHoursCommand({ operations, agent, request })
+    case 'controller-feishu-binding-status':
+    case 'controller-feishu-binding-bind':
+    case 'controller-feishu-binding-unbind':
+      return await executeControllerFeishuBindingCommand({ ctx, agent, request })
     case 'settle-repair-request': {
       // The panel's approve / reject control: the same settle write as the
       // superagent_repair settle action. It is a session command, so it is
@@ -837,6 +879,56 @@ async function executeNotifyCommand(input: {
 }
 
 /**
+ * Run one controller Feishu binding-management command
+ * (controller-feishu-channel/03).  These actions exist only on the
+ * `superagent-workspace` human command: no model-facing tool exposes them, and
+ * the management layer additionally refuses a subagent-origin Session and any
+ * Session that is not the current Portfolio Controller.  The dedicated-bot
+ * profile / lark-cli command come from the plugin's validated Config; the
+ * default store is the same Workbench-owned file ticket 01 seeded and the
+ * notification runtime reads.
+ * @param input - Host context, the acting Agent and the parsed request.
+ * @returns the status payload, the persisted bind or the explicit unbind.
+ */
+async function executeControllerFeishuBindingCommand(input: {
+  ctx: Context
+  agent: Agent
+  request: WorkspaceCommandRequest
+}): Promise<unknown> {
+  const { ctx, agent, request } = input
+  const settings = controllerFeishuBindingHostSettings(ctx)
+  const subprocess = ctx.get('subprocess')
+  const management = createControllerFeishuBindingManagement({
+    store: new ControllerFeishuBindingStore(),
+    profile: settings.profile,
+    ...(settings.command === undefined ? {} : { command: settings.command }),
+    ...(subprocess === undefined ? {} : { subprocess }),
+    controllerSessionId: async () => (await new PortfolioControllerStore().read()).controller?.sessionId,
+  })
+  const caller = {
+    sessionId: String(agent.id),
+    ...(agent.session.header.origin === undefined ? {} : { callerOrigin: agent.session.header.origin }),
+  }
+  try {
+    if (request.action === 'controller-feishu-binding-status') return await management.status(caller)
+    if (request.action === 'controller-feishu-binding-bind') {
+      return await management.bind({ ...caller, chatId: request.chatId ?? '' })
+    }
+    return await management.unbind(caller)
+  } catch (error) {
+    // These two codes are part of the shared Workspace error contract; the
+    // remaining binding failures stay readable plain text for the panel.
+    if (error instanceof ControllerFeishuBindingError && error.code === 'not-main-session') {
+      throw new WorkspaceOperationError('not-main-session', error.message)
+    }
+    if (error instanceof ControllerFeishuBindingError && error.code === 'invalid-request') {
+      throw new WorkspaceOperationError('invalid-request', error.message)
+    }
+    throw error
+  }
+}
+
+/**
  * Run one panel quiet-hours command (notify-ui/03). The setting is global and
  * lives in the plugin data directory, not in any Workspace or profile Config.
  * @param input - shared Workspace operations, the acting Agent and the request.
@@ -891,7 +983,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), read / change a feature\'s Feishu notification switch or a Workspace\'s notification master switch, or set the global quiet-hours window', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, preview a migration from an old Workbench directory (read-only), read / change a feature\'s Feishu notification switch or a Workspace\'s notification master switch, set the global quiet-hours window, or view, bind, or unbind the Portfolio Controller\'s Feishu private-chat binding', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {
