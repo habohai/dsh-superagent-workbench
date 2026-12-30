@@ -133,14 +133,6 @@ function decisionCardButtons(card) {
     .filter(element => element.tag === 'button')
 }
 
-/** A human decision card's buttons (Card 2.0: body.elements → column_set → column). */
-function decisionCardButtons(card) {
-  return (card.body?.elements ?? [])
-    .filter(element => element.tag === 'column_set')
-    .flatMap(element => (element.columns ?? []).flatMap(column => column.elements ?? []))
-    .filter(element => element.tag === 'button')
-}
-
 /** Every interactive card send carrying a controller-approval button. */
 async function approvalCardSends() {
   const sends = []
