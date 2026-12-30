@@ -791,30 +791,39 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
   }
 })
 
-test('the panel notify command and superagent_notify resolve the controller gateway-bot p2p binding', async () => {
+test('the panel notify command and superagent_notify resolve the controller own Feishu p2p binding', async () => {
   const { workspace: rawWorkspace } = await createFeatureWorkspace('notify-wiring')
   const workspace = await realpath(rawWorkspace)
   const controllerSessionId = 'notify-wiring-controller'
   const dlSessionId = 'notify-wiring-domain-lead'
-  const stateDir = join(host.home, 'feishu-bot-wiring')
   const botOpenId = 'ou_wiring_bot'
   const chatId = 'oc_wiring_p2p'
-  await mkdir(stateDir, { recursive: true })
-  await writeFile(join(stateDir, 'binding-state.v2.jsonl'), `${JSON.stringify({
-    botId: botOpenId,
-    op: 'bind',
-    key: chatId,
-    chatId,
-    sessionId: controllerSessionId,
-    source: 'manual',
-    at: 1,
-    state: 'active',
-  })}\n`, 'utf8')
-  await writeFile(join(stateDir, 'chats.json'), JSON.stringify({ [chatId]: { kind: 'p2p' } }), 'utf8')
-
-  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
-  await mkdir(dataDir, { recursive: true })
   const at = '2026-12-22T00:00:00.000Z'
+
+  // A dedicated Host home with `notify.larkCli.profile` configured and a fake
+  // lark-cli that answers the dedicated-bot lookup and the owner p2p list. The
+  // first boot seeds the Workbench-owned binding from that p2p: no
+  // habo-assistant gateway state, loader entry or gateway tool is involved.
+  const home = await mkdtemp(join(host.home, 'notify-wiring-home-'))
+  const scriptDir = await mkdtemp(join(home, 'fake-lark-'))
+  const scriptPath = join(scriptDir, 'lark-cli.mjs')
+  await writeFile(scriptPath, [
+    '#!/usr/bin/env node',
+    'const args = process.argv.slice(2)',
+    `const botOpenId = ${JSON.stringify(botOpenId)}`,
+    `const chatId = ${JSON.stringify(chatId)}`,
+    "if (args.includes('/open-apis/bot/v3/info')) {",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'bot', data: { open_id: botOpenId } }))",
+    "} else if (args.includes('+chat-list')) {",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'user', data: { chats: [{ chat_id: chatId, chat_mode: 'p2p', chat_status: 'normal', p2p_target_type: 'bot', p2p_target_id: botOpenId, name: 'Superagent Portfolio Controller' }], has_more: false } }))",
+    "} else {",
+    "  process.stdout.write(JSON.stringify({ ok: true }))",
+    '}',
+  ].join('\n') + '\n', 'utf8')
+  await chmod(scriptPath, 0o755)
+
+  const dataDir = join(home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
   await writeFile(join(dataDir, 'workspaces.json'), JSON.stringify({
     version: 1,
     workspaces: {
@@ -834,38 +843,50 @@ test('the panel notify command and superagent_notify resolve the controller gate
     controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
   }), 'utf8')
 
-  // The profile has no habo-assistant entry. Give the real Cordis loader an
-  // ACTIVE fake gateway config so `configuredFeishuGateway(ctx)` finds the
-  // binding-state files above (the rest of the entry list stays untouched).
-  const loader = host.ctx.loader
-  const originalEntries = loader.entries.bind(loader)
-  const gatewayEntry = {
-    options: { id: 'habo-assistant', name: 'habo-assistant', config: { botOpenId, stateDir } },
-    // FiberState.ACTIVE is a const-enum member (2); the package exports no runtime value.
-    fiber: { state: 2, effectiveConfig: { botOpenId, stateDir } },
-  }
-  Object.defineProperty(loader, 'entries', {
-    configurable: true,
-    writable: true,
-    value: function* () {
-      yield gatewayEntry
-      yield* originalEntries()
-    },
+  const notifyHost = await openRealHost({
+    bundle: true,
+    home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(scriptPath)}
+        profile: free-bot
+        chatAllowlist:
+          - ${chatId}
+`,
   })
 
-  const controllerHandle = await host.ctx.agents.create({
-    sessionId: controllerSessionId,
-    meta: { cwd: host.home },
-    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
-  })
-  const dlHandle = await host.ctx.agents.create({
-    sessionId: dlSessionId,
-    meta: { cwd: workspace },
-    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
-  })
-
+  let controllerHandle
+  let dlHandle
   try {
-    const before = await callPanel(host.ctx, controllerHandle.agent, {
+    assert.equal(
+      notifyHost.ctx.tools.get(modules.transport.FEISHU_SEND_TOOL_NAME),
+      undefined,
+      'this Host has no feishu_send_to_chat gateway tool',
+    )
+    const seeded = JSON.parse(await readFile(join(dataDir, 'controller-feishu-binding.json'), 'utf8'))
+    assert.equal(seeded.status, 'bound')
+    assert.equal(seeded.role, 'controller')
+    assert.equal(seeded.binding.kind, 'p2p')
+    assert.deepEqual(seeded.binding.conversation, { chatId })
+    assert.equal(seeded.binding.profile, 'free-bot')
+    assert.equal(seeded.binding.botOpenId, botOpenId)
+    assert.equal(seeded.binding.source, 'initial')
+
+    controllerHandle = await notifyHost.ctx.agents.create({
+      sessionId: controllerSessionId,
+      meta: { cwd: home },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+    dlHandle = await notifyHost.ctx.agents.create({
+      sessionId: dlSessionId,
+      meta: { cwd: workspace },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+
+    const before = await callPanel(notifyHost.ctx, controllerHandle.agent, {
       action: 'notify-status',
       workspace,
       feature: FEATURE,
@@ -878,7 +899,7 @@ test('the panel notify command and superagent_notify resolve the controller gate
     })
     assert.deepEqual(before.value.subscriptions, [])
 
-    const tool = await callTool(host.ctx, dlHandle.agent, 'superagent_notify', {
+    const tool = await callTool(notifyHost.ctx, dlHandle.agent, 'superagent_notify', {
       action: 'on',
       feature: FEATURE,
       by: 'human',
@@ -889,7 +910,7 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(wire.subscription.chatId, chatId)
     assert.equal(wire.subscription.by, 'human')
 
-    const status = await callPanel(host.ctx, dlHandle.agent, {
+    const status = await callPanel(notifyHost.ctx, dlHandle.agent, {
       action: 'notify-status',
       workspace,
       feature: FEATURE,
@@ -907,7 +928,7 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(stored.subscriptions[0].chatId, chatId)
     assert.equal(stored.subscriptions[0].by, 'human')
 
-    const off = await callPanel(host.ctx, dlHandle.agent, {
+    const off = await callPanel(notifyHost.ctx, dlHandle.agent, {
       action: 'notify-off',
       workspace,
       feature: FEATURE,
@@ -916,7 +937,7 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(off.value.removed.length, 1)
     assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'notifications.json'), 'utf8')).subscriptions, [])
 
-    const on = await callPanel(host.ctx, dlHandle.agent, {
+    const on = await callPanel(notifyHost.ctx, dlHandle.agent, {
       action: 'notify-on',
       workspace,
       feature: FEATURE,
@@ -926,9 +947,9 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(on.value.subscription.by, 'human')
 
     // The panel-only workspace master switch resolves and stores the same
-    // controller gateway-bot p2p target; notify-status reports it together
-    // with each default-on feature switch and the effective AND value.
-    const workspaceOn = await callPanel(host.ctx, controllerHandle.agent, {
+    // controller own p2p target; notify-status reports it together with each
+    // default-on feature switch and the effective AND value.
+    const workspaceOn = await callPanel(notifyHost.ctx, controllerHandle.agent, {
       action: 'notify-workspace',
       workspace,
       enabled: true,
@@ -939,7 +960,7 @@ test('the panel notify command and superagent_notify resolve the controller gate
       sessionId: controllerSessionId,
       conversation: { chatId },
     })
-    const switched = await callPanel(host.ctx, dlHandle.agent, {
+    const switched = await callPanel(notifyHost.ctx, dlHandle.agent, {
       action: 'notify-status',
       workspace,
     })
@@ -955,14 +976,14 @@ test('the panel notify command and superagent_notify resolve the controller gate
       chatId,
     }])
 
-    const workspaceOff = await callPanel(host.ctx, controllerHandle.agent, {
+    const workspaceOff = await callPanel(notifyHost.ctx, controllerHandle.agent, {
       action: 'notify-workspace',
       workspace,
       enabled: false,
     })
     assert.equal(workspaceOff.ok, true, workspaceOff.text)
     assert.equal(workspaceOff.value.workspaceSwitch, false)
-    const switchedOff = await callPanel(host.ctx, dlHandle.agent, {
+    const switchedOff = await callPanel(notifyHost.ctx, dlHandle.agent, {
       action: 'notify-status',
       workspace,
     })
@@ -971,9 +992,9 @@ test('the panel notify command and superagent_notify resolve the controller gate
       { feature: FEATURE, enabled: true, effective: false },
     ])
   } finally {
-    Reflect.deleteProperty(loader, 'entries')
-    await controllerHandle.dispose()
-    await dlHandle.dispose()
+    await dlHandle?.dispose()
+    await controllerHandle?.dispose()
+    await notifyHost.close()
   }
 })
 

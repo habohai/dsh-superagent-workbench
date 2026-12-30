@@ -60,9 +60,10 @@ import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend }
 import { HumanDecisionStore } from './human-decisions.js'
 import { DeliverySummaryStore } from './delivery-notes.js'
 import {
-  configuredFeishuGateway,
-  createFeishuConversationDirectory,
-} from './conversation-directory.js'
+  ControllerFeishuBindingStore,
+  createControllerFeishuConversationDirectory,
+  initializeControllerFeishuBinding,
+} from './controller-feishu-binding.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
@@ -112,6 +113,7 @@ export * from './notification-card.js'
 export * from './notification-card-callback.js'
 export * from './session-notifications.js'
 export * from './delivery-notes.js'
+export * from './controller-feishu-binding.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -235,45 +237,69 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // list fails closed). `notify.larkCli.transport: 'tool'` keeps the old
   // `feishu_send_to_chat` path as an explicit opt-in fallback.
   //
-  // The conversation directory below is still the read-only Feishu gateway
-  // adapter used to resolve subscription targets and the legacy tool
-  // transport's owning Agent: only the Portfolio Controller Session's active
-  // p2p grant for the gateway's current bot is notifiable. Groups, other
-  // Sessions and other bots stay unbound, and an unreadable gateway state
-  // degrades to unbound instead of throwing. The gateway config is looked up
-  // lazily because the gateway entry may become active after this plugin
-  // applies. The sender never throws: a missing lark-cli / login, a non-zero
-  // exit or a timeout (or, for the opt-in tool transport, a missing tool or
-  // Agent) logs one warning, records no state version and leaves run/ticket
-  // state untouched, so a later attempt can still deliver.
+  // The conversation directory is Workbench-owned (controller-feishu-channel/01):
+  // it exposes only the current Portfolio Controller Session's persisted p2p
+  // binding to the dedicated bot identified by `notify.larkCli.profile`. An
+  // empty profile, an explicit unbind and any non-p2p target read as unbound.
+  // On the first start without state, the binding is seeded from that bot's
+  // current owner p2p; nothing here reads habo-assistant's gateway directory
+  // or its binding data. The sender never throws: a missing lark-cli / login,
+  // a non-zero exit or a timeout (or, for the opt-in tool transport, a missing
+  // tool or Agent) logs one warning, records no state version and leaves
+  // run/ticket state untouched, so a later attempt can still deliver.
   const language = hostLanguage(ctx)
-  const conversationDirectory = createFeishuConversationDirectory({
-    gatewayConfig: () => configuredFeishuGateway(ctx),
+  const larkCliConfig = effective.notify.larkCli
+  const controllerFeishuBindingStore = new ControllerFeishuBindingStore()
+  const conversationDirectory = createControllerFeishuConversationDirectory({
+    store: controllerFeishuBindingStore,
+    profile: () => larkCliConfig.profile,
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
+  // Persist the one-time initial binding before notification resolution starts.
+  // A state on disk (bound or explicitly unbound) is never re-discovered, so
+  // an explicit unbind survives every restart. Discovery failure writes
+  // nothing and a later start may try again.
+  try {
+    const seeded = await initializeControllerFeishuBinding({
+      store: controllerFeishuBindingStore,
+      profile: larkCliConfig.profile,
+      command: larkCliConfig.command,
+      subprocess: ctx.get('subprocess'),
+    })
+    if (seeded.status === 'bound') {
+      ctx.logger.info(
+        'superagent: seeded the controller Feishu binding to p2p chat %s (profile %s)',
+        seeded.binding?.conversation.chatId,
+        larkCliConfig.profile,
+      )
+    } else if (seeded.status === 'discovery-failed' || seeded.status === 'state-invalid' || seeded.status === 'write-failed') {
+      ctx.logger.warn('superagent: controller Feishu initial binding skipped: %s', seeded.message)
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: controller Feishu initial binding failed: %o', error)
+  }
   const notificationStore = new NotificationStore()
   // The decision ledger is read only by the "see details" callback: the main
   // card is rendered from the event alone, and the detail view may name the
   // ticket number and the escalation's handling record.
   const humanDecisionStore = new HumanDecisionStore()
-  const larkCliConfig = effective.notify.larkCli
   const baseNotificationOperations = createNotifyOperations({
     store: notificationStore,
     directory: conversationDirectory,
     language,
-    // The notification target is the Portfolio Controller Session's gateway-bot
-    // p2p binding, never the calling Domain Lead Session's own binding. Both
-    // `superagent_notify` and the panel's workspace command resolve through
-    // this one reader.
+    // The notification target is the Portfolio Controller Session's own
+    // dedicated-bot p2p binding, never the calling Domain Lead Session's own
+    // binding. Both `superagent_notify` and the panel's workspace command
+    // resolve through this one reader.
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
-  // For the default lark-cli transport the gateway binding must not gate a
-  // send: the transport decides sendability from chatAllowlist and the local
-  // CLI, exactly as the spec's "no habo-assistant / no Session binding"
-  // requirement says. Keep the gateway directory for subscription resolution
-  // (`status` / `on` still resolve the controller's p2p binding), but derive
-  // needsSend from the notification state alone, so an already-recorded target
-  // can send even when habo-assistant is not loaded or its binding is gone.
+  // For the default lark-cli transport the binding must not gate a send: the
+  // transport decides sendability from chatAllowlist and the local CLI,
+  // exactly as the spec's "no habo-assistant / no Session binding"
+  // requirement says. Keep the Workbench-owned directory for subscription
+  // resolution (`status` / `on` still resolve the controller's own p2p
+  // binding), but derive needsSend from the notification state alone, so an
+  // already-recorded target can send even when there is no binding right now.
   // The explicit-opt-in tool transport keeps the directory's canSend check.
   const notificationOperations: NotifyOperations = larkCliConfig.transport === 'tool'
     ? baseNotificationOperations

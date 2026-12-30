@@ -1177,7 +1177,7 @@ test('the read route serves notify-status and notify-quiet-hours with the comman
   assert.equal(controllerStatus.value.action, 'status')
   assert.equal(controllerStatus.value.workspace, rootA)
   assert.equal(controllerStatus.value.feature, 'alpha')
-  assert.equal(controllerStatus.value.bound, false, 'no gateway binding exists in this Host home')
+  assert.equal(controllerStatus.value.bound, false, 'no controller Feishu binding exists in this Host home (the dedicated bot profile is not configured)')
   assert.equal(typeof controllerStatus.value.unboundReason?.message, 'string')
   assert.deepEqual(controllerStatus.value.subscriptions, [])
   assert.equal(controllerStatus.value.workspaceSwitch, false, 'the read returns the default-off workspace switch')
