@@ -336,14 +336,18 @@ test('workspace-to-spec drafts a short feature AGENTS.md from the existing spec'
   for (const heading of ['## 目标', '## 已确认决策 / 非目标', '## 关键路径', '## 当前状态', '## 验证要求']) {
     assert.ok(template.includes(heading), `the feature AGENTS.md template has ${heading}`)
   }
-  for (const link of ['[spec.md](spec.md)', '[issues/](issues/)', '[context/](context/)']) {
-    assert.ok(template.includes(link), `the feature AGENTS.md template links ${link}`)
-  }
+  assert.ok(template.includes('[spec.md](spec.md)'), 'the feature AGENTS.md template links the spec')
+  assert.equal(template.includes('[issues/](issues/)'), false, 'the template does not hard-code a future issues path')
+  assert.equal(template.includes('[context/](context/)'), false, 'the template does not hard-code a future context path')
+  assert.equal(template.includes('待补'), false, 'the template has no placeholder text')
+  assert.ok(template.includes('票与执行状态以 Host 投影为准'), 'the template points live ticket/run state to the Host')
+  assert.ok(text.includes('Add `- issues: [issues/](issues/)` and `- context: [context/](context/)` to 关键路径 only when those directories already exist when the draft is written'))
+  assert.ok(text.includes('Never write `待补` or any placeholder path into AGENTS.md'))
   assert.ok(text.includes('With a spec, take the one-line goal from its `Problem Statement` / `Solution`'))
   assert.ok(text.includes('take the confirmed decisions and non-goals from `## 决策 / 非目标` and `## Out of Scope`'))
-  assert.ok(text.includes('take the current state from the spec\'s `Status` line and the tickets'))
-  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and each ticket\'s `**Verify:**` line'))
-  assert.ok(text.includes('written as `待补`'))
+  assert.ok(text.includes('take the status from the spec\'s `Status` line; do not copy ticket `Status` / `Execution` or run state into this file'))
+  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and include any existing ticket `**Verify:**` lines that add requirements'))
+  assert.ok(text.includes('The spec\'s `待补` convention applies only to the spec'))
   assert.ok(text.includes('Never turn an open question, a recommendation, or your own guess into a confirmed decision'))
 })
 
@@ -376,8 +380,10 @@ test('the feature AGENTS.md template stays within the 2KB budget', () => {
   const filled = template.replace(/<[^>\n]+>/gu, '来自现有 spec 或票的一句事实说明')
   const filledBytes = Buffer.byteLength(filled, 'utf8')
   assert.ok(filledBytes <= 2048, `a filled feature AGENTS.md template is ${filledBytes} bytes`)
-  assert.ok(template.includes('## 详情'), 'detail links have their own section')
-  assert.ok(template.includes('[spec.md](spec.md) · [issues/](issues/) · [context/](context/)'))
+  assert.equal(template.includes('## 详情'), false, 'detail links are not duplicated in a second section')
+  assert.equal(template.includes('[issues/](issues/)'), false, 'the template does not hard-code a future issues path')
+  assert.equal(template.includes('[context/](context/)'), false, 'the template does not hard-code a future context path')
+  assert.equal(template.includes('待补'), false, 'the template has no placeholder text')
 })
 
 
