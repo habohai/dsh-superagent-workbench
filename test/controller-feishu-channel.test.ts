@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -29,6 +30,19 @@ import type {
   ControllerFeishuReplySubprocessRuntime,
 } from '../src/controller-feishu-channel.js'
 import { ControllerFeishuBindingStore } from '../src/controller-feishu-binding.js'
+import {
+  ControllerFeishuAttachmentError,
+  controllerFeishuAttachmentFailureIdempotencyKey,
+  controllerFeishuImageMediaType,
+  controllerFeishuInboundAttachments,
+  createControllerFeishuAttachmentDownloader,
+} from '../src/controller-feishu-attachments.js'
+import type {
+  ControllerFeishuAttachmentDownloader,
+  ControllerFeishuAttachmentHost,
+  ControllerFeishuAttachmentDownloadRequest,
+  ControllerFeishuAttachmentSubprocessRuntime,
+} from '../src/controller-feishu-attachments.js'
 
 const PROFILE = 'free-bot'
 const OTHER_PROFILE = 'other-bot'
@@ -127,6 +141,9 @@ interface HarnessOptions {
   reconnectBaseMs?: number
   reconnectMaxMs?: number
   reply?: ControllerFeishuReplySender
+  prompt?: (request: ControllerFeishuPromptRequest) => Promise<void>
+  downloadAttachment?: ControllerFeishuAttachmentDownloader
+  attachmentHost?: ControllerFeishuAttachmentHost
 }
 
 interface Harness {
@@ -161,11 +178,13 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     bindingStore,
     profile: () => options.profile ?? PROFILE,
     controllerSessionId: () => options.controllerSessionId === null ? undefined : (options.controllerSessionId ?? SESSION),
-    prompt: async (request) => {
+    prompt: options.prompt ?? (async (request) => {
       prompts.push(request)
-    },
+    }),
     dedupeStore,
     ...(options.subprocess === undefined ? {} : { subprocess: options.subprocess }),
+    ...(options.downloadAttachment === undefined ? {} : { downloadAttachment: options.downloadAttachment }),
+    ...(options.attachmentHost === undefined ? {} : { attachmentHost: options.attachmentHost }),
     now: () => NOW_MS,
     newRequestId: () => `req-${++requestCounter}`,
     ...(options.reconnectBaseMs === undefined ? {} : { reconnectBaseMs: options.reconnectBaseMs }),
@@ -390,7 +409,7 @@ test('group chats, other chats, bot senders, unsupported types and empty text ar
       { label: 'other p2p chat', event: textEvent({ message_id: 'om_2', chat_id: OTHER_CHAT }), reason: 'chat-not-bound' },
       { label: 'bot sender type', event: textEvent({ message_id: 'om_3', sender_type: 'bot' }), reason: 'bot-sender' },
       { label: 'the dedicated bot own open id', event: textEvent({ message_id: 'om_4', sender_id: BOT }), reason: 'bot-sender' },
-      { label: 'image message type', event: textEvent({ message_id: 'om_5', message_type: 'image' }), reason: 'unsupported-message-type' },
+      { label: 'audio message type', event: textEvent({ message_id: 'om_5', message_type: 'audio' }), reason: 'unsupported-message-type' },
       { label: 'sticker message type', event: textEvent({ message_id: 'om_6', message_type: 'sticker' }), reason: 'unsupported-message-type' },
       { label: 'empty text', event: textEvent({ message_id: 'om_7', content: '   ' }), reason: 'empty-text' },
       { label: 'not an im.message.receive_v1 event', event: { type: 'card.action.trigger' }, reason: 'the event is not im.message.receive_v1' },
@@ -441,7 +460,9 @@ test('a post message is flattened to text before it is queued', async () => {
     }))
     assert.equal(outcome.outcome, 'injected')
     assert.equal(h.prompts.length, 1)
-    assert.equal(h.prompts[0].content[0]?.text, 'Weekly plan\nship the Feishu channel')
+    assert.deepEqual(h.prompts[0].content, [
+      { type: 'text', text: 'Weekly plan\nship the Feishu channel' },
+    ])
   } finally {
     await h.close()
   }
@@ -1368,4 +1389,483 @@ test('the default reply sender calls lark-cli im +messages-reply with reply sema
   })
   await assert.rejects(() => Promise.resolve(hanging(basePart)), /timed out after 10ms/)
   assert.equal(terminated, true, 'a timed-out reply is terminated')
+})
+
+/* -------------------------------------------------------------------------- */
+/* Inbound image / file attachments (ticket 07)                               */
+/* -------------------------------------------------------------------------- */
+
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+  'base64',
+)
+
+interface AttachmentUploadCall {
+  readonly kind: 'image' | 'file'
+  readonly sessionId: string
+  readonly name?: string
+  readonly mediaType?: string
+  readonly data: Uint8Array
+}
+
+interface FakeAttachmentPipeline {
+  downloads: ControllerFeishuAttachmentDownloadRequest[]
+  uploads: AttachmentUploadCall[]
+  files: Map<string, Uint8Array>
+  downloadErrors: Map<string, Error>
+  uploadErrors: Map<string, Error>
+  downloadAttachment: ControllerFeishuAttachmentDownloader
+  attachmentHost: ControllerFeishuAttachmentHost
+}
+
+function fakeAttachmentPipeline(): FakeAttachmentPipeline {
+  let receipts = 0
+  const downloads: ControllerFeishuAttachmentDownloadRequest[] = []
+  const uploads: AttachmentUploadCall[] = []
+  const files = new Map<string, Uint8Array>()
+  const downloadErrors = new Map<string, Error>()
+  const uploadErrors = new Map<string, Error>()
+  const downloadAttachment: ControllerFeishuAttachmentDownloader = async (request) => {
+    downloads.push(request)
+    const failure = downloadErrors.get(request.fileKey)
+    if (failure !== undefined) throw failure
+    const data = files.get(request.fileKey)
+    if (data === undefined) throw new ControllerFeishuAttachmentError('download', `no fixture for ${request.fileKey}`)
+    return { data }
+  }
+  const nextReceipt = (): string => `receipt-${++receipts}`
+  const attachmentHost: ControllerFeishuAttachmentHost = {
+    async uploadFile(input) {
+      uploads.push({ ...input, kind: 'file' })
+      const failure = uploadErrors.get(input.name ?? '')
+      if (failure !== undefined) throw failure
+      return { receiptId: nextReceipt() }
+    },
+    async uploadImage(input) {
+      uploads.push({ ...input, kind: 'image' })
+      const failure = uploadErrors.get(input.name ?? '')
+      if (failure !== undefined) throw failure
+      return { receiptId: nextReceipt() }
+    },
+  }
+  return { downloads, uploads, files, downloadErrors, uploadErrors, downloadAttachment, attachmentHost }
+}
+
+test('image, file and attachment-carrying post content carries resource markers and descriptive text', () => {
+  const image = parseControllerFeishuInboundMessage(textEvent({
+    message_id: 'om_parse_image', message_type: 'image', content: '![Image](img_parse_1)',
+  }))
+  assert.equal(image.ok, true)
+  if (image.ok) {
+    assert.deepEqual(image.message.attachments, [{ kind: 'image', key: 'img_parse_1' }])
+    assert.equal(image.message.text, '')
+  }
+
+  const rawImage = parseControllerFeishuInboundMessage(textEvent({
+    message_id: 'om_parse_image_raw', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_parse_2' }),
+  }))
+  assert.equal(rawImage.ok, true)
+  if (rawImage.ok) assert.deepEqual(rawImage.message.attachments, [{ kind: 'image', key: 'img_parse_2' }])
+
+  const file = parseControllerFeishuInboundMessage(textEvent({
+    message_id: 'om_parse_file', message_type: 'file',
+    content: '<file key="file_parse_1" name="report.pdf"/>',
+  }))
+  assert.equal(file.ok, true)
+  if (file.ok) {
+    assert.deepEqual(file.message.attachments, [{ kind: 'file', key: 'file_parse_1', name: 'report.pdf' }])
+    assert.equal(file.message.text, '')
+  }
+
+  const post = parseControllerFeishuInboundMessage(textEvent({
+    message_id: 'om_parse_post', message_type: 'post',
+    content: 'please look\n![Image](img_parse_3)\n<file key="file_parse_2" name="data.csv"/>',
+  }))
+  assert.equal(post.ok, true)
+  if (post.ok) {
+    assert.equal(post.message.text, 'please look', 'the resolved placeholders are stripped from the text')
+    assert.deepEqual(post.message.attachments, [
+      { kind: 'image', key: 'img_parse_3' },
+      { kind: 'file', key: 'file_parse_2', name: 'data.csv' },
+    ])
+  }
+
+  const rawPost = parseControllerFeishuInboundMessage(textEvent({
+    message_id: 'om_parse_post_raw', message_type: 'post',
+    content: JSON.stringify({
+      zh_cn: {
+        title: 'weekly',
+        content: [[{ tag: 'text', text: 'see this' }, { tag: 'img', image_key: 'img_parse_4' }]],
+        files: [{ file_key: 'file_parse_3', file_name: 'notes.md' }],
+      },
+    }),
+  }))
+  assert.equal(rawPost.ok, true)
+  if (rawPost.ok) {
+    assert.deepEqual(rawPost.message.attachments, [
+      { kind: 'image', key: 'img_parse_4' },
+      { kind: 'file', key: 'file_parse_3', name: 'notes.md' },
+    ])
+    assert.equal(rawPost.message.text, 'weekly\nsee this')
+  }
+
+  assert.deepEqual(controllerFeishuInboundAttachments('sticker', 'anything'), [],
+    'a type this ticket does not list carries no resource marker')
+  assert.deepEqual(controllerFeishuInboundAttachments('image', { no_key: true }), [])
+  assert.deepEqual(controllerFeishuInboundAttachments('file', { file_key: 'file_1', file_name: 'a.txt' }),
+    [{ kind: 'file', key: 'file_1', name: 'a.txt' }])
+})
+
+test('a bound p2p image is downloaded and staged as a native DSH image attachment receipt', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_unit_1', PNG_1X1)
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_image', message_type: 'image', content: '![Image](img_unit_1)',
+    }))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome !== 'injected') return
+    assert.equal(outcome.sessionId, SESSION)
+
+    assert.deepEqual(pipeline.downloads, [
+      { messageId: 'om_attach_image', kind: 'image', fileKey: 'img_unit_1' },
+    ])
+    assert.equal(pipeline.uploads.length, 1)
+    const upload = pipeline.uploads[0]
+    assert.ok(upload !== undefined)
+    assert.equal(upload.kind, 'image')
+    assert.equal(upload.mediaType, 'image/png')
+    assert.equal(upload.sessionId, SESSION)
+    assert.deepEqual([...upload.data], [...PNG_1X1])
+
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.prompts[0]?.mode, 'queue')
+    assert.equal(h.prompts[0]?.sessionId, SESSION)
+    assert.equal(h.prompts[0]?.requestId, outcome.requestId)
+    assert.deepEqual(h.prompts[0]?.content, [{ type: 'file', receiptId: 'receipt-1' }],
+      'the prompt cites the staged DSH upload receipt, not a local path')
+    assert.equal(JSON.stringify(h.prompts[0]).includes('img_unit_1'), false,
+      'no local path or file key is injected as prompt content')
+
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/start' })
+    h.channel.observeSessionEvent(SESSION, {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: outcome.requestId } },
+    })
+    const origin = h.channel.feishuTurnOrigin(SESSION)
+    assert.equal(origin?.messageId, 'om_attach_image')
+    assert.equal(origin?.messageType, 'image')
+    assert.equal(origin?.text, '')
+    assert.equal(h.channel.isFeishuTurn(SESSION), true, 'the image turn is Feishu-originated')
+    h.channel.observeSessionEvent(SESSION, { type: 'turn/end', data: { turn: 1 } })
+  } finally {
+    await h.close()
+  }
+})
+
+test('a file attachment and its accompanying post text enter the one human message together', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  const report = Buffer.from('quarterly report\n', 'utf8')
+  pipeline.files.set('file_unit_1', report)
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_file',
+      message_type: 'post',
+      content: 'please read this\n<file key="file_unit_1" name="report.txt"/>',
+    }))
+    assert.equal(outcome.outcome, 'injected')
+    assert.equal(pipeline.downloads.length, 1)
+    assert.deepEqual(pipeline.downloads[0], {
+      messageId: 'om_attach_file', kind: 'file', fileKey: 'file_unit_1', name: 'report.txt',
+    })
+    const upload = pipeline.uploads[0]
+    assert.ok(upload !== undefined)
+    assert.equal(upload.kind, 'file')
+    assert.equal(upload.name, 'report.txt')
+    assert.deepEqual([...upload.data], [...report])
+    assert.deepEqual(h.prompts[0]?.content, [
+      { type: 'text', text: 'please read this' },
+      { type: 'file', receiptId: 'receipt-1' },
+    ], 'the text and the native file receipt belong to the same prompt')
+    if (outcome.outcome === 'injected') {
+      h.channel.observeSessionEvent(SESSION, { type: 'turn/start' })
+      h.channel.observeSessionEvent(SESSION, {
+        type: 'user/message',
+        data: { source: { kind: 'user', rpcId: outcome.requestId } },
+      })
+      assert.equal(h.channel.feishuTurnOrigin(SESSION)?.messageType, 'post')
+      assert.equal(h.channel.feishuTurnOrigin(SESSION)?.text, 'please read this')
+    }
+
+    // A standalone `file` message with no text still injects its attachment.
+    pipeline.files.set('file_unit_2', Buffer.from('second', 'utf8'))
+    const only = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_file_only', message_type: 'file',
+      content: '<file key="file_unit_2" name="second.txt"/>',
+    }))
+    assert.equal(only.outcome, 'injected')
+    assert.deepEqual(h.prompts[1]?.content, [{ type: 'file', receiptId: 'receipt-2' }])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed attachment download replies readably to the triggering message and the next message still flows', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.downloadErrors.set('img_denied', new ControllerFeishuAttachmentError(
+    'permission', 'permission denied: missing im:message:readonly scope',
+  ))
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const failed = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_denied', message_type: 'image', content: '![Image](img_denied)',
+    }))
+    assert.equal(failed.outcome, 'failed')
+    await h.channel.whenRepliesSettled()
+    assert.equal(h.prompts.length, 0, 'the failed attachment is not injected')
+    assert.equal(h.replies.length, 1, 'the triggering message gets readable feedback')
+    const reply = h.replies[0]
+    assert.ok(reply !== undefined)
+    assert.equal(reply.messageId, 'om_attach_denied')
+    assert.equal(reply.chatId, CHAT)
+    assert.equal(reply.sessionId, SESSION)
+    assert.equal(reply.format, 'text')
+    assert.match(reply.text, /权限/u)
+    assert.match(reply.text, /im:message:readonly/u)
+    assert.equal(reply.idempotencyKey, controllerFeishuAttachmentFailureIdempotencyKey('om_attach_denied'))
+
+    const ledger = JSON.parse(await readFile(join(h.dir, 'controller-feishu-inbound.json'), 'utf8')) as {
+      messages: Record<string, { state: string; error?: string }>
+    }
+    assert.equal(ledger.messages.om_attach_denied?.state, 'failed')
+    assert.match(ledger.messages.om_attach_denied?.error ?? '', /permission/u)
+
+    const next = await h.channel.handleEvent(textEvent({ message_id: 'om_after_attach_failure', content: 'still here' }))
+    assert.equal(next.outcome, 'injected', 'a failed attachment does not block the following message')
+    assert.equal(h.prompts.length, 1)
+
+    const duplicate = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_denied', message_type: 'image', content: '![Image](img_denied)',
+    }))
+    assert.equal(duplicate.outcome, 'ignored')
+    if (duplicate.outcome === 'ignored') assert.equal(duplicate.reason, 'duplicate')
+    await h.channel.whenRepliesSettled()
+    assert.equal(pipeline.downloads.length, 1, 'a redelivered failed message is not downloaded again')
+    assert.equal(h.replies.length, 1, 'a redelivered failed message does not produce a second feedback')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a malformed image or a failed DSH attachment admission replies readably instead of injecting a path', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_corrupt', Buffer.from('this is not an image'))
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const corrupt = await h.channel.handleEvent(textEvent({
+      message_id: 'om_attach_corrupt', message_type: 'image', content: '![Image](img_corrupt)',
+    }))
+    assert.equal(corrupt.outcome, 'failed')
+    await h.channel.whenRepliesSettled()
+    assert.equal(h.prompts.length, 0)
+    assert.equal(pipeline.uploads.length, 0, 'an unsupported format is refused before it reaches DSH')
+    assert.match(h.replies[0]?.text ?? '', /格式不受支持/u)
+    assert.equal(controllerFeishuImageMediaType(Buffer.from('nope')), undefined)
+    assert.equal(controllerFeishuImageMediaType(PNG_1X1), 'image/png')
+  } finally {
+    await h.close()
+  }
+
+  const rejected = fakeAttachmentPipeline()
+  rejected.files.set('img_too_large', PNG_1X1)
+  rejected.uploadErrors.set('', new Error('attachment-invalid: IMAGE_TOO_LARGE'))
+  const failingPrompt = await createHarness({
+    downloadAttachment: rejected.downloadAttachment,
+    attachmentHost: rejected.attachmentHost,
+    prompt: async () => {
+      throw new Error('session/attachment-invalid: IMAGE_TOO_LARGE')
+    },
+  })
+  try {
+    const outcome = await failingPrompt.channel.handleEvent(textEvent({
+      message_id: 'om_attach_prompt_fail', message_type: 'image', content: '![Image](img_too_large)',
+    }))
+    assert.equal(outcome.outcome, 'failed')
+    await failingPrompt.channel.whenRepliesSettled()
+    assert.equal(failingPrompt.replies.length, 1)
+    assert.match(failingPrompt.replies[0]?.text ?? '', /IMAGE_TOO_LARGE/u)
+    assert.equal(failingPrompt.prompts.length, 0)
+  } finally {
+    await failingPrompt.close()
+  }
+})
+
+test('attachment messages share the binding gate, unsupported-type filter and message_id dedupe before any download', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_gate_ok', PNG_1X1)
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const filtered = [
+      textEvent({ message_id: 'om_gate_group', message_type: 'image', chat_type: 'group', content: '![Image](img_gate_1)' }),
+      textEvent({ message_id: 'om_gate_other_chat', message_type: 'image', chat_id: OTHER_CHAT, content: '![Image](img_gate_2)' }),
+      textEvent({ message_id: 'om_gate_bot', message_type: 'image', sender_type: 'bot', content: '![Image](img_gate_3)' }),
+      textEvent({ message_id: 'om_gate_sticker', message_type: 'sticker', content: '![Image](img_gate_4)' }),
+    ]
+    for (const event of filtered) {
+      const outcome = await h.channel.handleEvent(event)
+      assert.equal(outcome.outcome, 'ignored')
+    }
+    assert.equal(pipeline.downloads.length, 0, 'no filtered attachment is downloaded')
+    assert.equal(pipeline.uploads.length, 0)
+    assert.equal(h.prompts.length, 0)
+
+    const event = textEvent({
+      message_id: 'om_gate_ok', message_type: 'image', content: '![Image](img_gate_ok)',
+    })
+    assert.equal((await h.channel.handleEvent(event)).outcome, 'injected')
+    const again = await h.channel.handleEvent(event)
+    assert.equal(again.outcome, 'ignored')
+    if (again.outcome === 'ignored') assert.equal(again.reason, 'duplicate')
+    assert.equal(pipeline.downloads.length, 1, 'a duplicate message is not downloaded twice')
+    assert.equal(h.prompts.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the default attachment downloader calls lark-cli +messages-resources-download and returns the saved bytes', async () => {
+  interface SpawnSpec {
+    argv: readonly string[]
+    cwd: string
+    stdio: { stdin: { data: string }; stdout: { maxBytes: number }; stderr: { maxBytes: number } }
+    graceMs: number
+    signal?: AbortSignal
+  }
+  const spawns: SpawnSpec[] = []
+  const runtime: ControllerFeishuAttachmentSubprocessRuntime = {
+    spawn(spec) {
+      spawns.push(spec)
+      const index = spec.argv.indexOf('--output')
+      const output = join(spec.cwd, spec.argv[index + 1] ?? '')
+      const written = writeFile(output, PNG_1X1)
+      return {
+        collected: {
+          stdout: {
+            readFrom: () => ({
+              text: JSON.stringify({
+                ok: true,
+                identity: 'bot',
+                data: { saved_path: output, size_bytes: PNG_1X1.byteLength },
+              }),
+            }),
+          },
+          stderr: { readFrom: () => ({ text: '' }) },
+        },
+        done: written.then(() => ({ exitCode: 0, signal: null })),
+        terminate: () => undefined,
+      }
+    },
+  }
+  const downloader = createControllerFeishuAttachmentDownloader({
+    subprocess: runtime,
+    command: 'lark-cli-test',
+    profile: 'free-bot',
+  })
+  const result = await downloader({ messageId: 'om_cli_dl', kind: 'image', fileKey: 'img_cli_1' })
+  assert.deepEqual([...result.data], [...PNG_1X1])
+
+  const spec = spawns[0]
+  assert.ok(spec !== undefined)
+  const argv = [...spec.argv]
+  assert.equal(argv[0], 'lark-cli-test')
+  assert.equal(argv[1], '--profile')
+  assert.equal(argv[2], 'free-bot')
+  assert.ok(argv.includes('im'))
+  assert.ok(argv.includes('+messages-resources-download'))
+  assert.equal(argv[argv.indexOf('--as') + 1], 'bot')
+  assert.equal(argv[argv.indexOf('--message-id') + 1], 'om_cli_dl')
+  assert.equal(argv[argv.indexOf('--file-key') + 1], 'img_cli_1')
+  assert.equal(argv[argv.indexOf('--type') + 1], 'image')
+  assert.ok(argv.includes('--output'))
+  assert.deepEqual(spec.stdio.stdin, { data: '' })
+  assert.equal(existsSync(spec.cwd), false, 'the private download directory is cleaned up')
+
+  const failing = createControllerFeishuAttachmentDownloader({
+    subprocess: {
+      spawn: () => ({
+        collected: {
+          stderr: { readFrom: () => ({ text: 'permission denied: missing scope im:message:readonly' }) },
+        },
+        done: Promise.resolve({ exitCode: 1, signal: null }),
+        terminate: () => undefined,
+      }),
+    },
+    command: 'lark-cli-test',
+  })
+  await assert.rejects(
+    () => failing({ messageId: 'om_cli_dl_fail', kind: 'file', fileKey: 'file_cli_1' }),
+    (error: unknown) => error instanceof ControllerFeishuAttachmentError && error.code === 'permission',
+  )
+})
+
+test('the channel discovers the Host attachment capability from the subprocess service context', async () => {
+  const uploads: Array<{ sessionId: string; name?: string; mediaType?: string }> = []
+  const fileUploads = {
+    async uploadStream(request: { sessionId: string; data: AsyncIterable<Uint8Array>; name?: string }) {
+      uploads.push({ sessionId: request.sessionId, ...(request.name === undefined ? {} : { name: request.name }) })
+      for await (const _chunk of request.data) { /* consume */ }
+      return { receiptId: 'ctx-receipt-file' }
+    },
+    async uploadImageStream(request: { sessionId: string; data: AsyncIterable<Uint8Array>; mediaType: string; name?: string }) {
+      uploads.push({
+        sessionId: request.sessionId,
+        mediaType: request.mediaType,
+        ...(request.name === undefined ? {} : { name: request.name }),
+      })
+      for await (const _chunk of request.data) { /* consume */ }
+      return { receiptId: 'ctx-receipt-image' }
+    },
+  }
+  const hostContext = {
+    get(name: string): unknown {
+      return name === 'fileUploads' ? fileUploads : undefined
+    },
+  }
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_ctx_1', PNG_1X1)
+  // The Host `subprocess` service is a Cordis Service carrying its ctx; the
+  // channel discovers `ctx.get('fileUploads')` from it (attachmentHost omitted).
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    subprocess: { ctx: hostContext } as never,
+  })
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_ctx_image', message_type: 'image', content: '![Image](img_ctx_1)',
+    }))
+    assert.equal(outcome.outcome, 'injected')
+    assert.equal(uploads.length, 1)
+    assert.deepEqual(uploads[0], { sessionId: SESSION, mediaType: 'image/png' })
+    assert.deepEqual(h.prompts[0]?.content, [{ type: 'file', receiptId: 'ctx-receipt-image' }])
+  } finally {
+    await h.close()
+  }
 })
