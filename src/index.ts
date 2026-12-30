@@ -65,6 +65,10 @@ import {
   initializeControllerFeishuBinding,
 } from './controller-feishu-binding.js'
 import { migrateControllerFeishuNotificationTargets } from './controller-feishu-binding-migration.js'
+import {
+  CONTROLLER_FEISHU_SERVICE_NAME,
+  createControllerFeishuChannel,
+} from './controller-feishu-channel.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
@@ -116,6 +120,7 @@ export * from './session-notifications.js'
 export * from './delivery-notes.js'
 export * from './controller-feishu-binding.js'
 export * from './controller-feishu-binding-migration.js'
+export * from './controller-feishu-channel.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -451,6 +456,43 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.provide(NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME, consumer)
     ctx.effect(() => () => consumer.stop(), 'superagent: notification card callback consumer')
     consumer.start()
+  }
+  // controller-feishu-channel/05: the Workbench-owned inbound channel for the
+  // dedicated bot's bound owner p2p. It starts one persistent
+  // `lark-cli event consume im.message.receive_v1 --as bot` consumer (through
+  // the same `ctx.subprocess` as the card callback consumer, but for a
+  // different EventKey: `card.action.trigger` is untouched) only when the
+  // dedicated-bot profile is configured and ticket 01 has a usable controller
+  // binding. The binding is read fresh for every event, so a rebind applies at
+  // once and an unbind makes every inbound event ignored without restarting
+  // the consumer. Accepted text/post messages of the bound p2p chat are
+  // deduped by durable message_id and injected with sessionController.prompt
+  // in `queue` mode, in arrival order, without interrupting the current turn.
+  const controllerFeishuChannel = createControllerFeishuChannel({
+    bindingStore: controllerFeishuBindingStore,
+    profile: () => larkCliConfig.profile,
+    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+    prompt: (request, signal) => ctx.sessionController.prompt({
+      requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
+      sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
+      mode: 'queue',
+      content: request.content,
+    }, signal),
+    subprocess: ctx.get('subprocess'),
+    command: larkCliConfig.command,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(CONTROLLER_FEISHU_SERVICE_NAME, controllerFeishuChannel)
+  ctx.on('session/event', (session, event) => {
+    controllerFeishuChannel.observeSessionEvent(String(session.id), event)
+  }, { global: true })
+  ctx.effect(() => () => controllerFeishuChannel.stop(), 'superagent: controller Feishu inbound channel')
+  try {
+    if (await controllerFeishuChannel.start()) {
+      ctx.logger.info('superagent: started the controller Feishu im.message.receive_v1 consumer')
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: starting the controller Feishu inbound channel failed: %o', error)
   }
   const notificationSender = createNotificationSender({
     store: notificationStore,
