@@ -64,6 +64,7 @@ interface CardButton {
   tag: string
   text: { tag: string; content: string }
   type?: string
+  width?: string
   disabled?: boolean
   value: { kind: string; actionId: string; choice?: string }
   /** Card 2.0 callback payload; the helper below exposes it as `value` too. */
@@ -81,6 +82,7 @@ interface CardElement {
   tag: string
   layout?: string
   content?: string
+  width?: string
   flex_mode?: string
   actions?: CardButton[]
   columns?: CardColumn[]
@@ -115,8 +117,9 @@ function buttons(card: FeishuCardJson): CardButton[] {
 
 /**
  * Assert the 2×2 decision grid is two explicit equal-width `column_set` rows
- * (Card 2.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) and
- * return the columns. Both rows must have the same column definition.
+ * (Card 2.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) whose
+ * buttons each carry `width: 'fill'`, and return the columns. Both rows must
+ * have the same column definition.
  */
 function assertDecisionGrid(card: FeishuCardJson, message: string): CardColumn[][] {
   const rows = elements(card).filter(element => element.tag === 'column_set')
@@ -131,6 +134,11 @@ function assertDecisionGrid(card: FeishuCardJson, message: string): CardColumn[]
       row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
       [['button'], ['button']],
       `${message}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill']],
+      `${message}: every button fills its equal-width column`,
     )
   }
   const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
@@ -203,6 +211,7 @@ test('the needs-human card is pure JSON reusing the 04 title, rows and next step
       assert.equal(button.value.kind, 'superagent-needs-human')
       assert.equal(button.value.actionId, rendered.actions[0].actionId)
       assert.equal(Object.keys(button.value).sort().join(','), 'actionId,choice,kind')
+      assert.equal(button.width, undefined, 'the three-button needs-human card keeps its own button layout')
     }
     assert.equal(rendered.actions.length, 1)
     assert.equal(rendered.actions[0].workspace, '/workspace/demo')
@@ -486,6 +495,7 @@ test('the decision card buttons are two rows of two, short labels, solid recomme
     for (const button of buttons(rendered.card)) {
       assert.notEqual(button.type, 'danger', 'no red button on the card')
       assert.equal(button.text.tag, 'plain_text')
+      assert.equal(button.width, 'fill', 'every decision button fills its equal-width column')
       assert.equal(button.behaviors?.[0]?.type, 'callback', 'Card 2.0 buttons use callback behaviors')
       assert.equal(button.value.actionId, rendered.actions[0].actionId)
     }

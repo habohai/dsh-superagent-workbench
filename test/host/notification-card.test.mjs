@@ -126,7 +126,8 @@ async function contactLookups() {
 /**
  * Return a human-decision card's buttons for either the legacy 2x2 `action`
  * rows or the weighted `column_set` grid introduced by
- * authorization-card-run/04. This keeps the operator-name tests green while
+ * authorization-card-run/04 (whose buttons carry `width: 'fill'` so they span
+ * the equal-width columns). This keeps the operator-name tests green while
  * the grid change is still on its own task branch and after it lands.
  */
 function decisionCardButtons(card, label) {
@@ -144,6 +145,11 @@ function decisionCardButtons(card, label) {
         row.columns.map(column => column.elements.map(element => element.tag)),
         [['button'], ['button']],
         `${label}: one direct button per column`,
+      )
+      assert.deepEqual(
+        row.columns.map(column => column.elements.map(element => element.width)),
+        [['fill'], ['fill']],
+        `${label}: every button fills its equal-width column`,
       )
     }
     assert.deepEqual(

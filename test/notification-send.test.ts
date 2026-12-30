@@ -56,6 +56,7 @@ type ExecuteInput = Parameters<NotifyToolExecutor['execute']>[0]
 interface DecisionButton {
   tag?: string
   type?: string
+  width?: string
   disabled?: boolean
   text: { content: string }
   value: Record<string, unknown>
@@ -78,7 +79,8 @@ interface DecisionColumnSet {
 
 /**
  * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
- * rows of direct buttons (Card 2.0, `flex_mode: 'none'`, weight 1 each).
+ * rows of direct buttons (Card 2.0, `flex_mode: 'none'`, weight 1 each) and
+ * every button fills its column (`width: 'fill'`).
  */
 function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: string): DecisionColumn[][] {
   const rows = elements.filter(element => element.tag === 'column_set')
@@ -92,6 +94,11 @@ function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: 
       row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
       [['button'], ['button']],
       `${message}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill']],
+      `${message}: every button fills its equal-width column`,
     )
   }
   const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))

@@ -57,8 +57,9 @@ const NOW = Date.parse('2026-12-29T10:00:00.000Z')
 /**
  * Return a human-decision card's buttons for either the legacy 2x2 `action`
  * rows or the weighted `column_set` grid introduced by
- * authorization-card-run/04. The operator-name and authorization-handoff
- * tests stay green while the grid change is on its own task branch.
+ * authorization-card-run/04 (whose buttons carry `width: 'fill'` so they span
+ * the equal-width columns). The operator-name and authorization-handoff tests
+ * stay green while the grid change is on its own task branch.
  */
 function decisionCardButtons(card: unknown, label: string): Array<Record<string, unknown>> {
   const root = card as { elements?: unknown; body?: { elements?: unknown } }
@@ -87,6 +88,11 @@ function decisionCardButtons(card: unknown, label: string): Array<Record<string,
         (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
         [['button'], ['button']],
         `${label}: one direct button per column`,
+      )
+      assert.deepEqual(
+        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
+        [['fill'], ['fill']],
+        `${label}: every button fills its equal-width column`,
       )
     }
     assert.deepEqual(
