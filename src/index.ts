@@ -69,6 +69,10 @@ import {
   CONTROLLER_FEISHU_SERVICE_NAME,
   createControllerFeishuChannel,
 } from './controller-feishu-channel.js'
+import {
+  composeCardCallbackHandlers,
+  createControllerFeishuQuestionBridge,
+} from './controller-feishu-questions.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
@@ -121,6 +125,7 @@ export * from './delivery-notes.js'
 export * from './controller-feishu-binding.js'
 export * from './controller-feishu-binding-migration.js'
 export * from './controller-feishu-channel.js'
+export * from './controller-feishu-questions.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -388,6 +393,27 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }),
       )
 
+  // controller-feishu-channel/05: the Workbench-owned inbound channel for the
+  // dedicated bot's bound owner p2p. It is built before the card callback
+  // runtime so ticket 08's question bridge can read its Feishu turn origin;
+  // its consumer is started below. The binding is read fresh for every event,
+  // so a rebind applies at once and an unbind makes every inbound event
+  // ignored without restarting the consumer.
+  const controllerFeishuChannel = createControllerFeishuChannel({
+    bindingStore: controllerFeishuBindingStore,
+    profile: () => larkCliConfig.profile,
+    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+    prompt: (request, signal) => ctx.sessionController.prompt({
+      requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
+      sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
+      mode: 'queue',
+      content: request.content,
+    }, signal),
+    subprocess: ctx.get('subprocess'),
+    command: larkCliConfig.command,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+
   // needs-human-notifications/06: the opt-in interactive-card callback
   // runtime. `notify.larkCli.cardCallbacks` defaults to false. When it is on,
   // one persistent `lark-cli event consume card.action.trigger --as bot`
@@ -445,9 +471,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }),
       warn: cardWarn,
     })
+    // controller-feishu-channel/08: the single-select `ask_user_question`
+    // bridge rides the one existing `card.action.trigger` consumer. Its
+    // callback handler is composed in front of the needs-human handler: a
+    // controller-question button click is answered by the bridge, every other
+    // callback falls through to the needs-human handler unchanged (the bridge
+    // returns `undefined` for a callback that is not its action kind). No
+    // second card consumer is created.
+    const questionBridge = createControllerFeishuQuestionBridge({
+      isFeishuTurn: sessionId => controllerFeishuChannel.isFeishuTurn(sessionId),
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      binding: () => controllerFeishuChannel.binding(),
+      isCardConsumerReady: () => cardCallbackConsumer?.isReady() === true,
+      sendCard: message => notificationTransport.send(message),
+      language,
+      warn: cardWarn,
+    })
+    const cardHandlerChain = composeCardCallbackHandlers(questionBridge, cardHandler)
     const consumer = createNeedsHumanCardCallbackConsumer({
       subprocess: ctx.get('subprocess'),
-      handler: cardHandler,
+      handler: cardHandlerChain,
       command: larkCliConfig.command,
       profile: larkCliConfig.profile,
       warn: cardWarn,
@@ -455,6 +498,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     cardCallbackConsumer = consumer
     ctx.provide(NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME, consumer)
     ctx.effect(() => () => consumer.stop(), 'superagent: notification card callback consumer')
+    // Only a Feishu-originated Portfolio Controller turn is taken over; any
+    // other request (or an unsupported shape) calls next() and stays with the
+    // ordinary DSH answerers.
+    ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next))
+    ctx.effect(() => () => questionBridge.dispose(), 'superagent: controller Feishu question bridge')
     consumer.start()
   }
   // controller-feishu-channel/05: the Workbench-owned inbound channel for the
@@ -468,20 +516,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // the consumer. Accepted text/post messages of the bound p2p chat are
   // deduped by durable message_id and injected with sessionController.prompt
   // in `queue` mode, in arrival order, without interrupting the current turn.
-  const controllerFeishuChannel = createControllerFeishuChannel({
-    bindingStore: controllerFeishuBindingStore,
-    profile: () => larkCliConfig.profile,
-    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
-    prompt: (request, signal) => ctx.sessionController.prompt({
-      requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
-      sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
-      mode: 'queue',
-      content: request.content,
-    }, signal),
-    subprocess: ctx.get('subprocess'),
-    command: larkCliConfig.command,
-    warn: (message, detail) => ctx.logger.warn(message, detail),
-  })
   ctx.provide(CONTROLLER_FEISHU_SERVICE_NAME, controllerFeishuChannel)
   ctx.on('session/event', (session, event) => {
     controllerFeishuChannel.observeSessionEvent(String(session.id), event)
