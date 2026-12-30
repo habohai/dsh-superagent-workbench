@@ -475,8 +475,10 @@ export function humanDecisionChoiceSemantics(
  * Row 1 is the recommendation and the detail button, row 2 the other two
  * choices. Each row is a Card 2.0 `column_set` of two `weighted` columns with
  * weight 1: both rows therefore share the same column edges on a wide screen
- * and on a phone, independent of the button label length. The answered update
- * disables every button and marks the chosen one.
+ * and on a phone, independent of the button label length. Every button also
+ * carries `width: 'fill'` so it spans its equal-width column instead of only
+ * its label width — without it a wide card leaves uneven space inside the
+ * columns. The answered update disables every button and marks the chosen one.
  * @param input - body, actionId, labels and the optional answered state.
  * @returns the card elements, in order.
  */
@@ -495,6 +497,7 @@ export function humanDecisionCardElements(input: {
       content: input.selected === choice ? `✓ ${input.labels[choice]}` : input.labels[choice],
     },
     type: CHOICE_BUTTON_TYPE[choice],
+    width: 'fill',
     ...(disabled ? { disabled: true } : {}),
     behaviors: [{
       type: 'callback',
@@ -508,6 +511,7 @@ export function humanDecisionCardElements(input: {
       content: input.labels.detail,
     },
     type: 'default',
+    width: 'fill',
     ...(disabled ? { disabled: true } : {}),
     behaviors: [{
       type: 'callback',
