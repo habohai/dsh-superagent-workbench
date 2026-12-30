@@ -560,16 +560,86 @@ test('the authorization text is written in the Host language and still names no 
   const zh = authorizationDecisionText('zh')
   const en = authorizationDecisionText('en')
   assert.notDeepEqual(zh, en)
-  assert.match(zh.title, /授权/u)
-  assert.match(zh.howToReply, /按建议办/u)
-  assert.match(zh.howToReply, /先放着/u)
-  assert.match(en.title, /authorization/u)
-  assert.match(en.howToReply, /Act on the suggestion/u)
+  assert.deepEqual(zh, {
+    title: '有一项需求需要运行，是否授权？',
+    decide: '有一项需求已经准备好，需要运行一次。现在授权吗？',
+    whyNow: '它还没有运行授权，所以我不能开始。',
+    recommendation: '我的建议：授权这一次运行，让已经准备好的工作开始。',
+    howToReply: '点「按建议办」= 授权这一次运行；点「我有其他想法」= 先改范围；点「先放着」= 暂不运行。',
+  })
+  assert.deepEqual(en, {
+    title: 'A requirement needs a run — authorize?',
+    decide: 'A requirement is ready and needs one run. Authorize it now?',
+    whyNow: 'It has no run authorization yet, so I cannot start.',
+    recommendation: 'My recommendation: authorize this one run so the ready work starts.',
+    howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+  })
+  assert.match(zh.title, /需求需要运行/u)
+  assert.match(zh.decide, /需要运行一次/u)
+  assert.match(zh.howToReply, /按建议办.*授权这一次运行/u)
+  assert.doesNotMatch(zh.howToReply, /面板确认/u)
+  assert.match(en.title, /requirement needs a run/u)
+  assert.match(en.decide, /needs one run/u)
+  assert.match(en.howToReply, /Act on the suggestion.*authorize this one run/u)
+  assert.doesNotMatch(en.howToReply, /confirm the grant|panel/u)
   for (const text of [zh, en]) {
     const message = readableLines(text)
     assert.equal(message.includes(FEATURE), false, 'the feature directory never appears')
     assert.equal(/demo\/\d/u.test(message), false, 'no ticket number appears')
+    for (const technical of ['worker', 'uuid', 'stack', 'superagent_', 'feishu', 'lark']) {
+      assert.equal(message.toLowerCase().includes(technical), false, `${technical} stays off the card`)
+    }
   }
+})
+
+test('an authorization record written with the old copy moves to the new copy once', () => {
+  const state = emptyHumanDecisionState()
+  const seed = authorizationDecisionInput({
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first'],
+    at: AT,
+  })
+  const prior = upsertHumanDecision(state, {
+    ...seed,
+    title: 'Run authorization needed',
+    decide: 'Should I authorize one run for this work now?',
+    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+    recommendation: 'My recommendation: authorize one run so the ready work can start.',
+    howToReply: 'Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
+      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
+  })
+  assert.equal(prior.request.version, 1)
+
+  const rewritten = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first'],
+    at: '2026-12-29T11:00:00.000Z',
+  })
+  assert.equal(rewritten.versionChanged, true)
+  assert.equal(rewritten.request.version, 2, 'the old text moves to the new copy exactly once')
+  assert.equal(rewritten.request.id, prior.request.id)
+  assert.equal(rewritten.request.title, 'A requirement needs a run — authorize?')
+  assert.equal(rewritten.request.decide, 'A requirement is ready and needs one run. Authorize it now?')
+  assert.equal(rewritten.request.whyNow, 'It has no run authorization yet, so I cannot start.')
+  assert.equal(rewritten.request.recommendation, 'My recommendation: authorize this one run so the ready work starts.')
+  assert.equal(
+    rewritten.request.howToReply,
+    'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+  )
+
+  const repeat = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: ['demo/01-first'],
+    at: '2026-12-29T12:00:00.000Z',
+  })
+  assert.equal(repeat.versionChanged, false)
+  assert.equal(repeat.request.version, 2, 're-observing the new copy does not bump the version again')
 })
 
 test('one authorization need keeps its id and version, and a rewritten text moves the version once', () => {
@@ -708,6 +778,18 @@ test('the authorization write input is the one shape the Task operations store',
   assert.deepEqual(writeInput.source, { kind: 'authorization', task: AUTHORIZATION_DECISION_TASK })
   assert.deepEqual(writeInput.details, { execution: 'blocked', scope: ['demo/01-first'] })
   assert.equal(writeInput.at, AT)
+  const enText = authorizationDecisionText('en')
+  assert.deepEqual(
+    {
+      title: writeInput.title,
+      decide: writeInput.decide,
+      whyNow: writeInput.whyNow,
+      recommendation: writeInput.recommendation,
+      howToReply: writeInput.howToReply,
+    },
+    enText,
+    'the written request carries the new title and four lines',
+  )
   const noScope = authorizationDecisionInput({
     workspace: WORKSPACE,
     feature: FEATURE,
