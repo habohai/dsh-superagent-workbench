@@ -906,19 +906,83 @@ test('a decision choice injects the answer and updates the card in the same 2×2
     assert.equal(h.updates.length, 1)
     const updated = h.updates[0].card as {
       config: Record<string, unknown>
-      elements: Array<{ tag: string; layout?: string; content?: string; actions?: Array<Record<string, unknown>> }>
+      elements: Array<{
+        tag: string
+        content?: string
+        flex_mode?: string
+        columns?: Array<{ tag?: string; width?: string; weight?: number; elements?: Array<Record<string, unknown>> }>
+      }>
     }
     assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
     assert.equal(updated.elements[0].tag, 'markdown')
     assert.match(updated.elements[0].content ?? '', /已选择/u)
     assert.ok((updated.elements[0].content ?? '').includes(action.choiceSemantics.act))
-    assert.deepEqual(updated.elements.slice(1).map(element => element.layout), ['bisected', 'bisected'])
-    const cardButtons = updated.elements.slice(1).flatMap(element => element.actions ?? [])
+    const rows = updated.elements.slice(1)
+    assert.deepEqual(rows.map(row => row.tag), ['column_set', 'column_set'])
+    for (const row of rows) {
+      assert.equal(row.flex_mode, 'none')
+      assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'])
+      assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], 'both columns of both rows are equal width')
+      assert.deepEqual(row.columns?.map(column => (column.elements ?? []).map(element => element.tag)), [
+        ['button'], ['button'],
+      ])
+    }
+    assert.deepEqual(
+      rows.map(row => row.columns?.map(column => `${column.width}:${column.weight}`)),
+      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
+      'the answered card keeps the initial card column edges',
+    )
+    const cardButtons = rows.flatMap(row => (row.columns ?? [])
+      .flatMap(column => column.elements ?? [])
+      .filter(element => element.tag === 'button'))
     assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
     assert.equal(cardButtons.every(button => button.disabled === true), true)
     assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
     assert.match(JSON.stringify(cardButtons), /✓ 按建议办/u)
     assert.equal((updated as { open_ids?: string[] }).open_ids?.[0], OPERATOR)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the answered decision card keeps the equal-width 2×2 grid in English too', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'en' })
+  try {
+    const action = h.actions[0]
+    const outcome = await h.handle(h.callback(action.actionId, 'decline'))
+    assert.equal(outcome.outcome, 'injected')
+    assert.equal(h.updates.length, 1)
+    const updated = h.updates[0].card as {
+      config: Record<string, unknown>
+      elements: Array<{
+        tag: string
+        content?: string
+        flex_mode?: string
+        columns?: Array<{
+          width?: string
+          weight?: number
+          elements?: Array<{ tag?: string; disabled?: boolean; text?: { content?: string } }>
+        }>
+      }>
+    }
+    assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
+    assert.match(updated.elements[0].content ?? '', /Selected:/u)
+    const rows = updated.elements.slice(1)
+    assert.deepEqual(rows.map(row => row.tag), ['column_set', 'column_set'])
+    for (const row of rows) {
+      assert.equal(row.flex_mode, 'none')
+      assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'])
+      assert.deepEqual(row.columns?.map(column => column.weight), [1, 1])
+      assert.deepEqual(row.columns?.map(column => (column.elements ?? []).map(element => element.tag)), [
+        ['button'], ['button'],
+      ])
+    }
+    const cardButtons = rows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
+    assert.deepEqual(cardButtons.map(button => button.text?.content), [
+      'Act on the suggestion', 'See details', '✓ I have another idea', 'Leave it for now',
+    ])
+    assert.equal(cardButtons.every(button => button.disabled === true), true)
+    assert.equal(cardButtons.every(button => button.tag === 'button'), true)
   } finally {
     await h.close()
   }

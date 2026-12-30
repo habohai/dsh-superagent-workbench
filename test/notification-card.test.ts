@@ -67,11 +67,20 @@ interface CardButton {
   value: { kind: string; actionId: string; choice?: string }
 }
 
+interface CardColumn {
+  tag: string
+  width?: string
+  weight?: number
+  elements?: CardElement[]
+}
+
 interface CardElement {
   tag: string
   layout?: string
   content?: string
+  flex_mode?: string
   actions?: CardButton[]
+  columns?: CardColumn[]
 }
 
 function elements(card: FeishuCardJson): CardElement[] {
@@ -82,8 +91,42 @@ function actionElements(card: FeishuCardJson): CardElement[] {
   return elements(card).filter(element => element.tag === 'action')
 }
 
+/** Every button in document order, including buttons inside a `column_set` grid. */
 function buttons(card: FeishuCardJson): CardButton[] {
-  return actionElements(card).flatMap(element => element.actions ?? [])
+  const collect = (list: CardElement[]): CardButton[] => list.flatMap((element) => {
+    if (element.tag === 'action') return element.actions ?? []
+    if (element.tag === 'button') return [element as unknown as CardButton]
+    if (element.tag === 'column_set') {
+      return (element.columns ?? []).flatMap(column => collect(column.elements ?? []))
+    }
+    return []
+  })
+  return collect(elements(card))
+}
+
+/**
+ * Assert the 2×2 decision grid is two explicit equal-width `column_set` rows
+ * (Card 1.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) and
+ * return the columns. Both rows must have the same column definition.
+ */
+function assertDecisionGrid(card: FeishuCardJson, message: string): CardColumn[][] {
+  const rows = elements(card).filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 2, `${message}: two button rows`)
+  assert.equal(elements(card).some(element => element.tag === 'action'), false, `${message}: no action + bisected rows`)
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
+    assert.equal(row.columns?.length, 2, `${message}: two columns each`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'], `${message}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], `${message}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button']],
+      `${message}: one direct button per column`,
+    )
+  }
+  const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
+  assert.deepEqual(layout[1], layout[0], `${message}: both rows share the same column edges`)
+  return rows.map(row => row.columns ?? [])
 }
 
 function headerTitle(card: FeishuCardJson): string {
@@ -419,10 +462,7 @@ test('the decision card buttons are two rows of two, short labels, solid recomme
   const source = decisionEvent()
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
-    const rows = actionElements(rendered.card)
-    assert.equal(rows.length, 2, `${language}: two button rows`)
-    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], `${language}: two columns each`)
-    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], `${language}: equal columns`)
+    assertDecisionGrid(rendered.card, language)
     const labels = HUMAN_DECISION_CARD_LABELS[language]
     assert.deepEqual(buttons(rendered.card).map(button => button.text.content), [
       labels.act, labels.detail, labels.decline, labels.hold,
@@ -757,8 +797,7 @@ test('the authorization card is the written title, four lines and the same 2x2 b
       `**${labels.howToReply}** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。`,
     ], `${language}: exactly the four written lines`)
 
-    const rows = actionElements(rendered.card)
-    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], `${language}: two columns each`)
+    assertDecisionGrid(rendered.card, language)
     const buttonsList = buttons(rendered.card)
     assert.deepEqual(buttonsList.map(button => button.text.content), language === 'zh'
       ? ['按建议办', '看详情', '我有其他想法', '先放着']
@@ -834,8 +873,7 @@ test('a major repair request reuses the decision card: written title, four lines
       `**${labels.recommendation}** 先扩大这一处授权范围，再由领域主责收尾。`,
       `**${labels.howToReply}** 回复 1 同意扩大 / 2 保持现状 / 3 先挂起`,
     ])
-    const rows = actionElements(rendered.card)
-    assert.deepEqual(rows.map(row => (row.actions ?? []).length), [2, 2], 'the same two-by-two phone layout')
+    assertDecisionGrid(rendered.card, language)
     assert.equal(rendered.actions.length, 1, 'one request per card')
     assert.equal(rendered.actions[0].itemKind, 'human-decision')
     assert.equal(rendered.actions[0].itemKey, 'repair:rr-aaa')

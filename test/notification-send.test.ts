@@ -53,6 +53,55 @@ const NOW = '2026-12-21T12:00:00.000Z'
 
 type ExecuteInput = Parameters<NotifyToolExecutor['execute']>[0]
 
+interface DecisionButton {
+  tag?: string
+  type?: string
+  disabled?: boolean
+  text: { content: string }
+  value: Record<string, unknown>
+}
+
+interface DecisionColumn {
+  tag?: string
+  width?: string
+  weight?: number
+  elements?: DecisionButton[]
+}
+
+interface DecisionColumnSet {
+  tag: string
+  flex_mode?: string
+  content?: string
+  columns?: DecisionColumn[]
+}
+
+/**
+ * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
+ * rows of direct buttons (Card 1.0, `flex_mode: 'none'`, weight 1 each).
+ */
+function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: string): DecisionColumn[][] {
+  const rows = elements.filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 2, `${message}: two button rows`)
+  assert.equal(elements.some(element => element.tag === 'action'), false, `${message}: no legacy action + bisected rows`)
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'], `${message}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], `${message}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button']],
+      `${message}: one direct button per column`,
+    )
+  }
+  const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
+  assert.deepEqual(layout[1], layout[0], `${message}: both rows share the same column edges`)
+  return rows.map(row => row.columns ?? [])
+}
+
+function columnButtons(columns: DecisionColumn[][]): DecisionButton[] {
+  return columns.flatMap(row => row.flatMap(column => (column.elements ?? []).filter(element => element.tag === 'button')))
+}
+
 interface Harness {
   root: string
   workspace: string
@@ -1697,9 +1746,8 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
     }
     assert.equal(card.header.title.content, 'Choose the write scope')
     assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-    const rows = card.elements.filter(element => element.tag === 'action')
-    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'])
-    const buttons = rows.flatMap(row => row.actions ?? [])
+    const columns = assertEqualColumnGrid(card.elements, 'decision card')
+    const buttons = columnButtons(columns)
     assert.deepEqual(buttons.map(button => button.text.content), [
       'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
     ])
@@ -1995,10 +2043,7 @@ test('an authorization request is sent as its four-line card and deduped by id a
       '**How you can reply:** Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
         + '"Leave it for now" to hold.',
     ])
-    assert.deepEqual(
-      card.elements.filter(element => element.tag === 'action').map(row => row.layout),
-      ['bisected', 'bisected'],
-    )
+    assertEqualColumnGrid(card.elements, 'authorization card')
     for (const technical of [FEATURE, '.scratch/', '/workspace/', 'superagent_', 'demo/']) {
       assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
     }
@@ -2052,8 +2097,7 @@ test('a major repair request is one card plus its four-line text with its own cl
     }
     assert.equal(card.header.title.content, 'Allow the extra write scope')
     assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-    const rows = card.elements.filter(element => element.tag === 'action')
-    assert.deepEqual(rows.map(row => row.layout), ['bisected', 'bisected'], 'the same phone layout')
+    assertEqualColumnGrid(card.elements, 'the same 2x2 equal-width layout')
     assert.equal(message.text, renderNotification(event, 'en'))
     assert.equal(message.text.trimEnd().split('\n').length, 6)
     // Opaque action ids are a digest of the event identity; a short task

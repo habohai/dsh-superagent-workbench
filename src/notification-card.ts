@@ -468,8 +468,10 @@ export function humanDecisionChoiceSemantics(
  * The shared 2×2 body of a decision card and of its answered update.
  *
  * Row 1 is the recommendation and the detail button, row 2 the other two
- * choices; `layout: 'bisected'` gives each row exactly two equal columns on a
- * phone. The answered update disables every button and marks the chosen one.
+ * choices. Each row is a Card 1.0 `column_set` of two `weighted` columns with
+ * weight 1: both rows therefore share the same column edges on a wide screen
+ * and on a phone, independent of the button label length. The answered update
+ * disables every button and marks the chosen one.
  * @param input - body, actionId, labels and the optional answered state.
  * @returns the card elements, in order.
  */
@@ -501,10 +503,20 @@ export function humanDecisionCardElements(input: {
     ...(disabled ? { disabled: true } : {}),
     value: { kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId: input.actionId },
   }
+  // `flex_mode: 'none'` keeps `width: 'weighted'` in effect; the two columns
+  // of every row then use the same 1:1 split regardless of their content.
+  const row = (left: Record<string, unknown>, right: Record<string, unknown>): Record<string, unknown> => ({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      { tag: 'column', width: 'weighted', weight: 1, elements: [left] },
+      { tag: 'column', width: 'weighted', weight: 1, elements: [right] },
+    ],
+  })
   return [
     { tag: 'markdown', content: input.body },
-    { tag: 'action', layout: 'bisected', actions: [button('act'), detail] },
-    { tag: 'action', layout: 'bisected', actions: [button('decline'), button('hold')] },
+    row(button('act'), detail),
+    row(button('decline'), button('hold')),
   ]
 }
 
