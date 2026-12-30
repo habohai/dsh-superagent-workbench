@@ -24,7 +24,9 @@ import type {
   TaskView,
 } from '../src/task-operations.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
+import { REVIEWER_READ_ONLY_TOOLS } from '../src/worker-policy.js'
 import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
+import { WORKBENCH_SUBAGENT_AGENT_PRESET } from '../src/orchestrator.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '../src/workspace-run.js'
 import { workspaceRunStateKey } from '../src/workspace-run.js'
@@ -199,6 +201,12 @@ async function harness(options: {
   scratch?: boolean
   /** Seed the Domain Lead's written delivery summary before the review runs. */
   deliverySummary?: boolean
+  /** Fake DSH `agentPresets` service; omit it for a preset-less Host. */
+  agentPresets?: unknown
+  /** Fake subagent runtime observing the auxiliary reviewer spawn spec. */
+  subagents?: unknown
+  /** Receives every read-only reviewer policy registration. */
+  reviewerRegistrations?: Array<{ reviewerId: string; allowedTools: readonly string[] }>
 }): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'superagent-final-review-'))
   if (options.scratch === true) {
@@ -274,7 +282,11 @@ async function harness(options: {
     })
   }
   const operations = createFinalReviewOperations(
-    { get: () => undefined, logger: { warn() {} } } as unknown as Context,
+    {
+      get: (name: string) => (name === 'agentPresets' ? options.agentPresets : undefined),
+      logger: { warn() {} },
+      ...(options.subagents === undefined ? {} : { subagents: options.subagents }),
+    } as unknown as Context,
     {
       workspace: {
         async requireBoundMain() {
@@ -283,7 +295,12 @@ async function harness(options: {
       } as unknown as WorkspaceOperations,
       tasks: tasks.operations as unknown as TaskOperations,
       git: { async run() { return { stdout: '', stderr: '' } } } as unknown as GitRunner,
-      policies: {} as WorkerPolicyRegistry,
+      policies: {
+        registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]) {
+          options.reviewerRegistrations?.push({ reviewerId, allowedTools })
+        },
+        discardReadOnlyReviewer() {},
+      } as unknown as WorkerPolicyRegistry,
       store,
       runStore,
       grants,
@@ -1640,5 +1657,85 @@ test('a live Domain Lead receives the wake as a Host-authored follow-up turn, no
     assert.equal(messages.length, 1, 'a live delivery is journaled exactly once too')
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+
+test('the read-only auxiliary reviewer spawns under the workbench preset and keeps its read-only policy', async () => {
+  const activations: Array<Record<string, unknown>> = []
+  const registrations: Array<{ reviewerId: string; allowedTools: readonly string[] }> = []
+  const h = await harness({
+    tasks: [doneTask('01')],
+    agentPresets: { select: async () => 'selected' },
+    reviewerRegistrations: registrations,
+    subagents: {
+      async startActivation(spec: Record<string, unknown>) {
+        activations.push(spec)
+        return {
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{
+              type: 'text',
+              text: JSON.stringify({ verdict: 'pass', summary: PASS_SUMMARY, findings: [] }),
+            }],
+          }),
+          dispose: async () => {},
+        }
+      },
+    },
+  })
+  try {
+    const result = await h.operations.auxiliary({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'aux-review',
+    })
+
+    assert.equal(activations.length, 1, 'exactly one auxiliary reviewer was spawned')
+    const spec = activations[0]!
+    assert.equal(spec.provider, 'spawn', 'the reviewer still uses the official spawn provider')
+    assert.equal(spec.agentPreset, WORKBENCH_SUBAGENT_AGENT_PRESET,
+      'the auxiliary reviewer spawn explicitly selects the CUA-free workbench preset')
+    assert.equal(spec.cwd, h.root, 'the reviewer cwd is still the Workspace root')
+    assert.equal(spec.delivery, 'caller', 'the reviewer result still returns to the caller')
+    assert.deepEqual(registrations, [{
+      reviewerId: String(spec.childId),
+      allowedTools: REVIEWER_READ_ONLY_TOOLS,
+    }], 'the reviewer policy is still restricted to the read-only tools')
+    assert.equal(result.outcome, 'recorded')
+    assert.equal(result.review?.reviewerKind, 'auxiliary-read-only')
+    assert.equal(result.review?.verdict, 'pass')
+    assert.equal(result.review?.reviewer, 'aux-review')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a preset-less Host keeps the inherited auxiliary reviewer composition', async () => {
+  const activations: Array<Record<string, unknown>> = []
+  const h = await harness({
+    tasks: [doneTask('01')],
+    subagents: {
+      async startActivation(spec: Record<string, unknown>) {
+        activations.push(spec)
+        return {
+          result: Promise.resolve({ stopReason: 'completed', output: [] }),
+          dispose: async () => {},
+        }
+      },
+    },
+  })
+  try {
+    const result = await h.operations.auxiliary({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'aux-review',
+    })
+    assert.equal(activations.length, 1)
+    assert.equal('agentPreset' in activations[0]!, false,
+      'without an agentPresets service the auxiliary spawn spec carries no agentPreset field')
+    assert.equal(result.outcome, 'invalid-report')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
   }
 })

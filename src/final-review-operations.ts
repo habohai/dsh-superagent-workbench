@@ -45,7 +45,7 @@ import type {
 import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { TICKET_DOCS_DOMAINS, isBugKind } from './task-tickets.js'
-import { clearOrchestratorFailures } from './orchestrator.js'
+import { clearOrchestratorFailures, workbenchSubagentAgentPreset } from './orchestrator.js'
 import { notifyFeatureChanged } from './notification-observer.js'
 import { hostLanguage } from './host-language.js'
 import { findLateDependencyHints, partitionFinalisedTasks } from './task-operations.js'
@@ -1863,6 +1863,7 @@ export function createFinalReviewOperations(
         policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
         const signal = input.signal ?? new AbortController().signal
         const reviewerModel = agentModelOptions(input.agent)
+        const agentPreset = workbenchSubagentAgentPreset(ctx)
         let activation
         try {
           activation = await ctx.subagents.startActivation({
@@ -1874,6 +1875,7 @@ export function createFinalReviewOperations(
             cwd: root,
             prompt: [{ type: 'text', text: prompt }] as ContentBlock[],
             delivery: 'caller',
+            ...(agentPreset === undefined ? {} : { agentPreset }),
             ...(reviewerModel === undefined ? {} : { agentOptions: reviewerModel }),
           })
         } catch (error) {
