@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { before, test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
@@ -42,6 +43,36 @@ import {
 } from './helpers/orchestrator-fixture.mjs'
 
 
+/**
+ * The shared fixture mounts the plugin module directly instead of loading the
+ * package bundle, so its `cordis.patch.yml` rows are not applied. Install the
+ * real preset registry and the real preset declaration from that patch here,
+ * exactly as the profile loader would: every Worker and auxiliary reviewer
+ * spawn in this file then selects the workbench preset.
+ */
+before(async () => {
+  // node:test runs sibling top-level before hooks concurrently, so wait for
+  // the shared fixture hook to finish loading the Host and mounting plugin.
+  while (host === undefined || ctx === undefined || orchestratorModule === undefined) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const yaml = await import(pathToFileURL(join(host.install, '..', '..', 'js-yaml', 'dist', 'js-yaml.mjs')).href)
+  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'))
+  const row = patch
+    .flatMap(entry => Array.isArray(entry.insert) ? entry.insert : [])
+    .find(entry => entry.id === 'preset-superagent-workbench-subagent')
+  assert.ok(row, 'the bundle patch declares the workbench child preset')
+  const { default: Registry } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset-registry', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(Registry, {})
+  const { default: AgentPreset } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(AgentPreset, row.config)
+  assert.equal(ctx.get('agentPresets') !== undefined, true, 'the real preset registry serves the Host')
+})
+
 /** Host-delivered orchestrator report messages in one Session log. */
 function hostOrchestratorReports(agent) {
   return agent.session.snapshotEvents()
@@ -62,8 +93,51 @@ test('the orchestrator performs the overall review after the run, refusing findi
   const provider = nextProvider('review')
   let step = 0
   let handledWakes = 0
+  const scripted = scriptedWorker()
   const director = {
-    worker: scriptedWorker(),
+    worker: async function* (options) {
+      const visible = [...new Set((options.tools ?? []).map(tool => tool.name))].sort()
+      assert.deepEqual(visible, ['bash', 'read', 'write'],
+        'the Worker model-visible tools are exactly its Task Packet allowlist')
+      assert.equal(visible.includes('cua_run_code'), false, 'the Worker never sees cua_run_code')
+      assert.equal(visible.includes('cua'), false, 'the Worker never sees cua')
+      const workerAgent = ctx.agents.get(options.sessionId)
+      assert.ok(workerAgent !== undefined, 'the Worker Agent exists while its request is live')
+      assert.equal(
+        workerAgent.session.header.agentPreset,
+        orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+        'the Worker is composed under the workbench child preset',
+      )
+      // A whitelist-external tool registered after the Agent was composed must
+      // stay hidden too: the preset's native root allow list is the boundary,
+      // not a deny list snapshotted at agent/created.
+      const disposeLateTool = ctx.tools.register({
+        name: 'cua_run_code',
+        description: 'Late whitelist-external registration probe.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+        async execute() { return 'late' },
+      })
+      try {
+        const afterLate = ctx.tools.getAll(workerAgent).map(tool => tool.name)
+        assert.equal(afterLate.includes('cua_run_code'), false,
+          'a cua_run_code registered after composition is still filtered by the preset allow list')
+        assert.deepEqual([...new Set(afterLate)].sort(), ['bash', 'read', 'write'])
+      } finally {
+        disposeLateTool()
+      }
+      const deniedTool = ctx.tools.checkGuards({ name: 'edit', arguments: {}, agent: workerAgent })
+      assert.equal(deniedTool?.info?.code, 'WORKER_TOOL_NOT_ALLOWED',
+        'a Task Packet-unassigned tool is still refused by the Worker policy guard')
+      const deniedSkill = ctx.tools.checkGuards({
+        name: 'skill',
+        arguments: { name: 'unlisted-skill' },
+        agent: workerAgent,
+      })
+      assert.equal(deniedSkill?.info?.code, 'WORKER_SKILL_NOT_ALLOWED',
+        'a Task Packet-unassigned skill is still refused by the Worker policy guard')
+      yield* scripted(options)
+    },
     main: async function* () {
       yield* emitText('main acknowledged')
     },
@@ -195,13 +269,53 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
   let step = 0
   let reviewerTurns = 0
   let handledWakes = 0
+  const scripted = scriptedWorker()
   const director = {
-    worker: scriptedWorker(),
+    worker: async function* (options) {
+      yield* scripted(options)
+    },
     main: async function* () {
       yield* emitText('main acknowledged')
     },
     reviewer: async function* (options) {
       reviewerTurns += 1
+      const visible = [...new Set((options.tools ?? []).map(tool => tool.name))].sort()
+      assert.deepEqual(visible, ['glob', 'grep', 'read'],
+        'the read-only auxiliary reviewer sees exactly the read-only tool allowlist')
+      assert.equal(visible.includes('cua_run_code'), false, 'the reviewer never sees cua_run_code')
+      assert.equal(visible.includes('cua'), false, 'the reviewer never sees cua')
+      const reviewerAgent = ctx.agents.get(options.sessionId)
+      assert.ok(reviewerAgent !== undefined, 'the auxiliary reviewer Agent exists while its request is live')
+      assert.equal(
+        reviewerAgent.session.header.agentPreset,
+        orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+        'the auxiliary reviewer is composed under the workbench child preset',
+      )
+      const disposeLateTool = ctx.tools.register({
+        name: 'cua_run_code',
+        description: 'Late whitelist-external registration probe.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+        async execute() { return 'late' },
+      })
+      try {
+        const afterLate = ctx.tools.getAll(reviewerAgent).map(tool => tool.name)
+        assert.equal(afterLate.includes('cua_run_code'), false,
+          'a late cua_run_code registration is still filtered for the read-only reviewer')
+        assert.deepEqual([...new Set(afterLate)].sort(), ['glob', 'grep', 'read'])
+      } finally {
+        disposeLateTool()
+      }
+      const deniedTool = ctx.tools.checkGuards({ name: 'write', arguments: {}, agent: reviewerAgent })
+      assert.equal(deniedTool?.info?.code, 'REVIEWER_TOOL_NOT_ALLOWED',
+        'a write tool is still refused by the read-only reviewer guard')
+      const deniedSkill = ctx.tools.checkGuards({
+        name: 'skill',
+        arguments: { name: 'unlisted-skill' },
+        agent: reviewerAgent,
+      })
+      assert.equal(deniedSkill?.info?.code, 'REVIEWER_SKILL_NOT_ALLOWED',
+        'an unassigned skill is still refused by the read-only reviewer guard')
       assert.match(
         messageText(options),
         /8 skipped \/ 0 passed/,

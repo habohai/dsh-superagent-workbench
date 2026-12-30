@@ -13,6 +13,7 @@ import { parseWorkerReportOutput, validateWorkerReport } from '../src/worker-rep
 import { verifyReportCommits } from '../src/task-integration.js'
 import { readWorkerSessionEvidence } from '../src/worker-session-record.js'
 import { TASK_PACKET_REPORT_RULES } from '../src/task-packet-operations.js'
+import { WORKBENCH_SUBAGENT_AGENT_PRESET } from '../src/orchestrator.js'
 
 /** The settled Ticket as the Worker left it: blocked, needs-decision or failed. */
 function settledTicket(execution: string): TaskView {
@@ -206,19 +207,22 @@ function createWatchdogHarness(options: {
     output?: readonly { type: 'text'; text: string }[]
   }>
   events?: Array<{ type: string; time: number; data?: unknown }>
+  /** Fake DSH `agentPresets` service; omit it for a preset-less Host. */
+  agentPresets?: { select: () => Promise<string> }
 }) {
   const reports: Array<Record<string, unknown>> = []
   const executions: string[] = []
   const interrupts: string[] = []
   const discarded: string[] = []
-  let activationSpec: { signal: AbortSignal } | undefined
+  let activationSpec: { signal: AbortSignal; agentPreset?: string } | undefined
   const ctx = {
     logger: { warn: () => {} },
+    get: (name: string) => (name === 'agentPresets' ? options.agentPresets : undefined),
     agents: options.events === undefined
       ? { get: () => undefined }
       : { get: () => ({ session: { readEvents: async () => options.events } }) },
     subagents: {
-      startActivation: async (spec: { signal: AbortSignal }) => {
+      startActivation: async (spec: { signal: AbortSignal; agentPreset?: string }) => {
         activationSpec = spec
         return { result: options.result(spec.signal), dispose: async () => {} }
       },
@@ -305,6 +309,42 @@ test('worker.timeoutMs aborts the in-flight Worker, records blocked with elapsed
   assert.match(String(harness.reports[0]?.summary), /worker-timeout/u)
   assert.match(String(harness.reports[0]?.summary), /last progress: tool call bash/u)
   assert.match(String(harness.reports[0]?.summary), /timed out after \d+ms/u)
+})
+
+test('the Worker spawn passes the workbench agent preset when the Host composes presets', async () => {
+  const presetService = { select: async () => 'selected' }
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    agentPresets: presetService,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: JSON.stringify({
+        status: 'blocked',
+        artifacts: [],
+        verification: [],
+        unresolved: ['Blocked probe.'],
+        continuation: 'Needs a person.',
+      }) }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(harness.activationSpec()?.agentPreset, WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the Worker spawn explicitly selects the CUA-free workbench preset')
+  assert.equal(result.outcome, 'blocked', 'the preset deployment leaves the dispatch behavior unchanged')
+})
+
+test('a preset-less Host keeps the inherited Worker composition', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({ stopReason: 'completed', output: [] }),
+  })
+
+  await harness.dispatch()
+
+  assert.equal(harness.activationSpec()?.agentPreset, undefined,
+    'without an agentPresets service the spawn spec carries no agentPreset field')
 })
 
 test('worker.timeoutMs=0 disables the watchdog and a normal Worker result is unchanged', async () => {
