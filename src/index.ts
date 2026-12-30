@@ -73,6 +73,8 @@ import {
   composeCardCallbackHandlers,
   createControllerFeishuQuestionBridge,
 } from './controller-feishu-questions.js'
+import { createControllerFeishuApprovalBridge } from './controller-feishu-approvals.js'
+import type { ControllerFeishuApprovalEventSource } from './controller-feishu-approvals.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
@@ -126,6 +128,7 @@ export * from './controller-feishu-binding.js'
 export * from './controller-feishu-binding-migration.js'
 export * from './controller-feishu-channel.js'
 export * from './controller-feishu-questions.js'
+export * from './controller-feishu-approvals.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -487,7 +490,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       language,
       warn: cardWarn,
     })
-    const cardHandlerChain = composeCardCallbackHandlers(questionBridge, cardHandler)
+    // controller-feishu-channel/10: the `approval/request` bridge rides the
+    // same one `card.action.trigger` consumer. Every approval that is not a
+    // Feishu-originated controller turn is delegated with `next()`; a
+    // Feishu-originated controller turn gets an "Allow once / Reject" card
+    // resolving the real ApprovalOutcome. Calls are composed with the
+    // question bridge and the needs-human handler, never a second consumer.
+    const approvalBridge = createControllerFeishuApprovalBridge({
+      isFeishuTurn: sessionId => controllerFeishuChannel.isFeishuTurn(sessionId),
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      binding: () => controllerFeishuChannel.binding(),
+      isCardConsumerReady: () => cardCallbackConsumer?.isReady() === true,
+      sendCard: message => notificationTransport.send(message),
+      language,
+      warn: cardWarn,
+    })
+    const cardHandlerChain = composeCardCallbackHandlers(questionBridge, approvalBridge, cardHandler)
     const consumer = createNeedsHumanCardCallbackConsumer({
       subprocess: ctx.get('subprocess'),
       handler: cardHandlerChain,
@@ -503,6 +521,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // ordinary DSH answerers.
     ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next))
     ctx.effect(() => () => questionBridge.dispose(), 'superagent: controller Feishu question bridge')
+    // controller-feishu-channel/10: the DSH `approval/request` waterfall is a
+    // second event key (not a second card consumer). The structural event
+    // source keeps this module independent of the optional approval package
+    // that types the Cordis `events` entry.
+    const approvalEventSource = ctx as unknown as ControllerFeishuApprovalEventSource
+    approvalEventSource.on('approval/request', (request, next) => approvalBridge.handleRequest(request, next))
+    ctx.effect(() => () => approvalBridge.dispose(), 'superagent: controller Feishu approval bridge')
     consumer.start()
   }
   // controller-feishu-channel/05: the Workbench-owned inbound channel for the
