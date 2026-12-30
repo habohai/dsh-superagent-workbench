@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -28,13 +28,16 @@ import {
 } from '../src/portfolio-controller.js'
 import {
   SESSION_NOTIFICATION_SOURCE_KIND,
+  SessionNotificationQueue,
   buildSessionNotificationCard,
   createSessionNotificationMessage,
+  sessionNotificationKey,
   sessionNotificationText,
 } from '../src/session-notifications.js'
 import { resolvePlanEntries } from '../src/workspace-run/plan.js'
 import { FEISHU_SEND_TOOL_NAME } from '../src/notification-transport.js'
 import { renderSchedulabilityLine } from '../src/feature-schedulability.js'
+import { wakeupStateVersion } from '../src/wakeup-state-version.js'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskPlan } from '../src/workspace-run/contracts.js'
 
@@ -630,4 +633,306 @@ test('only the human command, the skill injection or the handoff card authorizes
     content: [{ type: 'text', text: '/workspace-dispatch workspace-one.demo' }],
   }), false, 'a model-authored message is never human invocation evidence')
   assert.equal(isBatchInvocationEvidence({ source: undefined }), false)
+})
+
+test('a Domain Lead handoff keeps the original copy, version algorithm and queue key', () => {
+  const domainLead = buildPortfolioHandoffNotification({
+    workspace: '/ws/one',
+    workspaceTitle: 'workspace-one',
+    feature: 'demo',
+    controllerSessionId: 'portfolio-controller',
+    capturedAt: '2026-12-29T00:00:00.000Z',
+  })
+  assert.equal(domainLead.actions?.by, 'domain-lead')
+  assert.equal(domainLead.decision, '/ws/one')
+  assert.equal(domainLead.version, wakeupStateVersion([
+    'handoff', '/ws/one', 'demo', 'portfolio-controller',
+  ]))
+  assert.equal(
+    sessionNotificationKey(domainLead),
+    ['controller-handoff:portfolio-controller', 'demo', 'authorize', '/ws/one'].join('\u0000'),
+  )
+  assert.equal(
+    domainLead.preview,
+    'Requirement handoff: workspace-one.demo of Workspace /ws/one — '
+      + 'the Domain Lead handed this one requirement to the Portfolio Controller and issued no grant.',
+  )
+  assert.equal(
+    domainLead.next,
+    'Authorize exactly this pair now: superagent_portfolio '
+      + '{"action":"batch_authorize","items":[{"workspace":"/ws/one","feature":"demo"}]}, '
+      + 'then read its status row for the current planRequired list and open the batch with batch_open and the '
+      + 'Task Packet plan built from that list. This card is the relayed human /workspace-dispatch invocation for '
+      + 'this pair: authorize no other pair, never invent repositories, acceptance criteria, permissions or write '
+      + 'boundaries, and never issue a grant outside the ordinary batch flow.',
+  )
+})
+
+test('an authorization-card click has its own by, copy, version and queue key', () => {
+  const shared = {
+    workspace: '/ws/one',
+    workspaceTitle: 'workspace-one',
+    feature: 'demo',
+    controllerSessionId: 'portfolio-controller',
+    capturedAt: '2026-12-29T00:00:00.000Z',
+  } as const
+  const click = { decisionId: 'authorization-demo', version: 3, eventId: 'evt-click-1' }
+  const domainLead = buildPortfolioHandoffNotification(shared)
+  const notice = buildPortfolioHandoffNotification({ ...shared, click })
+
+  assert.equal(notice.kind, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+  assert.equal(notice.action, PORTFOLIO_HANDOFF_ACTION)
+  assert.equal(notice.disposition, 'actionable')
+  assert.equal(notice.lane, 'controller-handoff:portfolio-controller')
+  assert.equal(notice.feature, 'demo')
+  assert.deepEqual(notice.actions, {
+    ws: '/ws/one',
+    wt: 'workspace-one',
+    f: 'demo',
+    by: 'human-authorization-card',
+  })
+  assert.deepEqual(notice.read, {
+    t: 'superagent_portfolio',
+    a: 'status',
+    w: '/ws/one',
+    f: 'demo',
+  })
+  assert.match(notice.preview, /authorization card/iu)
+  assert.match(notice.preview, /human/iu)
+  assert.match(notice.preview, /equivalent/iu)
+  assert.match(notice.preview, /\/workspace-dispatch/u)
+  assert.match(notice.preview, /workspace-one\.demo/u)
+  const rendered = buildSessionNotificationCard(notice, new Date('2026-12-29T00:00:00.000Z'))
+  assert.match(rendered.p, /authorization card/iu, 'the delivered preview keeps the source')
+  assert.match(rendered.p, /\/workspace-dispatch/u, 'the delivered preview keeps the equivalence')
+  assert.match(rendered.p, /workspace-one\.demo/u, 'the delivered preview keeps the pair')
+  assert.match(notice.next, /human click on the authorization card/iu)
+  assert.match(notice.next, /equivalent to the human sending \/workspace-dispatch/u)
+  assert.match(notice.next, /superagent_portfolio status/u)
+  assert.match(notice.next, /planRequired/u)
+  assert.match(notice.next, /batch_authorize/u)
+  assert.match(notice.next, /batch_open/u)
+  assert.notEqual(notice.version, domainLead.version, 'the click never shares a version with the Domain Lead card')
+  assert.notEqual(notice.decision, domainLead.decision, 'the click never shares the Domain Lead merge decision')
+  assert.notEqual(sessionNotificationKey(notice), sessionNotificationKey(domainLead))
+
+  const key = sessionNotificationKey(notice)
+  assert.ok(key.includes(click.decisionId), 'the queue key names the decision id')
+  assert.ok(key.includes(String(click.version)), 'the queue key names the decision version')
+  assert.ok(key.includes(click.eventId), 'the queue key names the callback event id')
+
+  const sameClick = buildPortfolioHandoffNotification({ ...shared, click })
+  assert.equal(sameClick.version, notice.version, 'the same click identity is the same evidence')
+  for (const otherClick of [
+    { ...click, decisionId: 'authorization-other' },
+    { ...click, version: click.version + 1 },
+    { ...click, eventId: 'evt-click-2' },
+  ]) {
+    const other = buildPortfolioHandoffNotification({ ...shared, click: otherClick })
+    assert.notEqual(other.version, notice.version, 'each changed click identity gets a new version')
+    assert.notEqual(sessionNotificationKey(other), key, 'each changed click identity gets a new queue key')
+  }
+})
+
+test('two authorization-card clicks and a Domain Lead handoff all queue without replacing each other', async () => {
+  const shared = {
+    workspace: '/ws/one',
+    workspaceTitle: 'workspace-one',
+    feature: 'demo',
+    controllerSessionId: 'portfolio-controller',
+  } as const
+  const delivered: { target: { sessionId: string }; card: { ver: string; a: Record<string, unknown> } }[] = []
+  const queue = new SessionNotificationQueue(
+    delivery => { delivered.push(delivery) },
+    () => new Date('2026-12-29T00:00:00.000Z'),
+  )
+  const target = { sessionId: 'portfolio-controller', kind: 'agent' as const }
+  const first = queue.enqueue({
+    target,
+    notification: buildPortfolioHandoffNotification({
+      ...shared,
+      click: { decisionId: 'authorization-demo', version: 3, eventId: 'evt-click-1' },
+    }),
+  })
+  const second = queue.enqueue({
+    target,
+    notification: buildPortfolioHandoffNotification({
+      ...shared,
+      click: { decisionId: 'authorization-demo', version: 3, eventId: 'evt-click-2' },
+    }),
+  })
+  const domainLead = queue.enqueue({ target, notification: buildPortfolioHandoffNotification(shared) })
+
+  assert.equal(first.queued, true)
+  assert.equal(second.queued, true)
+  assert.equal(domainLead.queued, true)
+  assert.equal(first.replaced, undefined)
+  assert.equal(second.replaced, undefined, 'a second click is not a replacement or a duplicate')
+  assert.equal(domainLead.replaced, undefined, 'the click and the Domain Lead card never merge')
+  assert.equal(new Set([first.key, second.key, domainLead.key]).size, 3)
+  assert.equal(queue.size(), 3)
+
+  const flushed = await queue.flush()
+  assert.equal(flushed.delivered.length, 3)
+  assert.equal(flushed.skipped.length, 0)
+  assert.equal(delivered.length, 3)
+  assert.equal(new Set(delivered.map(entry => entry.card.ver)).size, 3)
+  assert.equal(delivered.filter(entry => entry.card.a.by === 'human-authorization-card').length, 2)
+  assert.equal(delivered.filter(entry => entry.card.a.by === 'domain-lead').length, 1)
+})
+
+test('the authorization-card handoff entry delivers to the existing controller Session without writing records', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'superagent-authorization-handoff-'))
+  try {
+    const messages: { source?: { kind?: unknown; notification?: unknown }; content?: readonly unknown[] }[] = []
+    const resolved: string[] = []
+    const forbidden = new Proxy({}, {
+      get(_target, property) {
+        throw new Error(`the authorization-card handoff entry must not touch the ${String(property)} operation`)
+      },
+    })
+    const ctx = {
+      sessionController: {
+        async resolveAgent(sessionId: string) {
+          resolved.push(sessionId)
+          return {
+            agent: {
+              followup(message: (typeof messages)[number]) {
+                messages.push(message)
+              },
+            },
+          }
+        },
+      },
+    } as unknown as Context
+    const workspace = {
+      async list() {
+        return { workspaces: [{ root, title: 'workspace-one', registered: true }] }
+      },
+    } as never
+    const operations = createPortfolioControllerOperations(ctx, {
+      workspace,
+      tasks: forbidden as never,
+      runs: forbidden as never,
+      store: forbidden as never,
+      batches: forbidden as never,
+      authorities: forbidden as never,
+      runStore: forbidden as never,
+      reviews: forbidden as never,
+      repairRequests: forbidden as never,
+    })
+    const click = { decisionId: 'authorization-demo', version: 3, eventId: 'evt-click-1' }
+    const result = await operations.handoffAuthorizationCardClick({
+      workspace: root,
+      feature: 'demo',
+      controllerSessionId: 'portfolio-controller',
+      ...click,
+    })
+
+    assert.equal(result.status, 'handed-to-controller')
+    assert.equal(result.delivered, true)
+    assert.match(result.message, /Delivered the human authorization-card handoff/u)
+    assert.equal(result.workspace, root)
+    assert.equal(result.workspaceTitle, 'workspace-one')
+    assert.deepEqual(resolved, ['portfolio-controller'])
+    assert.equal(messages.length, 1)
+    const message = messages[0]!
+    assert.equal(message.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND)
+    assert.equal(message.source?.notification, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+    assert.equal(isBatchInvocationEvidence(message), true,
+      'the authorization-card source is still accepted as requirement-handoff evidence')
+
+    const blocks = (message.content ?? []) as { type?: unknown; text?: unknown }[]
+    const text = blocks
+      .filter(block => block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text as string)
+      .join('')
+    const card = JSON.parse(text) as {
+      k: string
+      a: Record<string, unknown>
+      r: Record<string, unknown>
+      ver: string
+      p: string
+      n: string
+    }
+    assert.equal(card.k, PORTFOLIO_HANDOFF_NOTIFICATION_KIND)
+    assert.equal(card.a.by, 'human-authorization-card')
+    assert.deepEqual(card.r, { t: 'superagent_portfolio', a: 'status', w: root, f: 'demo' })
+    assert.equal(card.ver, buildPortfolioHandoffNotification({
+      workspace: root,
+      workspaceTitle: 'workspace-one',
+      feature: 'demo',
+      controllerSessionId: 'portfolio-controller',
+      click,
+    }).version)
+    assert.match(card.p, /authorization card/iu)
+    assert.match(card.n, /\/workspace-dispatch/u)
+    assert.deepEqual(await readdir(root), [], 'the click wrote no file under the Workspace')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the authorization-card handoff entry reports not-delivered for an unknown Workspace or a failed delivery', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'superagent-authorization-handoff-fail-'))
+  try {
+    let resolveCalls = 0
+    const forbidden = new Proxy({}, {
+      get(_target, property) {
+        throw new Error(`the authorization-card handoff entry must not touch the ${String(property)} operation`)
+      },
+    })
+    const ctx = {
+      sessionController: {
+        async resolveAgent() {
+          resolveCalls += 1
+          return { error: new Error('session/not-found') }
+        },
+      },
+    } as unknown as Context
+    const workspace = {
+      async list() {
+        return { workspaces: [{ root, title: 'workspace-one', registered: true }] }
+      },
+    } as never
+    const operations = createPortfolioControllerOperations(ctx, {
+      workspace,
+      tasks: forbidden as never,
+      runs: forbidden as never,
+      store: forbidden as never,
+      batches: forbidden as never,
+      authorities: forbidden as never,
+      runStore: forbidden as never,
+      reviews: forbidden as never,
+      repairRequests: forbidden as never,
+    })
+    const click = { decisionId: 'authorization-demo', version: 3, eventId: 'evt-click-1' }
+
+    const unknown = await operations.handoffAuthorizationCardClick({
+      workspace: join(root, 'not-a-workspace'),
+      feature: 'demo',
+      controllerSessionId: 'portfolio-controller',
+      ...click,
+    })
+    assert.equal(unknown.status, 'not-delivered')
+    assert.equal(unknown.delivered, false)
+    assert.match(unknown.message, /^Not delivered: workspace-not-found:/u)
+    assert.equal(resolveCalls, 0, 'an unknown Workspace never resolves or creates a controller Session')
+
+    const failed = await operations.handoffAuthorizationCardClick({
+      workspace: root,
+      feature: 'demo',
+      controllerSessionId: 'portfolio-controller',
+      ...click,
+    })
+    assert.equal(failed.status, 'not-delivered')
+    assert.equal(failed.delivered, false)
+    assert.match(failed.message, /^Not delivered: /u)
+    assert.match(failed.message, /failed/u)
+    assert.match(failed.message, /session\/not-found/u)
+    assert.equal(resolveCalls, 1)
+    assert.deepEqual(await readdir(root), [], 'a failed delivery wrote no file under the Workspace')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
