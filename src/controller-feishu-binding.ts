@@ -36,6 +36,8 @@ import type {
   ConversationDirectory,
   ConversationRef,
 } from './conversation-directory.js'
+import type { Context } from '@deepseek-ai/cordis'
+import type { SessionOrigin } from '@deepseek-ai/dsh-session'
 import type {
   NotifySubprocessHandle,
   NotifySubprocessOutcome,
@@ -99,6 +101,10 @@ export type ControllerFeishuBindingErrorCode =
   | 'invalid-state'
   | 'invalid-request'
   | 'profile-unconfigured'
+  | 'not-main-session'
+  | 'not-human-source'
+  | 'discovery-failed'
+  | 'candidate-not-found'
 
 /** A readable refusal of the controller Feishu binding data layer. */
 export class ControllerFeishuBindingError extends Error {
@@ -711,6 +717,375 @@ export async function initializeControllerFeishuBinding(
     return { status: 'bound', binding: written.binding }
   } catch (error) {
     return { status: 'write-failed', message: errorText(error) }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Binding management actions (controller-feishu-channel/03)           */
+/* ------------------------------------------------------------------ */
+
+/** The Host-observed caller of a binding-management action. */
+export interface ControllerFeishuBindingCaller {
+  /** Session id the human command was sent to (the acting Session). */
+  sessionId: string
+  /**
+   * Host-observed Session origin.  A `subagent` Session is never a human
+   * command source and is refused even when it names the controller Session.
+   */
+  callerOrigin?: SessionOrigin
+}
+
+/** The persisted controller Feishu binding as the management actions expose it. */
+export interface ControllerFeishuBindingView {
+  chatId: string
+  profile: string
+  botOpenId?: string
+  source: ControllerFeishuBindingSource
+  boundAt: string
+}
+
+/**
+ * Result of `controller-feishu-binding-status`: the current binding plus the
+ * dedicated bot's owner p2p candidates.  A candidate discovery failure is a
+ * readable `candidatesError` instead of a throw, so the panel can still show
+ * the binding that is currently in effect.
+ */
+export interface ControllerFeishuBindingStatusResult {
+  action: 'controller-feishu-binding-status'
+  /** True when a dedicated-bot p2p chat is usable for the configured profile. */
+  bound: boolean
+  /** The persisted state on disk: bound, explicitly unbound, or never decided. */
+  state: 'bound' | 'unbound' | 'unset'
+  /** Present when `bound` is true: the chat notifications actually go to. */
+  binding?: ControllerFeishuBindingView
+  /** Present when `bound` is false: readable reason. */
+  unboundReason?: string
+  /** The configured dedicated-bot profile when non-empty. */
+  profile?: string
+  /** The dedicated bot's open id, when discovery succeeded. */
+  botOpenId?: string
+  /** Owner p2p chats of the dedicated bot, sorted by chat id; empty on failure. */
+  candidates: readonly ControllerFeishuP2pCandidate[]
+  /** Readable reason when the candidate list could not be discovered. */
+  candidatesError?: {
+    code: ControllerFeishuDiscoveryFailureCode
+    message: string
+  }
+  message: string
+}
+
+/** Result of `controller-feishu-binding-bind` (a bind or rebind). */
+export interface ControllerFeishuBindingBindResult {
+  action: 'controller-feishu-binding-bind'
+  bound: true
+  state: 'bound'
+  binding: ControllerFeishuBindingView
+  /** The verified candidate list the chosen chatId was checked against. */
+  candidates: readonly ControllerFeishuP2pCandidate[]
+  botOpenId: string
+  message: string
+}
+
+/** Result of `controller-feishu-binding-unbind` (an explicit unbound marker). */
+export interface ControllerFeishuBindingUnbindResult {
+  action: 'controller-feishu-binding-unbind'
+  bound: false
+  state: 'unbound'
+  unboundAt: string
+  message: string
+}
+
+/** Options of the controller Feishu binding-management actions. */
+export interface ControllerFeishuBindingManagementOptions {
+  /** Durable Workbench-owned binding state (read fresh on every call). */
+  store: ControllerFeishuBindingStore
+  /** `notify.larkCli.profile`; empty means no dedicated bot is configured. */
+  profile: string | (() => string)
+  /** Current Portfolio Controller Session id, or a reader of portfolio-controller.json. */
+  controllerSessionId: string | (() => string | undefined | Promise<string | undefined>)
+  /** lark-cli executable; defaults to `lark-cli`. */
+  command?: string
+  /** The Host's subprocess service (`ctx.subprocess`). */
+  subprocess?: NotifySubprocessRuntime
+  timeoutMs?: number
+  cwd?: string
+  /** Injectable clock for deterministic tests. */
+  now?: () => number | string | Date
+}
+
+/**
+ * The three controller Feishu binding-management actions the
+ * `superagent-workspace` human command exposes.
+ */
+export interface ControllerFeishuBindingManagement {
+  status(input: ControllerFeishuBindingCaller): Promise<ControllerFeishuBindingStatusResult>
+  bind(input: ControllerFeishuBindingCaller & { chatId: string }): Promise<ControllerFeishuBindingBindResult>
+  unbind(input: ControllerFeishuBindingCaller): Promise<ControllerFeishuBindingUnbindResult>
+}
+
+/**
+ * Build the controller Feishu binding-management actions.
+ *
+ * These are **human slash-command** actions: the command registry is the only
+ * entry point and no model-facing tool exposes them.  Every action still
+ * re-checks the Host-observed facts: a subagent-origin Session is refused as a
+ * non-human source, and only the *current* Portfolio Controller Session (read
+ * from `portfolio-controller.json` on every call) may read or write the
+ * binding.  Every other Session is refused before any discovery or write.
+ *
+ * `bind` (or rebind) only accepts a chatId that discovery just confirmed as a
+ * dedicated-bot owner p2p chat: groups, other bots and user p2p chats can never
+ * be bound.  A missing lark-cli, a failed list command or an unconfigured
+ * profile is a readable refusal that changes nothing.  `unbind` needs no
+ * discovery: it always writes the explicit unbound marker (which a later start
+ * keeps instead of re-discovering an old binding).
+ * @param options - durable store, current profile / controller Session and lark-cli access.
+ * @returns the status / bind / unbind operations.
+ */
+export function createControllerFeishuBindingManagement(
+  options: ControllerFeishuBindingManagementOptions,
+): ControllerFeishuBindingManagement {
+  const readProfile = (): string | undefined => {
+    try {
+      const value = options.profile
+      return nonEmptyText(typeof value === 'function' ? value() : value)
+    } catch {
+      return undefined
+    }
+  }
+  const readController = async (): Promise<string | undefined> => {
+    try {
+      const value = options.controllerSessionId
+      return nonEmptyText(typeof value === 'function' ? await value() : value)
+    } catch {
+      return undefined
+    }
+  }
+  const authorize = async (input: ControllerFeishuBindingCaller): Promise<void> => {
+    if (input.callerOrigin === 'subagent') {
+      throw new ControllerFeishuBindingError(
+        'not-human-source',
+        'not-human-source: only a human superagent-workspace command in the current Portfolio Controller Session can '
+          + 'read or change the controller Feishu binding; a subagent Session is refused.',
+      )
+    }
+    const sessionId = nonEmptyText(input.sessionId)
+    const controller = await readController()
+    if (sessionId === undefined || controller === undefined || sessionId !== controller) {
+      throw new ControllerFeishuBindingError(
+        'not-main-session',
+        `not-main-session: Session ${JSON.stringify(sessionId ?? '')} is not the current Portfolio Controller; only a `
+          + 'human superagent-workspace command in the Portfolio Controller Session can read or change the controller '
+          + 'Feishu binding.',
+      )
+    }
+  }
+  const discover = (profile: string | undefined): Promise<ControllerFeishuDiscoveryResult> => (
+    discoverControllerFeishuP2pCandidates({
+      profile: profile ?? '',
+      ...(options.command === undefined ? {} : { command: options.command }),
+      ...(options.subprocess === undefined ? {} : { subprocess: options.subprocess }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    })
+  )
+
+  return {
+    async status(input) {
+      await authorize(input)
+      const profile = readProfile()
+      const state = await options.store.read()
+
+      let binding: ControllerFeishuBinding | undefined
+      let unboundReason: string | undefined
+      if (state === undefined) {
+        unboundReason = 'No controller Feishu binding has been saved yet.'
+      } else if (state.status === 'unbound') {
+        unboundReason = `The controller Feishu binding is explicitly unbound (since ${state.unboundAt}).`
+      } else if (profile === undefined) {
+        unboundReason = 'notify.larkCli.profile is not configured: the dedicated Feishu bot is unknown, so the saved '
+          + 'binding is not usable.'
+      } else if (state.binding.profile !== profile) {
+        unboundReason = `The saved binding belongs to lark-cli profile ${JSON.stringify(state.binding.profile)}; the `
+          + `configured dedicated-bot profile is ${JSON.stringify(profile)}.`
+      } else {
+        binding = state.binding
+      }
+
+      const discovery = await discover(profile)
+      let candidates: readonly ControllerFeishuP2pCandidate[] = []
+      let candidatesError: ControllerFeishuBindingStatusResult['candidatesError']
+      let botOpenId: string | undefined
+      if (discovery.ok) {
+        candidates = discovery.candidates
+        botOpenId = discovery.botOpenId
+      } else {
+        candidatesError = { code: discovery.code, message: discovery.message }
+      }
+
+      const parts: string[] = []
+      if (binding !== undefined) {
+        parts.push(
+          `Controller Feishu binding: chat ${binding.conversation.chatId} (profile ${binding.profile}, `
+            + `source ${binding.source}, bound at ${binding.boundAt}).`,
+        )
+      } else {
+        parts.push(`Controller Feishu binding: unbound — ${unboundReason ?? 'unknown reason'}`)
+      }
+      if (candidatesError !== undefined) {
+        parts.push(`Candidates unavailable: ${candidatesError.message}`)
+      } else if (candidates.length === 0) {
+        parts.push('Candidates: none — no owner p2p chat of the dedicated bot was found.')
+      } else {
+        parts.push(`Candidates: ${candidates.map(candidate => (
+          candidate.name === undefined ? candidate.chatId : `${candidate.chatId} (${candidate.name})`
+        )).join(', ')}.`)
+      }
+      return {
+        action: 'controller-feishu-binding-status',
+        bound: binding !== undefined,
+        state: state === undefined ? 'unset' : state.status,
+        ...(binding === undefined ? {} : { binding: controllerFeishuBindingView(binding) }),
+        ...(unboundReason === undefined ? {} : { unboundReason }),
+        ...(profile === undefined ? {} : { profile }),
+        ...(botOpenId === undefined ? {} : { botOpenId }),
+        candidates,
+        ...(candidatesError === undefined ? {} : { candidatesError }),
+        message: parts.join(' '),
+      }
+    },
+
+    async bind(input) {
+      await authorize(input)
+      const chatId = nonEmptyText(input.chatId)
+      if (chatId === undefined) {
+        throw new ControllerFeishuBindingError(
+          'invalid-request',
+          'invalid-request: controller-feishu-binding-bind requires a non-empty chatId.',
+        )
+      }
+      const profile = readProfile()
+      if (profile === undefined) {
+        throw new ControllerFeishuBindingError(
+          'profile-unconfigured',
+          'notify.larkCli.profile is not configured: the dedicated Feishu bot is unknown, so the controller Feishu '
+            + 'binding cannot be changed.',
+        )
+      }
+      const discovery = await discover(profile)
+      if (!discovery.ok) {
+        throw new ControllerFeishuBindingError(
+          'discovery-failed',
+          `Cannot bind the controller Feishu chat: ${discovery.message}`,
+        )
+      }
+      if (!discovery.candidates.some(candidate => candidate.chatId === chatId)) {
+        throw new ControllerFeishuBindingError(
+          'candidate-not-found',
+          `chatId ${JSON.stringify(chatId)} is not an owner p2p chat of the dedicated bot for profile `
+            + `${JSON.stringify(profile)}; the controller Feishu binding was not changed.`,
+        )
+      }
+      const written = await options.store.bind({
+        chatId,
+        profile,
+        botOpenId: discovery.botOpenId,
+        source: 'manual',
+        ...(options.now === undefined ? {} : { now: options.now() }),
+      })
+      return {
+        action: 'controller-feishu-binding-bind',
+        bound: true,
+        state: 'bound',
+        binding: controllerFeishuBindingView(written.binding),
+        candidates: discovery.candidates,
+        botOpenId: discovery.botOpenId,
+        message: `Controller Feishu binding saved: chat ${chatId} (profile ${profile}).`,
+      }
+    },
+
+    async unbind(input) {
+      await authorize(input)
+      const written = await options.store.unbind(options.now === undefined ? undefined : options.now())
+      return {
+        action: 'controller-feishu-binding-unbind',
+        bound: false,
+        state: 'unbound',
+        unboundAt: written.unboundAt,
+        message: 'Controller Feishu binding unbound: the explicit unbound marker is saved and stays after a restart '
+          + 'until an explicit bind.',
+      }
+    },
+  }
+}
+
+/** The plugin settings needed by the binding-management actions. */
+export interface ControllerFeishuBindingHostSettings {
+  /** `notify.larkCli.profile`; empty when no dedicated bot is configured. */
+  readonly profile: string
+  /** `notify.larkCli.command`; undefined falls back to the `lark-cli` default. */
+  readonly command?: string
+}
+
+function larkCliSettingsOf(config: unknown): ControllerFeishuBindingHostSettings | undefined {
+  if (!isRecord(config)) return undefined
+  const notify = config.notify
+  if (!isRecord(notify)) return undefined
+  const larkCli = notify.larkCli
+  if (!isRecord(larkCli)) return undefined
+  const profile = typeof larkCli.profile === 'string' ? larkCli.profile : ''
+  const command = nonEmptyText(larkCli.command)
+  return { profile, ...(command === undefined ? {} : { command }) }
+}
+
+/**
+ * Read this plugin's `notify.larkCli` settings from the Host context.  The
+ * command registrations live in the workspace domain, which was built before
+ * the notification runtime, so the validated plugin config is read from the
+ * Cordis fiber (`effectiveConfig`) with the loader entry as a fallback.  A
+ * context that carries neither simply reports an unconfigured profile.
+ * @param ctx - Host context the plugin was applied with.
+ * @returns the dedicated-bot profile and lark-cli command, when configured.
+ */
+export function controllerFeishuBindingHostSettings(
+  ctx: Context | undefined,
+): ControllerFeishuBindingHostSettings {
+  if (ctx === undefined) return { profile: '' }
+  try {
+    const own = larkCliSettingsOf(ctx.fiber?.effectiveConfig)
+    if (own !== undefined) return own
+  } catch {
+    // Fall through to the loader lookup below.
+  }
+  try {
+    const loader = ctx.get('loader') as {
+      entries?: () => Iterable<{
+        options?: { readonly name?: unknown; readonly config?: unknown }
+        fiber?: { readonly effectiveConfig?: unknown }
+      }>
+    } | undefined
+    if (loader !== undefined && typeof loader.entries === 'function') {
+      for (const entry of loader.entries()) {
+        const name = entry.options?.name
+        if (typeof name !== 'string'
+          || !(name === 'dsh-superagent-workbench' || name.endsWith('/dsh-superagent-workbench'))) continue
+        const settings = larkCliSettingsOf(entry.fiber?.effectiveConfig ?? entry.options?.config)
+        if (settings !== undefined) return settings
+      }
+    }
+  } catch {
+    // An unavailable loader falls back to an unconfigured profile.
+  }
+  return { profile: '' }
+}
+
+function controllerFeishuBindingView(binding: ControllerFeishuBinding): ControllerFeishuBindingView {
+  return {
+    chatId: binding.conversation.chatId,
+    profile: binding.profile,
+    ...(binding.botOpenId === undefined ? {} : { botOpenId: binding.botOpenId }),
+    source: binding.source,
+    boundAt: binding.boundAt,
   }
 }
 
