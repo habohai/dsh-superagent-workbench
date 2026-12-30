@@ -75,6 +75,7 @@ import {
 } from './notification-card.js'
 import {
   createLarkCliCardUpdater,
+  createLarkCliOperatorNameResolver,
   createNeedsHumanCardCallbackConsumer,
   createNeedsHumanCardCallbackHandler,
   NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME,
@@ -348,6 +349,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       },
       controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
       updateCard: createLarkCliCardUpdater({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+      }),
+      // The selected card names the clicking operator instead of showing the
+      // raw open_id. The lookup runs as the user identity via lark-cli's
+      // contact +get-user; a failure only warns and the card falls back to
+      // the localized "you" without delaying the injection that already ran.
+      resolveOperatorName: createLarkCliOperatorNameResolver({
         subprocess: ctx.get('subprocess'),
         command: larkCliConfig.command,
         profile: larkCliConfig.profile,
