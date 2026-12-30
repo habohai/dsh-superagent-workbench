@@ -1,29 +1,56 @@
 /**
  * Feishu interactive-card bridge for controller-originated
- * `ask_user_question` requests (controller-feishu-channel/08).
+ * `ask_user_question` requests (controller-feishu-channel/08, extended to the
+ * full question semantics by /09).
  *
  * Only a request that belongs to a Portfolio Controller session whose open
  * turn was triggered by a Feishu inbound message is taken over. Every other
  * request - a DSH-originated or internal turn, an unbound bot, an unprepared
- * card consumer, or an unsupported question - calls `next()` and leaves the
+ * card consumer, or a malformed question - calls `next()` and leaves the
  * request with the ordinary DSH answerers.
  *
- * This ticket intentionally supports exactly one shape: a single question
- * with at least one option, single-select (`multiSelect` not true), with no
- * presentation intent. Multi-select, free-text questions (no options),
- * multiple questions and `plan-review` / `approval` intents stay on DSH.
+ * Supported shapes:
+ *   - a single question or an ordered batch of questions (one card at a
+ *     time, the next card is only sent after the previous question is
+ *     answered, and the whole answer batch is returned only after the last
+ *     question);
+ *   - single-select option buttons (08): clicking an option answers at once;
+ *   - multi-select: the card is a Feishu Card 2.0 `form` with one `checker`
+ *     per option and a submit button. Toggling a checker is pure client
+ *     state - no callback, no answer - and the submit callback carries the
+ *     chosen labels in `form_value`. Submit with nothing chosen is ignored;
+ *   - free text: a non-empty message from the bound controller p2p while a
+ *     question is waiting answers it as `{ id, selected: [], custom: text }`
+ *     through `handleInboundText`. The index registers that handler on the
+ *     channel's inbound-text extension point (so the message is owned, not
+ *     injected as an ordinary human message). Approval-intent questions do
+ *     not accept free text; plan-review and generic questions do;
+ *   - `plan-review` / `approval` presentation intents: the presentation
+ *     makes approve and reject explicit (`primary` vs `danger`, an
+ *     Approve:/Reject: text) while the answer is still the verbatim option
+ *     label, exactly the protocol DSH expects. An approval intent's optional
+ *     `display` copy is used when present. Remember-approve/-reject options
+ *     stay selectable and are styled with their approve/reject meaning.
+ *
+ * A generic question with no options can only be answered by free text; its
+ * card carries the question and a hint asking the human to reply in chat.
  *
  * A taken-over question is rendered as one Feishu interactive card sent into
  * the currently bound controller p2p chat through the existing interactive
- * card transport (the same one needs-human cards use). The card carries one
- * button per option; every button value is
+ * card transport (the same one needs-human cards use). Single-select cards
+ * carry one button per option; every button value is
  *
  *   { kind: 'superagent-controller-question', actionId, questionId, label }
  *
- * with one opaque actionId per request. The answer is not injected into the
- * Session: the pending `user-questions/request` promise resolves with
- * `{ answers: [{ id, selected: [label] }] }`, exactly what the DSH
- * `ask_user_question` tool is waiting for.
+ * with one opaque actionId per question. A multi-select card is a Card 2.0
+ * form whose submit button `name` is `sa_cq_submit_<actionId>` and whose
+ * checker names are `qopt_<index>`; its callback has `form_value` and
+ * `action_name` instead of an action_value button payload.
+ *
+ * The answer is not injected into the Session: the pending
+ * `user-questions/request` promise resolves with
+ * `{ answers: [{ id, selected: [label...], custom? }] }`, exactly what the
+ * DSH `ask_user_question` tool is waiting for.
  *
  * No second `card.action.trigger` consumer is created. `index.ts` composes
  * this module's callback handler in front of the existing needs-human card
@@ -31,23 +58,32 @@
  * so every needs-human callback stays with the existing path.
  *
  * A callback is accepted only when:
- *   - the callback is a `card.action.trigger` button action of this action
- *     kind (any other shape is delegated to the next handler);
+ *   - the callback is a button/form action of this bridge's own action kind
+ *     (any other shape is delegated to the next handler);
  *   - the click's chat is the current controller p2p binding (read fresh at
  *     click time, so a rebind or unbind applies at once);
  *   - the event_id and the actionId have not been consumed and the action
  *     is still pending;
- *   - the clicked label is one of the question's options.
+ *   - the clicked label is one of the question's options, or (for a form
+ *     submit) the form_values name only fields of the pending question and
+ *     at least one checker is on.
  *
- * The accepted click is claimed synchronously into the consumed sets before
- * the pending promise resolves, so a redelivered event or a second click can
- * never answer twice. When the request's `signal` aborts (DSH timeout or
- * cancellation) the pending action is dropped and its promise rejects with
- * the signal reason, so a late click is ignored just like a consumed action.
+ * The accepted callback is claimed synchronously into the consumed sets
+ * before the pending promise resolves, so a redelivered event or a second
+ * click can never answer twice. When the request's `signal` aborts (DSH
+ * timeout or cancellation) the pending action is dropped and its promise
+ * rejects with the signal reason, so a late click is ignored just like a
+ * consumed action. The abort ends the whole multi-question sequence; no
+ * further question card is sent and no partial answer is returned.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import type {
+  AskUserQuestionAnswer,
+  AskUserQuestionAnswerItem,
+  AskUserQuestionIntent,
+  AskUserQuestionItem,
+} from '@deepseek-ai/dsh-user-questions'
 import type { ControllerFeishuBinding } from './controller-feishu-binding.js'
 import type { HostLanguage } from './host-language.js'
 import type { FeishuCardJson } from './notification-card.js'
@@ -63,8 +99,17 @@ export const CONTROLLER_FEISHU_QUESTION_ACTION_KIND = 'superagent-controller-que
 /** How many consumed callback event ids the in-memory ledger remembers. */
 export const CONTROLLER_FEISHU_QUESTION_CONSUMED_EVENT_LIMIT = 2_000
 
+/** How many consumed action ids and claimed inbound message ids are remembered. */
+export const CONTROLLER_FEISHU_QUESTION_CONSUMED_ACTION_LIMIT = 2_000
+
 /** The `card.action.trigger` event key (the existing consumer's EventKey). */
 export const CONTROLLER_FEISHU_QUESTION_EVENT_TYPE = 'card.action.trigger'
+
+/** The submit button `name` prefix of a multi-select question form. */
+export const CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX = 'sa_cq_submit_'
+
+/** The checker `name` prefix (plus the option index) of a multi-select form. */
+export const CONTROLLER_FEISHU_QUESTION_FORM_FIELD_PREFIX = 'qopt_'
 
 /**
  * The structural subset of `Agent` this module needs: the Session id only.
@@ -90,33 +135,84 @@ export type ControllerFeishuQuestionNext = () => Promise<AskUserQuestionAnswer>
 
 /**
  * The localised words this bridge puts on a question card. The question text,
- * option labels and descriptions always come from the question itself.
+ * option labels and descriptions always come from the question itself (or an
+ * approval intent's own `display` copy for the question/detail/approve action).
  */
 const QUESTION_CARD_COPY: Record<HostLanguage, {
   title: string
   fallback: string
   hint: string
+  multiHint: string
+  customOnlyHint: string
+  planReviewHint: string
+  approvalHint: string
   optionHeading: string
+  submit: string
+  approve: string
+  reject: string
+  rememberApprove: string
+  rememberReject: string
+  planReviewTitle: string
+  approvalTitle: string
+  subject: string
+  progress: (index: number, total: number) => string
 }> = {
   zh: {
     title: '总控在等你回答',
     fallback: '总控有一个问题需要你在飞书里回答。',
     hint: '点一个选项即可作答；本卡只接受一次回答。',
+    multiHint: '勾选要选的项目后点“提交”；提交前不会作答。',
+    customOnlyHint: '请直接在飞书里发一条文字消息作答。',
+    planReviewHint: '批准计划、拒绝，或直接发文字说明修改意见。',
+    approvalHint: '请选择批准或拒绝；本卡只接受一次回答。',
     optionHeading: '可选回答',
+    submit: '提交',
+    approve: '批准',
+    reject: '拒绝',
+    rememberApprove: '记住批准',
+    rememberReject: '记住拒绝',
+    planReviewTitle: '计划待审',
+    approvalTitle: '待你批准',
+    subject: '对象',
+    progress: (index, total) => `第 ${index} / ${total} 题`,
   },
   en: {
     title: 'The controller is waiting for your answer',
     fallback: 'The controller has a question for you to answer in Feishu.',
     hint: 'Click one option to answer. This card accepts a single answer.',
+    multiHint: 'Tick the options you want, then press Submit. Nothing is answered until you submit.',
+    customOnlyHint: 'Reply in this Feishu chat with a text message to answer.',
+    planReviewHint: 'Approve the plan, reject it, or reply with change requests in text.',
+    approvalHint: 'Choose approve or reject. This card accepts a single answer.',
     optionHeading: 'Options',
+    submit: 'Submit',
+    approve: 'Approve',
+    reject: 'Reject',
+    rememberApprove: 'Always approve',
+    rememberReject: 'Always reject',
+    planReviewTitle: 'Plan ready for review',
+    approvalTitle: 'Approval needed',
+    subject: 'Subject',
+    progress: (index, total) => `Question ${index} of ${total}`,
   },
 }
+
+/** The approve/reject meaning of one option button. */
+export type ControllerFeishuQuestionIntentRole =
+  | 'option'
+  | 'approve'
+  | 'reject'
+  | 'remember-approve'
+  | 'remember-reject'
 
 /** One button of a rendered controller-question card. */
 export interface ControllerFeishuQuestionCardButton {
   label: string
   questionId: string
   actionId: string
+  role: ControllerFeishuQuestionIntentRole
+  /** The visible button text (generic buttons show the raw label). */
+  text: string
   /** The `value` object the Feishu callback sends back. */
   value: {
     kind: typeof CONTROLLER_FEISHU_QUESTION_ACTION_KIND
@@ -126,10 +222,33 @@ export interface ControllerFeishuQuestionCardButton {
   }
 }
 
+/** One checkbox of a rendered multi-select question form. */
+export interface ControllerFeishuQuestionCardField {
+  name: string
+  label: string
+}
+
+/** The submit button of a rendered multi-select question form. */
+export interface ControllerFeishuQuestionSubmitButton {
+  name: string
+  actionId: string
+  text: string
+}
+
 /** The pure result of rendering one controller-question card. */
 export interface RenderedControllerFeishuQuestionCard {
   card: FeishuCardJson
+  /**
+   * `buttons`: a Card 1.0 option-button card (single-select, intent, ...);
+   * `form`: a Card 2.0 multi-select form; `custom`: no choices, text only.
+   */
+  mode: 'buttons' | 'form' | 'custom'
+  /** Single-select option buttons (empty for `form` / `custom`). */
   buttons: ControllerFeishuQuestionCardButton[]
+  /** Multi-select checker fields (empty unless `mode` is `form`). */
+  fields: ControllerFeishuQuestionCardField[]
+  /** Multi-select submit button (present only in `form` mode). */
+  submit?: ControllerFeishuQuestionSubmitButton
 }
 
 /** Input of one interactive card send. */
@@ -171,7 +290,11 @@ export type ControllerFeishuQuestionCallbackOutcome =
     actionId: string
     eventId: string
     questionId: string
-    label: string
+    /** The answered option labels (one for an option button, many for a form). */
+    labels: string[]
+    /** The first label, kept for the 08 single-select shape. */
+    label?: string
+    custom?: string
   }
   | { outcome: 'ignored'; reason: string; actionId?: string; eventId?: string }
   | { outcome: 'failed'; reason: string; actionId?: string; eventId?: string }
@@ -179,20 +302,28 @@ export type ControllerFeishuQuestionCallbackOutcome =
 /**
  * A callback handler that may decline a callback by returning `undefined`.
  * The pre-existing needs-human handler never returns `undefined`; this bridge
- * does so for every callback that is not a controller-question button, which
+ * does so for every callback that is not a controller-question action, which
  * is how the index composes the two over the one consumer.
  */
 export interface DeclinableCardCallbackHandler {
   handleEvent(raw: unknown): Promise<unknown>
 }
 
-/** The normalized fields of one controller-question card button click. */
+/** Which kind of card action one callback carried. */
+export type ControllerFeishuQuestionCallbackOperation = 'option' | 'submit'
+
+/** The normalized fields of one controller-question card callback. */
 export interface ControllerFeishuQuestionCallbackEvent {
   eventId: string
   chatId: string
   actionId: string
-  questionId: string
-  label: string
+  operation: ControllerFeishuQuestionCallbackOperation
+  /** The clicked option label (option callbacks only). */
+  label?: string
+  /** The question id carried by an option button (option callbacks only). */
+  questionId?: string
+  /** The raw form_values object of a multi-select form submit. */
+  formValues?: Record<string, unknown>
   operatorId?: string
   token?: string
   messageId?: string
@@ -214,25 +345,48 @@ export interface ControllerFeishuQuestionCardCallbackHandler {
   handleEvent(raw: unknown): Promise<ControllerFeishuQuestionCallbackOutcome | undefined>
 }
 
+/**
+ * The structural subset of the channel's validated inbound text the bridge
+ * reads for a custom answer. The real `ControllerFeishuInboundText` carries
+ * more fields; only these are needed to match the waiting question.
+ */
+export interface ControllerFeishuQuestionInboundText {
+  readonly chatId: string
+  readonly messageId: string
+  readonly text: string
+  readonly sessionId: string
+  readonly senderId?: string
+  readonly eventId?: string
+}
+
 /** What the Host registers on the `user-questions/request` waterfall. */
 export interface ControllerFeishuQuestionBridge extends ControllerFeishuQuestionCardCallbackHandler {
   /**
    * Answer one `user-questions/request` event, or delegate with `next()`.
    * @param request - the DSH user-question request event.
    * @param next - continue the waterfall to the ordinary DSH answerers.
-   * @returns the chosen answer, or whatever the rest of the waterfall returned.
+   * @returns the chosen answers, or whatever the rest of the waterfall returned.
    */
   handleRequest(
     request: ControllerFeishuQuestionRequest,
     next: ControllerFeishuQuestionNext,
   ): Promise<AskUserQuestionAnswer>
+  /**
+   * Treat one validated inbound text of the bound p2p as the custom answer of
+   * the waiting question in that session. Returns true when this bridge owned
+   * the message (the channel must not inject it as an ordinary human
+   * message), false when it was not a custom answer and must fall through.
+   * @param inbound - the channel's validated inbound text.
+   * @returns whether the text was consumed as a custom answer.
+   */
+  handleInboundText(inbound: ControllerFeishuQuestionInboundText): Promise<boolean>
   /** How many controller questions are awaiting a click right now. */
   pendingCount(): number
   /** Reject every pending question (plugin disposal) and forget the state. */
   dispose(): void
 }
 
-/** One pending controller question held while its card waits for a click. */
+/** One pending controller question held while its card waits for an answer. */
 interface PendingControllerQuestion {
   actionId: string
   sessionId: string
@@ -241,32 +395,88 @@ interface PendingControllerQuestion {
   labels: readonly string[]
   chatId: string
   createdAt: number
-  resolve: (answer: AskUserQuestionAnswer) => void
+  mode: 'single' | 'multi'
+  /** Whether an inbound text may answer this question as its `custom` value. */
+  acceptsCustom: boolean
+  /** The checkers of a multi-select form, in option order. */
+  formFields: readonly ControllerFeishuQuestionCardField[]
+  resolve: (item: AskUserQuestionAnswerItem) => void
   reject: (reason: unknown) => void
   release: () => void
 }
 
-/** The pure support check: one single-select question with options and no intent. */
+/**
+ * The pure support check.
+ *
+ * Every well-formed question shape the DSH contract allows is accepted: a
+ * single question or an ordered batch, single- or multi-select, optionless
+ * free-text questions, and the `plan-review` / `approval` intents. Malformed
+ * shapes (duplicate ids/labels, bad options, an intent whose named option is
+ * not offered) are left to DSH.
+ */
 export function controllerFeishuQuestionUnsupportedReason(
   questions: readonly AskUserQuestionItem[] | undefined,
 ): string | undefined {
   if (!Array.isArray(questions) || questions.length === 0) return 'no-questions'
-  if (questions.length !== 1) return 'multiple-questions'
-  const question = questions[0] as AskUserQuestionItem
-  if (question === null || typeof question !== 'object') return 'invalid-question'
-  if (question.multiSelect === true) return 'multi-select'
-  if (question.intent !== undefined) return 'intent-unsupported'
-  const options = question.options
-  if (!Array.isArray(options) || options.length === 0) return 'no-options'
-  const labels: string[] = []
-  for (const option of options) {
-    if (option === null || typeof option !== 'object' || typeof option.label !== 'string' || option.label.trim() === '') {
-      return 'invalid-option-label'
+  const ids = new Set<string>()
+  for (const raw of questions) {
+    if (raw === null || typeof raw !== 'object') return 'invalid-question'
+    const question = raw as AskUserQuestionItem
+    if (typeof question.id !== 'string' || question.id.trim() === '') return 'invalid-question'
+    if (typeof question.question !== 'string' || question.question.trim() === '') return 'invalid-question'
+    if (ids.has(question.id)) return 'duplicate-question-id'
+    ids.add(question.id)
+    const options = question.options
+    if (options !== undefined && !Array.isArray(options)) return 'invalid-options'
+    const labels = new Set<string>()
+    for (const option of options ?? []) {
+      if (
+        option === null
+        || typeof option !== 'object'
+        || typeof option.label !== 'string'
+        || option.label.trim() === ''
+      ) {
+        return 'invalid-option-label'
+      }
+      if (labels.has(option.label)) return 'duplicate-option-labels'
+      labels.add(option.label)
     }
-    labels.push(option.label)
+    if (question.intent !== undefined) {
+      const reason = intentUnsupportedReason(question.intent, labels, question.multiSelect === true)
+      if (reason !== undefined) return reason
+    }
   }
-  if (new Set(labels).size !== labels.length) return 'duplicate-option-labels'
   return undefined
+}
+
+/** Why one question's intent cannot be presented by this bridge. */
+function intentUnsupportedReason(
+  intent: AskUserQuestionIntent | undefined,
+  labels: ReadonlySet<string>,
+  multiSelect: boolean,
+): string | undefined {
+  if (intent === null || typeof intent !== 'object') return 'intent-unsupported'
+  const record = intent as unknown as Record<string, unknown>
+  if (record.kind === 'plan-review') {
+    if (multiSelect) return 'intent-unsupported'
+    if (typeof record.approve !== 'string' || !labels.has(record.approve)) return 'invalid-intent'
+    return undefined
+  }
+  if (record.kind === 'approval') {
+    if (multiSelect) return 'invalid-intent'
+    if (typeof record.approve !== 'string' || !labels.has(record.approve)) return 'invalid-intent'
+    if (typeof record.reject !== 'string' || !labels.has(record.reject)) return 'invalid-intent'
+    if (record.reject === record.approve) return 'invalid-intent'
+    if (record.remember !== undefined) {
+      if (record.remember === null || typeof record.remember !== 'object') return 'invalid-intent'
+      const remember = record.remember as Record<string, unknown>
+      if (typeof remember.approve !== 'string' || !labels.has(remember.approve)) return 'invalid-intent'
+      if (typeof remember.reject !== 'string' || !labels.has(remember.reject)) return 'invalid-intent'
+      if (remember.approve === remember.reject) return 'invalid-intent'
+    }
+    return undefined
+  }
+  return 'intent-unsupported'
 }
 
 /** True when this bridge takes the request over. */
@@ -286,6 +496,16 @@ export function controllerFeishuQuestionIdempotencyKey(actionId: string): string
   return `sa-cq-${createHash('sha256').update(actionId).digest('hex').slice(0, 24)}`
 }
 
+/** The `name` of the checkbox that carries option `index` of a form card. */
+export function controllerFeishuQuestionFormFieldName(index: number): string {
+  return `${CONTROLLER_FEISHU_QUESTION_FORM_FIELD_PREFIX}${index}`
+}
+
+/** The `name` (and callback `action_name`) of a form card's submit button. */
+export function controllerFeishuQuestionSubmitName(actionId: string): string {
+  return `${CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX}${actionId}`
+}
+
 /** The plain-text fallback of one question card (never rendered by the card transport). */
 export function controllerFeishuQuestionFallbackText(
   question: AskUserQuestionItem,
@@ -294,84 +514,232 @@ export function controllerFeishuQuestionFallbackText(
   return `${QUESTION_CARD_COPY[language].fallback}\n${question.question}`
 }
 
+/** The approve/reject meaning of one option of a question (presentation only). */
+export function controllerFeishuQuestionIntentRole(
+  question: AskUserQuestionItem,
+  label: string,
+): ControllerFeishuQuestionIntentRole {
+  const intent = question.intent
+  if (intent === undefined || question.multiSelect === true) return 'option'
+  if (intent.kind === 'plan-review') return label === intent.approve ? 'approve' : 'reject'
+  if (intent.kind === 'approval') {
+    if (label === intent.approve) return 'approve'
+    if (label === intent.reject) return 'reject'
+    if (intent.remember?.approve === label) return 'remember-approve'
+    if (intent.remember?.reject === label) return 'remember-reject'
+    return 'option'
+  }
+  return 'option'
+}
+
+/** A localised `display` string of an intent, falling back to English. */
+function localizedIntentCopy(
+  value: { readonly en: string; readonly [locale: string]: string } | undefined,
+  language: HostLanguage,
+): string | undefined {
+  if (value === undefined || value === null || typeof value !== 'object') return undefined
+  const preferred = language === 'zh' ? value.zh : value.en
+  if (typeof preferred === 'string' && preferred.trim() !== '') return preferred
+  if (typeof value.en === 'string' && value.en.trim() !== '') return value.en
+  return undefined
+}
+
 /**
- * Render one single-select controller question as a Feishu interactive card.
+ * Render one controller question as a Feishu interactive card.
  *
- * Pure: the same question, actionId and language always produce the same card
- * and button values. One button per option carries the raw option label, so
- * the clicked label is exactly the answer the DSH tool receives.
- * @param input - the question, its card actionId and the Host language.
- * @returns the Feishu card JSON and the buttons it encodes.
+ * Pure: the same question, actionId, progress and language always produce
+ * the same card and payload. Single-select questions (including the intents)
+ * use a Card 1.0 option-button card whose button value carries the raw option
+ * label; a multi-select question uses a Card 2.0 form with one `checker` per
+ * option and a submit button. An optionless question has no controls and is
+ * answered by replying in the chat.
+ * @param input - the question, its card actionId, the Host language and the
+ *   optional position of the question inside a multi-question request.
+ * @returns the Feishu card JSON and the controls it encodes.
  */
 export function renderControllerFeishuQuestionCard(input: {
   question: AskUserQuestionItem
   actionId: string
   language: HostLanguage
+  questionIndex?: number
+  questionCount?: number
 }): RenderedControllerFeishuQuestionCard {
   const { question, actionId, language } = input
   const copy = QUESTION_CARD_COPY[language]
-  const options = question.options ?? []
+  const questionIndex = input.questionIndex ?? 0
+  const questionCount = input.questionCount ?? 1
+  const intent = question.intent
+  const approvalDisplay = intent?.kind === 'approval' ? intent.display : undefined
+  const shownQuestion = localizedIntentCopy(approvalDisplay?.question, language) ?? question.question
+  const shownDetail = localizedIntentCopy(approvalDisplay?.detail, language) ?? question.detail
   const headerTitle = typeof question.header === 'string' && question.header.trim() !== ''
     ? question.header.trim()
-    : copy.title
-  const buttons: ControllerFeishuQuestionCardButton[] = options.map(option => ({
-    label: option.label,
-    questionId: question.id,
-    actionId,
-    value: {
-      kind: CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
-      actionId,
-      questionId: question.id,
-      label: option.label,
-    },
-  }))
-  const elements: Record<string, unknown>[] = [
-    { tag: 'markdown', content: question.question },
-  ]
-  if (typeof question.detail === 'string' && question.detail.trim() !== '') {
-    elements.push({ tag: 'markdown', content: question.detail })
+    : intent?.kind === 'plan-review'
+      ? copy.planReviewTitle
+      : intent?.kind === 'approval'
+        ? copy.approvalTitle
+        : copy.title
+  const options = question.options ?? []
+  const described = options.filter(option => (
+    typeof option.description === 'string' && option.description.trim() !== ''
+  ))
+  const progress = questionCount > 1 ? copy.progress(questionIndex + 1, questionCount) : undefined
+  const hint = intent?.kind === 'plan-review'
+    ? copy.planReviewHint
+    : intent?.kind === 'approval'
+      ? copy.approvalHint
+      : question.multiSelect === true && options.length > 0
+        ? copy.multiHint
+        : options.length === 0
+          ? copy.customOnlyHint
+          : copy.hint
+  const header = {
+    template: 'blue',
+    title: { tag: 'plain_text', content: headerTitle },
   }
-  const described = options.filter(option => typeof option.description === 'string' && option.description.trim() !== '')
+  const intro: Record<string, unknown>[] = [{ tag: 'markdown', content: shownQuestion }]
+  if (typeof shownDetail === 'string' && shownDetail.trim() !== '') {
+    intro.push({ tag: 'markdown', content: shownDetail })
+  }
+  if (progress !== undefined) intro.push({ tag: 'markdown', content: progress })
+  if (intent?.kind === 'approval' && intent.subject !== undefined && typeof intent.subject.name === 'string') {
+    intro.push({ tag: 'markdown', content: `**${copy.subject}**: ${intent.subject.name}` })
+  }
   if (described.length > 0) {
-    elements.push({
+    intro.push({
       tag: 'markdown',
       content: described
         .map(option => `**${option.label}** — ${(option.description as string).trim()}`)
         .join('\n'),
     })
   }
+
+  // Multi-select: a Card 2.0 form. Toggling a checker is client-side only;
+  // only the submit button produces a callback, carrying every checker state
+  // in form_value keyed by the checker `name`.
+  if (question.multiSelect === true && options.length > 0) {
+    const fields = options.map((option, index) => ({
+      name: controllerFeishuQuestionFormFieldName(index),
+      label: option.label,
+    }))
+    const submitName = controllerFeishuQuestionSubmitName(actionId)
+    const formElements: Record<string, unknown>[] = fields.map(field => ({
+      tag: 'checker',
+      name: field.name,
+      checked: false,
+      text: { tag: 'plain_text', content: field.label },
+    }))
+    formElements.push({
+      tag: 'button',
+      name: submitName,
+      text: { tag: 'plain_text', content: copy.submit },
+      type: 'primary_filled',
+      width: 'fill',
+      form_action_type: 'submit',
+    })
+    return {
+      card: {
+        schema: '2.0',
+        config: { update_multi: true, width_mode: 'default' },
+        header,
+        body: {
+          elements: [
+            ...intro,
+            { tag: 'form', name: 'controller-question-form', elements: formElements },
+            { tag: 'markdown', content: hint },
+          ],
+        },
+      },
+      mode: 'form',
+      buttons: [],
+      fields,
+      submit: { name: submitName, actionId, text: copy.submit },
+    }
+  }
+
+  // Single-select option buttons (including the intent presentations).
+  const buttons: ControllerFeishuQuestionCardButton[] = options.map(option => {
+    const role = controllerFeishuQuestionIntentRole(question, option.label)
+    return {
+      label: option.label,
+      questionId: question.id,
+      actionId,
+      role,
+      text: optionButtonContent(question, option.label, role, language, copy),
+      value: {
+        kind: CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
+        actionId,
+        questionId: question.id,
+        label: option.label,
+      },
+    }
+  })
+  const elements: Record<string, unknown>[] = [...intro]
   for (const button of buttons) {
     elements.push({
       tag: 'action',
       actions: [{
         tag: 'button',
-        text: { tag: 'plain_text', content: button.label },
-        type: 'default',
+        text: { tag: 'plain_text', content: button.text },
+        type: optionButtonType(button.role),
         value: button.value,
       }],
     })
   }
-  elements.push({ tag: 'markdown', content: copy.hint })
+  elements.push({ tag: 'markdown', content: hint })
   return {
     card: {
       config: { wide_screen_mode: false, update_multi: true },
-      header: {
-        template: 'blue',
-        title: { tag: 'plain_text', content: headerTitle },
-      },
+      header,
       elements,
     },
+    mode: buttons.length === 0 ? 'custom' : 'buttons',
     buttons,
+    fields: [],
   }
+}
+
+/** The visible text of one option button, made intent-aware. */
+function optionButtonContent(
+  question: AskUserQuestionItem,
+  label: string,
+  role: ControllerFeishuQuestionIntentRole,
+  language: HostLanguage,
+  copy: (typeof QUESTION_CARD_COPY)[HostLanguage],
+): string {
+  const intent = question.intent
+  if (role === 'approve') {
+    if (intent?.kind === 'approval') {
+      return localizedIntentCopy(intent.display?.approve, language) ?? `${copy.approve}: ${label}`
+    }
+    return `${copy.approve}: ${label}`
+  }
+  if (role === 'reject') {
+    if (intent?.kind === 'approval') return copy.reject
+    return `${copy.reject}: ${label}`
+  }
+  if (role === 'remember-approve') return `${copy.rememberApprove}: ${label}`
+  if (role === 'remember-reject') return `${copy.rememberReject}: ${label}`
+  return label
+}
+
+/** Feishu button `type` for one intent role. */
+function optionButtonType(role: ControllerFeishuQuestionIntentRole): 'default' | 'primary' | 'danger' {
+  if (role === 'approve' || role === 'remember-approve') return 'primary'
+  if (role === 'reject' || role === 'remember-reject') return 'danger'
+  return 'default'
 }
 
 /**
  * Inspect one `card.action.trigger` payload.
  *
- * Only a button action whose `action_value.kind` is this bridge's action
- * kind is a `match`; every other shape (including the needs-human kinds) is
- * `other`, so the composed handler hands it to the existing needs-human
- * handler unchanged.
+ * Only an action of this bridge is a `match`; every other shape (including
+ * the needs-human kinds) is `other`, so the composed handler hands it to the
+ * existing needs-human handler unchanged. Two shapes match:
+ *   - an option button whose `action_value` has this bridge's `kind`;
+ *   - a multi-select form submit: a button inside a form has `form_value`
+ *     (JSON, keyed by checker `name`) and its `action_name` is this bridge's
+ *     submit name, which carries the actionId.
  * @param raw - one parsed NDJSON line from the card consumer.
  * @returns the normalized event, `other`, or a readable invalid reason.
  */
@@ -381,6 +749,71 @@ export function parseControllerFeishuQuestionCallback(raw: unknown): ControllerF
   const inner = isRecord(raw.event) ? raw.event : raw
   const type = firstString(inner.type) ?? firstString(header?.event_type) ?? firstString(header?.type)
   if (type !== CONTROLLER_FEISHU_QUESTION_EVENT_TYPE) return { kind: 'other' }
+  const eventId = firstString(inner.event_id) ?? firstString(header?.event_id)
+  const chatId = firstString(inner.chat_id)
+  const actionTag = firstString(inner.action_tag)
+  const invalid = (reason: string, actionId?: string): ControllerFeishuQuestionCallbackParse => ({
+    kind: 'invalid',
+    reason,
+    ...(actionId === undefined ? {} : { actionId }),
+    ...(eventId === undefined ? {} : { eventId }),
+  })
+  const metadata = (): Pick<ControllerFeishuQuestionCallbackEvent, 'operatorId' | 'token' | 'messageId' | 'timestamp'> => {
+    const operatorId = firstString(inner.operator_id)
+      ?? (isRecord(inner.operator)
+        ? firstString(inner.operator.operator_id) ?? firstString(inner.operator.open_id)
+        : undefined)
+    const token = firstString(inner.token)
+    const messageId = firstString(inner.message_id)
+    const timestamp = firstString(inner.timestamp)
+    return {
+      ...(operatorId === undefined ? {} : { operatorId }),
+      ...(token === undefined ? {} : { token }),
+      ...(messageId === undefined ? {} : { messageId }),
+      ...(timestamp === undefined ? {} : { timestamp }),
+    }
+  }
+
+  // A multi-select form submit: the button's name carries the actionId, and
+  // form_value carries the checker states. Its action_value is not ours.
+  const formRaw = inner.form_value
+  if (formRaw !== undefined && formRaw !== null && formRaw !== '') {
+    const actionName = firstString(inner.action_name)
+    if (
+      actionName === undefined
+      || !actionName.startsWith(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX)
+    ) {
+      return { kind: 'other' }
+    }
+    const actionId = actionName.slice(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX.length)
+    if (actionId === '') return { kind: 'other' }
+    if (eventId === undefined) return invalid('the callback has no event_id', actionId)
+    if (chatId === undefined) return invalid('the callback has no chat_id', actionId)
+    if (actionTag !== undefined && actionTag !== 'button') {
+      return invalid(`the callback is a ${actionTag} action, not a button`, actionId)
+    }
+    let parsedForm: unknown = formRaw
+    if (typeof formRaw === 'string') {
+      try {
+        parsedForm = JSON.parse(formRaw) as unknown
+      } catch {
+        return invalid('form_value is not valid JSON', actionId)
+      }
+    }
+    if (!isRecord(parsedForm)) return invalid('form_value is not a JSON object', actionId)
+    return {
+      kind: 'match',
+      event: {
+        eventId,
+        chatId,
+        actionId,
+        operation: 'submit',
+        formValues: parsedForm,
+        ...metadata(),
+      },
+    }
+  }
+
   let value: unknown = inner.action_value
   if (typeof value === 'string') {
     try {
@@ -391,53 +824,36 @@ export function parseControllerFeishuQuestionCallback(raw: unknown): ControllerF
   }
   if (!isRecord(value) || value.kind !== CONTROLLER_FEISHU_QUESTION_ACTION_KIND) return { kind: 'other' }
 
-  const eventId = firstString(inner.event_id) ?? firstString(header?.event_id)
   const actionId = firstString(value.actionId)
   const questionId = firstString(value.questionId)
   const label = typeof value.label === 'string' && value.label !== '' ? value.label : undefined
-  const chatId = firstString(inner.chat_id)
-  const invalid = (reason: string): ControllerFeishuQuestionCallbackParse => ({
-    kind: 'invalid',
-    reason,
-    ...(actionId === undefined ? {} : { actionId }),
-    ...(eventId === undefined ? {} : { eventId }),
-  })
-  if (eventId === undefined) return invalid('the callback has no event_id')
-  if (chatId === undefined) return invalid('the callback has no chat_id')
+  if (eventId === undefined) return invalid('the callback has no event_id', actionId)
+  if (chatId === undefined) return invalid('the callback has no chat_id', actionId)
   if (actionId === undefined) return invalid('action_value has no actionId')
-  if (questionId === undefined) return invalid('action_value has no questionId')
-  if (label === undefined) return invalid('action_value has no label')
-  const actionTag = firstString(inner.action_tag)
+  if (questionId === undefined) return invalid('action_value has no questionId', actionId)
+  if (label === undefined) return invalid('action_value has no label', actionId)
   if (actionTag !== undefined && actionTag !== 'button') {
-    return invalid(`the callback is a ${actionTag} action, not a button`)
+    return invalid(`the callback is a ${actionTag} action, not a button`, actionId)
   }
-  const operatorId = firstString(inner.operator_id)
-    ?? (isRecord(inner.operator)
-      ? firstString(inner.operator.operator_id) ?? firstString(inner.operator.open_id)
-      : undefined)
-  const token = firstString(inner.token)
-  const messageId = firstString(inner.message_id)
-  const timestamp = firstString(inner.timestamp)
   return {
     kind: 'match',
     event: {
       eventId,
       chatId,
       actionId,
+      operation: 'option',
       questionId,
       label,
-      ...(operatorId === undefined ? {} : { operatorId }),
-      ...(token === undefined ? {} : { token }),
-      ...(messageId === undefined ? {} : { messageId }),
-      ...(timestamp === undefined ? {} : { timestamp }),
+      ...metadata(),
     },
   }
 }
 
 /**
  * Build the controller-question bridge: the `user-questions/request`
- * waterfall listener body plus the card-callback half the index composes in
- * front of the existing needs-human handler.
+ * waterfall listener body, the card-callback half the index composes in
+ * front of the existing needs-human handler, and the inbound-text handler
+ * the index registers on the channel's text extension point.
  */
 export function createControllerFeishuQuestionBridge(
   deps: ControllerFeishuQuestionsDeps,
@@ -449,14 +865,22 @@ export function createControllerFeishuQuestionBridge(
   const pendingByAction = new Map<string, PendingControllerQuestion>()
   const consumedActions = new Set<string>()
   const consumedEvents = new Set<string>()
+  const consumedInboundMessages = new Set<string>()
+  let disposed = false
 
-  const rememberConsumedEvent = (eventId: string): void => {
-    consumedEvents.add(eventId)
-    while (consumedEvents.size > CONTROLLER_FEISHU_QUESTION_CONSUMED_EVENT_LIMIT) {
-      const oldest = consumedEvents.values().next().value
+  const rememberBounded = (set: Set<string>, value: string, limit: number): void => {
+    set.add(value)
+    while (set.size > limit) {
+      const oldest = set.values().next().value
       if (oldest === undefined) break
-      consumedEvents.delete(oldest)
+      set.delete(oldest)
     }
+  }
+  const rememberConsumedEvent = (eventId: string): void => {
+    rememberBounded(consumedEvents, eventId, CONTROLLER_FEISHU_QUESTION_CONSUMED_EVENT_LIMIT)
+  }
+  const rememberConsumedAction = (actionId: string): void => {
+    rememberBounded(consumedActions, actionId, CONTROLLER_FEISHU_QUESTION_CONSUMED_ACTION_LIMIT)
   }
 
   const ignored = (
@@ -469,10 +893,15 @@ export function createControllerFeishuQuestionBridge(
     ...(ids.eventId === undefined ? {} : { eventId: ids.eventId }),
   })
 
+  const disposePending = (pending: PendingControllerQuestion): void => {
+    if (pendingByAction.get(pending.actionId) === pending) pendingByAction.delete(pending.actionId)
+    pending.release()
+  }
+
   /**
-   * Reclaim one pending action: remove it from the pending map, release its
-   * abort listener and (for the accepted click) add it to the consumed sets.
-   * Everything here is synchronous so two callbacks cannot both claim it.
+   * Reclaim one pending action: remove it from the pending map and release
+   * its abort listener. Everything here is synchronous so two callbacks
+   * cannot both claim it.
    */
   const takePending = (actionId: string): PendingControllerQuestion | undefined => {
     const pending = pendingByAction.get(actionId)
@@ -489,10 +918,112 @@ export function createControllerFeishuQuestionBridge(
     warn(`superagent-workbench: the controller Feishu question ${pending.questionId} was invalidated (${why}).`)
   }
 
+  /**
+   * One question of a (possibly multi-question) request: send its card, await
+   * its answer item, and leave nothing pending when it is settled, aborted,
+   * disposed or the card cannot be delivered.
+   */
+  async function askOneQuestion(
+    state: {
+      sessionId: string
+      chatId: string
+      questionCount: number
+      questionIndex: number
+    },
+    question: AskUserQuestionItem,
+    onCurrent: (pending: PendingControllerQuestion | undefined) => void,
+  ): Promise<{ kind: 'answer'; item: AskUserQuestionAnswerItem } | { kind: 'delegate' }> {
+    const labels = (question.options ?? []).map(option => option.label)
+    let actionId = newActionId()
+    if (typeof actionId !== 'string' || actionId.trim() === '') {
+      warn('superagent-workbench: the controller Feishu question bridge produced an empty actionId; leaving the question to DSH.')
+      return { kind: 'delegate' }
+    }
+    let attempts = 0
+    while (pendingByAction.has(actionId) || consumedActions.has(actionId)) {
+      attempts += 1
+      if (attempts > 100) {
+        warn('superagent-workbench: the controller Feishu question bridge could not produce a fresh actionId; leaving the question to DSH.')
+        return { kind: 'delegate' }
+      }
+      actionId = newActionId()
+    }
+
+    let resolveItem!: (item: AskUserQuestionAnswerItem) => void
+    let rejectItem!: (reason: unknown) => void
+    const itemPromise = new Promise<AskUserQuestionAnswerItem>((resolve, reject) => {
+      resolveItem = resolve
+      rejectItem = reject
+    })
+    // A rejection may race a failed send and never be awaited: keep it handled.
+    void itemPromise.catch(() => undefined)
+
+    const mode = question.multiSelect === true && labels.length > 0 ? 'multi' : 'single'
+    const pending: PendingControllerQuestion = {
+      actionId,
+      sessionId: state.sessionId,
+      questionId: question.id,
+      question,
+      labels,
+      chatId: state.chatId,
+      createdAt: now(),
+      mode,
+      acceptsCustom: question.intent?.kind !== 'approval',
+      formFields: mode === 'multi'
+        ? labels.map((label, index) => ({
+          name: controllerFeishuQuestionFormFieldName(index),
+          label,
+        }))
+        : [],
+      resolve: resolveItem,
+      reject: rejectItem,
+      release: () => undefined,
+    }
+    pendingByAction.set(actionId, pending)
+    onCurrent(pending)
+
+    let delivered = false
+    try {
+      const rendered = renderControllerFeishuQuestionCard({
+        question,
+        actionId,
+        language,
+        questionIndex: state.questionIndex,
+        questionCount: state.questionCount,
+      })
+      const result = await deps.sendCard({
+        chatId: state.chatId,
+        text: controllerFeishuQuestionFallbackText(question, language),
+        card: rendered.card,
+        idempotencyKey: controllerFeishuQuestionIdempotencyKey(actionId),
+      })
+      delivered = result.delivered === true
+      if (!delivered) {
+        warn(
+          `superagent-workbench: sending the controller Feishu question card failed: `
+            + `${result.detail ?? result.code ?? 'unknown error'}. Leaving the question to DSH.`,
+        )
+      }
+    } catch (error) {
+      warn(`superagent-workbench: sending the controller Feishu question card failed: ${errorText(error)}. Leaving the question to DSH.`)
+    }
+    if (!delivered) {
+      // No card was sent: release the pending action and let DSH answer it.
+      const current = pendingByAction.get(actionId)
+      if (current === pending) takePending(actionId)
+      onCurrent(undefined)
+      return { kind: 'delegate' }
+    }
+    const item = await itemPromise
+    onCurrent(undefined)
+    return { kind: 'answer', item }
+  }
+
   async function handleRequest(
     request: ControllerFeishuQuestionRequest,
     next: ControllerFeishuQuestionNext,
   ): Promise<AskUserQuestionAnswer> {
+    if (disposed) return next()
     const agent = request.agent
     if (agent === undefined) return next()
     const sessionId = agentSessionId(agent)
@@ -530,74 +1061,59 @@ export function createControllerFeishuQuestionBridge(
     // The binding was awaited: the request may have been cancelled meanwhile.
     if (request.signal?.aborted) return next()
 
-    const question = request.questions[0] as AskUserQuestionItem
-    const labels = (question.options ?? []).map(option => option.label)
-    let actionId = newActionId()
-    if (typeof actionId !== 'string' || actionId.trim() === '') {
-      warn('superagent-workbench: the controller Feishu question bridge produced an empty actionId; leaving the question to DSH.')
-      return next()
-    }
-    while (pendingByAction.has(actionId) || consumedActions.has(actionId)) actionId = newActionId()
-
-    let resolveAnswer!: (answer: AskUserQuestionAnswer) => void
-    let rejectAnswer!: (reason: unknown) => void
-    const answer = new Promise<AskUserQuestionAnswer>((resolve, reject) => {
-      resolveAnswer = resolve
-      rejectAnswer = reject
-    })
-    // A rejection may race a failed send and never be awaited: keep it handled.
-    void answer.catch(() => undefined)
-
-    const pending: PendingControllerQuestion = {
-      actionId,
-      sessionId,
-      questionId: question.id,
-      question,
-      labels,
-      chatId,
-      createdAt: now(),
-      resolve: resolveAnswer,
-      reject: rejectAnswer,
-      release: () => undefined,
-    }
-    pendingByAction.set(actionId, pending)
-
+    const questions = request.questions as readonly AskUserQuestionItem[]
     const signal = request.signal
-    if (signal !== undefined) {
-      const onAbort = (): void => {
-        if (pendingByAction.get(actionId) !== pending) return
-        failPending(pending, signal.reason ?? new Error('the user question was aborted'), 'request-aborted')
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-      pending.release = () => signal.removeEventListener('abort', onAbort)
-    }
+    const answers: AskUserQuestionAnswerItem[] = []
+    let current: PendingControllerQuestion | undefined
+    let aborted = false
 
-    let delivered = false
+    const invalidateCurrent = (reason: unknown, why: string): void => {
+      const pending = current
+      if (pending === undefined) return
+      current = undefined
+      if (pendingByAction.get(pending.actionId) !== pending) return
+      failPending(pending, reason, why)
+    }
+    const onAbort = (): void => {
+      aborted = true
+      invalidateCurrent(
+        signal?.reason ?? new Error('the user question was aborted'),
+        'request-aborted',
+      )
+    }
+    if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+
     try {
-      const rendered = renderControllerFeishuQuestionCard({ question, actionId, language })
-      const result = await deps.sendCard({
-        chatId,
-        text: controllerFeishuQuestionFallbackText(question, language),
-        card: rendered.card,
-        idempotencyKey: controllerFeishuQuestionIdempotencyKey(actionId),
-      })
-      delivered = result.delivered === true
-      if (!delivered) {
-        warn(
-          `superagent-workbench: sending the controller Feishu question card failed: `
-            + `${result.detail ?? result.code ?? 'unknown error'}. Leaving the question to DSH.`,
+      for (let index = 0; index < questions.length; index += 1) {
+        if (aborted || signal?.aborted) {
+          throw signal?.reason ?? new Error('the user question was aborted')
+        }
+        if (disposed) throw new Error('the controller Feishu question bridge was disposed')
+        const outcome = await askOneQuestion(
+          { sessionId, chatId, questionCount: questions.length, questionIndex: index },
+          questions[index] as AskUserQuestionItem,
+          pending => { current = pending },
         )
+        if (outcome.kind === 'delegate') {
+          if (aborted || signal?.aborted) {
+            throw signal?.reason ?? new Error('the user question was aborted')
+          }
+          return next()
+        }
+        answers.push(outcome.item)
+        current = undefined
       }
-    } catch (error) {
-      warn(`superagent-workbench: sending the controller Feishu question card failed: ${errorText(error)}. Leaving the question to DSH.`)
+      if (aborted || signal?.aborted) {
+        throw signal?.reason ?? new Error('the user question was aborted')
+      }
+      return { answers }
+    } finally {
+      if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+      if (current !== undefined) {
+        disposePending(current)
+        current = undefined
+      }
     }
-    if (!delivered) {
-      // No card was sent: release the pending action and let DSH answer it.
-      const current = pendingByAction.get(actionId)
-      if (current === pending) takePending(actionId)
-      return next()
-    }
-    return await answer
   }
 
   async function handleEvent(raw: unknown): Promise<ControllerFeishuQuestionCallbackOutcome | undefined> {
@@ -637,27 +1153,91 @@ export function createControllerFeishuQuestionBridge(
     const pending = pendingByAction.get(event.actionId)
     if (pending === undefined) return ignored('unknown-action', ids)
     if (pending.chatId !== event.chatId) return ignored('chat-does-not-match-action', ids)
-    if (pending.questionId !== event.questionId) return ignored('question-does-not-match-action', ids)
-    if (!pending.labels.includes(event.label)) return ignored('label-is-not-an-option', ids)
+
+    let item: AskUserQuestionAnswerItem
+    if (event.operation === 'option') {
+      if (pending.mode === 'multi') return ignored('form-submission-required', ids)
+      if (pending.questionId !== event.questionId) return ignored('question-does-not-match-action', ids)
+      const label = event.label
+      if (label === undefined || !pending.labels.includes(label)) {
+        return ignored('label-is-not-an-option', ids)
+      }
+      item = { id: pending.questionId, selected: [label] }
+    } else {
+      if (pending.mode !== 'multi') return ignored('not-a-multi-select-question', ids)
+      const chosen = pending.formFields
+        .filter(field => isCheckedFormValue(event.formValues?.[field.name]))
+        .map(field => field.label)
+      if (chosen.length === 0) return ignored('no-selection', ids)
+      item = { id: pending.questionId, selected: chosen }
+    }
 
     // Claim synchronously: after this point the action can never answer again.
     const claimed = takePending(event.actionId)
     if (claimed === undefined) return ignored('action-already-consumed', ids)
-    consumedActions.add(event.actionId)
+    rememberConsumedAction(event.actionId)
     rememberConsumedEvent(event.eventId)
-    claimed.resolve({
-      answers: [{ id: claimed.questionId, selected: [event.label] }],
-    })
+    claimed.resolve(item)
     return {
       outcome: 'answered',
       actionId: event.actionId,
       eventId: event.eventId,
       questionId: claimed.questionId,
-      label: event.label,
+      labels: [...item.selected],
+      ...(item.selected[0] === undefined ? {} : { label: item.selected[0] }),
     }
   }
 
+  async function handleInboundText(inbound: ControllerFeishuQuestionInboundText): Promise<boolean> {
+    if (inbound === null || typeof inbound !== 'object') return false
+    const chatId = typeof inbound.chatId === 'string' ? inbound.chatId.trim() : ''
+    const sessionId = typeof inbound.sessionId === 'string' ? inbound.sessionId.trim() : ''
+    const messageId = typeof inbound.messageId === 'string' ? inbound.messageId.trim() : ''
+    const text = typeof inbound.text === 'string' ? inbound.text.trim() : ''
+    if (chatId === '' || sessionId === '' || text === '') return false
+    // The channel's durable ledger already claimed this message_id; a replay
+    // that reaches us again must still be owned (not injected as a new turn).
+    if (messageId !== '' && consumedInboundMessages.has(messageId)) return true
+
+    const findCandidate = (): PendingControllerQuestion | undefined => {
+      for (const pending of pendingByAction.values()) {
+        if (!pending.acceptsCustom) continue
+        if (pending.chatId === chatId && pending.sessionId === sessionId) return pending
+      }
+      return undefined
+    }
+
+    if (findCandidate() === undefined) return false
+
+    // The text handler is only invoked for a validated inbound message, but
+    // the binding is read fresh here too so an unbind applies at once.
+    let binding: ControllerFeishuBinding | undefined
+    try {
+      binding = await deps.binding()
+    } catch (error) {
+      warn(`superagent-workbench: reading the controller Feishu binding for a custom answer failed: ${errorText(error)}`)
+      return false
+    }
+    if (binding === undefined || binding.kind !== 'p2p') return false
+    if (binding.conversation?.chatId !== chatId) return false
+
+    const pending = findCandidate()
+    if (pending === undefined) return false
+    if (pendingByAction.get(pending.actionId) !== pending) return false
+    if (messageId !== '' && consumedInboundMessages.has(messageId)) return true
+
+    // Claim synchronously before resolving: a second text (or a card click)
+    // can never answer the same question twice.
+    pendingByAction.delete(pending.actionId)
+    pending.release()
+    rememberConsumedAction(pending.actionId)
+    if (messageId !== '') rememberBounded(consumedInboundMessages, messageId, CONTROLLER_FEISHU_QUESTION_CONSUMED_ACTION_LIMIT)
+    pending.resolve({ id: pending.questionId, selected: [], custom: text })
+    return true
+  }
+
   function dispose(): void {
+    disposed = true
     for (const pending of [...pendingByAction.values()]) {
       failPending(pending, new Error('the controller Feishu question bridge was disposed'), 'bridge-disposed')
     }
@@ -666,9 +1246,22 @@ export function createControllerFeishuQuestionBridge(
   return {
     handleRequest,
     handleEvent,
+    handleInboundText,
     pendingCount: () => pendingByAction.size,
     dispose,
   }
+}
+
+/** True when a form checker value means the option is selected. */
+function isCheckedFormValue(value: unknown): boolean {
+  if (value === true) return true
+  if (typeof value === 'string') return value === 'true' || value === '1' || value === 'checked'
+  if (typeof value === 'number') return value === 1
+  if (isRecord(value)) {
+    if (value.checked === true) return true
+    if (isCheckedFormValue(value.value)) return true
+  }
+  return false
 }
 
 /**
@@ -678,7 +1271,7 @@ export function createControllerFeishuQuestionBridge(
  * Handlers are tried in order; the first one that returns a defined outcome
  * owns the callback. `undefined` means "not mine, offer it to the next
  * handler". This bridge's handler returns `undefined` for every callback that
- * is not a controller-question button, so the needs-human handler behind it
+ * is not a controller-question action, so the needs-human handler behind it
  * keeps receiving the same callbacks it always did.
  *
  * The consumer only awaits `handleEvent` and ignores its value, so the
