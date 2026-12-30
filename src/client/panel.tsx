@@ -18,6 +18,9 @@ import {
   WorkspaceClientError,
   isMajorRepairRequestRow,
   needYouKind,
+  readControllerFeishuBindingBind,
+  readControllerFeishuBindingStatus,
+  readControllerFeishuBindingUnbind,
   readControllerSession,
   readDomainLeadBinding,
   readInitClaim,
@@ -33,6 +36,7 @@ import {
   readWorkspacePanelAuthority,
 } from './api.js'
 import type {
+  ControllerFeishuBindingStatusResult,
   DomainLeadBindingView,
   DomainLeadChoice,
   NeedYouKind,
@@ -1778,6 +1782,369 @@ function QuietHoursSection({ sessionId, run, t }: {
   )
 }
 
+/**
+ * The Controller-only Feishu channel binding management entry
+ * (controller-feishu-channel/04).
+ *
+ * Uses the three 03 binding-management actions through the existing
+ * `superagent-workspace` run bridge only (there is no read route and no second
+ * command channel). It reads the current binding plus the dedicated bot's p2p
+ * candidates and writes bind / rebind / unbind; every successful write re-reads
+ * the status so the section always shows what the Host persisted. The parent
+ * mounts it only for the controller Session, so any other role neither renders
+ * the section nor sends its status read.
+ * @param props - the controller Session, the panel command runner and translator.
+ * @returns the controller Feishu channel binding section.
+ */
+function ControllerFeishuBindingSection({ sessionId, run, t }: {
+  sessionId: string
+  run: WorkspacePanelProps['run']
+  t: Translator
+}): ReactNode {
+  const [status, setStatus] = useState<ControllerFeishuBindingStatusResult | undefined>()
+  const [loaded, setLoaded] = useState(false)
+  const [readError, setReadError] = useState<PanelError | undefined>()
+  const [writeError, setWriteError] = useState<PanelError | undefined>()
+  const [notice, setNotice] = useState<string | undefined>()
+  const [busy, setBusy] = useState<'bind' | 'unbind' | 'reload' | undefined>()
+  const [selectedChatId, setSelectedChatId] = useState<string | undefined>()
+  const busyRef = useRef(false)
+
+  /** Apply one status result and keep the selection on a still-listed candidate. */
+  const applyStatus = useCallback((next: ControllerFeishuBindingStatusResult): void => {
+    setStatus(next)
+    setSelectedChatId((current) => {
+      if (current !== undefined && next.candidates.some(candidate => candidate.chatId === current)) {
+        return current
+      }
+      const boundChatId = next.bound ? next.binding?.chatId : undefined
+      if (boundChatId !== undefined && next.candidates.some(candidate => candidate.chatId === boundChatId)) {
+        return boundChatId
+      }
+      return next.candidates[0]?.chatId
+    })
+  }, [])
+
+  const fetchStatus = useCallback(async (): Promise<ControllerFeishuBindingStatusResult> => (
+    readControllerFeishuBindingStatus(await run(sessionId, { action: 'controller-feishu-binding-status' }))
+  ), [run, sessionId])
+
+  useEffect(() => {
+    let active = true
+    setStatus(undefined)
+    setLoaded(false)
+    setReadError(undefined)
+    setWriteError(undefined)
+    setNotice(undefined)
+    setBusy(undefined)
+    setSelectedChatId(undefined)
+    busyRef.current = false
+    void (async () => {
+      try {
+        const next = await fetchStatus()
+        if (!active) return
+        applyStatus(next)
+        setReadError(undefined)
+      } catch (caught) {
+        if (active) setReadError(errorOf(caught))
+      } finally {
+        if (active) setLoaded(true)
+      }
+    })()
+    return () => { active = false }
+  }, [applyStatus, fetchStatus])
+
+  /** Re-read the status after a write; a failed refresh keeps the last shown facts. */
+  const refreshStatus = async (): Promise<void> => {
+    try {
+      applyStatus(await fetchStatus())
+      setReadError(undefined)
+    } catch (caught) {
+      setReadError(errorOf(caught))
+    }
+  }
+
+  const bind = async (): Promise<void> => {
+    if (busyRef.current || selectedChatId === undefined) return
+    const chatId = selectedChatId
+    const rebinding = status?.bound === true
+    busyRef.current = true
+    setBusy('bind')
+    setWriteError(undefined)
+    setNotice(undefined)
+    try {
+      readControllerFeishuBindingBind(
+        await run(sessionId, { action: 'controller-feishu-binding-bind', chatId }),
+      )
+      await refreshStatus()
+      setNotice(t(rebinding ? 'feishuBinding.reboundNotice' : 'feishuBinding.boundNotice'))
+    } catch (caught) {
+      setWriteError(errorOf(caught))
+    } finally {
+      busyRef.current = false
+      setBusy(undefined)
+    }
+  }
+
+  const unbind = async (): Promise<void> => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy('unbind')
+    setWriteError(undefined)
+    setNotice(undefined)
+    try {
+      readControllerFeishuBindingUnbind(
+        await run(sessionId, { action: 'controller-feishu-binding-unbind' }),
+      )
+      await refreshStatus()
+      setNotice(t('feishuBinding.unboundNotice'))
+    } catch (caught) {
+      setWriteError(errorOf(caught))
+    } finally {
+      busyRef.current = false
+      setBusy(undefined)
+    }
+  }
+
+  const reload = async (): Promise<void> => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy('reload')
+    setWriteError(undefined)
+    setNotice(undefined)
+    try {
+      await refreshStatus()
+    } finally {
+      busyRef.current = false
+      setBusy(undefined)
+    }
+  }
+
+  const errorText = (error: PanelError): string => (
+    'key' in error ? t(error.key, error.params) : error.text
+  )
+  const candidates = status?.candidates ?? []
+  const binding = status?.bound === true ? status.binding : undefined
+  const selectedCandidate = candidates.some(candidate => candidate.chatId === selectedChatId)
+  const disabled = busy !== undefined
+  const stateHint = status === undefined || binding !== undefined
+    ? undefined
+    : status.state === 'unbound'
+      ? t('feishuBinding.state.unbound')
+      : status.state === 'unset'
+        ? t('feishuBinding.state.unset')
+        : t('feishuBinding.state.unusable')
+
+  return (
+    <section
+      data-controller-feishu-binding
+      data-controller-feishu-binding-state={status?.state}
+      data-controller-feishu-binding-busy={busy}
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ fontWeight: 600 }}>{t('feishuBinding.title')}</div>
+        <button
+          type="button"
+          data-controller-feishu-binding-reload
+          disabled={disabled || !loaded}
+          onClick={() => { void reload() }}
+          style={secondaryButton}
+        >
+          {busy === 'reload' ? t('feishuBinding.reloading') : t('feishuBinding.reload')}
+        </button>
+      </div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('feishuBinding.hint')}</div>
+      {!loaded
+        ? (
+          <div data-controller-feishu-binding-loading style={{ color: labelSecondary, fontSize: 12 }}>
+            {t('feishuBinding.loading')}
+          </div>
+        )
+        : (
+          <>
+            {readError === undefined
+              ? null
+              : (
+                <div
+                  role="alert"
+                  data-controller-feishu-binding-read-error
+                  style={{ color: danger, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                >
+                  {t('feishuBinding.readError', { message: errorText(readError) })}
+                </div>
+              )}
+            {status === undefined
+              ? null
+              : (
+                <div data-controller-feishu-binding-body>
+                  <div data-controller-feishu-binding-current style={{ fontSize: 12, marginBottom: 8 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 2 }}>{t('feishuBinding.current')}</div>
+                    {binding === undefined
+                      ? (
+                        <div data-controller-feishu-binding-unbound>
+                          <div data-controller-feishu-binding-unbound-label style={{ fontWeight: 600 }}>
+                            {t('feishuBinding.unbound')}
+                          </div>
+                          {stateHint === undefined
+                            ? null
+                            : (
+                              <div data-controller-feishu-binding-state-hint style={{ color: labelSecondary }}>
+                                {stateHint}
+                              </div>
+                            )}
+                          {status.unboundReason === undefined
+                            ? null
+                            : (
+                              <div
+                                data-controller-feishu-binding-reason
+                                style={{ color: labelSecondary, overflowWrap: 'anywhere' }}
+                              >
+                                {t('feishuBinding.reason', { message: status.unboundReason })}
+                              </div>
+                            )}
+                        </div>
+                      )
+                      : (
+                        <div data-controller-feishu-binding-bound>
+                          <div data-controller-feishu-binding-chat-id style={{ overflowWrap: 'anywhere' }}>
+                            {t('feishuBinding.boundChat', { chatId: binding.chatId })}
+                          </div>
+                          <div
+                            data-controller-feishu-binding-profile
+                            style={{ color: labelSecondary, overflowWrap: 'anywhere' }}
+                          >
+                            {t('feishuBinding.boundProfile', { profile: binding.profile })}
+                          </div>
+                          <div data-controller-feishu-binding-bound-at style={{ color: labelSecondary }}>
+                            {t('feishuBinding.boundAt', {
+                              at: binding.boundAt,
+                              source: t(`feishuBinding.source.${binding.source}`),
+                            })}
+                          </div>
+                        </div>
+                      )}
+                  </div>
+
+                  <div data-controller-feishu-binding-candidates-section style={{ fontSize: 12 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 2 }}>{t('feishuBinding.candidates')}</div>
+                    <div style={{ color: labelSecondary, marginBottom: 4 }}>{t('feishuBinding.candidatesHint')}</div>
+                    {status.candidatesError !== undefined
+                      ? (
+                        <div
+                          role="alert"
+                          data-controller-feishu-binding-candidates-error
+                          style={{ color: danger, overflowWrap: 'anywhere' }}
+                        >
+                          {t('feishuBinding.candidatesError', { message: status.candidatesError.message })}
+                        </div>
+                      )
+                      : candidates.length === 0
+                        ? (
+                          <div data-controller-feishu-binding-no-candidates style={{ color: labelSecondary }}>
+                            {t('feishuBinding.noCandidates')}
+                          </div>
+                        )
+                        : (
+                          <div
+                            data-controller-feishu-binding-candidates
+                            style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+                          >
+                            {candidates.map((candidate) => {
+                              const current = binding?.chatId === candidate.chatId
+                              return (
+                                <label
+                                  key={candidate.chatId}
+                                  data-controller-feishu-binding-candidate={candidate.chatId}
+                                  data-controller-feishu-binding-candidate-current={current ? 'true' : undefined}
+                                  style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}
+                                >
+                                  <input
+                                    type="radio"
+                                    name={`controller-feishu-binding-candidate-${sessionId}`}
+                                    value={candidate.chatId}
+                                    checked={selectedChatId === candidate.chatId}
+                                    disabled={disabled}
+                                    onChange={() => setSelectedChatId(candidate.chatId)}
+                                    aria-label={t('feishuBinding.candidateAria', { chatId: candidate.chatId })}
+                                  />
+                                  <span style={{ overflowWrap: 'anywhere' }}>
+                                    {candidate.name === undefined
+                                      ? candidate.chatId
+                                      : `${candidate.name} · ${candidate.chatId}`}
+                                  </span>
+                                  {current
+                                    ? (
+                                      <span data-controller-feishu-binding-current-mark style={featureStateBadge}>
+                                        {t('feishuBinding.currentMark')}
+                                      </span>
+                                    )
+                                    : null}
+                                </label>
+                              )
+                            })}
+                          </div>
+                        )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                    <button
+                      type="button"
+                      data-controller-feishu-binding-submit
+                      data-controller-feishu-binding-submit-action={status.bound ? 'rebind' : 'bind'}
+                      disabled={disabled || !selectedCandidate}
+                      onClick={() => { void bind() }}
+                      style={secondaryButton}
+                    >
+                      {busy === 'bind'
+                        ? t('feishuBinding.binding')
+                        : status.bound
+                          ? t('feishuBinding.rebind')
+                          : t('feishuBinding.bind')}
+                    </button>
+                    {status.bound
+                      ? (
+                        <button
+                          type="button"
+                          data-controller-feishu-binding-unbind
+                          disabled={disabled}
+                          onClick={() => { void unbind() }}
+                          style={quietButton}
+                        >
+                          {busy === 'unbind' ? t('feishuBinding.unbinding') : t('feishuBinding.unbind')}
+                        </button>
+                      )
+                      : null}
+                  </div>
+                </div>
+              )}
+            {writeError === undefined
+              ? null
+              : (
+                <div
+                  role="alert"
+                  data-controller-feishu-binding-write-error
+                  style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}
+                >
+                  {t('feishuBinding.writeError', { message: errorText(writeError) })}
+                </div>
+              )}
+            {notice === undefined
+              ? null
+              : (
+                <div
+                  data-controller-feishu-binding-notice
+                  style={{ color: labelSecondary, fontSize: 12, marginTop: 4 }}
+                >
+                  {notice}
+                </div>
+              )}
+          </>
+        )}
+    </section>
+  )
+}
+
 /** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
 interface NeedYouAnswerUiState {
   open: boolean
@@ -3331,7 +3698,17 @@ export function WorkspacePanel({
         : null}
 
       {activeRole === 'controller' && sessionId !== undefined && sessionId !== ''
-        ? <QuietHoursSection sessionId={sessionId} run={run} t={t} />
+        ? (
+          <>
+            <ControllerFeishuBindingSection
+              key={`feishu-binding-${sessionId}`}
+              sessionId={sessionId}
+              run={run}
+              t={t}
+            />
+            <QuietHoursSection sessionId={sessionId} run={run} t={t} />
+          </>
+        )
         : null}
 
       {activeRole === 'domain-lead' || activeRole === 'legacy'
