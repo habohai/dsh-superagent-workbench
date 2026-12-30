@@ -7,7 +7,7 @@
  *   send decision card (title + four lines + 2x2 buttons)
  *   -> stderr ready marker -> stdout callback NDJSON
  *   -> queue-mode prompt into the Portfolio Controller Session -> card update
- *   -> "see details" posts the detailed version into the same chat exactly once
+ *   -> "see details" sends the detailed card version into the same chat exactly once
  *
  * It also proves the detail send is idempotent across a redelivered event and a
  * consumer reconnect, that the detail click never prompts the controller, and
@@ -130,8 +130,9 @@ async function contactLookups() {
  * the grid change is still on its own task branch and after it lands.
  */
 function decisionCardButtons(card, label) {
-  const actionRows = card.elements.filter(element => element.tag === 'action')
-  const gridRows = card.elements.filter(element => element.tag === 'column_set')
+  const elements = card.elements ?? card.body?.elements ?? []
+  const actionRows = elements.filter(element => element.tag === 'action')
+  const gridRows = elements.filter(element => element.tag === 'column_set')
   assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
   if (gridRows.length > 0) {
     assert.equal(gridRows.length, 2, `${label}: two button rows`)
@@ -151,10 +152,17 @@ function decisionCardButtons(card, label) {
       `${label}: all rows share the same column edges`,
     )
     return gridRows.flatMap(row => row.columns.flatMap(column => column.elements))
+      .map(button => withButtonValue(button))
   }
   assert.equal(actionRows.length, 2, `${label}: two button rows`)
   assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
-  return actionRows.flatMap(row => row.actions ?? [])
+  return actionRows.flatMap(row => row.actions ?? []).map(button => withButtonValue(button))
+}
+
+/** Card 2.0 buttons carry their callback payload in `behaviors[0].value`. */
+function withButtonValue(button) {
+  if (button.value !== undefined) return button
+  return { ...button, value: button.behaviors?.[0]?.value }
 }
 
 /** One escalated human decision request: the only production needs-human event. */
@@ -470,7 +478,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   const card = JSON.parse(send.stdin)
   assert.equal('zh_cn' in card, false, 'a card payload is not the post JSON envelope')
   assert.equal(card.header.title.content, 'Choose the write scope')
-  assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   const buttons = decisionCardButtons(card, 'decision card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
@@ -478,7 +486,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(buttons[0].type, 'primary')
   assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
   assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
-  const body = card.elements[0].content
+  const body = card.body.elements[0].content
   assert.deepEqual(body.split('\n'), [
     '**What you need to decide:** Allow src/outside-scope.ts?',
     '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
@@ -536,17 +544,17 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(hostFlagValue(api.args, '--data'), '-')
   const update = JSON.parse(api.stdin)
   assert.equal(update.token, CALLBACK_TOKEN)
-  assert.deepEqual(update.card.open_ids, [OPERATOR])
-  assert.match(update.card.elements[0].content, /Selected:/u)
-  assert.match(update.card.elements[0].content, /Act on the suggestion/u)
+  assert.equal(update.card.schema, '2.0')
+  assert.match(update.card.body.elements[0].content, /Selected:/u)
+  assert.match(update.card.body.elements[0].content, /Act on the suggestion/u)
   assert.match(
-    update.card.elements[0].content,
+    update.card.body.elements[0].content,
     new RegExp(`^Operator: ${OPERATOR_NAME} · `, 'mu'),
     'the selected card body shows the resolved display name',
   )
-  assert.equal(update.card.elements[0].content.includes(OPERATOR), false,
+  assert.equal(update.card.body.elements[0].content.includes(OPERATOR), false,
     'the selected card body never shows the raw open_id')
-  assert.equal(update.card.elements[0].content.includes('operator_id'), false)
+  assert.equal(update.card.body.elements[0].content.includes('operator_id'), false)
   const updatedButtons = decisionCardButtons(update.card, 'answered card')
   assert.equal(updatedButtons.length, 4)
   assert.equal(updatedButtons.every(button => button.disabled === true), true, 'every button is disabled')
@@ -565,7 +573,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(consumed.messageId, 'om_card_host_sent')
 })
 
-test('fake lark-cli: "see details" posts the detailed version once and never prompts', async () => {
+test('fake lark-cli: "see details" sends the detailed card version once and never prompts', async () => {
   const event = decisionEvent('hd-host-02', 1, 'Choose the second scope')
   const published = await sender.publish(event)
   assert.equal(published.results[0].outcome, 'sent')
@@ -577,26 +585,31 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   assert.ok(detailButton, 'the card offers the detail button')
   const actionId = detailButton.value.actionId
 
+  const cardSendsBefore = (await cardSends()).length
+  const postSendsBefore = (await postSends()).length
   await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId))}\n`, 'utf8')
-  await waitFor(async () => (await postSends()).length === 1, 'the detail message')
+  await waitFor(async () => (await cardSends()).length === cardSendsBefore + 1, 'the detail card')
 
-  const detail = await postSends()
-  assert.equal(detail.length, 1, 'the detailed version is a text post in the same conversation')
-  const post = detail[0]
-  assert.equal(hostFlagValue(post.args, '--as'), 'bot')
-  assert.equal(hostFlagValue(post.args, '--chat-id'), CHAT)
-  assert.equal(hostFlagValue(post.args, '--content'), '-')
-  assert.equal(post.args.includes('--markdown'), false)
-  const payload = JSON.parse(post.stdin)
-  assert.equal(payload.zh_cn.title, 'Choose the second scope · details', 'the detail heading is the post title')
-  const text = payload.zh_cn.content[0][0].text
+  const detail = await cardSends()
+  const detailSend = detail.at(-1)
+  assert.equal(detail.length, cardSendsBefore + 1, 'the detailed version is one card in the same conversation')
+  assert.equal(hostFlagValue(detailSend.args, '--as'), 'bot')
+  assert.equal(hostFlagValue(detailSend.args, '--chat-id'), CHAT)
+  assert.equal(hostFlagValue(detailSend.args, '--msg-type'), 'interactive')
+  assert.equal(hostFlagValue(detailSend.args, '--content'), '-')
+  assert.equal(detailSend.args.includes('--markdown'), false)
+  const payload = JSON.parse(detailSend.stdin)
+  assert.equal(payload.header.title.content, 'Choose the second scope · details', 'the detail heading is the card header')
+  assert.equal(payload.schema, '2.0')
+  assert.deepEqual(payload.config, { update_multi: true, width_mode: 'default' })
+  const text = payload.body.elements[0].content
   assert.match(text, /^- \*\*Ticket:\*\* `demo\/02-second`/mu, 'the detail names the ticket number')
   assert.match(text, /^- \*\*Why:\*\* /mu)
   assert.match(text, /^- \*\*Handling record:\*\*$/mu)
   assert.match(text, /^ {2}- latest execution: #4 failed/mu)
   assert.match(text, /^ {2}- unresolved: Confirm the stale fixture before closing\./mu)
   assert.match(text, /^ {2}- needs you: answer/mu)
-  const detailKey = hostFlagValue(post.args, '--idempotency-key')
+  const detailKey = hostFlagValue(detailSend.args, '--idempotency-key')
   assert.ok(detailKey !== undefined && detailKey.length <= 50)
 
   assert.equal(
@@ -614,7 +627,8 @@ test('fake lark-cli: "see details" posts the detailed version once and never pro
   await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId))}\n`, 'utf8')
   await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId, { event_id: 'evt-card-host-detail-2' }))}\n`, 'utf8')
   await new Promise(resolve => setTimeout(resolve, 600))
-  assert.equal((await postSends()).length, 1, 'the same request never sends the detail twice')
+  assert.equal((await cardSends()).length, cardSendsBefore + 1, 'the same request never sends the detail twice')
+  assert.equal((await postSends()).length, postSendsBefore, 'the detail never falls back to the post text path')
   const stored = (await readState()).cardActions[actionId]
   assert.equal(stored.detail.sends.filter(entry => entry.sent === true).length, 1)
   assert.equal(stored.consumed, undefined, 'a detail click leaves the choice buttons usable')
@@ -630,13 +644,13 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   assert.equal(sends.length, before + 1, 'the repair request is its own card')
   const card = JSON.parse(sends.at(-1).stdin)
   assert.equal(card.header.title.content, 'Allow the extra write scope')
-  assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   const buttons = decisionCardButtons(card, 'repair card')
   assert.equal(buttons.length, 4)
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
-  assert.deepEqual(card.elements[0].content.split('\n'), [
+  assert.deepEqual(card.body.elements[0].content.split('\n'), [
     '**What you need to decide:** May this repair touch code outside the ticket write scope?',
     '**Why this needs you now:** Without it the rerun is refused again.',
     '**My recommendation:** Widen this one scope, then let the Domain Lead close it.',
@@ -705,7 +719,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.equal(sends.length, cardsBefore + 1, 'the real lark-cli delivered one authorization card')
   const card = JSON.parse(sends.at(-1).stdin)
   assert.equal(card.header.title.content, 'A requirement needs a run — authorize?', 'the system-written title is the header')
-  const body = card.elements[0].content.split('\n')
+  const body = card.body.elements[0].content.split('\n')
   assert.equal(body.length, 4, 'exactly four Markdown lines, one per written line')
   assert.deepEqual(body.filter(line => line.startsWith('**')), [
     '**What you need to decide:** A requirement is ready and needs one run. Authorize it now?',
@@ -808,12 +822,17 @@ test('the real observer turns an unauthorized feature into one authorization car
   // the same chat, once.
   const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
   assert.ok(detailButton, 'the authorization card offers the detail button')
+  const cardsBeforeDetail = (await cardSends()).length
   const postsBefore = (await postSends()).length
   const choiceMessagesBefore = (await controllerChoiceMessages(detailButton.value.actionId)).length
   await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(detailButton.value.actionId, { event_id: 'evt-card-host-auth-detail' }))}\n`, 'utf8')
-  await waitFor(async () => (await postSends()).length === postsBefore + 1, 'the authorization detail message')
-  const detailPost = (await postSends()).at(-1)
-  const detailText = JSON.parse(detailPost.stdin).zh_cn.content[0][0].text
+  await waitFor(async () => (await cardSends()).length === cardsBeforeDetail + 1, 'the authorization detail card')
+  const detailCard = JSON.parse((await cardSends()).at(-1).stdin)
+  assert.equal(detailCard.schema, '2.0')
+  assert.deepEqual(detailCard.config, { update_multi: true, width_mode: 'default' })
+  const detailText = detailCard.body.elements[0].content
+  assert.equal(detailCard.header.title.content, 'A requirement needs a run — authorize? · details')
+  assert.equal((await postSends()).length, postsBefore, 'the detail never falls back to the post text path')
   assert.match(detailText, /^- \*\*Scope:\*\* `/mu, 'the detail names the feature scope')
   assert.ok(detailText.includes(`- **Scope:** \`${FEATURE}\``), 'the scope line names the feature')
   assert.match(detailText, /^ {2}- scope: demo\/01$/mu, 'the detail names the ready Task the authorization would let run')
@@ -823,6 +842,7 @@ test('the real observer turns an unauthorized feature into one authorization car
     choiceMessagesBefore,
     'a detail click never prompts the controller',
   )
+  const cardsAfterDetail = (await cardSends()).length
 
   // An effective authorization removes the ask: no event, no new card. The
   // authority is written directly (the human-only panel command is not part of
@@ -836,7 +856,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   })
   const authorized = await observer.observe(workspace, FEATURE)
   assert.deepEqual(authorized.events, [], 'an authorized feature has nothing to ask')
-  assert.equal((await cardSends()).length, cardsBefore + 1, 'no new card after authorizing')
+  assert.equal((await cardSends()).length, cardsAfterDetail, 'no new card after authorizing')
 })
 
 test('fake lark-cli: a failed contact lookup still injects and shows the localized you fallback on the selected card', async () => {
@@ -873,8 +893,7 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
   const api = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').at(-1)
   assert.equal(hostFlagValue(api.args, '--as'), 'bot', 'the card update outbound identity is still the bot')
   const update = JSON.parse(api.stdin)
-  assert.deepEqual(update.card.open_ids, [UNKNOWN_OPERATOR])
-  const body = update.card.elements[0].content
+  const body = update.card.body.elements[0].content
   assert.match(body, /^Operator: you · /mu, 'a failed lookup falls back to the localized you')
   assert.equal(body.includes(UNKNOWN_OPERATOR), false, 'the selected card body never shows the open_id')
   assert.equal(body.includes('operator_id'), false)
@@ -904,6 +923,7 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
   // ignores it and never calls the controller prompt or the card update again.
   const apiUpdatesBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
   const sendsBefore = (await postSends()).length
+  const cardsBefore = (await cardSends()).length
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId))}\n`, 'utf8')
   await new Promise(resolve => setTimeout(resolve, 500))
   assert.equal((await controllerChoiceMessages(actionId)).length, 1, 'a repeated callback does not inject again')
@@ -913,6 +933,7 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
     'a repeated callback does not update the card again',
   )
   assert.equal((await postSends()).length, sendsBefore, 'a repeated callback does not send a detail message')
+  assert.equal((await cardSends()).length, cardsBefore, 'a repeated callback does not send a detail card')
 
   // Kill the persistent consumer child: the Host reconnects with backoff and
   // the fake executable replays its whole events file on the new attempt.
@@ -931,6 +952,7 @@ test('a duplicated callback and a reconnect replay never inject twice; Host disp
     'a reconnect replay does not update the card again',
   )
   assert.equal((await postSends()).length, sendsBefore, 'a reconnect replay does not send the detail again')
+  assert.equal((await cardSends()).length, cardsBefore, 'a reconnect replay does not send the detail card again')
   const consumed = (await readState()).cardActions[actionId].consumed
   assert.equal(consumed?.injected, true)
 

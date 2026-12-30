@@ -59,6 +59,7 @@ interface DecisionButton {
   disabled?: boolean
   text: { content: string }
   value: Record<string, unknown>
+  behaviors?: Array<{ type?: string; value?: Record<string, unknown> }>
 }
 
 interface DecisionColumn {
@@ -77,7 +78,7 @@ interface DecisionColumnSet {
 
 /**
  * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
- * rows of direct buttons (Card 1.0, `flex_mode: 'none'`, weight 1 each).
+ * rows of direct buttons (Card 2.0, `flex_mode: 'none'`, weight 1 each).
  */
 function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: string): DecisionColumn[][] {
   const rows = elements.filter(element => element.tag === 'column_set')
@@ -99,7 +100,11 @@ function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: 
 }
 
 function columnButtons(columns: DecisionColumn[][]): DecisionButton[] {
-  return columns.flatMap(row => row.flatMap(column => (column.elements ?? []).filter(element => element.tag === 'button')))
+  return columns
+    .flatMap(row => row.flatMap(column => (column.elements ?? []).filter(element => element.tag === 'button')))
+    .map(button => button.value === undefined && button.behaviors?.[0]?.value !== undefined
+      ? { ...button, value: button.behaviors[0].value }
+      : button)
 }
 
 interface Harness {
@@ -1743,10 +1748,11 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
       config: Record<string, unknown>
       header: { title: { content: string } }
       elements: Array<{ tag: string; layout?: string; actions?: Array<{ type?: string; text: { content: string }; value: Record<string, unknown> }> }>
+      body?: { elements: Array<{ tag: string; layout?: string; actions?: Array<{ type?: string; text: { content: string }; value: Record<string, unknown> }> }> }
     }
     assert.equal(card.header.title.content, 'Choose the write scope')
-    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-    const columns = assertEqualColumnGrid(card.elements, 'decision card')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    const columns = assertEqualColumnGrid(card.body?.elements ?? card.elements, 'decision card')
     const buttons = columnButtons(columns)
     assert.deepEqual(buttons.map(button => button.text.content), [
       'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
@@ -2034,16 +2040,18 @@ test('an authorization request is sent as its four-line card and deduped by id a
     const card = message.card as {
       header: { title: { content: string } }
       elements: Array<{ tag: string; content?: string; layout?: string; actions?: Array<{ type?: string; text: { content: string } }> }>
+      body?: { elements: Array<{ tag: string; content?: string; layout?: string; actions?: Array<{ type?: string; text: { content: string } }> }> }
     }
+    const elements = card.body?.elements ?? card.elements
     assert.equal(card.header.title.content, 'Run authorization needed')
-    assert.deepEqual(card.elements[0].content?.split('\n'), [
+    assert.deepEqual(elements[0].content?.split('\n'), [
       '**What you need to decide:** Should I authorize one run for this work now?',
       '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
       '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
       '**How you can reply:** Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
         + '"Leave it for now" to hold.',
     ])
-    assertEqualColumnGrid(card.elements, 'authorization card')
+    assertEqualColumnGrid(elements, 'authorization card')
     for (const technical of [FEATURE, '.scratch/', '/workspace/', 'superagent_', 'demo/']) {
       assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
     }
@@ -2094,10 +2102,11 @@ test('a major repair request is one card plus its four-line text with its own cl
       config: Record<string, unknown>
       header: { title: { content: string } }
       elements: Array<{ tag: string; layout?: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }>
+      body?: { elements: Array<{ tag: string; layout?: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }> }
     }
     assert.equal(card.header.title.content, 'Allow the extra write scope')
-    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
-    assertEqualColumnGrid(card.elements, 'the same 2x2 equal-width layout')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assertEqualColumnGrid(card.body?.elements ?? card.elements, 'the same 2x2 equal-width layout')
     assert.equal(message.text, renderNotification(event, 'en'))
     assert.equal(message.text.trimEnd().split('\n').length, 6)
     // Opaque action ids are a digest of the event identity; a short task

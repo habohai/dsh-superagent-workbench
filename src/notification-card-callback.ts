@@ -31,8 +31,8 @@
  * resolved from operator_id with `lark-cli contact +get-user --as user`
  * (user identity; the bot identity cannot read it). An empty result, an
  * error or a timeout only warns and falls back to the localized "you"; the
- * open_id is never shown in the card body, only in the audit message and
- * `open_ids:[operator_id]`.
+ * open_id is never shown in the card body, only in the audit message (and, on
+ * the legacy Card 1.0 card update, in `open_ids:[operator_id]`).
  *
  * A human decision card (human-friendly-notifications/03) adds a second action
  * kind, `superagent-human-decision-detail`: clicking "see details" sends the
@@ -61,6 +61,7 @@ import {
   NEEDS_HUMAN_CARD_ACTION_KIND,
   humanDecisionCardElements,
   invokeLarkCli,
+  renderHumanDecisionDetailCard,
 } from './notification-card.js'
 import type { FeishuCardJson } from './notification-card.js'
 import { HUMAN_DECISION_AUTHORIZATION_KIND, humanDecisionDetailFacts } from './human-decisions.js'
@@ -223,6 +224,8 @@ export interface NeedsHumanCardDetailMessage {
   chatId: string
   threadId?: string
   text: string
+  /** Card 2.0 detail view; text remains the transport fallback. */
+  card?: FeishuCardJson
   idempotencyKey: string
 }
 
@@ -526,12 +529,14 @@ export function createNeedsHumanCardCallbackHandler(
         }
       : humanDecisionDetailFacts(decision.latest)
     const text = renderHumanDecisionDetail(facts, record.language)
+    const card = renderHumanDecisionDetailCard(facts, record.language)
     let delivered: NotifyTransportResult
     try {
       delivered = await deps.sendDetail({
         chatId: record.chatId,
         ...(record.threadId === undefined ? {} : { threadId: record.threadId }),
         text,
+        card,
         idempotencyKey: humanDecisionDetailIdempotencyKey(record.actionId),
       })
     } catch (error) {
@@ -866,8 +871,8 @@ export function buildNeedsHumanCardChoiceMessage(
  * named, the recorded semantics are repeated and all three buttons are
  * disabled. The body names the operator by `operatorName` (or the localized
  * "you" / "你" fallback); the raw `operatorId` is never shown there.
- * `open_ids` (Card 1.0 delayed-update requirement) still limits the update to
- * the clicking operator.
+ * The legacy Card 1.0 update still uses `open_ids` to limit visibility; the
+ * Card 2.0 human-decision update no longer carries that Card 1.0 field.
  */
 export function renderNeedsHumanCardSelected(
   record: NotificationCardActionRecord,
@@ -884,7 +889,7 @@ export function renderNeedsHumanCardSelected(
     ?? (zh ? '你' : 'you')
   const detail = record.detail
   if (detail !== undefined) {
-    // A human decision card keeps its two-column phone layout after a click:
+    // A Card 2.0 human decision card keeps its two-column layout after a click:
     // all four buttons stay where the person saw them, disabled, and the
     // chosen one is marked.
     const selectedBody = zh
@@ -895,16 +900,19 @@ export function renderNeedsHumanCardSelected(
         + `Operator: ${operatorName} · ${selection.at}\n`
         + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
     return {
-      config: { wide_screen_mode: false, update_multi: true },
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
       header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
-      elements: humanDecisionCardElements({
-        body: selectedBody,
-        actionId: record.actionId,
-        labels: { ...record.choiceLabels, detail: detail.label },
-        selected: selection.choice,
-        disabled: true,
-      }),
-      open_ids: [selection.operatorId],
+      body: {
+        padding: '12px 12px 20px 12px',
+        elements: humanDecisionCardElements({
+          body: selectedBody,
+          actionId: record.actionId,
+          labels: { ...record.choiceLabels, detail: detail.label },
+          selected: selection.choice,
+          disabled: true,
+        }),
+      },
     }
   }
   const body = zh

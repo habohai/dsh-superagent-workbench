@@ -19,6 +19,7 @@ import {
   needsHumanCardActions,
   renderNeedsHumanCard,
   renderNeedsHumanCardGroup,
+  renderHumanDecisionDetailCard,
 } from '../src/notification-card.js'
 import type { FeishuCardJson } from '../src/notification-card.js'
 import type {
@@ -65,6 +66,8 @@ interface CardButton {
   type?: string
   disabled?: boolean
   value: { kind: string; actionId: string; choice?: string }
+  /** Card 2.0 callback payload; the helper below exposes it as `value` too. */
+  behaviors?: { type: string; value: CardButton['value'] }[]
 }
 
 interface CardColumn {
@@ -84,7 +87,8 @@ interface CardElement {
 }
 
 function elements(card: FeishuCardJson): CardElement[] {
-  return card.elements as CardElement[]
+  const body = card.body as { elements?: CardElement[] } | undefined
+  return (card.elements ?? body?.elements ?? []) as CardElement[]
 }
 
 function actionElements(card: FeishuCardJson): CardElement[] {
@@ -93,9 +97,14 @@ function actionElements(card: FeishuCardJson): CardElement[] {
 
 /** Every button in document order, including buttons inside a `column_set` grid. */
 function buttons(card: FeishuCardJson): CardButton[] {
+  const normalize = (button: CardButton): CardButton => {
+    if (button.value !== undefined) return button
+    const value = button.behaviors?.[0]?.value
+    return value === undefined ? button : { ...button, value }
+  }
   const collect = (list: CardElement[]): CardButton[] => list.flatMap((element) => {
     if (element.tag === 'action') return element.actions ?? []
-    if (element.tag === 'button') return [element as unknown as CardButton]
+    if (element.tag === 'button') return [normalize(element as unknown as CardButton)]
     if (element.tag === 'column_set') {
       return (element.columns ?? []).flatMap(column => collect(column.elements ?? []))
     }
@@ -106,7 +115,7 @@ function buttons(card: FeishuCardJson): CardButton[] {
 
 /**
  * Assert the 2×2 decision grid is two explicit equal-width `column_set` rows
- * (Card 1.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) and
+ * (Card 2.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) and
  * return the columns. Both rows must have the same column definition.
  */
 function assertDecisionGrid(card: FeishuCardJson, message: string): CardColumn[][] {
@@ -444,7 +453,8 @@ test('a decision card is the written title plus the four written lines, exactly'
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     const card = rendered.card
     assert.equal(headerTitle(card), 'Choose the write scope')
-    assert.deepEqual(card.config, { wide_screen_mode: false, update_multi: true })
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
     const labels = humanDecisionLineLabels(language)
     assert.deepEqual(markdownText(card).split('\n'), [
       `**${labels.decide}** Allow src/outside-scope.ts?`,
@@ -476,6 +486,7 @@ test('the decision card buttons are two rows of two, short labels, solid recomme
     for (const button of buttons(rendered.card)) {
       assert.notEqual(button.type, 'danger', 'no red button on the card')
       assert.equal(button.text.tag, 'plain_text')
+      assert.equal(button.behaviors?.[0]?.type, 'callback', 'Card 2.0 buttons use callback behaviors')
       assert.equal(button.value.actionId, rendered.actions[0].actionId)
     }
     assert.equal(detail.value.kind, HUMAN_DECISION_CARD_DETAIL_ACTION_KIND)
@@ -788,7 +799,7 @@ test('the authorization card is the written title, four lines and the same 2x2 b
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     assert.equal(headerTitle(rendered.card), '需要你授权一次运行')
-    assert.deepEqual(rendered.card.config, { wide_screen_mode: false, update_multi: true })
+    assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
     const labels = humanDecisionLineLabels(language)
     assert.deepEqual(markdownText(rendered.card).split('\n'), [
       `**${labels.decide}** 要不要现在给这项工作授权一次运行？`,
@@ -865,7 +876,7 @@ test('a major repair request reuses the decision card: written title, four lines
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     assert.equal(headerTitle(rendered.card), '这处改动要不要扩大授权范围')
-    assert.deepEqual(rendered.card.config, { wide_screen_mode: false, update_multi: true })
+    assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
     const labels = humanDecisionLineLabels(language)
     assert.deepEqual(markdownText(rendered.card).split('\n'), [
       `**${labels.decide}** 是否允许把这次修复改到授权边界之外的代码？`,
@@ -923,4 +934,22 @@ test('two major repair requests are never merged into one card', () => {
     CHAT,
   )
   assert.equal(merged, undefined, 'each request stays its own card / message')
+})
+
+test('the human detail view is a Card 2.0 with the same default width as the decision card', () => {
+  const facts = {
+    title: 'Choose the write scope',
+    task: 'demo/03-decide',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }
+  const zh = renderHumanDecisionDetailCard(facts, 'zh')
+  assert.equal(zh.schema, '2.0')
+  assert.deepEqual(zh.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(headerTitle(zh), 'Choose the write scope · 详情')
+  const body = (zh.body as { elements: Array<{ content?: string }> }).elements[0]?.content ?? ''
+  assert.match(body, /^- \*\*票号：\*\* `demo\/03-decide`/mu)
+  assert.equal(body.includes('## '), false, 'the card header owns the title; the body has no Markdown heading')
+  assert.equal(hasMarkdownTable(body), false)
 })

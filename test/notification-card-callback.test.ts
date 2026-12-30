@@ -61,7 +61,8 @@ const NOW = Date.parse('2026-12-29T10:00:00.000Z')
  * tests stay green while the grid change is on its own task branch.
  */
 function decisionCardButtons(card: unknown, label: string): Array<Record<string, unknown>> {
-  const raw = (card as { elements?: unknown }).elements
+  const root = card as { elements?: unknown; body?: { elements?: unknown } }
+  const raw = root.elements ?? root.body?.elements
   const elements = Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []
   const actionRows = elements.filter(element => element.tag === 'action') as Array<{
     layout?: string
@@ -94,10 +95,18 @@ function decisionCardButtons(card: unknown, label: string): Array<Record<string,
       `${label}: all rows share the same column edges`,
     )
     return gridRows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
+      .map(button => withButtonValue(button))
   }
   assert.equal(actionRows.length, 2, `${label}: two button rows`)
   assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
-  return actionRows.flatMap(row => row.actions ?? [])
+  return actionRows.flatMap(row => row.actions ?? []).map(button => withButtonValue(button))
+}
+
+/** Card 2.0 buttons carry their callback payload in `behaviors[0].value`. */
+function withButtonValue(button: Record<string, unknown>): Record<string, unknown> {
+  if (button.value !== undefined) return button
+  const behaviors = Array.isArray(button.behaviors) ? button.behaviors as Array<{ value?: unknown }> : []
+  return { ...button, value: behaviors[0]?.value }
 }
 
 function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
@@ -822,7 +831,7 @@ test('the parser accepts the new detail action kind without a choice', () => {
   }).ok, true, 'an extra choice on a detail value is simply ignored')
 })
 
-test('a detail click posts the detailed version into the same chat and never prompts', async () => {
+test('a detail click sends the detailed card into the same chat and never prompts', async () => {
   const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest() })
   try {
     const action = h.actions[0]
@@ -838,6 +847,13 @@ test('a detail click posts the detailed version into the same chat and never pro
     assert.equal(message.idempotencyKey, humanDecisionDetailIdempotencyKey(action.actionId))
     assert.ok(message.idempotencyKey.length <= 50, 'the idempotency key fits the provider limit')
     assert.ok(message.text.startsWith(`## ${action.title} · `), 'the detail heading is the request title')
+    assert.ok(message.card !== undefined, 'the detail view also carries a Card 2.0 payload')
+    assert.equal(message.card.schema, '2.0')
+    assert.deepEqual(message.card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(
+      (message.card.header as { title: { content: string } }).title.content,
+      `${action.title} · details`,
+    )
     assert.ok(message.text.includes('demo/03-decide'), 'the detail names the ticket number')
     assert.ok(message.text.includes('The ticket stopped because the write scope is too narrow.'))
     assert.ok(message.text.includes('#3 failed'), 'the detail repeats the handling record')
@@ -1031,19 +1047,20 @@ test('a decision choice injects the answer and updates the card in the same 2×2
 
     assert.equal(h.updates.length, 1)
     const updated = h.updates[0].card as {
+      schema?: unknown
       config: Record<string, unknown>
-      elements: Array<{ tag: string; layout?: string; content?: string; actions?: Array<Record<string, unknown>> }>
+      body: { elements: Array<{ tag: string; content?: string }> }
     }
-    assert.deepEqual(updated.config, { wide_screen_mode: false, update_multi: true })
-    assert.equal(updated.elements[0].tag, 'markdown')
-    assert.match(updated.elements[0].content ?? '', /已选择/u)
-    assert.ok((updated.elements[0].content ?? '').includes(action.choiceSemantics.act))
+    assert.equal(updated.schema, '2.0')
+    assert.deepEqual(updated.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(updated.body.elements[0].tag, 'markdown')
+    assert.match(updated.body.elements[0].content ?? '', /已选择/u)
+    assert.ok((updated.body.elements[0].content ?? '').includes(action.choiceSemantics.act))
     const cardButtons = decisionCardButtons(updated, 'answered card')
     assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
     assert.equal(cardButtons.every(button => button.disabled === true), true)
     assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
     assert.match(JSON.stringify(cardButtons), /✓ 按建议办/u)
-    assert.equal((updated as { open_ids?: string[] }).open_ids?.[0], OPERATOR)
   } finally {
     await h.close()
   }

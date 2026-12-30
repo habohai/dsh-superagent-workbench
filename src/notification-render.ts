@@ -158,26 +158,29 @@ export function renderHumanDecisionNotification(
   return `${lines.join('\n')}\n`
 }
 
+/** The header title and bullet body of a human-decision detail view. */
+export interface HumanDecisionDetailParts {
+  /** Header title of the detail message: `<written title> · 详情 / details`. */
+  title: string
+  /** The detail bullets, without the Markdown heading. */
+  body: string
+}
+
 /**
- * Render the detailed version a "see details" card button sends
- * (human-friendly-notifications/03).
+ * Split the human-decision detail into the header title and the bullet body.
  *
- * The main card only carries the four written lines; the detail message is the
- * one place that names the ticket number and repeats the escalation's handling
- * record (the latest execution entry, its unresolved items and needs). The
- * facts come from `human-decisions.json`; the stored card payload is the
- * fallback when the ledger cannot be read at click time, so the detail still
- * names the ticket and the reason.
+ * The text fallback and the Card 2.0 detail view need the same facts; only the
+ * heading placement differs (Markdown heading vs. card header).
  * @param facts - the written request plus whatever detail data is readable.
  * @param language - Host output language.
- * @returns a Feishu Markdown message whose first heading is the post title.
+ * @returns the localized detail title and its bullet body.
  */
-export function renderHumanDecisionDetail(
+export function humanDecisionDetailParts(
   facts: HumanDecisionDetailFacts,
   language: HostLanguage,
-): string {
+): HumanDecisionDetailParts {
   const zh = language === 'zh'
-  const lines: string[] = [`## ${facts.title}${zh ? ' · 详情' : ' · details'}`, '']
+  const lines: string[] = []
   if (facts.task === undefined) {
     // A conversation question belongs to no ticket: the detail view says where
     // it came from instead of inventing a ticket number.
@@ -204,7 +207,26 @@ export function renderHumanDecisionDetail(
     for (const row of record) lines.push(`  - ${row}`)
   }
   lines.push(`- **${zh ? '你可以怎么回：' : 'How you can reply:'}** ${facts.howToReply}`)
-  return `${lines.join('\n')}\n`
+  return {
+    title: `${facts.title}${zh ? ' · 详情' : ' · details'}`,
+    body: `${lines.join('\n')}\n`,
+  }
+}
+
+/**
+ * Render the detailed version a "see details" card button sends
+ * (human-friendly-notifications/03).
+ *
+ * @param facts - the written request plus whatever detail data is readable.
+ * @param language - Host output language.
+ * @returns a Feishu Markdown message whose first heading is the post title.
+ */
+export function renderHumanDecisionDetail(
+  facts: HumanDecisionDetailFacts,
+  language: HostLanguage,
+): string {
+  const parts = humanDecisionDetailParts(facts, language)
+  return `## ${parts.title}\n\n${parts.body}`
 }
 
 /** The handling-record bullets of one detail message, when any are known. */

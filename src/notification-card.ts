@@ -42,7 +42,12 @@ import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
 import { writtenHumanRequest } from './notification-events.js'
 import type { NotificationWrittenRequest } from './notification-events.js'
-import { humanDecisionLineLabels, needsHumanCardContent } from './notification-render.js'
+import {
+  humanDecisionDetailParts,
+  humanDecisionLineLabels,
+  needsHumanCardContent,
+} from './notification-render.js'
+import type { HumanDecisionDetailFacts } from './human-decisions.js'
 import type { NeedsHumanActionItem } from './notification-render.js'
 import {
   NOTIFICATION_CARD_CHOICES,
@@ -321,7 +326,7 @@ export function renderNeedsHumanCard(
 }
 
 /**
- * Render one human decision request as its phone-friendly card
+ * Render one human decision request as its Card 2.0 default-width card
  * (human-friendly-notifications/03).
  *
  * The header is the written title and the body is exactly the four written
@@ -468,7 +473,7 @@ export function humanDecisionChoiceSemantics(
  * The shared 2×2 body of a decision card and of its answered update.
  *
  * Row 1 is the recommendation and the detail button, row 2 the other two
- * choices. Each row is a Card 1.0 `column_set` of two `weighted` columns with
+ * choices. Each row is a Card 2.0 `column_set` of two `weighted` columns with
  * weight 1: both rows therefore share the same column edges on a wide screen
  * and on a phone, independent of the button label length. The answered update
  * disables every button and marks the chosen one.
@@ -491,7 +496,10 @@ export function humanDecisionCardElements(input: {
     },
     type: CHOICE_BUTTON_TYPE[choice],
     ...(disabled ? { disabled: true } : {}),
-    value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: input.actionId, choice },
+    behaviors: [{
+      type: 'callback',
+      value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: input.actionId, choice },
+    }],
   })
   const detail: Record<string, unknown> = {
     tag: 'button',
@@ -501,7 +509,10 @@ export function humanDecisionCardElements(input: {
     },
     type: 'default',
     ...(disabled ? { disabled: true } : {}),
-    value: { kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId: input.actionId },
+    behaviors: [{
+      type: 'callback',
+      value: { kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId: input.actionId },
+    }],
   }
   // `flex_mode: 'none'` keeps `width: 'weighted'` in effect; the two columns
   // of every row then use the same 1:1 split regardless of their content.
@@ -520,7 +531,7 @@ export function humanDecisionCardElements(input: {
   ]
 }
 
-/** Build the decision card JSON (narrow / phone layout, no red). */
+/** Build the decision card JSON (Card 2.0, default width, no red). */
 function buildHumanDecisionCardJson(input: {
   title: string
   body: string
@@ -528,16 +539,45 @@ function buildHumanDecisionCardJson(input: {
   labels: Record<NotificationCardChoice | 'detail', string>
   selected?: NotificationCardChoice
   disabled?: boolean
-  operatorId?: string
 }): FeishuCardJson {
   return {
-    config: { wide_screen_mode: false, update_multi: true },
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
     header: {
       template: 'blue',
       title: { tag: 'plain_text', content: input.title },
     },
-    elements: humanDecisionCardElements(input),
-    ...(input.operatorId === undefined ? {} : { open_ids: [input.operatorId] }),
+    body: {
+      padding: '12px 12px 20px 12px',
+      elements: humanDecisionCardElements(input),
+    },
+  }
+}
+
+/**
+ * Render the "see details" message as a Card 2.0 with the same bounded width
+ * as the decision card. The Markdown text fallback is still sent alongside for
+ * transports without card support.
+ * @param facts - the request plus whatever detail data is readable.
+ * @param language - Host output language.
+ * @returns the detail card JSON.
+ */
+export function renderHumanDecisionDetailCard(
+  facts: HumanDecisionDetailFacts,
+  language: HostLanguage,
+): FeishuCardJson {
+  const parts = humanDecisionDetailParts(facts, language)
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: parts.title },
+    },
+    body: {
+      padding: '12px 12px 16px 12px',
+      elements: [{ tag: 'markdown', content: parts.body }],
+    },
   }
 }
 

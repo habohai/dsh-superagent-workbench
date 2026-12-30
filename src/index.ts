@@ -473,6 +473,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         chatId: message.chatId,
         ...(message.threadId === undefined ? {} : { threadId: message.threadId }),
         text: message.text,
+        ...(message.card === undefined ? {} : { card: message.card }),
         idempotencyKey: message.idempotencyKey,
       }),
       warn: cardWarn,
