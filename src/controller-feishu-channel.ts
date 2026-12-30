@@ -23,20 +23,24 @@
  *
  * The Host publishes this channel as the `superagentControllerFeishu` service.
  * It exposes the current binding, consumer readiness, Feishu turn-origin
- * query / marking, and the inbound-text extension point later tickets use:
+ * query / marking, the reply path and the inbound-text extension point later
+ * tickets use:
  *
- *   - 06 reads `feishuTurnOrigin(sessionId)` / `isFeishuTurn(sessionId)` to
- *     pair a final answer with the Feishu message that triggered the turn;
+ *   - 06 folds the final assistant text of each Feishu-originated turn and
+ *     sends it back to the exact Feishu message that triggered that turn
+ *     (`lark-cli im +messages-reply`, text or rich-text post, split on the
+ *     existing 3500-character habit); DSH-origin and internal turns are never
+ *     mirrored;
  *   - 08 / 10 gate native-interaction bridging on `isFeishuTurn(sessionId)`;
  *   - 11 registers `registerInboundTextHandler(...)` to turn `/` commands
  *     into real DSH commands instead of a plain prompt, and calls
  *     `markFeishuTurn(sessionId, ...)` for the model turn a command starts.
  *
- * The channel never sends a Feishu reply and never bridges native
- * interactions itself; it does not call habo-assistant.
+ * The channel never bridges native interactions itself and does not call
+ * habo-assistant.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -559,6 +563,391 @@ export class ControllerFeishuTurnOrigins {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Reply back to the triggering Feishu message                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Longest controller reply part, in characters.  This is habo-assistant's
+ * long-standing `maxReplyChars` habit: a long answer is split on line
+ * boundaries and posted as several Feishu messages instead of one over-long
+ * message.
+ */
+export const CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT = 3_500
+
+/** Wall-clock limit of one `lark-cli im +messages-reply` invocation. */
+export const CONTROLLER_FEISHU_REPLY_TIMEOUT_MS = 15_000
+
+/** Bounded collected stdout / stderr per reply invocation. */
+const CONTROLLER_FEISHU_REPLY_OUTPUT_MAX_BYTES = 64 * 1024
+
+/** Longest failure detail kept on a reply error. */
+const CONTROLLER_FEISHU_REPLY_DETAIL_LIMIT = 2_000
+
+/** Grace period the subprocess service has to terminate a timed-out reply. */
+const CONTROLLER_FEISHU_REPLY_TERMINATION_GRACE_MS = 2_000
+
+/** The shape one reply part is sent with. */
+export type ControllerFeishuReplyFormat = 'text' | 'post'
+
+/** One part of a controller reply addressed to the triggering Feishu message. */
+export interface ControllerFeishuReplyPart {
+  readonly chatId: string
+  readonly messageId: string
+  readonly sessionId: string
+  readonly text: string
+  readonly partIndex: number
+  readonly partCount: number
+  readonly format: ControllerFeishuReplyFormat
+  readonly idempotencyKey: string
+}
+
+/**
+ * Sends one reply part.  A thrown error / rejected promise is turned into one
+ * readable warning by the channel, and the following queued reply continues.
+ */
+export type ControllerFeishuReplySender = (
+  part: ControllerFeishuReplyPart,
+) => Promise<unknown> | unknown
+
+/**
+ * Split a controller answer on line boundaries for one Feishu message.
+ *
+ * This is the existing habo-assistant reply habit: trim the text, keep whole
+ * lines together while they fit, and hard-split a single line longer than the
+ * limit.  An empty answer yields no part.
+ * @param text - final assistant text.
+ * @param limit - characters per part; defaults to the 3500-character habit.
+ * @returns the answer's parts in order.
+ */
+export function splitControllerFeishuReply(
+  text: string,
+  limit: number = CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT,
+): string[] {
+  const normalized = typeof text === 'string' ? text.trim() : ''
+  if (normalized === '') return []
+  const maxChars = Number.isFinite(limit) && limit > 0
+    ? Math.floor(limit)
+    : CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT
+  if (normalized.length <= maxChars) return [normalized]
+  const chunks: string[] = []
+  let current = ''
+  const flush = (): void => {
+    if (current !== '') {
+      chunks.push(current)
+      current = ''
+    }
+  }
+  for (const line of normalized.split('\n')) {
+    if (line.length > maxChars) {
+      flush()
+      let rest = line
+      while (rest.length > maxChars) {
+        chunks.push(rest.slice(0, maxChars))
+        rest = rest.slice(maxChars)
+      }
+      current = rest
+      continue
+    }
+    if (current === '') {
+      current = line
+      continue
+    }
+    if (current.length + 1 + line.length <= maxChars) {
+      current += `\n${line}`
+      continue
+    }
+    flush()
+    current = line
+  }
+  flush()
+  return chunks
+}
+
+/**
+ * Markdown markers habo-assistant recognises when routing a reply.  A plain
+ * answer stays a plain `text` message (Feishu's cheapest transport); one with
+ * Markdown becomes a rich-text `post`.
+ */
+const CONTROLLER_FEISHU_REPLY_MARKDOWN: readonly RegExp[] = [
+  /\*\*[^*\n]+\*\*/u,
+  /(?:^|[^*\w])\*[^*\n]+\*(?!\*)/u,
+  /~~[^~\n]+~~/u,
+  /`[^`\n]+`/u,
+  /```/u,
+  /^#{1,6}\s+\S/mu,
+  /^\s*(?:[-*+]|\d+\.)\s+\S/mu,
+  /^\s*>\s+\S/mu,
+  /\[[^\]\n]+\]\([^)\n]+\)/u,
+]
+
+/** Route one reply part to plain `text` or a rich-text `post`. */
+export function controllerFeishuReplyFormat(text: string): ControllerFeishuReplyFormat {
+  return CONTROLLER_FEISHU_REPLY_MARKDOWN.some(pattern => pattern.test(text)) ? 'post' : 'text'
+}
+
+/**
+ * Stable idempotency key for one part of the reply to one Feishu message.
+ *
+ * Derived only from the triggering message id and the part index, so a retry
+ * of the same logical part reuses the key (Feishu deduplicates it) while two
+ * different parts of the same answer cannot collide.  Always at most 50
+ * characters (Feishu's limit).
+ * @param messageId - the triggering Feishu message id.
+ * @param partIndex - zero-based part index.
+ */
+export function controllerFeishuReplyIdempotencyKey(messageId: string, partIndex: number): string {
+  const digest = createHash('sha256')
+    .update(`controller-feishu-reply\u0000${messageId}\u0000${partIndex}`)
+    .digest('hex')
+  return `sa-fr-${digest.slice(0, 40)}`
+}
+
+/** Collected-output reader subset of the Host subprocess handle. */
+export interface ControllerFeishuReplyOutputReader {
+  readFrom(offset: number): { text: string }
+}
+
+/** One collected-output handle of a reply-subprocess invocation. */
+export interface ControllerFeishuReplySubprocessHandle {
+  readonly collected?: {
+    readonly stdout?: ControllerFeishuReplyOutputReader
+    readonly stderr?: ControllerFeishuReplyOutputReader
+  }
+  readonly done: Promise<{ exitCode: number | null; signal?: string | null }>
+  terminate(): void
+}
+
+/** Structural subset of the Host subprocess service's collect-mode spawn. */
+export interface ControllerFeishuReplySubprocessRuntime {
+  spawn(spec: {
+    argv: readonly string[]
+    cwd: string
+    stdio: {
+      stdin: { readonly data: string }
+      stdout: { readonly maxBytes: number }
+      stderr: { readonly maxBytes: number }
+    }
+    graceMs: number
+    signal?: AbortSignal
+    env?: NodeJS.ProcessEnv
+  }): ControllerFeishuReplySubprocessHandle
+}
+
+/** Options of the default `lark-cli im +messages-reply` reply sender. */
+export interface ControllerFeishuReplySenderOptions {
+  subprocess?: ControllerFeishuReplySubprocessRuntime
+  command?: string
+  profile?: string | (() => string)
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
+/**
+ * Build the default reply sender: one `lark-cli im +messages-reply` call per
+ * part, `--as bot`, on the dedicated-bot profile.
+ *
+ * A Markdown part is sent with `--markdown -` (wrapped as a rich-text post by
+ * lark-cli) and a plain part with `--text -`, matching habo-assistant's reply
+ * presentation.  Every call carries the stable idempotency key of its part.
+ * The sender throws a readable Error on a spawn failure, timeout or non-zero
+ * exit; the channel catches it and warns.
+ */
+export function createControllerFeishuReplySender(
+  options: ControllerFeishuReplySenderOptions = {},
+): ControllerFeishuReplySender {
+  const command = nonEmptyText(options.command) ?? 'lark-cli'
+  const cwd = nonEmptyText(options.cwd) ?? process.cwd()
+  const timeoutMs = positiveMs(options.timeoutMs, CONTROLLER_FEISHU_REPLY_TIMEOUT_MS)
+  const profileValue = (): string => {
+    try {
+      const value = options.profile
+      return typeof value === 'function' ? nonEmptyText(value()) ?? '' : nonEmptyText(value) ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  return async (part: ControllerFeishuReplyPart): Promise<void> => {
+    const subprocess = options.subprocess
+    if (subprocess === undefined) {
+      throw new Error(
+        'the Host has no subprocess service (ctx.subprocess), so lark-cli im +messages-reply cannot be called',
+      )
+    }
+    const profile = profileValue()
+    const argv = [
+      command,
+      ...(profile === '' ? [] : ['--profile', profile]),
+      'im',
+      '+messages-reply',
+      '--as',
+      'bot',
+      '--message-id',
+      part.messageId,
+      ...(part.format === 'post' ? ['--markdown', '-'] : ['--text', '-']),
+      '--idempotency-key',
+      part.idempotencyKey,
+    ]
+    const controller = new AbortController()
+    let handle: ControllerFeishuReplySubprocessHandle
+    try {
+      handle = subprocess.spawn({
+        argv,
+        cwd,
+        stdio: {
+          stdin: { data: part.text },
+          stdout: { maxBytes: CONTROLLER_FEISHU_REPLY_OUTPUT_MAX_BYTES },
+          stderr: { maxBytes: CONTROLLER_FEISHU_REPLY_OUTPUT_MAX_BYTES },
+        },
+        graceMs: CONTROLLER_FEISHU_REPLY_TERMINATION_GRACE_MS,
+        signal: controller.signal,
+        ...(options.env === undefined ? {} : { env: options.env }),
+      })
+    } catch (error) {
+      throw new Error(`lark-cli im +messages-reply could not start: ${errorText(error)}`)
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    try {
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+          try {
+            handle.terminate()
+          } catch {
+            // Termination is best effort; the abort signal already started it.
+          }
+          resolve('timeout')
+        }, timeoutMs)
+      })
+      const completed = handle.done.then(outcome => ({ outcome }))
+      const raced = await Promise.race([completed, timeout])
+      if (raced === 'timeout' || timedOut) {
+        throw new Error(`lark-cli im +messages-reply timed out after ${timeoutMs}ms`)
+      }
+      const outcome = raced.outcome
+      if (outcome.exitCode === 0) return
+      const stderr = readCollectedReplyOutput(handle, 'stderr').trim()
+      const stdout = readCollectedReplyOutput(handle, 'stdout').trim()
+      const detail = clipDetail([stderr, stdout].filter(text => text !== '').join('\n'))
+      const exit = outcome.exitCode === null
+        ? `signal ${outcome.signal ?? 'unknown'}`
+        : `exit code ${outcome.exitCode}`
+      throw new Error(
+        `lark-cli im +messages-reply failed (${exit})${detail === '' ? '' : `: ${detail}`}`,
+      )
+    } catch (error) {
+      if (timedOut) throw new Error(`lark-cli im +messages-reply timed out after ${timeoutMs}ms`)
+      if (error instanceof Error && error.message.startsWith('lark-cli im +messages-reply')) throw error
+      throw new Error(`lark-cli im +messages-reply failed: ${errorText(error)}`)
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+}
+
+function readCollectedReplyOutput(
+  handle: ControllerFeishuReplySubprocessHandle,
+  stream: 'stdout' | 'stderr',
+): string {
+  try {
+    return handle.collected?.[stream]?.readFrom(0).text ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function clipDetail(text: string): string {
+  return text.length <= CONTROLLER_FEISHU_REPLY_DETAIL_LIMIT
+    ? text
+    : `${text.slice(0, CONTROLLER_FEISHU_REPLY_DETAIL_LIMIT)}…`
+}
+
+/**
+ * Folds the final assistant text of the session's open turn from its real
+ * `session/event` stream.
+ *
+ * It applies the same selection rule as DSH's canonical `AssistantOutputFold`:
+ * the text blocks of the last non-empty `assistant/message` win, and only when
+ * no such message exists does the accumulated text of the embedded stream
+ * serve as the fallback.  Reasoning and tool-call blocks are never included.
+ * A `turn/start` discards the previous turn's fold; `take` consumes the folded
+ * text at `turn/end` together with its Feishu origin.
+ */
+export class ControllerFeishuAssistantAnswers {
+  private readonly turns = new Map<string, { answer?: string; partial: string }>()
+
+  /** Observe one real session event. */
+  observe(sessionId: string, event: ControllerFeishuObservedSessionEvent): void {
+    if (event.type === 'turn/start') {
+      this.turns.set(sessionId, { partial: '' })
+      return
+    }
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return
+    const data = isRecord(event.data) ? event.data : undefined
+    if (data === undefined) return
+    const state = this.turns.get(sessionId) ?? { partial: '' }
+    if (event.type === 'assistant/message') {
+      const message = isRecord(data.message) ? data.message : undefined
+      const content = Array.isArray(message?.content) ? message.content : []
+      if (content.length > 0) {
+        state.answer = assistantTextOfContent(content)
+        state.partial = ''
+      }
+    }
+    const streamed = assistantTextOfStream(data.stream)
+    if (streamed !== '') state.partial += streamed
+    this.turns.set(sessionId, state)
+  }
+
+  /** The folded, trimmed final text of a just-ended turn; consumes the fold. */
+  take(sessionId: string): string | undefined {
+    const state = this.turns.get(sessionId)
+    this.turns.delete(sessionId)
+    if (state === undefined) return undefined
+    const text = (state.answer ?? state.partial).trim()
+    return text === '' ? undefined : text
+  }
+
+  /** Forget the fold state of one session. */
+  clear(sessionId: string): void {
+    this.turns.delete(sessionId)
+  }
+}
+
+function assistantTextOfContent(content: readonly unknown[]): string {
+  let text = ''
+  for (const block of content) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') text += block.text
+  }
+  return text
+}
+
+function assistantTextOfStream(stream: unknown): string {
+  if (!Array.isArray(stream)) return ''
+  let text = ''
+  for (const record of stream) {
+    if (!isRecord(record)) continue
+    if (record.type === 'text-chunks' && Array.isArray(record.texts)) {
+      for (const piece of record.texts) {
+        if (typeof piece === 'string') text += piece
+      }
+    } else if (
+      record.type === 'chunk'
+      && isRecord(record.chunk)
+      && record.chunk.type === 'text-delta'
+      && typeof record.chunk.text === 'string'
+    ) {
+      text += record.chunk.text
+    }
+  }
+  return text
+}
+
+/* -------------------------------------------------------------------------- */
 /* Inbound text extension point                                                */
 /* -------------------------------------------------------------------------- */
 
@@ -955,6 +1344,10 @@ export interface ControllerFeishuChannelOptions {
   now?: () => number
   newRequestId?: () => string
   warn?: (message: string, detail?: unknown) => void
+  /** Sends one reply part; defaults to the lark-cli `im +messages-reply` transport. */
+  reply?: ControllerFeishuReplySender
+  /** Per-invocation timeout of the default reply transport. */
+  replyTimeoutMs?: number
 }
 
 /**
@@ -983,6 +1376,8 @@ export interface ControllerFeishuService {
   clearFeishuTurn(sessionId: string): void
   /** Register the ticket 11 inbound-text handler; returns a disposer. */
   registerInboundTextHandler(handler: ControllerFeishuInboundTextHandler): () => void
+  /** Resolves once every reply queued so far has been attempted. */
+  whenRepliesSettled(): Promise<void>
 }
 
 /**
@@ -1009,6 +1404,9 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
   private readonly newRequestId: () => string
   private readonly warn: (message: string, detail?: unknown) => void
   private readonly origins: ControllerFeishuTurnOrigins
+  private readonly finalAnswers = new ControllerFeishuAssistantAnswers()
+  private readonly replySender: ControllerFeishuReplySender
+  private replyTail: Promise<void> = Promise.resolve()
   private readonly textHandlers: ControllerFeishuInboundTextHandler[] = []
 
   private consumer: ControllerFeishuMessageConsumer | undefined
@@ -1031,6 +1429,16 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
     this.newRequestId = options.newRequestId ?? (() => randomUUID())
     this.warn = options.warn ?? (() => undefined)
     this.origins = new ControllerFeishuTurnOrigins()
+    this.replySender = options.reply ?? createControllerFeishuReplySender({
+      ...(options.subprocess === undefined
+        ? {}
+        : { subprocess: options.subprocess as unknown as ControllerFeishuReplySubprocessRuntime }),
+      ...(options.command === undefined ? {} : { command: options.command }),
+      profile: () => this.profileValue(),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.replyTimeoutMs === undefined ? {} : { timeoutMs: options.replyTimeoutMs }),
+    })
   }
 
   /** Current configured dedicated-bot profile ('' when unconfigured). */
@@ -1117,6 +1525,7 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
 
   clearFeishuTurn(sessionId: string): void {
     this.origins.clear(sessionId)
+    this.finalAnswers.clear(sessionId)
   }
 
   registerInboundTextHandler(handler: ControllerFeishuInboundTextHandler): () => void {
@@ -1130,9 +1539,98 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
     }
   }
 
-  /** Feed one real `session/event` into the Feishu turn-origin tracker. */
+  /**
+   * Feed one real `session/event` into the Feishu turn-origin tracker and the
+   * final-answer fold.
+   *
+   * On the `turn/end` of a Feishu-originated turn the folded final assistant
+   * text is queued as a reply to the exact Feishu message that triggered the
+   * turn.  A turn without that origin (DSH-origin or an internal turn) never
+   * queues anything.  Replies are delivered strictly one after another in
+   * turn-completion order; a failure is one readable warning and the queue
+   * continues with the following reply.
+   */
   observeSessionEvent(sessionId: string, event: ControllerFeishuObservedSessionEvent): void {
-    this.origins.observe(sessionId, event)
+    try {
+      this.origins.observe(sessionId, event)
+      this.finalAnswers.observe(sessionId, event)
+      if (event.type !== 'turn/end') return
+      const text = this.finalAnswers.take(sessionId)
+      const origin = this.origins.originOf(sessionId)
+      if (origin === undefined || text === undefined) return
+      this.enqueueControllerReply(origin, text)
+    } catch (error) {
+      this.warnSafely(
+        `superagent-workbench: folding the controller Feishu turn for session ${sessionId} failed: `
+          + `${errorText(error)}`,
+      )
+    }
+  }
+
+  /** Queue one reply.  The tail settles even when a delivery failed. */
+  private enqueueControllerReply(origin: ControllerFeishuTurnOrigin, text: string): void {
+    const run = this.replyTail.then(() => this.deliverControllerReply(origin, text))
+    this.replyTail = run.then(
+      () => undefined,
+      (error: unknown) => {
+        this.warnSafely(
+          `superagent-workbench: the controller reply to Feishu message ${origin.messageId} failed: `
+            + errorText(error),
+        )
+      },
+    )
+  }
+
+  /** Send one answer's parts in order; warn and move on when one part fails. */
+  private async deliverControllerReply(origin: ControllerFeishuTurnOrigin, text: string): Promise<void> {
+    let parts: string[]
+    try {
+      parts = splitControllerFeishuReply(text)
+    } catch (error) {
+      this.warnSafely(
+        `superagent-workbench: splitting the controller reply to Feishu message ${origin.messageId} failed: `
+          + errorText(error),
+      )
+      return
+    }
+    for (let index = 0; index < parts.length; index += 1) {
+      const partText = parts[index] as string
+      const part: ControllerFeishuReplyPart = {
+        chatId: origin.chatId,
+        messageId: origin.messageId,
+        sessionId: origin.sessionId,
+        text: partText,
+        partIndex: index,
+        partCount: parts.length,
+        format: controllerFeishuReplyFormat(partText),
+        idempotencyKey: controllerFeishuReplyIdempotencyKey(origin.messageId, index),
+      }
+      try {
+        await this.replySender(part)
+      } catch (error) {
+        const remaining = parts.length - index - 1
+        this.warnSafely(
+          `superagent-workbench: sending the controller reply to Feishu message ${origin.messageId} `
+            + `(chat ${origin.chatId}, part ${index + 1}/${parts.length}) failed: ${errorText(error)}`
+            + (remaining > 0 ? `; the remaining ${remaining} part(s) of this reply were not sent.` : ''),
+        )
+        return
+      }
+    }
+  }
+
+  /** Resolves after every reply queued so far has been attempted. */
+  whenRepliesSettled(): Promise<void> {
+    return this.replyTail
+  }
+
+  /** Call the warning seam without letting a throwing logger break the event stream. */
+  private warnSafely(message: string): void {
+    try {
+      this.warn(message)
+    } catch {
+      // A broken logger must never interrupt session event handling.
+    }
   }
 
   /**
