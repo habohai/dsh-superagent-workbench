@@ -35,6 +35,9 @@ const CONTROLLER_SESSION = 'controller-feishu-channel-host-controller'
 const FEATURE = 'demo'
 const NOW = '2026-12-30T00:00:00.000Z'
 const EVENT_TYPE = 'im.message.receive_v1'
+const PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+const PNG_1X1 = Buffer.from(PNG_1X1_BASE64, 'base64')
+const FILE_1_TEXT = 'quarterly report\n'
 
 let host
 let ctx
@@ -112,6 +115,28 @@ async function replyInvocations() {
   return all.filter(entry => entry.kind === 'other' && entry.args.includes('+messages-reply'))
 }
 
+/** Every `im +messages-resources-download` the fake lark-cli received. */
+async function downloadInvocations() {
+  const all = await readJsonLines(invocationsFile)
+  return all.filter(entry => entry.kind === 'other' && entry.args.includes('+messages-resources-download'))
+}
+
+/** Content-block arrays of the real human prompts in the controller Session. */
+async function controllerUserMessageContents() {
+  const snapshot = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
+  return snapshot.events
+    .filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
+    .map(event => Array.isArray(event.data?.content) ? event.data.content : [])
+}
+
+/** Re-establish the CHAT p2p binding after the explicit-unbind test above. */
+async function rebindChat() {
+  const bindingModule = await import(pathToFileURL(join(ROOT, 'lib', 'controller-feishu-binding.js')).href)
+  const store = new bindingModule.ControllerFeishuBindingStore(bindingFile)
+  await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT_OPEN_ID, source: 'manual', now: NOW })
+  return store
+}
+
 async function appendEvent(event) {
   await appendFile(eventsFile, `${JSON.stringify(event)}\n`, 'utf8')
 }
@@ -125,6 +150,23 @@ function textEvent(messageId, content, overrides = {}) {
     chat_type: 'p2p',
     message_type: 'text',
     content,
+    sender_id: OWNER,
+    sender_type: 'user',
+    create_time: '1790000000000',
+    ...overrides,
+  }
+}
+
+/** A lark-cli flat image event: `.content` is the pre-rendered `![Image](…)` text. */
+function imageEvent(messageId, imageKey, overrides = {}) {
+  return {
+    type: EVENT_TYPE,
+    event_id: `evt-${messageId}`,
+    message_id: messageId,
+    chat_id: CHAT,
+    chat_type: 'p2p',
+    message_type: 'image',
+    content: `![Image](${imageKey})`,
     sender_id: OWNER,
     sender_type: 'user',
     create_time: '1790000000000',
@@ -224,8 +266,11 @@ before(async () => {
   const scriptPath = join(controlDir, 'lark-cli.mjs')
   const script = [
     '#!/usr/bin/env node',
-    "import { appendFileSync, readFileSync } from 'node:fs'",
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'",
+    "import { resolve } from 'node:path'",
     `const DIR = ${JSON.stringify(controlDir)}`,
+    `const PNG_1X1 = Buffer.from(${JSON.stringify(PNG_1X1_BASE64)}, 'base64')`,
+    `const FILE_1 = Buffer.from(${JSON.stringify(FILE_1_TEXT)}, 'utf8')`,
     "const LOG = DIR + '/invocations.jsonl'",
     "const STARTS = DIR + '/consume-starts.log'",
     'const args = process.argv.slice(2)',
@@ -251,7 +296,22 @@ before(async () => {
     "  let stdin = ''",
     "  try { stdin = readFileSync(0, 'utf8') } catch { stdin = '' }",
     "  log({ kind: 'other', args, stdin })",
-    "  process.stdout.write(JSON.stringify({ ok: true }))",
+    "  if (args.includes('+messages-resources-download')) {",
+    "    const flag = name => { const index = args.indexOf(name); return index === -1 ? '' : (args[index + 1] || '') }",
+    "    const messageId = flag('--message-id')",
+    "    const fileKey = flag('--file-key')",
+    "    const output = flag('--output')",
+    "    if (messageId === 'om_host_image_denied') {",
+    "      process.stderr.write('permission denied: im:message:readonly is not authorized\\n')",
+    '      process.exit(1)',
+    '    }',
+    "    const bytes = fileKey.startsWith('img_host_') ? PNG_1X1 : FILE_1",
+    "    const target = resolve(process.cwd(), output)",
+    '    writeFileSync(target, bytes)',
+    "    process.stdout.write(JSON.stringify({ ok: true, identity: 'bot', data: { saved_path: target, size_bytes: bytes.length } }))",
+    '  } else {',
+    "    process.stdout.write(JSON.stringify({ ok: true }))",
+    '  }',
     '}',
   ].join('\n') + '\n'
   await writeFile(scriptPath, script, 'utf8')
@@ -512,4 +572,135 @@ test('a rebind applies to the next event without restarting the consumer, and an
   const state = await channel.state()
   assert.equal(state.bound, false)
   assert.equal(state.status, 'unbound')
+})
+
+/* -------------------------------------------------------------------------- */
+/* Inbound image / file attachments (ticket 07)                               */
+/* -------------------------------------------------------------------------- */
+
+test('a real Host downloads a bound p2p image with lark-cli and injects a native DSH image block', async () => {
+  await rebindChat()
+  const downloadBaseline = (await downloadInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+  answerQueue.push('image received')
+
+  await appendEvent(imageEvent('om_host_image_1', 'img_host_1'))
+  await waitForGate(9)
+
+  const contents = await controllerUserMessageContents()
+  assert.equal(contents.length, userBaseline + 1)
+  const blocks = contents.at(-1)
+  assert.ok(Array.isArray(blocks) && blocks.length === 1, 'the image is the one content block of the human message')
+  const image = blocks[0]
+  assert.equal(image.type, 'image')
+  assert.equal(image.attachment.mediaType, 'image/png')
+  assert.equal(image.attachment.width, 1)
+  assert.equal(image.attachment.height, 1)
+  assert.equal(image.attachment.bytes, PNG_1X1.length)
+  const stored = await ctx.attachments.readImage(image.attachment)
+  assert.deepEqual(Buffer.from(stored.data), PNG_1X1,
+    'the real DSH attachment store holds the downloaded image bytes')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageId, 'om_host_image_1')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageType, 'image')
+  assert.equal(channel.isFeishuTurn(CONTROLLER_SESSION), true, 'the image turn is Feishu-originated')
+
+  const downloads = (await downloadInvocations()).slice(downloadBaseline)
+  assert.equal(downloads.length, 1)
+  const argv = downloads[0].args
+  assert.ok(argv.includes('+messages-resources-download'))
+  assert.equal(hostFlagValue(argv, '--as'), 'bot')
+  assert.equal(hostFlagValue(argv, '--profile'), PROFILE)
+  assert.equal(hostFlagValue(argv, '--message-id'), 'om_host_image_1')
+  assert.equal(hostFlagValue(argv, '--file-key'), 'img_host_1')
+  assert.equal(hostFlagValue(argv, '--type'), 'image')
+
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+})
+
+test('a real Host downloads a file resource and injects a native DSH file block alongside the post text', async () => {
+  const downloadBaseline = (await downloadInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+  answerQueue.push('file received')
+
+  await appendEvent(textEvent(
+    'om_host_file_1',
+    '请查收附件\n<file key="file_host_1" name="report.txt"/>',
+    { message_type: 'post' },
+  ))
+  await waitForGate(10)
+
+  const contents = await controllerUserMessageContents()
+  assert.equal(contents.length, userBaseline + 1)
+  const blocks = contents.at(-1)
+  assert.ok(Array.isArray(blocks) && blocks.length === 2, 'text and file share the one human message')
+  assert.equal(blocks[0].type, 'text')
+  assert.equal(blocks[0].text, '请查收附件')
+  assert.equal(blocks[1].type, 'file')
+  assert.equal(blocks[1].attachment.name, 'report.txt')
+  assert.equal(blocks[1].attachment.bytes, Buffer.byteLength(FILE_1_TEXT))
+  const chunks = []
+  for await (const chunk of ctx.attachments.readFileStream(blocks[1].attachment)) chunks.push(Buffer.from(chunk))
+  assert.equal(Buffer.concat(chunks).toString('utf8'), FILE_1_TEXT,
+    'the real DSH attachment store holds the downloaded file bytes verbatim')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageId, 'om_host_file_1')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageType, 'post')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.text, '请查收附件')
+
+  const downloads = (await downloadInvocations()).slice(downloadBaseline)
+  assert.equal(downloads.length, 1)
+  assert.equal(hostFlagValue(downloads[0].args, '--message-id'), 'om_host_file_1')
+  assert.equal(hostFlagValue(downloads[0].args, '--file-key'), 'file_host_1')
+  assert.equal(hostFlagValue(downloads[0].args, '--type'), 'file')
+
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+})
+
+test('a real Host reports a failed resource download to the triggering message and later messages still flow', async () => {
+  const replyBaseline = (await replyInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+  const downloadBaseline = (await downloadInvocations()).length
+
+  await appendEvent(imageEvent('om_host_image_denied', 'img_host_denied'))
+  await waitFor(
+    async () => (await replyInvocations()).length === replyBaseline + 1,
+    'the readable attachment failure reply',
+  )
+  const failureReply = (await replyInvocations())[replyBaseline]
+  assert.ok(failureReply !== undefined)
+  assert.equal(hostFlagValue(failureReply.args, '--message-id'), 'om_host_image_denied')
+  assert.equal(hostFlagValue(failureReply.args, '--as'), 'bot')
+  assert.ok(failureReply.args.includes('--text'), 'the failure feedback is a plain text reply')
+  assert.match(failureReply.stdin, /权限/u)
+  assert.match(failureReply.stdin, /im:message:readonly/u)
+  assert.equal((await controllerUserMessageContents()).length, userBaseline,
+    'a download failure does not inject an empty or path-only message')
+  assert.equal((await downloadInvocations()).length, downloadBaseline + 1)
+
+  await appendEvent(textEvent('om_host_after_denied', 'after the failed attachment'))
+  await waitForGate(11)
+  const afterDenied = (await controllerUserMessageContents()).at(-1)
+  assert.equal(afterDenied?.[0]?.type, 'text')
+  assert.equal(afterDenied?.[0]?.text, 'after the failed attachment')
+  assert.equal(channel.feishuTurnOrigin(CONTROLLER_SESSION)?.messageId, 'om_host_after_denied')
+  releaseGate()
+  await waitForTurnClosed()
+  await channel.whenRepliesSettled()
+})
+
+test('a real Host never downloads or injects an attachment message outside the bound p2p', async () => {
+  const downloadBaseline = (await downloadInvocations()).length
+  const userBaseline = (await controllerUserMessageContents()).length
+
+  await appendEvent(imageEvent('om_host_image_other', 'img_host_other', { chat_id: OTHER_CHAT }))
+  await appendEvent(imageEvent('om_host_image_group', 'img_host_group', { chat_type: 'group' }))
+  await appendEvent(imageEvent('om_host_image_bot', 'img_host_bot', { sender_type: 'bot' }))
+  await pause(300)
+
+  assert.equal((await downloadInvocations()).length, downloadBaseline,
+    'an attachment outside the bound p2p is never downloaded')
+  assert.equal((await controllerUserMessageContents()).length, userBaseline)
 })

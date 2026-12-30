@@ -1,6 +1,6 @@
 /**
  * Feishu private-chat inbound channel for the Portfolio Controller
- * (controller-feishu-channel/05).
+ * (controller-feishu-channel/05, 06, 07).
  *
  * The Workbench owns one persistent `lark-cli event consume
  * im.message.receive_v1 --as bot` subprocess, separate from (and never a
@@ -11,8 +11,13 @@
  * makes every inbound event ignored, and the consumer is never restarted for
  * a binding change.
  *
- * Only a `text` / `post` message of the current bound owner p2p chat, sent by
- * a human, is accepted.  Group / other chats, bot messages, unsupported
+ * Only messages of the current bound owner p2p chat, sent by a human, are
+ * accepted: `text` / `post`, and (ticket 07) `image` / `file` plus posts
+ * carrying image / file markers.  A text-less attachment message is still
+ * accepted; its resources are downloaded through lark-cli
+ * `im +messages-resources-download --as bot`, staged through the Host
+ * `fileUploads` service and queued as native image / file content blocks of
+ * that same human message.  Group / other chats, bot messages, unsupported
  * message types and empty text are ignored.  Every accepted Feishu
  * `message_id` is claimed in a durable dedupe ledger before it is injected, so
  * a redelivered event - even across a Host restart - can never inject a
@@ -44,9 +49,27 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { readControllerFeishuBinding } from './controller-feishu-binding.js'
 import type { ControllerFeishuBinding, ControllerFeishuBindingStore } from './controller-feishu-binding.js'
+import {
+  ControllerFeishuAttachmentError,
+  controllerFeishuAttachmentFailureCode,
+  controllerFeishuAttachmentFailureIdempotencyKey,
+  controllerFeishuAttachmentFailureText,
+  controllerFeishuAttachmentHostFromSubprocess,
+  controllerFeishuImageMediaType,
+  controllerFeishuInboundAttachments,
+  createControllerFeishuAttachmentDownloader,
+  stripControllerFeishuAttachmentMarkers,
+} from './controller-feishu-attachments.js'
+import type {
+  ControllerFeishuAttachmentDownloader,
+  ControllerFeishuAttachmentHost,
+  ControllerFeishuAttachmentSubprocessRuntime,
+  ControllerFeishuInboundAttachment,
+} from './controller-feishu-attachments.js'
 
 /** Host service name of the controller Feishu inbound channel (`ctx.get`). */
 export const CONTROLLER_FEISHU_SERVICE_NAME = 'superagentControllerFeishu'
@@ -67,7 +90,7 @@ export const CONTROLLER_FEISHU_INBOUND_DEDUPE_FILE = 'controller-feishu-inbound.
 export const CONTROLLER_FEISHU_INBOUND_DEDUPE_VERSION = 1
 
 /** Message types this ticket accepts; every other type is ignored. */
-export const CONTROLLER_FEISHU_INBOUND_MESSAGE_TYPES = ['text', 'post'] as const
+export const CONTROLLER_FEISHU_INBOUND_MESSAGE_TYPES = ['text', 'post', 'image', 'file'] as const
 
 /** One accepted inbound message type. */
 export type ControllerFeishuInboundMessageType = (typeof CONTROLLER_FEISHU_INBOUND_MESSAGE_TYPES)[number]
@@ -94,6 +117,8 @@ export interface ControllerFeishuInboundMessage {
   messageType: string
   /** The human-readable text used for the prompt (flattened for `post`). */
   text: string
+  /** Image / file resources this message carries (ticket 07), in content order. */
+  attachments?: readonly ControllerFeishuInboundAttachment[]
   senderId?: string
   senderType?: string
   eventId?: string
@@ -144,7 +169,13 @@ export function parseControllerFeishuInboundMessage(raw: unknown): ControllerFei
   const replyTo = firstString(inner.reply_to) ?? firstString(message.reply_to)
   const rootId = firstString(inner.root_id) ?? firstString(message.root_id)
   const content = message.content ?? inner.content
-  const text = renderedContentText(messageType, content)
+  const attachments = controllerFeishuInboundAttachments(messageType, content)
+  const rawText = renderedContentText(messageType, content)
+  // The rendered post text carries `![Image](…)` / `<file …/>` placeholders.
+  // They are replaced by native content blocks, so the human text stays clean.
+  const text = attachments.length === 0 || rawText === ''
+    ? rawText
+    : stripControllerFeishuAttachmentMarkers(rawText)
 
   return {
     ok: true,
@@ -153,6 +184,7 @@ export function parseControllerFeishuInboundMessage(raw: unknown): ControllerFei
       chatId,
       messageType,
       text,
+      ...(attachments.length === 0 ? {} : { attachments }),
       ...(chatType === undefined ? {} : { chatType }),
       ...(senderId === undefined ? {} : { senderId }),
       ...(senderType === undefined ? {} : { senderType }),
@@ -439,7 +471,7 @@ export interface ControllerFeishuTurnOrigin {
   readonly sessionId: string
   readonly chatId: string
   readonly messageId: string
-  readonly messageType: 'text' | 'post'
+  readonly messageType: ControllerFeishuInboundMessageType
   readonly requestId?: string
   readonly senderId?: string
   readonly receivedAt: string
@@ -451,7 +483,7 @@ export interface ControllerFeishuTurnOrigin {
 export interface ControllerFeishuTurnMark {
   readonly chatId: string
   readonly messageId: string
-  readonly messageType?: 'text' | 'post'
+  readonly messageType?: ControllerFeishuInboundMessageType
   readonly senderId?: string
   readonly receivedAt?: string
   readonly text?: string
@@ -974,12 +1006,19 @@ export type ControllerFeishuInboundTextHandler = (
   inbound: ControllerFeishuInboundText,
 ) => boolean | void | Promise<boolean | void>
 
-/** The queue-mode prompt request the channel submits. */
+/**
+ * The queue-mode prompt request the channel submits.
+ *
+ * `content` is DSH's own prompt content vocabulary: a text block, an encoded
+ * image upload, or a `file` upload receipt staged through the Host
+ * `fileUploads` service.  `sessionController.prompt` admits the receipt into
+ * a native image / file content block of the one human message.
+ */
 export interface ControllerFeishuPromptRequest {
   readonly requestId: string
   readonly sessionId: string
   readonly mode: 'queue'
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly content: readonly PromptContentPart[]
 }
 
 /** `sessionController.prompt` seam (the Host brands the ids at its seam). */
@@ -1348,6 +1387,16 @@ export interface ControllerFeishuChannelOptions {
   reply?: ControllerFeishuReplySender
   /** Per-invocation timeout of the default reply transport. */
   replyTimeoutMs?: number
+  /** Downloads one Feishu message resource; defaults to the lark-cli downloader. */
+  downloadAttachment?: ControllerFeishuAttachmentDownloader
+  /**
+   * DSH attachment host used to stage a downloaded resource.  Defaults to the
+   * Host `fileUploads` service discovered from the Host subprocess service's
+   * Cordis context.
+   */
+  attachmentHost?: ControllerFeishuAttachmentHost
+  /** Per-invocation timeout of the default lark-cli attachment download. */
+  attachmentTimeoutMs?: number
 }
 
 /**
@@ -1406,6 +1455,8 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
   private readonly origins: ControllerFeishuTurnOrigins
   private readonly finalAnswers = new ControllerFeishuAssistantAnswers()
   private readonly replySender: ControllerFeishuReplySender
+  private readonly downloadAttachment: ControllerFeishuAttachmentDownloader
+  private readonly attachmentHost: ControllerFeishuAttachmentHost | undefined
   private replyTail: Promise<void> = Promise.resolve()
   private readonly textHandlers: ControllerFeishuInboundTextHandler[] = []
 
@@ -1439,6 +1490,17 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.replyTimeoutMs === undefined ? {} : { timeoutMs: options.replyTimeoutMs }),
     })
+    this.downloadAttachment = options.downloadAttachment ?? createControllerFeishuAttachmentDownloader({
+      ...(options.subprocess === undefined
+        ? {}
+        : { subprocess: options.subprocess as unknown as ControllerFeishuAttachmentSubprocessRuntime }),
+      ...(options.command === undefined ? {} : { command: options.command }),
+      profile: () => this.profileValue(),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.attachmentTimeoutMs === undefined ? {} : { timeoutMs: options.attachmentTimeoutMs }),
+    })
+    this.attachmentHost = options.attachmentHost
+      ?? controllerFeishuAttachmentHostFromSubprocess(options.subprocess)
   }
 
   /** Current configured dedicated-bot profile ('' when unconfigured). */
@@ -1703,7 +1765,10 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
       return ignored('unsupported-message-type')
     }
     const text = message.text.trim()
-    if (text === '') return ignored('empty-text')
+    const attachments = message.attachments ?? []
+    // A plain text/post message still needs some text; an image / file (or a
+    // post with only an attachment) is injected with no text block.
+    if (text === '' && attachments.length === 0) return ignored('empty-text')
 
     const sessionId = await this.readControllerSessionId()
     if (sessionId === undefined) return ignored('no-controller-session')
@@ -1726,31 +1791,49 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
       return { outcome: 'failed', reason, ...ids }
     }
 
-    const inbound: ControllerFeishuInboundText = {
-      chatId: message.chatId,
-      messageId: message.messageId,
-      text,
-      messageType: message.messageType as ControllerFeishuInboundMessageType,
-      sessionId,
-      receivedAt,
-      ...(message.senderId === undefined ? {} : { senderId: message.senderId }),
-      ...(message.eventId === undefined ? {} : { eventId: message.eventId }),
-      ...(message.threadId === undefined ? {} : { threadId: message.threadId }),
-    }
-    for (const handler of [...this.textHandlers]) {
-      let handled = false
-      try {
-        handled = (await handler(inbound)) === true
-      } catch (error) {
-        this.warn(
-          `superagent-workbench: the controller Feishu inbound text handler threw for message `
-            + `${message.messageId}: ${errorText(error)}; falling through to a normal queue prompt.`,
-        )
+    let content: readonly PromptContentPart[]
+    if (attachments.length > 0) {
+      // The attachment path shares the binding gate and the message_id claim
+      // above with text messages, and queues behind the same prompt seam.
+      const staged = await this.stageAttachments(message, sessionId)
+      if (!staged.ok) {
+        await this.settle(message.messageId, { state: 'failed', error: staged.reason })
+        this.warn(`superagent-workbench: Feishu message ${message.messageId} was not injected: ${staged.reason}`)
+        this.enqueueAttachmentFailureReply(message, sessionId, staged.feedback)
+        return { outcome: 'failed', reason: staged.reason, ...ids }
       }
-      if (handled) {
-        await this.settle(message.messageId, { state: 'handled' })
-        return { outcome: 'handled', ...ids, sessionId }
+      content = [
+        ...(text === '' ? [] : [{ type: 'text' as const, text }]),
+        ...staged.parts,
+      ]
+    } else {
+      const inbound: ControllerFeishuInboundText = {
+        chatId: message.chatId,
+        messageId: message.messageId,
+        text,
+        messageType: message.messageType as 'text' | 'post',
+        sessionId,
+        receivedAt,
+        ...(message.senderId === undefined ? {} : { senderId: message.senderId }),
+        ...(message.eventId === undefined ? {} : { eventId: message.eventId }),
+        ...(message.threadId === undefined ? {} : { threadId: message.threadId }),
       }
+      for (const handler of [...this.textHandlers]) {
+        let handled = false
+        try {
+          handled = (await handler(inbound)) === true
+        } catch (error) {
+          this.warn(
+            `superagent-workbench: the controller Feishu inbound text handler threw for message `
+              + `${message.messageId}: ${errorText(error)}; falling through to a normal queue prompt.`,
+          )
+        }
+        if (handled) {
+          await this.settle(message.messageId, { state: 'handled' })
+          return { outcome: 'handled', ...ids, sessionId }
+        }
+      }
+      content = [{ type: 'text', text }]
     }
 
     const requestId = this.newRequestId()
@@ -1770,7 +1853,7 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
           requestId,
           sessionId,
           mode: 'queue',
-          content: [{ type: 'text', text }],
+          content,
         },
         new AbortController().signal,
       )
@@ -1781,10 +1864,148 @@ export class ControllerFeishuChannel implements ControllerFeishuService {
         `superagent-workbench: injecting Feishu message ${message.messageId} into controller Session `
           + `${sessionId} failed: ${errorText(error)}`,
       )
+      if (attachments.length > 0) {
+        const kind = attachments.length === 1 ? attachments[0]?.kind : undefined
+        this.enqueueAttachmentFailureReply(
+          message,
+          sessionId,
+          controllerFeishuAttachmentFailureText(kind, 'storage', errorText(error)),
+        )
+      }
       return { outcome: 'failed', reason: errorText(error), ...ids }
     }
     await this.settle(message.messageId, { state: 'injected', requestId })
     return { outcome: 'injected', ...ids, sessionId, requestId }
+  }
+
+  /**
+   * Download one inbound message's resources and stage them in the target
+   * Session through the DSH attachment host.
+   *
+   * A failure is returned (never thrown) as a readable Chinese feedback text
+   * for the triggering Feishu message.  The caller marks the message_id failed
+   * and queues that feedback; following messages keep flowing.
+   */
+  private async stageAttachments(
+    message: ControllerFeishuInboundMessage,
+    sessionId: string,
+  ): Promise<
+    | { ok: true; parts: PromptContentPart[] }
+    | { ok: false; reason: string; feedback: string }
+  > {
+    const attachments = message.attachments ?? []
+    const parts: PromptContentPart[] = []
+    const host = this.attachmentHost
+    for (const attachment of attachments) {
+      let downloaded: Uint8Array
+      try {
+        const result = await this.downloadAttachment({
+          messageId: message.messageId,
+          kind: attachment.kind,
+          fileKey: attachment.key,
+          ...(attachment.name === undefined ? {} : { name: attachment.name }),
+        })
+        downloaded = result.data
+      } catch (error) {
+        const code = controllerFeishuAttachmentFailureCode(error, 'download')
+        return {
+          ok: false,
+          reason: `downloading the Feishu ${attachment.kind} attachment ${attachment.key} failed: ${errorText(error)}`,
+          feedback: controllerFeishuAttachmentFailureText(attachment.kind, code, errorText(error)),
+        }
+      }
+      if (host === undefined) {
+        return {
+          ok: false,
+          reason: 'the Host has no DSH attachment capability (fileUploads) to stage the Feishu attachment',
+          feedback: controllerFeishuAttachmentFailureText(attachment.kind, 'attachment-unavailable'),
+        }
+      }
+      try {
+        const receiptId = attachment.kind === 'image'
+          ? await this.stageImageAttachment(host, sessionId, attachment, downloaded)
+          : (await host.uploadFile({
+            sessionId,
+            data: downloaded,
+            ...(attachment.name === undefined ? {} : { name: attachment.name }),
+          })).receiptId
+        if (typeof receiptId !== 'string' || receiptId.trim() === '') {
+          throw new Error('the Host attachment host returned an empty upload receipt')
+        }
+        // A DSH prompt `file` part names a staged upload receipt.  The staged
+        // attachment behind it may be an image; prompt admission turns it into
+        // the matching native image content block.
+        parts.push({
+          type: 'file',
+          receiptId: receiptId as Extract<PromptContentPart, { type: 'file' }>['receiptId'],
+        })
+      } catch (error) {
+        const code = controllerFeishuAttachmentFailureCode(error, 'storage')
+        return {
+          ok: false,
+          reason: `staging the Feishu ${attachment.kind} attachment ${attachment.key} as a DSH attachment failed: `
+            + `${errorText(error)}`,
+          feedback: controllerFeishuAttachmentFailureText(attachment.kind, code, errorText(error)),
+        }
+      }
+    }
+    return { ok: true, parts }
+  }
+
+  /** Sniff an image's media type and stage it in the Session's upload scope. */
+  private async stageImageAttachment(
+    host: ControllerFeishuAttachmentHost,
+    sessionId: string,
+    attachment: ControllerFeishuInboundAttachment,
+    data: Uint8Array,
+  ): Promise<string> {
+    const mediaType = controllerFeishuImageMediaType(data)
+    if (mediaType === undefined) {
+      throw new ControllerFeishuAttachmentError(
+        'unsupported-format',
+        `Feishu image ${attachment.key} is not a PNG, JPEG, WebP or GIF image`,
+      )
+    }
+    const staged = await host.uploadImage({
+      sessionId,
+      data,
+      mediaType,
+      ...(attachment.name === undefined ? {} : { name: attachment.name }),
+    })
+    return staged.receiptId
+  }
+
+  /**
+   * Queue the readable failure feedback for one message as a plain reply to
+   * the exact triggering Feishu message.  It never blocks the inbound stream:
+   * the reply is appended to the serialized reply tail and awaited there.
+   */
+  private enqueueAttachmentFailureReply(
+    message: ControllerFeishuInboundMessage,
+    sessionId: string,
+    text: string,
+  ): void {
+    const part: ControllerFeishuReplyPart = {
+      chatId: message.chatId,
+      messageId: message.messageId,
+      sessionId,
+      text,
+      partIndex: 0,
+      partCount: 1,
+      format: 'text',
+      idempotencyKey: controllerFeishuAttachmentFailureIdempotencyKey(message.messageId),
+    }
+    const run = this.replyTail.then(async () => {
+      try {
+        await this.replySender(part)
+      } catch (error) {
+        this.warnSafely(
+          `superagent-workbench: sending the attachment failure feedback to Feishu message `
+            + `${message.messageId} failed: ${errorText(error)}`,
+        )
+      }
+    })
+    this.replyTail = run.then(() => undefined, () => undefined)
   }
 
   private async readControllerSessionId(): Promise<string | undefined> {
