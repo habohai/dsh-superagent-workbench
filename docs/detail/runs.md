@@ -642,8 +642,9 @@ session-host-notifications/03 把编排者通道改成 Host 通知卡后，固�
 - **一个入站消费者**：`controllerFeishuChannel` 用 `lark-cli event consume im.message.receive_v1 --as bot`（`notify.larkCli.command` / `profile`）启动一个常驻子进程，只在 `notify.larkCli.profile` 已配置且 workbench 绑定可用时启动；不替换、也不新增第二个 `card.action.trigger` 消费者。stderr 出现 ready marker 才 ready；断线按指数退避重连，`not subscribed` / `app has no published version` 按 fatal 停止重试；状态有 `profile-unconfigured` / `unbound` / `idle` / `starting` / `ready` / `reconnecting` / `fatal` / `stopped`，告警可读。绑定每个事件现读：重绑立即生效，解绑后所有入站都忽略，消费者不重启。
 - **只接受绑定 owner p2p**：只处理 chatId 等于当前绑定 chatId、且（事件带 `chat_type` 时）是 `p2p` 的消息；群聊、其它会话、bot 自己的消息、未支持类型都忽略；没有附件且文本为空的 text / post 也忽略。人类消息类型：`text`、`post`（富文本拍平成文本）、`image`、`file`（含带图片 / 文件标记的 post）；表情等其它类型不注入。
 - **去重、排队与注入**：每条接受的消息先以飞书 `message_id` 在持久账本 `controller-feishu-inbound.json`（上限 2000 条，跨重启保留）里 claim 再注入；重复 / 跨重启重投都只注入一次。事件按到达顺序（消费者串行处理 NDJSON 每一行）处理，用 `sessionController.prompt` 的 `mode: 'queue'` 注入当前总控 Session，不打断当前回答；每条消息各自一个 requestId。
+- **收到回执表情**（controller-feishu-channel/17）：每条被接受的人类消息（文字 / 富文本 / 图片 / 文件，以及被斜杠命令接管的命令消息）在 `message_id` claim 成功后、附件下载 / 斜杠命令分发 / 队列注入之前，立即由专用 bot 在人类原消息上贴一个表情回应（`lark-cli im reactions create --as bot`），表示「收到、正在处理」。表情从人工挑选的集合 `OnIt` / `OK` / `THUMBSUP` / `CheckMark` / `OneSecond` / `Typing` / `Get` / `SMILE` 里按条随机取一个，避免机器味；不另发消息、不改原消息内容，处理完成后表情保留（不换「完成」表情、不移除）。发起后不等待：调用失败或超时（5 秒）只记一条可读 warning，不重试、不回滚，也不影响后续注入 / 命令 / 附件流程。被忽略的消息（非绑定 chat、bot 自己、非 p2p、未支持类型、空消息、无总控 Session）以及重复投递、Host 重启后的重投都不贴，因此每条消息最多贴一次。
 - **回发与来源**：见下一节。
-- **测试**：`test/controller-feishu-channel.test.ts` 覆盖解析、启动条件、过滤、去重（含重启）、排队与注入、消费者 ready / 重连 / fatal、turn 来源与入站文本扩展点；`test/host/controller-feishu-channel.test.mjs` 用 fake lark-cli 在真实 Host 覆盖真实总控注入、过滤 / 去重、排队顺序与重绑 / 解绑不重启消费者。
+- **测试**：`test/controller-feishu-channel.test.ts` 覆盖解析、启动条件、过滤、去重（含重启）、排队与注入、消费者 ready / 重连 / fatal、turn 来源与入站文本扩展点；`test/host/controller-feishu-channel.test.mjs` 用 fake lark-cli 在真实 Host 覆盖真实总控注入、过滤 / 去重、排队顺序与重绑 / 解绑不重启消费者。两份测试也覆盖收到回执表情：接受即贴一次、emoji 取自集合且逐条随机、忽略与重复 / 跨重启重投不贴、失败只 warning 且不阻塞注入。
 
 ### 总控回答回发与飞书回合来源（controller-feishu-channel/06）
 

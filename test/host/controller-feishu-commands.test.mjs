@@ -92,6 +92,26 @@ async function replyInvocations() {
     .filter(entry => entry.kind === 'other' && entry.args.includes('+messages-reply'))
 }
 
+/** The hand-picked "received / working on it" reaction emoji set. */
+const ALLOWED_REACTIONS = ['OnIt', 'OK', 'THUMBSUP', 'CheckMark', 'OneSecond', 'Typing', 'Get', 'SMILE']
+
+/** Every `im reactions create` the fake lark-cli received, in invocation order. */
+async function reactionInvocations() {
+  return (await readJsonLines(invocationsFile))
+    .filter(entry => entry.kind === 'other' && entry.args.includes('reactions') && entry.args.includes('create'))
+}
+
+/** The `reaction_type.emoji_type` of one reaction invocation's `--data` body. */
+function reactionEmoji(entry) {
+  const data = hostFlagValue(entry.args, '--data')
+  if (typeof data !== 'string') return undefined
+  try {
+    return JSON.parse(data)?.reaction_type?.emoji_type
+  } catch {
+    return undefined
+  }
+}
+
 /** The real controller Session events, read through the Host session query. */
 async function controllerEvents() {
   return (await ctx.sessionQuery.readSession(CONTROLLER_SESSION)).events
@@ -343,15 +363,37 @@ test('a real human /superagent-authority command from the bound p2p executes in 
   assert.ok(typeof key === 'string' && key.startsWith('sa-fc-') && key.length <= 50,
     'the command result uses its own command idempotency-key namespace')
 
+  // Ticket 17: the slash-command message itself is acknowledged with a
+  // reaction, before the command is dispatched, and not with a message.
+  await waitFor(
+    async () => (await reactionInvocations())
+      .some(entry => hostFlagValue(entry.args, '--message-id') === 'om_host_authority_status'),
+    'the slash command reaction acknowledgement',
+  )
+  const commandReactions = (await reactionInvocations())
+    .filter(entry => hostFlagValue(entry.args, '--message-id') === 'om_host_authority_status')
+  assert.equal(commandReactions.length, 1, 'the command message is acknowledged exactly once')
+  const commandReaction = commandReactions[0]
+  assert.equal(hostFlagValue(commandReaction.args, '--as'), 'bot')
+  assert.equal(hostFlagValue(commandReaction.args, '--profile'), PROFILE)
+  assert.ok(ALLOWED_REACTIONS.includes(reactionEmoji(commandReaction)),
+    `the ${String(reactionEmoji(commandReaction))} emoji belongs to the acknowledgement set`)
+  assert.equal(commandReaction.args.includes('+messages-reply'), false,
+    'the acknowledgement is a reaction, not a reply')
+
   const messages = await controllerUserMessageTexts()
   assert.equal(messages.includes(line), false, 'the command is never also injected as a human message')
   assert.equal(channel.isFeishuTurn(CONTROLLER_SESSION), false, 'this command started no model turn')
 
-  // A redelivered message_id is still deduped: no second command/run.
+  // A redelivered message_id is still deduped: no second command/run and no
+  // second reaction acknowledgement.
   const runCount = (await commandRuns()).length
+  const reactionCount = (await reactionInvocations()).length
   await appendEvent(textEvent('om_host_authority_status', line))
   await pause(300)
   assert.equal((await commandRuns()).length, runCount, 'a redelivered command message adds no second execution')
+  assert.equal((await reactionInvocations()).length, reactionCount,
+    'a redelivered command message is not acknowledged twice')
 })
 
 test('a DSH-origin turn after a command that opened no turn is not attributed to Feishu', async () => {
@@ -390,6 +432,13 @@ test('a real command error result is replied to the same private chat and is not
   assert.equal(reply.stdin, done.data.text.trim(), 'the exact error text is replied to the chat')
   assert.equal((await controllerUserMessageTexts()).includes(line), false,
     'an error result is not also injected as a human message')
+
+  // A command that fails still had its message acknowledged on receipt.
+  await waitFor(
+    async () => (await reactionInvocations())
+      .some(entry => hostFlagValue(entry.args, '--message-id') === 'om_host_authority_error'),
+    'the failed command reaction acknowledgement',
+  )
 })
 
 test('an unknown slash text from the bound p2p falls back to an ordinary human prompt in the controller', async () => {

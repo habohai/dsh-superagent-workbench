@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import {
   CONTROLLER_FEISHU_INBOUND_CONSUMER_READY_MARKER,
   CONTROLLER_FEISHU_INBOUND_EVENT_TYPE,
+  CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS,
   CONTROLLER_FEISHU_REPLY_CHUNK_LIMIT,
   CONTROLLER_FEISHU_SERVICE_NAME,
   ControllerFeishuAssistantAnswers,
@@ -17,14 +18,20 @@ import {
   controllerFeishuReplyIdempotencyKey,
   createControllerFeishuChannel,
   createControllerFeishuMessageConsumer,
+  createControllerFeishuReactionSender,
   createControllerFeishuReplySender,
   parseControllerFeishuInboundMessage,
+  pickControllerFeishuInboundReactionEmoji,
   splitControllerFeishuReply,
 } from '../src/controller-feishu-channel.js'
 import type {
   ControllerFeishuConsumerSubprocessRuntime,
+  ControllerFeishuInboundReactionEmoji,
   ControllerFeishuInboundText,
   ControllerFeishuPromptRequest,
+  ControllerFeishuReactionRequest,
+  ControllerFeishuReactionSender,
+  ControllerFeishuReactionSubprocessRuntime,
   ControllerFeishuReplyPart,
   ControllerFeishuReplySender,
   ControllerFeishuReplySubprocessRuntime,
@@ -141,6 +148,8 @@ interface HarnessOptions {
   reconnectBaseMs?: number
   reconnectMaxMs?: number
   reply?: ControllerFeishuReplySender
+  reaction?: ControllerFeishuReactionSender
+  pickReactionEmoji?: () => ControllerFeishuInboundReactionEmoji
   prompt?: (request: ControllerFeishuPromptRequest) => Promise<void>
   downloadAttachment?: ControllerFeishuAttachmentDownloader
   attachmentHost?: ControllerFeishuAttachmentHost
@@ -152,6 +161,7 @@ interface Harness {
   prompts: ControllerFeishuPromptRequest[]
   warnings: string[]
   replies: ControllerFeishuReplyPart[]
+  reactions: ControllerFeishuReactionRequest[]
   dedupeStore: ControllerFeishuInboundDedupeStore
   bindingStore: ControllerFeishuBindingStore
   close: () => Promise<void>
@@ -173,6 +183,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const prompts: ControllerFeishuPromptRequest[] = []
   const warnings: string[] = []
   const replies: ControllerFeishuReplyPart[] = []
+  const reactions: ControllerFeishuReactionRequest[] = []
   let requestCounter = 0
   const channel = createControllerFeishuChannel({
     bindingStore,
@@ -195,6 +206,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     reply: options.reply ?? ((part) => {
       replies.push(part)
     }),
+    reaction: options.reaction ?? ((request) => {
+      reactions.push(request)
+    }),
+    ...(options.pickReactionEmoji === undefined ? {} : { pickReactionEmoji: options.pickReactionEmoji }),
   })
   return {
     dir,
@@ -202,6 +217,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     prompts,
     warnings,
     replies,
+    reactions,
     dedupeStore,
     bindingStore,
     close: () => rm(dir, { recursive: true, force: true }),
@@ -1868,4 +1884,333 @@ test('the channel discovers the Host attachment capability from the subprocess s
   } finally {
     await h.close()
   }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Inbound reaction acknowledgement (ticket 17)                               */
+/* -------------------------------------------------------------------------- */
+
+test('every accepted human message type gets exactly one reaction acknowledgement from the allowed set', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_react_1', PNG_1X1)
+  pipeline.files.set('file_react_1', Buffer.from('quarterly report\n', 'utf8'))
+  const h = await createHarness({
+    downloadAttachment: pipeline.downloadAttachment,
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    const text = await h.channel.handleEvent(textEvent({ message_id: 'om_react_text', content: 'hello' }))
+    assert.equal(text.outcome, 'injected')
+    const post = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_post', message_type: 'post', content: 'Weekly plan',
+    }))
+    assert.equal(post.outcome, 'injected')
+    const image = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_image', message_type: 'image', content: '![Image](img_react_1)',
+    }))
+    assert.equal(image.outcome, 'injected')
+    const file = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_file',
+      message_type: 'post',
+      content: '请查收\n<file key="file_react_1" name="report.txt"/>',
+    }))
+    assert.equal(file.outcome, 'injected')
+    await h.channel.whenReactionsSettled()
+
+    assert.deepEqual(
+      h.reactions.map(reaction => reaction.messageId),
+      ['om_react_text', 'om_react_post', 'om_react_image', 'om_react_file'],
+      'exactly one reaction per accepted message, on the human message itself',
+    )
+    assert.deepEqual(h.reactions.map(reaction => reaction.chatId), [CHAT, CHAT, CHAT, CHAT])
+    for (const reaction of h.reactions) {
+      assert.ok(
+        (CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS as readonly string[]).includes(reaction.emojiType),
+        `the ${reaction.emojiType} emoji is one of the acknowledgement set`,
+      )
+    }
+    assert.equal(h.prompts.length, 4, 'a reaction is not a message: the queued prompts are unchanged')
+    assert.deepEqual(h.prompts[0]?.content, [{ type: 'text', text: 'hello' }],
+      'the human message content is never rewritten by the acknowledgement')
+    assert.equal(h.replies.length, 0, 'the acknowledgement sends no chat message')
+  } finally {
+    await h.close()
+  }
+})
+
+test('the acknowledgement emoji is drawn randomly from the hand-picked received / working set', () => {
+  assert.deepEqual([...CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS], [
+    'OnIt', 'OK', 'THUMBSUP', 'CheckMark', 'OneSecond', 'Typing', 'Get', 'SMILE',
+  ])
+  assert.equal(pickControllerFeishuInboundReactionEmoji(() => 0), 'OnIt')
+  assert.equal(pickControllerFeishuInboundReactionEmoji(() => 0.9999999), 'SMILE')
+  assert.equal(pickControllerFeishuInboundReactionEmoji(() => Number.NaN), 'OnIt',
+    'a broken random source still yields a member of the set')
+  assert.equal(pickControllerFeishuInboundReactionEmoji(() => -1), 'OnIt')
+  assert.equal(pickControllerFeishuInboundReactionEmoji(() => 4), 'SMILE')
+
+  const reachable = new Set<string>()
+  for (let index = 0; index < CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS.length; index += 1) {
+    const random = (): number => (index + 0.5) / CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS.length
+    reachable.add(pickControllerFeishuInboundReactionEmoji(random))
+  }
+  assert.deepEqual([...reachable].sort(), [...CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS].sort(),
+    'every member of the set is reachable')
+
+  const drawn = new Set<string>()
+  for (let index = 0; index < 80; index += 1) drawn.add(pickControllerFeishuInboundReactionEmoji())
+  assert.ok(drawn.size > 1, 'the default source varies instead of always picking the same emoji')
+})
+
+test('each accepted message draws its own emoji, so acknowledgements vary between messages', async () => {
+  const h = await createHarness()
+  try {
+    for (let index = 0; index < 24; index += 1) {
+      const outcome = await h.channel.handleEvent(textEvent({
+        message_id: `om_react_random_${index}`,
+        content: `message ${index}`,
+      }))
+      assert.equal(outcome.outcome, 'injected')
+    }
+    await h.channel.whenReactionsSettled()
+    assert.equal(h.reactions.length, 24)
+    const distinct = new Set(h.reactions.map(reaction => reaction.emojiType))
+    assert.ok(distinct.size > 1, 'the acknowledgement is not a fixed bot stamp')
+    for (const emoji of distinct) {
+      assert.ok((CONTROLLER_FEISHU_INBOUND_REACTION_EMOJIS as readonly string[]).includes(emoji))
+    }
+    assert.equal(h.prompts.length, 24)
+  } finally {
+    await h.close()
+  }
+})
+
+test('ignored messages, duplicates and a redelivery after a restart never get a reaction', async () => {
+  const h = await createHarness()
+  const restartedReactions: ControllerFeishuReactionRequest[] = []
+  let restarted: ReturnType<typeof createControllerFeishuChannel> | undefined
+  try {
+    const ignored: Array<[string, Record<string, unknown>]> = [
+      ['group chat', textEvent({ message_id: 'om_react_group', chat_type: 'group' })],
+      ['other chat', textEvent({ message_id: 'om_react_other', chat_id: OTHER_CHAT })],
+      ['bot sender', textEvent({ message_id: 'om_react_bot', sender_type: 'bot' })],
+      ['the bot own open id', textEvent({ message_id: 'om_react_bot_id', sender_id: BOT })],
+      ['unsupported type', textEvent({ message_id: 'om_react_audio', message_type: 'audio' })],
+      ['empty text', textEvent({ message_id: 'om_react_empty', content: '   ' })],
+    ]
+    for (const [label, event] of ignored) {
+      const outcome = await h.channel.handleEvent(event)
+      assert.equal(outcome.outcome, 'ignored', label)
+    }
+    await h.channel.whenReactionsSettled()
+    assert.equal(h.reactions.length, 0, 'an ignored message is never acknowledged')
+
+    const event = textEvent({ message_id: 'om_react_once', content: 'only once' })
+    assert.equal((await h.channel.handleEvent(event)).outcome, 'injected')
+    const duplicate = await h.channel.handleEvent(event)
+    assert.equal(duplicate.outcome, 'ignored')
+    if (duplicate.outcome === 'ignored') assert.equal(duplicate.reason, 'duplicate')
+    await h.channel.whenReactionsSettled()
+    assert.equal(h.reactions.length, 1, 'a duplicate delivery does not react again')
+    assert.equal(h.prompts.length, 1)
+
+    // A fresh channel over the same persisted ledger is the Host-restart view.
+    restarted = createControllerFeishuChannel({
+      bindingStore: h.bindingStore,
+      profile: () => PROFILE,
+      controllerSessionId: () => SESSION,
+      prompt: async () => undefined,
+      dedupeStore: h.dedupeStore,
+      now: () => NOW_MS,
+      newRequestId: () => 'react-restart-req',
+      reaction: (request) => {
+        restartedReactions.push(request)
+      },
+    })
+    const afterRestart = await restarted.handleEvent(event)
+    assert.equal(afterRestart.outcome, 'ignored')
+    await restarted.whenReactionsSettled()
+    assert.equal(restartedReactions.length, 0,
+      'the durable claim refused the redelivery, so a restart cannot react twice')
+  } finally {
+    restarted?.stop()
+    await h.close()
+  }
+
+  const noSession = await createHarness({ controllerSessionId: null })
+  try {
+    const outcome = await noSession.channel.handleEvent(textEvent({ message_id: 'om_react_no_session' }))
+    assert.equal(outcome.outcome, 'ignored')
+    if (outcome.outcome === 'ignored') assert.equal(outcome.reason, 'no-controller-session')
+    await noSession.channel.whenReactionsSettled()
+    assert.equal(noSession.reactions.length, 0, 'a message with no controller Session is never acknowledged')
+  } finally {
+    await noSession.close()
+  }
+})
+
+test('the reaction starts after the dedupe claim and before command dispatch and attachment download', async () => {
+  const pipeline = fakeAttachmentPipeline()
+  pipeline.files.set('img_react_order', PNG_1X1)
+  const events: string[] = []
+  const h = await createHarness({
+    reaction: () => {
+      events.push('reaction')
+    },
+    downloadAttachment: async (request) => {
+      events.push('download')
+      return pipeline.downloadAttachment(request)
+    },
+    attachmentHost: pipeline.attachmentHost,
+  })
+  try {
+    h.channel.registerInboundTextHandler(() => {
+      events.push('handler')
+      return false
+    })
+
+    const text = await h.channel.handleEvent(textEvent({ message_id: 'om_react_order_text', content: 'order' }))
+    assert.equal(text.outcome, 'injected')
+    await h.channel.whenReactionsSettled()
+    assert.deepEqual(events.slice(0, 2), ['reaction', 'handler'],
+      'the claim, then the reaction, then the slash-command extension point')
+
+    events.length = 0
+    const image = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_order_image', message_type: 'image', content: '![Image](img_react_order)',
+    }))
+    assert.equal(image.outcome, 'injected')
+    await h.channel.whenReactionsSettled()
+    assert.deepEqual(events.slice(0, 2), ['reaction', 'download'],
+      'the reaction is started before the attachment download')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failing acknowledgement only warns; the message is still injected once and never retried', async () => {
+  let attempts = 0
+  const h = await createHarness({
+    reaction: async () => {
+      attempts += 1
+      throw new Error('lark-cli im reactions create failed (exit code 1): no permission')
+    },
+  })
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_fail', content: 'still injected',
+    }))
+    assert.equal(outcome.outcome, 'injected')
+    assert.equal(h.prompts.length, 1)
+    assert.deepEqual(h.prompts[0]?.content, [{ type: 'text', text: 'still injected' }])
+    await h.channel.whenReactionsSettled()
+    assert.equal(attempts, 1, 'a failed acknowledgement is not retried')
+    assert.ok(
+      h.warnings.some(message => message.includes('om_react_fail') && /reaction acknowledgement/u.test(message)),
+      'the failure is one readable warning',
+    )
+    await pause(30)
+    assert.equal(attempts, 1, 'no retry is scheduled later')
+    assert.equal(h.replies.length, 0, 'a failed acknowledgement sends no message')
+  } finally {
+    await h.close()
+  }
+})
+
+test('an acknowledgement that never completes does not delay the injection', async () => {
+  let release: () => void = () => undefined
+  const started: string[] = []
+  const h = await createHarness({
+    reaction: (request) => {
+      started.push(request.messageId)
+      return new Promise<void>((resolve) => {
+        release = () => resolve()
+      })
+    },
+  })
+  try {
+    const outcome = await h.channel.handleEvent(textEvent({
+      message_id: 'om_react_hang', content: 'do not wait for me',
+    }))
+    assert.equal(outcome.outcome, 'injected', 'the injection does not wait for the reaction')
+    assert.equal(h.prompts.length, 1)
+    assert.deepEqual(started, ['om_react_hang'])
+    release()
+    await h.channel.whenReactionsSettled()
+  } finally {
+    await h.close()
+  }
+})
+
+test('the default reaction sender calls lark-cli im reactions create as the bot on the human message', async () => {
+  interface Plan { exitCode?: number | null; stderr?: string }
+  const plans: Plan[] = [{ exitCode: 0 }, { exitCode: 1, stderr: 'reaction not allowed' }]
+  const spawns: Array<Parameters<ControllerFeishuReactionSubprocessRuntime['spawn']>[0]> = []
+  let terminated = false
+  const runtime: ControllerFeishuReactionSubprocessRuntime = {
+    spawn(spec) {
+      spawns.push(spec)
+      const plan = plans.shift() ?? { exitCode: 0 }
+      return {
+        collected: {
+          stdout: { readFrom: () => ({ text: '' }) },
+          stderr: { readFrom: () => ({ text: plan.stderr ?? '' }) },
+        },
+        done: Promise.resolve({ exitCode: plan.exitCode ?? 0, signal: null }),
+        terminate: () => {
+          terminated = true
+        },
+      }
+    },
+  }
+  const sender = createControllerFeishuReactionSender({
+    subprocess: runtime,
+    command: 'lark-cli-test',
+    profile: 'free-bot',
+    cwd: '/tmp',
+  })
+  const request: ControllerFeishuReactionRequest = {
+    chatId: CHAT,
+    messageId: 'om_cli_reaction',
+    emojiType: 'OnIt',
+  }
+  await sender(request)
+
+  const first = spawns[0]
+  assert.ok(first !== undefined)
+  assert.equal(first.argv[0], 'lark-cli-test')
+  assert.equal(first.argv[1], '--profile')
+  assert.equal(first.argv[2], 'free-bot')
+  assert.deepEqual(first.argv.slice(3), [
+    'im', 'reactions', 'create', '--as', 'bot',
+    '--message-id', 'om_cli_reaction',
+    '--data', JSON.stringify({ reaction_type: { emoji_type: 'OnIt' } }),
+  ])
+  assert.equal(first.cwd, '/tmp')
+  assert.deepEqual(first.stdio.stdin, { data: '' })
+  assert.equal(first.argv.includes('+messages-reply'), false, 'a reaction is not a reply')
+
+  await assert.rejects(
+    () => Promise.resolve(sender({ ...request, messageId: 'om_cli_reaction_fail' })),
+    /lark-cli im reactions create failed \(exit code 1\): reaction not allowed/,
+  )
+  await assert.rejects(
+    () => Promise.resolve(createControllerFeishuReactionSender({})(request)),
+    /no subprocess service/,
+  )
+
+  const hanging = createControllerFeishuReactionSender({
+    timeoutMs: 10,
+    subprocess: {
+      spawn: () => ({
+        collected: {},
+        done: new Promise(() => undefined),
+        terminate: () => {
+          terminated = true
+        },
+      }),
+    },
+  })
+  await assert.rejects(() => Promise.resolve(hanging(request)), /timed out after 10ms/)
+  assert.equal(terminated, true, 'a timed-out reaction is terminated')
 })
