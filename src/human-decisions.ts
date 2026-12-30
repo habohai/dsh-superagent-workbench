@@ -274,26 +274,26 @@ export interface AuthorizationDecisionText {
 /**
  * The fixed copy of one authorization decision, in the Host language.
  *
- * A click never authorizes anything: the actual grant stays the human-only
- * panel command.
+ * "Act on the suggestion" of an authorization card is relayed by the callback
+ * as one run-authorization handoff to the Portfolio Controller, which still
+ * performs the actual grant.
  */
 export function authorizationDecisionText(language: HostLanguage): AuthorizationDecisionText {
   if (language === 'zh') {
     return {
-      title: '需要你授权一次运行',
-      decide: '要不要现在给这项工作授权一次运行？',
-      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
-      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
-      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+      title: '有一项需求需要运行，是否授权？',
+      decide: '有一项需求已经准备好，需要运行一次。现在授权吗？',
+      whyNow: '它还没有运行授权，所以我不能开始。',
+      recommendation: '我的建议：授权这一次运行，让已经准备好的工作开始。',
+      howToReply: '点「按建议办」= 授权这一次运行；点「我有其他想法」= 先改范围；点「先放着」= 暂不运行。',
     }
   }
   return {
-    title: 'Run authorization needed',
-    decide: 'Should I authorize one run for this work now?',
-    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
-    recommendation: 'My recommendation: authorize one run so the ready work can start.',
-    howToReply: 'Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
-      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
+    title: 'A requirement needs a run — authorize?',
+    decide: 'A requirement is ready and needs one run. Authorize it now?',
+    whyNow: 'It has no run authorization yet, so I cannot start.',
+    recommendation: 'My recommendation: authorize this one run so the ready work starts.',
+    howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
   }
 }
 

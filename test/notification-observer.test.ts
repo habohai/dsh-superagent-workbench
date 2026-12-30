@@ -1065,8 +1065,8 @@ test('an unauthorized feature that needs a run sends one authorization decision 
     assert.equal(h.sent.length, 1, 'one message, not a window or a digest')
 
     const text = h.sent[0].text
-    assert.match(text, /^## Run authorization needed$/mu)
-    assert.match(text, /\*\*What you need to decide:\*\* Should I authorize one run for this work now\?/u)
+    assert.match(text, /^## A requirement needs a run — authorize\?$/mu)
+    assert.match(text, /\*\*What you need to decide:\*\* A requirement is ready and needs one run\. Authorize it now\?/u)
     assert.match(text, /\*\*Why this needs you now:\*\* /u)
     assert.match(text, /\*\*My recommendation:\*\* /u)
     assert.match(text, /\*\*How you can reply:\*\* /u)
@@ -1114,7 +1114,7 @@ test('a rewritten authorization request is one more message and then stays quiet
     assert.deepEqual(bumped.events.map(event => event.humanDecision?.version), [2])
     assert.deepEqual(bumped.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1].text, /需要你授权一次运行/u)
+    assert.match(h.sent[1].text, /有一项需求需要运行，是否授权？/u)
 
     const replay = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
@@ -1159,7 +1159,7 @@ test('an authorization request waits for the morning digest during quiet hours a
     const digest = await h.tick(morning)
     assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning digest carries it once')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /Run authorization needed|需要你授权一次运行/u)
+    assert.match(h.sent[0].text, /A requirement needs a run — authorize\?|有一项需求需要运行，是否授权？/u)
 
     const later = await h.tick(morning + 30 * MINUTE)
     assert.equal(later.sent.length + later.digests.length, 0)

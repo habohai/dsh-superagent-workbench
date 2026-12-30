@@ -704,15 +704,14 @@ test('the real observer turns an unauthorized feature into one authorization car
   const sends = await cardSends()
   assert.equal(sends.length, cardsBefore + 1, 'the real lark-cli delivered one authorization card')
   const card = JSON.parse(sends.at(-1).stdin)
-  assert.equal(card.header.title.content, 'Run authorization needed', 'the system-written title is the header')
+  assert.equal(card.header.title.content, 'A requirement needs a run — authorize?', 'the system-written title is the header')
   const body = card.elements[0].content.split('\n')
   assert.equal(body.length, 4, 'exactly four Markdown lines, one per written line')
   assert.deepEqual(body.filter(line => line.startsWith('**')), [
-    '**What you need to decide:** Should I authorize one run for this work now?',
-    '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
-    '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
-    '**How you can reply:** Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
-      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
+    '**What you need to decide:** A requirement is ready and needs one run. Authorize it now?',
+    '**Why this needs you now:** It has no run authorization yet, so I cannot start.',
+    '**My recommendation:** My recommendation: authorize this one run so the ready work starts.',
+    '**How you can reply:** Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
   ], 'exactly the four written lines make up the body')
   const buttons = decisionCardButtons(card, 'authorization card')
   assert.deepEqual(buttons.map(button => button.text.content), [
