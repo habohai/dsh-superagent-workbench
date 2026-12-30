@@ -3160,7 +3160,7 @@ test('non-controller sessions neither render the Feishu channel section nor send
   }
 })
 
-test('the WorkspaceRequest union types the three binding actions and chatId, and they stay off the read route', () => {
+test('the WorkspaceRequest union types the three binding actions and chatId; only the status read is on the read route', () => {
   const requests: WorkspaceRequest[] = [
     { action: 'controller-feishu-binding-status' },
     { action: 'controller-feishu-binding-bind', chatId: 'oc_one' },
@@ -3168,11 +3168,20 @@ test('the WorkspaceRequest union types the three binding actions and chatId, and
   ]
   assert.equal(requests[1]?.chatId, 'oc_one')
   const readActions: readonly string[] = WORKSPACE_PANEL_READ_ACTIONS
-  for (const request of requests) {
+  // controller-feishu-channel/15: the status read joined the read-only route,
+  // so opening the panel no longer needs a `superagent-workspace` command. The
+  // bind / unbind writes stay on the command bridge, and the route accepts no
+  // write action.
+  assert.equal(
+    readActions.includes('controller-feishu-binding-status'),
+    true,
+    'controller-feishu-binding-status is a read-only route action',
+  )
+  for (const writeAction of requests.slice(1).map(request => request.action)) {
     assert.equal(
-      readActions.includes(request.action),
+      readActions.includes(writeAction),
       false,
-      `${request.action} is not a read-only route action; the binding actions use the superagent-workspace command bridge only`,
+      `${writeAction} is a write action; bind / unbind use the superagent-workspace command bridge only`,
     )
   }
 })
