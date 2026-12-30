@@ -535,7 +535,12 @@ test('a registered orchestrator may dispatch, integrate and review but has no de
       'the report path never depends on a messaging tool being granted',
     )
 
-    assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    const writeDenial = orchestratorToolDenial(sessionId, 'write', {})
+    assert.equal(writeDenial?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.match(writeDenial?.reason ?? '', /read, glob and grep/u,
+      'the refusal points at the allowed read-only tools')
+    assert.match(writeDenial?.reason ?? '', /need-human/u,
+      'the refusal also points at reporting need-human instead of escalating')
     assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_context', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_workspace', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')

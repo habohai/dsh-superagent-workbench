@@ -21,8 +21,10 @@ import { workspaceRunStateKey } from '../workspace-run.js'
 import type { WorkspaceRunRecord } from '../workspace-run.js'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  agentPresetSelection,
   assistantOutputText,
   ensureFixedOrchestratorSession,
+  fixedOrchestratorRecordedPreset,
   markFixedOrchestratorSpawned,
   orchestratorIntegrationWakeNotification,
   orchestratorNotificationVersion,
@@ -37,8 +39,15 @@ import {
   pinFixedOrchestratorName,
   readOrchestratorFailures,
   recordOrchestratorFailure,
+  rotateFixedOrchestratorPresetSession,
+  workbenchSubagentAgentPreset,
 } from '../orchestrator.js'
-import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
+import type {
+  FixedOrchestratorRecord,
+  OrchestratorReport,
+  OrchestratorReportState,
+  OrchestratorScope,
+} from '../orchestrator.js'
 import { agentModelOptions, sameModelSelection } from '../agent-model.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
 import type { SessionNotificationInput } from '../session-notifications.js'
@@ -1114,6 +1123,83 @@ export function createOrchestratorOperations(
     )
   }
 
+  /** Whether an agent-preset selection failed because the Session already started a turn. */
+  function presetSelectionLocked(error: unknown): boolean {
+    return error !== null && typeof error === 'object' && 'code' in error
+      && (error as { code?: unknown }).code === 'agent-preset/locked'
+  }
+
+  /**
+   * Move an existing fixed orchestrator onto the workbench child preset when
+   * it was recorded under the parent's preset (for example `standard`).
+   *
+   * DSH can re-compose a live Session only while no turn is running and none
+   * has started under its recorded preset. When that is still possible the
+   * live Agent is selected in place (its history is kept). A Session that
+   * already started a turn is locked, and a cold Session would first have to
+   * be resumed just to be re-selected, so the workbench rotates the fixed
+   * record to a fresh Session id instead; the old Session stays in the store
+   * and remains readable. A live Agent whose turn is still open is left alone
+   * for this delegate so an in-flight grant keeps its Session; the next
+   * delegate after it settles migrates.
+   * @param input - current fixed record and feature identity.
+   * @returns the record to reuse, possibly rotated to a fresh Session id.
+   */
+  async function syncFixedOrchestratorPreset(input: {
+    record: FixedOrchestratorRecord
+    workspace: string
+    feature: string
+  }): Promise<FixedOrchestratorRecord> {
+    const preset = workbenchSubagentAgentPreset(ctx)
+    if (preset === undefined) return input.record
+    const sessionId = input.record.sessionId
+    const recorded = await fixedOrchestratorRecordedPreset(ctx, sessionId)
+    if (recorded === preset) return input.record
+    const live = ctx.agents.get(SessionId(sessionId))
+    if (live !== undefined) {
+      const boundary = ctx.agents.turnBoundaryOf(live.session)
+      if (boundary.openTurnStartSeq !== null) {
+        ctx.logger.warn(
+          'superagent: fixed orchestrator %s is still running a turn under preset %s; deferring the move to %s',
+          sessionId,
+          String(recorded ?? '(none)'),
+          preset,
+        )
+        return input.record
+      }
+      try {
+        await agentPresetSelection(ctx)?.select(live, preset)
+        ctx.logger.info('superagent: selected preset %s on fixed orchestrator %s in place', preset, sessionId)
+        return input.record
+      } catch (error) {
+        if (!presetSelectionLocked(error)) {
+          ctx.logger.warn(
+            'superagent: selecting preset %s on fixed orchestrator %s failed; rotating instead: %o',
+            preset,
+            sessionId,
+            error,
+          )
+        }
+      }
+    }
+    const rotated = await rotateFixedOrchestratorPresetSession({
+      workspace: input.workspace,
+      feature: input.feature,
+      fromSessionId: sessionId,
+    })
+    if (rotated === undefined || rotated.sessionId === sessionId) {
+      ctx.logger.warn('superagent: rotating fixed orchestrator %s for preset %s changed nothing', sessionId, preset)
+      return input.record
+    }
+    ctx.logger.info(
+      'superagent: rotated fixed orchestrator %s to %s to adopt preset %s (old Session stays readable)',
+      sessionId,
+      rotated.sessionId,
+      preset,
+    )
+    return rotated
+  }
+
   async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
     input.signal?.throwIfAborted()
     const agent = input.agent
@@ -1193,7 +1279,15 @@ export function createOrchestratorOperations(
       feature,
       sessionId: String(SessionId(randomUUID())),
     })
-    const orchestratorId = fixed.record.sessionId
+    // Re-compose an existing fixed Session onto the workbench child preset
+    // (or rotate it to a fresh Session when DSH reports the old one locked).
+    let fixedRecord = fixed.record
+    try {
+      fixedRecord = await syncFixedOrchestratorPreset({ record: fixedRecord, workspace: root, feature })
+    } catch (error) {
+      ctx.logger.warn('superagent: aligning the fixed orchestrator preset for %s failed: %o', feature, error)
+    }
+    const orchestratorId = fixedRecord.sessionId
     const controllerModel = agent.model.current()
     const controllerModelOptions = agentModelOptions(agent)
     const issued = await issueControllerGrant(agent, root, feature, orchestratorId)
@@ -1201,7 +1295,7 @@ export function createOrchestratorOperations(
       workspace: root,
       feature,
       sessionId: orchestratorId,
-      name: fixed.record.name ?? orchestratorSessionName(feature, orchestratorId),
+      name: fixedRecord.name ?? orchestratorSessionName(feature, orchestratorId),
     })
     // The fixed Session is created at first finalisation in the normal flow.
     // A record without spawnedAt is the legacy on-demand fallback. Guard that
@@ -1209,7 +1303,7 @@ export function createOrchestratorOperations(
     // spawn whose bookkeeping write failed, or a legacy record raced by the
     // finalisation hook): reuse its catalog entry instead of spawning a
     // duplicate child with the same childId.
-    let materialised = fixed.record.spawnedAt !== undefined
+    let materialised = fixedRecord.spawnedAt !== undefined
     if (!materialised) {
       try {
         const rows = await ctx.subagents.listDescendants(agent.id)
@@ -1312,6 +1406,7 @@ export function createOrchestratorOperations(
       // First materialisation of this feature's fixed orchestrator (the
       // on-demand fallback: no first-finalisation hook ran for this feature):
       // spawn the Session with the reserved id, as the controller's child.
+      const agentPreset = workbenchSubagentAgentPreset(ctx)
       let activation
       try {
         activation = await ctx.subagents.startActivation({
@@ -1328,6 +1423,7 @@ export function createOrchestratorOperations(
           cwd: orchestratorWorkingDirectory(root, feature),
           prompt,
           delivery: 'caller',
+          ...(agentPreset === undefined ? {} : { agentPreset }),
           ...(controllerModelOptions === undefined ? {} : { agentOptions: controllerModelOptions }),
           ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
         })
