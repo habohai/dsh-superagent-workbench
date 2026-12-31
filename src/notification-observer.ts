@@ -37,7 +37,7 @@
 
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isFeatureArchiveDirectoryName } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { finalReviewStateKey } from './final-review.js'
 import type { FinalReviewStore } from './final-review.js'
 import { DeliverySummaryStore, findDeliverySummary } from './delivery-notes.js'
@@ -159,6 +159,15 @@ export interface NotificationObserverDeps {
   policy: Pick<NotificationPolicy, 'submitAll' | 'retractDeferred'>
   /** Open orchestrator-failure rows; defaults to there being none. */
   failures?: () => Promise<readonly NotificationOrchestratorFailureRow[]>
+  /**
+   * Whether one feature currently carries the archive marker. An archived
+   * feature is cold storage: it is skipped before any observation is built, so
+   * no ticket is read, no event is detected, no version is seeded and no
+   * deferred notification is retracted for it. Defaults to the real marker
+   * read (`.scratch/<feature>/.archive.json`), which also covers a legacy
+   * marker-only archive that still has live files.
+   */
+  isArchived?: (workspace: string, feature: string) => Promise<boolean>
   /** Readable warning sink (the Host logger). */
   warn?: (message: string, detail?: unknown) => void
 }
@@ -244,6 +253,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   const decisions = deps.decisions ?? new HumanDecisionStore()
   const repairRequests = deps.repairRequests ?? new RepairRequestStore()
   const deliverySummaries = deps.deliverySummaries ?? new DeliverySummaryStore()
+  const isArchived = deps.isArchived ?? isFeatureArchived
 
   async function runOf(
     state: Awaited<ReturnType<WorkspaceRunStore['read']>>,
@@ -299,7 +309,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     }
   }
 
-  async function buildObservation(
+  async function assembleObservation(
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
@@ -375,6 +385,22 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   }
 
   /**
+   * Assemble one feature's observation, skipping archived features entirely.
+   *
+   * The archive marker is checked before any durable fact is read: an archived
+   * feature (marker-based or legacy marker-only) yields an empty observation
+   * with no ticket read, no run/review/decision/repair/delivery read and no
+   * authorization read.
+   */
+  async function buildObservation(
+    workspace: string,
+    feature: string,
+  ): Promise<NotificationObservation> {
+    if (await isArchived(workspace, feature)) return { workspace, feature, tickets: [] }
+    return await assembleObservation(workspace, feature)
+  }
+
+  /**
    * Drop buffered deferred needs-human snapshots that a fresh observation no
    * longer supports (a draft was finalised, or its state version changed).
    * Only `run.needs-human` events marked `deferred` are retractable, so the
@@ -399,9 +425,26 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     workspace: string,
     feature: string,
   ): Promise<NotificationObserveResult> {
+    // The archive marker is the first read of an observation: an archived
+    // feature never builds an observation, detects an event, submits a
+    // notification or retracts a buffered snapshot.
+    let archived: boolean
+    try {
+      archived = await isArchived(workspace, feature)
+    } catch (error) {
+      const reason = `checking the archive marker of feature ${feature} failed: ${errorText(error)}`
+      warn(`superagent-workbench: ${reason}. No notification is produced from this observation.`)
+      return {
+        observation: { workspace, feature, tickets: [] },
+        events: [],
+        results: [],
+        error: reason,
+      }
+    }
+    if (archived) return { observation: { workspace, feature, tickets: [] }, events: [], results: [] }
     let observation: NotificationObservation
     try {
-      observation = await buildObservation(workspace, feature)
+      observation = await assembleObservation(workspace, feature)
     } catch (error) {
       const reason = `observing the notification state of feature ${feature} failed: ${errorText(error)}`
       warn(`superagent-workbench: ${reason}.`)
@@ -478,7 +521,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       seeded = !hasNotificationBaseline(state)
       const roots = await workspaceRoots(deps, state, errors, warn)
       for (const root of roots) {
-        const features = await featureNames(root, warn, errors)
+        const features = await featureNames(root, isArchived, warn, errors)
         for (const feature of features) {
           try {
             const observation = await buildObservation(root, feature)
@@ -560,6 +603,7 @@ async function workspaceRoots(
 
 async function featureNames(
   root: string,
+  isArchived: (workspace: string, feature: string) => Promise<boolean>,
   warn: (message: string, detail?: unknown) => void,
   errors: string[],
 ): Promise<string[]> {
@@ -573,10 +617,30 @@ async function featureNames(
     warn(`superagent-workbench: ${reason}.`)
     return []
   }
-  return entries
+  const names = entries
     .filter(entry => entry.isDirectory() && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
+  // Check the archive marker while enumerating features, before any
+  // observation is built: an archived feature (including a legacy
+  // marker-only archive that keeps live files) never enters the reconcile
+  // loop, so it reads no ticket, seeds no version, submits nothing and never
+  // retracts a buffered notification.
+  const active: string[] = []
+  for (const name of names) {
+    try {
+      if (await isArchived(root, name)) continue
+    } catch (error) {
+      // The archive state is unknown: fail closed and skip the feature rather
+      // than risk treating archived storage as live work.
+      const reason = `reading the archive marker of feature ${name} in ${root} for the notification reconcile failed: ${errorText(error)}`
+      errors.push(reason)
+      warn(`superagent-workbench: ${reason}.`)
+      continue
+    }
+    active.push(name)
+  }
+  return active
 }
 
 function isFeatureNotFound(error: unknown): boolean {
