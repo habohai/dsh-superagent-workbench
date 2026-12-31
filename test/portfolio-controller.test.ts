@@ -35,6 +35,7 @@ import {
   sessionNotificationText,
 } from '../src/session-notifications.js'
 import { resolvePlanEntries } from '../src/workspace-run/plan.js'
+import { createWorkerPolicyRegistry } from '../src/worker-policy.js'
 import { FEISHU_SEND_TOOL_NAME } from '../src/notification-transport.js'
 import { renderSchedulabilityLine } from '../src/feature-schedulability.js'
 import { wakeupStateVersion } from '../src/wakeup-state-version.js'
@@ -151,6 +152,137 @@ test('the Portfolio Controller whitelist allows its own tool, read-only tools an
   assert.equal(PORTFOLIO_CONTROLLER_TOOL_NAME, 'superagent_portfolio')
   assert.equal(FEISHU_SEND_TOOL_NAME, 'feishu_send_to_chat')
   assert.ok(portfolioControllerPrompt().includes('feishu_send_to_chat'))
+})
+
+/** Minimal Host seam for Worker policy reapplication tests: only tool visibility and events. */
+function fakeWorkerPolicyHost(initialTools: readonly string[]) {
+  const tools = new Set(initialTools)
+  const listeners = new Map<string, ((...args: unknown[]) => unknown)[]>()
+  const activeRestrictions = new WeakMap<object, ReadonlySet<string>[]>()
+  const installed: { agentId: string; deny: readonly string[] }[] = []
+  const emit = (event: string, ...args: unknown[]): void => {
+    for (const listener of listeners.get(event) ?? []) listener(...args)
+  }
+  const visibleNames = (agent: object): string[] => {
+    const visible = [...tools]
+    const filters = activeRestrictions.get(agent) ?? []
+    return visible.filter(name => filters.every(filter => !filter.has(name)))
+  }
+  const host = {
+    logger: { warn() {} },
+    agents: { list: () => [] },
+    on(event: string, listener: (...args: unknown[]) => unknown) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {}
+    },
+    effect(callback: () => unknown) {
+      const dispose = callback()
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    tools: {
+      guard: () => () => {},
+      getAll(scope?: object) {
+        const names = scope === undefined ? [...tools] : visibleNames(scope)
+        return names.map(name => ({ name }))
+      },
+    },
+  }
+  const makeAgent = (agentId: string) => {
+    const agent = {
+      id: agentId,
+      session: { header: { origin: 'main' } },
+    }
+    const agentTools = {
+      restrict(filter: { deny?: readonly string[] }) {
+        const deny = new Set(filter.deny ?? [])
+        const existing = activeRestrictions.get(agent) ?? []
+        existing.push(deny)
+        activeRestrictions.set(agent, existing)
+        installed.push({ agentId, deny: [...deny].sort() })
+        emit('tools/change')
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          const current = activeRestrictions.get(agent) ?? []
+          const index = current.indexOf(deny)
+          if (index >= 0) current.splice(index, 1)
+          emit('tools/change')
+        }
+      },
+    }
+    return Object.assign(agent, { ctx: { tools: agentTools } })
+  }
+  return {
+    ctx: host as unknown as Context,
+    tools,
+    installed,
+    visibleNames,
+    makeAgent,
+    emit,
+    on: (event: string, ...args: unknown[]) => emit(event, ...args),
+    created: async (agent: unknown) => {
+      for (const listener of listeners.get('agent/created') ?? []) await listener({ agent })
+    },
+    dispose: (agent: unknown) => emit('agent/disposed', { agent }),
+  }
+}
+
+test('the controller tool restriction is reapplied after tool registration changes and restored on resume', async () => {
+  portfolioControllerScopes.set('controller-unit-policy')
+  try {
+    const host = fakeWorkerPolicyHost([
+      'read', 'glob', 'grep', 'ask_user_question', 'superagent_portfolio', 'bash', 'write',
+    ])
+    const registry = createWorkerPolicyRegistry(host.ctx)
+
+    const agent = host.makeAgent('controller-unit-policy')
+    await host.created(agent)
+
+    // The first restriction covers every non-allowlisted inherited tool and
+    // keeps the controller's own allowlist visible.
+    assert.deepEqual(host.installed.at(-1)?.deny, ['bash', 'write'])
+    assert.deepEqual(host.visibleNames(agent).sort(), [
+      'ask_user_question', 'glob', 'grep', 'read', 'superagent_portfolio',
+    ])
+
+    // A tool registered after the Agent was composed arrives with a
+    // tools/change notification. The restriction is replaced, never dropped,
+    // and keeps the cumulative deny set for the tools it already covered.
+    host.tools.add('cua_run_code')
+    host.tools.add('probe_late_tool')
+    host.emit('tools/change')
+    assert.deepEqual(host.installed.at(-1)?.deny, ['bash', 'cua_run_code', 'probe_late_tool', 'write'])
+    assert.deepEqual(host.visibleNames(agent).sort(), [
+      'ask_user_question', 'glob', 'grep', 'read', 'superagent_portfolio',
+    ], 'a late whitelist-external tool never reaches the controller model list')
+
+    // Disposing the Agent releases its restriction; resuming the same Session
+    // id under a new Agent re-derives the same persistent boundary.
+    host.dispose(agent)
+    assert.deepEqual(host.visibleNames(agent).sort(), [
+      'ask_user_question', 'bash', 'cua_run_code', 'glob', 'grep', 'probe_late_tool', 'read', 'superagent_portfolio', 'write',
+    ])
+    const resumed = host.makeAgent('controller-unit-policy')
+    await host.created(resumed)
+    assert.deepEqual(host.installed.at(-1)?.deny, ['bash', 'cua_run_code', 'probe_late_tool', 'write'])
+    assert.deepEqual(host.visibleNames(resumed).sort(), [
+      'ask_user_question', 'glob', 'grep', 'read', 'superagent_portfolio',
+    ])
+
+    // Another registration after resume is still covered.
+    host.tools.add('apply_patch')
+    host.emit('tools/change')
+    assert.deepEqual(host.installed.at(-1)?.deny, ['apply_patch', 'bash', 'cua_run_code', 'probe_late_tool', 'write'])
+    assert.deepEqual(host.visibleNames(resumed).sort(), [
+      'ask_user_question', 'glob', 'grep', 'read', 'superagent_portfolio',
+    ])
+    registry.discardWorker('unused')
+  } finally {
+    portfolioControllerScopes.clear()
+  }
 })
 
 test('only the exact controller Session is subject to the controller role guard', () => {
