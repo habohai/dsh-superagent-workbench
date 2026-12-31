@@ -1435,11 +1435,14 @@ export function createControllerFeishuQuestionBridge(
    * the downstream wait (a caller that observes that signal - such as the
    * bundled client contract - withdraws its card and rejects late answers).
    * This mechanism only runs when this bridge is reached before any
-   * exclusive answerer: dl-human-questions/05 observed that the bundled
-   * `@deepseek-ai/dsh-api-remotes` forwarder, registered earlier in the
-   * shipped Desktop/Web profile, consumes the request first and the bridge is
-   * never called. The first settlement wins and is idempotent; the Feishu
-   * card is patched by message_id to a disabled settled state.
+   * exclusive answerer. dl-human-questions/05 observed that the bundled
+   * `@deepseek-ai/dsh-api-remotes` forwarder is registered earlier in the
+   * shipped Desktop/Web profile and consumes the request first; the plugin
+   * therefore registers its `user-questions/request` listener with Cordis
+   * `{ prepend: true }`, which puts this bridge outermost so it wraps the
+   * signal before calling `next()` into the real forwarder (or any other
+   * answerer). The first settlement wins and is idempotent; the Feishu card
+   * is patched by message_id to a disabled settled state.
    */
   async function handleDomainLeadDual(
     request: ControllerFeishuQuestionRequest,

@@ -540,8 +540,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.effect(() => () => consumer.stop(), 'superagent: notification card callback consumer')
     // Only a Feishu-originated Portfolio Controller turn is taken over; any
     // other request (or an unsupported shape) calls next() and stays with the
-    // ordinary DSH answerers.
-    ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next))
+    // ordinary DSH answerers. `prepend` keeps this bridge outermost even when
+    // the bundled `@deepseek-ai/dsh-api-remotes` forwarder was registered
+    // first (the Web/Desktop bundle order): a Domain Lead decision then shows
+    // in Feishu while the same request is still forwarded to native DSH, and
+    // `next()` reaches that forwarder when this bridge delegates. Only this
+    // listener is prepended; `approval/request` below keeps its order.
+    ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next), { prepend: true })
     ctx.effect(() => () => questionBridge.dispose(), 'superagent: controller Feishu question bridge')
     // controller-feishu-channel/10: the DSH `approval/request` waterfall is a
     // second event key (not a second card consumer). The structural event
