@@ -113,3 +113,73 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+
+    # Portfolio Controller preset. `src/portfolio-controller.ts` passes this
+    # preset id (`PORTFOLIO_CONTROLLER_AGENT_PRESET`) only when it mints the
+    # one persistent controller Session. The native root `allow` list below is
+    # the whole model-facing ceiling for that Agent and is kept exactly equal
+    # to `PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST`: read, glob, grep,
+    # ask_user_question, superagent_portfolio and feishu_send_to_chat. It
+    # filters every live registration in the Agent's scope, including the CUA
+    # provider's own-scope `cua_run_code`, which `tools.restrict` cannot
+    # remove. The controller keeps only the prompt/instruction rows it needs
+    # (persona, progress updates, AGENTS.md instructions, time context,
+    # compaction) and read-only tool rows; the other rows of `tool-fs` (write,
+    # edit, apply_patch, read_image) and every shell, skill, subagent and other
+    # `superagent_*` tool stay outside the ceiling and are never exposed.
+    # Keep `config.id` equal to PORTFOLIO_CONTROLLER_AGENT_PRESET.
+    - id: preset-superagent-portfolio-controller
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: superagent-portfolio-controller
+        name: 'Superagent Portfolio Controller'
+        description: 'Portfolio Controller session with the exact read-only scheduling tools and no Computer Use tools.'
+        order: 80
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - read
+                - glob
+                - grep
+                - ask_user_question
+                - superagent_portfolio
+                - feishu_send_to_chat
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

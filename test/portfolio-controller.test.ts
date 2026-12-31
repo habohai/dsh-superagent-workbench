@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   PORTFOLIO_CONTROLLER_ACTIONS,
+  PORTFOLIO_CONTROLLER_AGENT_PRESET,
   PORTFOLIO_CONTROLLER_PROMPT_MARKER,
   PORTFOLIO_CONTROLLER_SESSION_NAME,
   PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST,
@@ -152,6 +153,68 @@ test('the Portfolio Controller whitelist allows its own tool, read-only tools an
   assert.equal(PORTFOLIO_CONTROLLER_TOOL_NAME, 'superagent_portfolio')
   assert.equal(FEISHU_SEND_TOOL_NAME, 'feishu_send_to_chat')
   assert.ok(portfolioControllerPrompt().includes('feishu_send_to_chat'))
+})
+
+test('the controller preset id is dedicated and ensure passes it only when minting a new Session', async () => {
+  assert.equal(PORTFOLIO_CONTROLLER_AGENT_PRESET, 'superagent-portfolio-controller')
+  const root = await mkdtemp(join(tmpdir(), 'portfolio-controller-ensure-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = root
+  try {
+    let state: { version: 1; controller?: Record<string, unknown> } = { version: 1 }
+    const createCalls: Record<string, unknown>[] = []
+    const promptCalls: unknown[] = []
+    const store = {
+      async read() { return structuredClone(state) },
+      async run(mutator: (draft: typeof state) => unknown) {
+        const draft = structuredClone(state)
+        const result = await mutator(draft)
+        state = draft
+        return result
+      },
+    }
+    const ctx = {
+      get() { return undefined },
+      logger: { warn() {} },
+      sessionController: {
+        async create(options: Record<string, unknown>) {
+          createCalls.push(options)
+          return { sessionId: options.sessionId, agentPreset: options.agentPreset }
+        },
+        async prompt(request: unknown) { promptCalls.push(request) },
+      },
+    }
+    const operations = createPortfolioControllerOperations(ctx as unknown as Context, {
+      workspace: {} as never,
+      tasks: {} as never,
+      runs: {} as never,
+      store: store as never,
+    })
+
+    const created = await operations.ensure({ agent: {} as Agent })
+    assert.equal(created.created, true)
+    assert.equal(createCalls.length, 1)
+    assert.equal(createCalls[0]?.agentPreset, PORTFOLIO_CONTROLLER_AGENT_PRESET,
+      'a newly minted controller Session is created under the dedicated preset, never the deployment default')
+    const persistedId = String(state.controller?.sessionId)
+    assert.equal(created.sessionId, persistedId)
+    assert.equal(promptCalls.length, 1, 'the new controller is still primed with the existing role prompt')
+
+    // An already persisted controller Session is never recreated, rotated or
+    // rewritten by ensure: it keeps its exact Session id and stored fields,
+    // so a Session recorded under `standard` stays on that recorded preset
+    // until a human confirms a migration.
+    const before = structuredClone(state)
+    const ensured = await operations.ensure({ agent: {} as Agent })
+    assert.equal(ensured.created, false)
+    assert.equal(ensured.sessionId, persistedId)
+    assert.equal(createCalls.length, 1, 'ensure does not call sessionController.create for an existing controller')
+    assert.deepEqual(state, before, 'ensure leaves the persisted controller record untouched')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 /** Minimal Host seam for Worker policy reapplication tests: only tool visibility and events. */

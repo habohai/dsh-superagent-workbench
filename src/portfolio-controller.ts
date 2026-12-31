@@ -107,6 +107,18 @@ export const PORTFOLIO_CONTROLLER_PROMPT_MARKER = 'Superagent Portfolio Controll
 export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
 
 /**
+ * DSH agent preset the Portfolio Controller runs under when it is created.
+ * Keep equal to `config.id` of `preset-superagent-portfolio-controller` in
+ * `cordis.patch.yml`: its native root `allow` list is the exact
+ * {@link PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST}, so the model request of a newly
+ * minted controller Session never carries `cua_run_code` or any other tool
+ * outside the whitelist. A controller Session persisted before this preset
+ * existed keeps the preset it recorded (`standard`); DSH locks a started
+ * Session's preset and this plugin never rewrites that record or session log.
+ */
+export const PORTFOLIO_CONTROLLER_AGENT_PRESET = 'superagent-portfolio-controller'
+
+/**
  * Fixed DSH Workspace title of the Portfolio Controller group.
  * It is never localized.
  */
@@ -2146,9 +2158,15 @@ export function createPortfolioControllerOperations(
         await mkdir(portfolioControllerWorkingDirectory(), { recursive: true })
         let created
         try {
+          // Only a newly minted controller Session gets the dedicated preset.
+          // An already recorded controller is returned above and is never
+          // recreated or rotated here: DSH locks the preset of a started
+          // Session, and its durable identity/history stay untouched until a
+          // human confirms a migration.
           created = await ctx.sessionController.create({
             sessionId: SessionId(sessionId),
             cwd: portfolioControllerWorkingDirectory(),
+            agentPreset: PORTFOLIO_CONTROLLER_AGENT_PRESET,
           })
         } catch (error) {
           portfolioControllerScopes.clear()
