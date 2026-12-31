@@ -1084,6 +1084,42 @@ function isNotFound(error: unknown): boolean {
     && (error as { code?: unknown }).code === 'ENOENT'
 }
 
+/**
+ * Whether one feature is active for the default full reads: its directory
+ * under `.scratch/` still exists and carries no archive marker.
+ *
+ * `.archive.json` is the single archive fact. A modern compacted archive moved
+ * its spec and tickets into `.scratch/archive/<feature>/`, while a legacy
+ * archive keeps the live spec and tickets next to the marker; both are
+ * archived. A ledger record whose feature directory was removed names no
+ * existing feature either. Archive and repair data are never modified by this
+ * read.
+ * @param workspaceRoot - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when the feature directory exists and is not archived.
+ */
+export async function isActiveFeatureDirectory(
+  workspaceRoot: string,
+  feature: string,
+): Promise<boolean> {
+  const name = typeof feature === 'string' ? feature.trim() : ''
+  if (name === ''
+    || name === '.'
+    || name === '..'
+    || name.startsWith('.')
+    || name.includes('/')
+    || name.includes('\\')
+    || name.includes('\0')) return false
+  try {
+    const info = await stat(join(workspaceRoot, '.scratch', name))
+    if (!info.isDirectory()) return false
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
+  }
+  return !(await isFeatureArchived(workspaceRoot, name))
+}
+
 async function listFeatureDirectories(root: string): Promise<string[]> {
   let entries
   try {
@@ -1097,6 +1133,10 @@ async function listFeatureDirectories(root: string): Promise<string[]> {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
     // `.scratch/archive/` holds cold copies, not dispatchable features.
     if (isFeatureArchiveDirectoryName(entry.name)) continue
+    // Default full reads skip an archived feature before touching its tickets:
+    // the marker is the one archive fact, so a legacy marker-only archive with
+    // live spec / tickets is skipped exactly like a compacted cold archive.
+    if (await isFeatureArchived(root, entry.name)) continue
     try {
       const info = await stat(join(root, '.scratch', entry.name, 'issues'))
       if (info.isDirectory()) features.push(entry.name)
@@ -2511,6 +2551,10 @@ export function createPortfolioControllerOperations(
         for (const target of listing) {
           input.signal?.throwIfAborted()
           for (const request of openMajorRepairRequests(ledger, target.root)) {
+            input.signal?.throwIfAborted()
+            // Only an existing, unarchived feature surfaces an approval row;
+            // the ledger record itself is kept as durable history.
+            if (!(await isActiveFeatureDirectory(request.workspace, request.feature))) continue
             const row = repairRequestNeedYouRow(request, language)
             if (input.owner !== undefined && row.owner !== input.owner) continue
             rows.push(row)
