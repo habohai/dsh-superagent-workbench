@@ -80,6 +80,7 @@ import {
 } from './task-stage.js'
 import type { NeedYouOwner, TaskStage } from './task-stage.js'
 import type { RepairRequestState } from './repair-requests.js'
+import { activeRepairFeatures } from './repair-command.js'
 import { findDeliverySummary } from './delivery-notes.js'
 import type { DeliverySummaryStore } from './delivery-notes.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
@@ -736,8 +737,15 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
       ticketItems.push(liveTicketItem(row, workspace, live))
     }
     ticketItems.sort((left, right) => left.task.localeCompare(right.task))
-    const requestItems: PlanningWakeupRepairItem[] = Object.values(state.requests)
+    const openRequests = Object.values(state.requests)
       .filter(request => request.status === 'open' && request.workspace === workspace)
+    // The same active scope as the repair report: an open request of an
+    // archived (cold-stored or legacy marker-only) or deleted feature never
+    // enters the wake inventory, its action items, or the dedupe signature.
+    // The ledger record itself is only read, never changed or removed.
+    const activeFeatures = await activeRepairFeatures(workspace, openRequests.map(request => request.feature))
+    const requestItems: PlanningWakeupRepairItem[] = openRequests
+      .filter(request => activeFeatures.has(request.feature))
       .map((request): PlanningWakeupRepairItem => ({
         kind: 'request',
         workspace,
