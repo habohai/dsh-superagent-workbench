@@ -604,13 +604,20 @@ test('coalesced and digest templates reuse the concise ticket line, next step an
     assert.match(text, /merge conflict \(integration-conflict\)/u)
     assert.match(text, /the merge of task\/01 conflicted in src\/a\.ts/u)
     assert.match(text, /resolve the merge conflict, then have the Domain Lead `requeue_integration`; the ticket returns to `review`/u)
-    assert.match(text, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(text, /^  - \*\*What you need to do:\*\* /mu)
     assert.match(text, /^\*\*Reply options\*\*/mu)
     assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
     assert.match(text, /^3\. \*\*Hold\*\*/mu)
     assert.match(text, /`01-first` · First ticket/u)
     assert.doesNotMatch(text, /^Entry: /mu)
     assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u)
+    assert.doesNotMatch(text, /\[Superagent|event\(s\)|folded|coalescing window|合并窗口|被折叠|feature /u,
+      'no internal scheduling wording or counts survive')
+    assert.match(text, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
+    assert.match(text, /^### Some items need your attention · requirement `demo`$/mu,
+      'no displayTitle: the event title is the requirement heading and the slug stays secondary')
+    assert.equal(/目前不需要你操作|Nothing is needed from you right now/u.test(text), false,
+      'a summary with an action item never claims no action is needed')
     assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once in the grouped message')
   }
 })
@@ -649,18 +656,20 @@ test('the orchestrator-failed template is a short alert: what happened and what 
     },
   })
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /^## \[Superagent 编排者失败\]$/mu)
-  assert.match(zh, /^\*\*出了什么事：\*\* repository "repo" has no contract tag。$/mu)
+  assert.match(zh, /^## 这次自动推进没有成功$/mu)
+  assert.match(zh, /^\*\*发生了什么：\*\* 这项工作的仓库还没有登记约定标记，所以暂时不能自动开始。$/mu)
   assert.match(zh, /^\*\*需要你做什么：\*\* 请到「待你处理」/mu)
-  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：|`contract-tag-missing`|demo/u,
-    'the alert names no feature directory and no raw kind token')
+  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：|`contract-tag-missing`|repository "repo"|demo|\[Superagent|编排者失败/u,
+    'the human alert names no feature directory, no raw kind token and no raw Worker message')
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /^## \[Superagent orchestrator failed\]$/mu)
-  assert.match(en, /^\*\*What happened:\*\* repository "repo" has no contract tag\.$/mu)
-  assert.match(en, /^\*\*What you need to do:\*\* open "waiting for you"/mu)
+  assert.match(en, /^## The automated work did not complete$/mu)
+  assert.match(en, /^\*\*What happened:\*\* A repository for this work has no contract tag yet, so it cannot start automatically\.$/mu)
+  assert.match(en, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
   assert.match(en, /re-authorize or retry the run/u)
   assert.match(en, /reply in this chat/u)
+  assert.doesNotMatch(en, /\[Superagent|orchestrator failed|contract-tag-missing|repository "repo"|\bfeature\b|demo/u,
+    'the English alert keeps raw diagnostics out of the title and body')
 })
 
 test('the dispatch-failed template renders the stop reason without a local entry', () => {
@@ -691,7 +700,10 @@ test('the orchestrator-failed template is the fixed template and dedupes by stat
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
     assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
-    assert.match(transport.sent[0].text, /^\*\*What happened:\*\* the orchestrator stopped on a model error\.$/mu)
+    assert.match(transport.sent[0].text, /^## The automated work did not complete$/mu)
+    assert.match(transport.sent[0].text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
+    assert.equal(transport.sent[0].text.includes('the orchestrator stopped on a model error'), false,
+      'the raw orchestrator diagnostic stays out of the alert body')
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
@@ -1394,8 +1406,8 @@ test('all four event kinds are delivered as post JSON through the lark-cli trans
   const expectedTitles = [
     '[Superagent needs a human] demo',
     '登录改造已完成',
-    '[Superagent orchestrator failed]',
-    '[Superagent run stopped] demo',
+    'The automated work did not complete',
+    'This work has paused for now',
   ]
   for (const [index, event] of events.entries()) {
     const spec = fake.calls[index]
@@ -1427,9 +1439,12 @@ test('all four event kinds are delivered as post JSON through the lark-cli trans
 
   const lifecyclePost = larkPost(fake.calls[3])
   const lifecycleBody = lifecyclePost.zh_cn.content[0][0].text
-  assert.match(lifecycleBody, /^\*\*What happened:\*\*/mu)
-  assert.match(lifecycleBody, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(lifecycleBody, /^\*\*What happened:\*\* There is no work that can move forward right now/mu)
+  assert.match(lifecycleBody, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
+  assert.match(lifecycleBody, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
   assert.match(lifecycleBody, /separate decision card with the context will follow/u)
+  assert.doesNotMatch(lifecycleBody, /no-progressable-work|`stopped`|\[Superagent|\bfeature\b/u,
+    'raw stop reason, status token and internal subject stay out of the progress post')
   assert.equal(lifecycleBody.includes('"tag"'), false, 'the milestone is plain Markdown, never a Feishu card')
   assert.equal(lifecycleBody.includes('"behaviors"'), false, 'the milestone carries no button callbacks')
 })
@@ -1461,11 +1476,15 @@ test('a findings interrupt is sent as a plain post through lark-cli with no inte
   assert.equal(spec.argv.includes('+messages-send'), true)
   assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'never an interactive card')
   const payload = larkPost(spec)
-  assert.equal(payload.zh_cn.title, '[Superagent overall review findings] demo')
+  assert.equal(payload.zh_cn.title, 'The overall review still has issues to address')
   const body = payload.zh_cn.content[0][0].text
-  assert.match(body, /^\*\*What happened:\*\* the overall review \(cycle 3\) for feature `demo` recorded findings/mu)
-  assert.match(body, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(body, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
+  assert.match(body, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
+  assert.match(body, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
   assert.match(body, /separate decision card with the context will follow/u)
+  assert.doesNotMatch(body, /\[Superagent|\bfindings\b|\bfeature\b|review-findings/u,
+    'no raw phase word or internal status token in the post')
+  assert.match(body, /^\*\*Requirement:\*\* `demo`$/mu, 'the slug is only a secondary identifier line')
   assert.equal(body.includes('"tag"'), false, 'plain Markdown, never a Feishu card')
   assert.equal(body.includes('"behaviors"'), false, 'the interrupt carries no button callbacks')
   assert.ok(larkFlag(spec.argv, '--idempotency-key') !== undefined)
@@ -1500,15 +1519,21 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.ok(coalescedKey !== undefined && coalescedKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
   const coalescedExpected = splitPostMarkdown(renderCoalescedNotification([first, second], 'en'))
   const coalescedPayload = larkPost(coalescedSpec)
-  assert.equal(coalescedPayload.zh_cn.title, '[Superagent progress summary] demo has 2 event(s)')
+  assert.equal(coalescedPayload.zh_cn.title, 'Recent progress')
   assert.equal(coalescedPayload.zh_cn.title, coalescedExpected.title)
   assert.deepEqual(coalescedPayload.zh_cn.content, [[{ tag: 'md', text: coalescedExpected.body }]],
     'the exact coalesced Markdown body is on stdin')
   const coalescedBody = coalescedPayload.zh_cn.content[0][0].text
   assert.equal(coalescedBody.includes(coalescedPayload.zh_cn.title), false, 'the title is not in the body')
-  assert.match(coalescedBody, /has 2 event\(s\)|2 event/u)
+  assert.match(coalescedBody, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
+  assert.match(coalescedBody, /^### Some items need your attention · requirement `demo`$/mu,
+    'the requirement heading is readable and the slug stays secondary')
+  assert.doesNotMatch(coalescedBody, /\[Superagent|event\(s\)|folded|coalescing window|合并窗口|被折叠|feature /u,
+    'no legacy heading, counts or scheduling wording')
   assert.match(coalescedBody, /`superagent_task`/u, 'the needs-human Markdown options survive')
   assert.match(coalescedBody, /^\*\*Reply options\*\*/mu)
+  assert.equal(/目前不需要你操作|Nothing is needed from you right now/u.test(coalescedBody), false,
+    'a summary with an action item never says no action is needed')
 
   const digestFake = new RecordingLarkSubprocess()
   const digest = simpleSender(createLarkCliNotifyTransport({
@@ -1527,12 +1552,15 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.ok(digestKey !== undefined && digestKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
   const digestExpected = splitPostMarkdown(renderDigestNotification([second, first], 'en'))
   const digestPayload = larkPost(digestSpec)
-  assert.equal(digestPayload.zh_cn.title, '[Superagent event digest] demo · 2 event(s)')
+  assert.equal(digestPayload.zh_cn.title, 'Progress summary')
   assert.equal(digestPayload.zh_cn.title, digestExpected.title)
   assert.deepEqual(digestPayload.zh_cn.content, [[{ tag: 'md', text: digestExpected.body }]])
   const digestBody = digestPayload.zh_cn.content[0][0].text
-  assert.match(digestBody, /folded into this single digest/u)
+  assert.match(digestBody, /^\*\*Needs your decision or action\*\*$/mu)
+  assert.equal(digestBody.includes('folded'), false, 'the digest no longer explains folding')
+  assert.equal(digestBody.includes('event(s)'), false, 'the digest no longer counts events')
   assert.match(digestBody, /`superagent_task`/u)
+  assert.match(digestBody, /^\*\*Reply options\*\*/mu)
 })
 
 /* -------------------------------------------------------------------------- */

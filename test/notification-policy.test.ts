@@ -283,11 +283,12 @@ test('run.orchestrator-failed bypasses the coalescing window and sends immediate
     ))
     assert.equal(result.outcome, 'sent')
     assert.equal(h.sent.length, 1, 'the orchestrator failure does not wait for the window')
-    assert.match(h.sent[0].text, /^## \[Superagent orchestrator failed\]$/mu, 'a short alert heading')
-    assert.match(h.sent[0].text, /^\*\*What happened:\*\* the orchestrator stopped on a model error\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* open "waiting for you"/mu)
-    assert.doesNotMatch(h.sent[0].text, /feature：|feature:|Reply options|`model-error`/u,
-      'the alert names no feature directory, no raw kind token and has no four-line card')
+    assert.match(h.sent[0].text, /^## The automated work did not complete$/mu, 'a short human alert heading')
+    assert.match(h.sent[0].text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
+    assert.doesNotMatch(h.sent[0].text,
+      /\[Superagent|feature：|feature:|Reply options|`model-error`|the orchestrator stopped on a model error/u,
+      'the alert names no feature directory, no raw kind token or Worker message and has no four-line card')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
@@ -317,7 +318,9 @@ test('from the seventh message within an hour the bucket folds overflow into one
     const digestTick = await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(digestTick.digests.length, 1, 'the seventh message becomes one digest')
     assert.equal(h.sent.length, 7)
-    assert.match(h.sent[6].text, /folded into this single digest/u)
+    assert.match(h.sent[6].text, /^## Progress summary$/mu, 'the overflow becomes one human-readable summary')
+    assert.doesNotMatch(h.sent[6].text, /folded|more event\(s\)|\[Superagent/u,
+      'the digest no longer speaks of folding or internal counts')
     assert.match(h.sent[6].text, /feature-6-ticket/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
@@ -452,22 +455,35 @@ test('the same delivery state version is sent only once', async () => {
   }
 })
 
-test('the coalesced template names every event and the digest caps each feature at two lines', () => {
+test('the coalesced template names every event and the digest lists them under readable requirements', () => {
   const events = [
     deferredHumanEvent('/workspace/demo', 2),
     deferredHumanEvent('/workspace/demo', 3),
     deferredHumanEvent('/workspace/demo', 4),
   ]
   const coalesced = renderCoalescedNotification(events, 'en')
-  assert.match(coalesced, /has 3 event\(s\)/u)
-  assert.match(coalesced, /02-draft/u)
+  assert.match(coalesced, /^## Recent progress$/mu)
+  assert.doesNotMatch(coalesced, /has 3 event\(s\)|folded|\[Superagent/u,
+    'the coalesced message no longer explains the window or counts events')
+  assert.match(coalesced, /^### Some items need your attention · requirement `demo`$/mu,
+    'events are grouped under a readable requirement heading')
+  assert.match(coalesced, /overall review findings \(cycle 2\)/u, 'the first event of the window is named')
+  assert.match(coalesced, /overall review findings \(cycle 3\)/u, 'the second event of the window is named')
+  assert.match(coalesced, /overall review findings \(cycle 4\)/u, 'the third event of the window is named')
+  assert.equal((coalesced.match(/02-draft/gu) ?? []).length, 3,
+    'every event of the requirement keeps its own line')
 
   const digest = renderDigestNotification(events, 'en')
-  assert.match(digest, /3 more event\(s\) were folded into this single digest/u)
-  assert.match(digest, /1 more event\(s\) of this feature were folded/u)
-  assert.ok((digest.match(/02-draft/u) ?? []).length <= 2,
-    'a feature shows at most two event lines; the rest is folded')
-  assert.match(digest, /1 more event\(s\) of this feature were folded/u)
+  assert.match(digest, /^## Progress summary$/mu)
+  assert.doesNotMatch(digest, /folded|more event\(s\)|\[Superagent/u,
+    'the digest no longer speaks of folding or internal counts')
+  assert.match(digest, /^### Some items need your attention · requirement `demo`$/mu,
+    'the digest groups events under a readable requirement heading')
+  assert.match(digest, /overall review findings \(cycle 2\)/u, 'the digest lists the first event')
+  assert.match(digest, /overall review findings \(cycle 3\)/u, 'the digest lists the second event')
+  assert.match(digest, /overall review findings \(cycle 4\)/u, 'the digest lists the third event, with no cap')
+  assert.equal((digest.match(/02-draft/gu) ?? []).length, 3,
+    'every requirement line keeps its own event instead of a folded count')
 })
 
 /**
@@ -571,7 +587,10 @@ test('deferred needs-human states wait for the morning digest during quiet hours
     assert.equal(due.digests.length, 1)
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
+    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
+      'the digest no longer speaks of folding or internal counts')
+    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
     assert.match(h.sent[0].text, /02-draft/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
@@ -605,7 +624,10 @@ test('a deferred needs-human window that comes due inside quiet hours is deferre
     const due = await h.policy.tick({ now: morning })
     assert.equal(due.digests.length, 1)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
+    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
+      'the digest no longer speaks of folding or internal counts')
+    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
     assert.match(h.sent[0].text, /02-draft/u)
   } finally {
     await h.close()
@@ -896,9 +918,12 @@ test('run.lifecycle start is pure progress: it waits in the coalescing window an
     const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /run started/u)
-    assert.match(h.sent[0].text, /What happened:/u)
-    assert.match(h.sent[0].text, /Domain Lead is handling it/u)
+    assert.match(h.sent[0].text, /^## Work has started on a new request$/mu, 'an event-first heading, never the raw run status')
+    assert.match(h.sent[0].text, /^\*\*Now:\*\* The Domain Lead has started this work and will keep it moving\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*Next:\*\* If your decision is needed, a separate decision card with the context will follow\.$/mu)
+    assert.doesNotMatch(h.sent[0].text, /\[Superagent|What happened:|Domain Lead is handling it|\brun started\b/u,
+      'pure progress uses the Now / What you need to do / Next short labels instead of the old interrupt wording')
     assert.deepEqual((await h.store.read()).pending, [])
     assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u,
       'the milestone is plain Markdown without card buttons')
@@ -924,7 +949,10 @@ test('run.lifecycle completed is pure progress: windowed daytime, and the same r
     const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 1)
-    assert.equal(h.sent[0].text.includes('run completed'), true)
+    assert.match(h.sent[0].text, /^## This round of work is complete$/mu, 'an event-first heading, never the raw run status')
+    assert.match(h.sent[0].text, /^\*\*Now:\*\* This work is complete; the Domain Lead is wrapping up and preparing the delivery note\.$/mu)
+    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+    assert.equal(h.sent[0].text.includes('run completed'), false, 'the raw run status token is not used as copy')
 
     const after = await h.policy.submit(event)
     assert.equal(after.outcome, 'suppressed')
@@ -943,9 +971,12 @@ test('run.lifecycle stopped and needs-decision are interrupts sent immediately w
       assert.equal(submitted.outcome, 'sent', phase)
       assert.equal(h.sent.length, 1)
       assert.deepEqual((await h.store.read()).pending, [], `${phase} never enters the pending window`)
-      assert.match(h.sent[0].text, /What happened:/u)
-      assert.match(h.sent[0].text, /Domain Lead is handling/u)
-      assert.match(h.sent[0].text, /decision card/u)
+      assert.match(h.sent[0].text, /^\*\*What happened:\*\* /mu)
+      assert.match(h.sent[0].text, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
+      assert.match(h.sent[0].text, /separate decision card with the context will follow/u)
+      assert.doesNotMatch(h.sent[0].text,
+        /no-progressable-work|the last ticket needs the Domain Lead|`stopped`|`needs-decision`/u,
+        'the raw stop reason, raw detail and state tokens stay out of the post')
       assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u)
 
       const repeated = await h.policy.submit(lifecycleEvent(h.workspace, phase))
@@ -965,10 +996,12 @@ test('a findings lifecycle interrupt is sent at once without a card; a new findi
     assert.equal(first.outcome, 'sent')
     assert.equal(h.sent.length, 1)
     assert.deepEqual((await h.store.read()).pending, [], 'the findings interrupt never enters a coalescing window')
-    assert.match(h.sent[0]!.text, /overall review findings/u)
-    assert.match(h.sent[0]!.text, /cycle 3/u)
-    assert.match(h.sent[0]!.text, /Domain Lead is handling/u)
-    assert.match(h.sent[0]!.text, /decision card/u)
+    assert.match(h.sent[0]!.text, /^## The overall review still has issues to address$/mu)
+    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
+    assert.match(h.sent[0]!.text, /The Domain Lead is looking into these review issues first/u)
+    assert.match(h.sent[0]!.text, /separate decision card with the context will follow/u)
+    assert.doesNotMatch(h.sent[0]!.text, /\[Superagent|`review-findings`|`findings`/u,
+      'the raw findings token stays out of the human post')
     assert.equal(h.sent[0]!.card, undefined, 'the findings interrupt is a plain post with no card or buttons')
     assert.doesNotMatch(h.sent[0]!.text, /"tag":|"type": "button"|"behaviors"/u)
 
@@ -1083,9 +1116,11 @@ test('retractDeferred drops stale findings snapshots from the quiet-hours buffer
     assert.equal(due.digests.length, 1, 'the current findings cycle and the progress notice share the morning digest')
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.match(h.sent[0]!.text, /^## Progress summary$/mu)
+    assert.match(h.sent[0]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
     assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
-    assert.match(h.sent[0]!.text, /run started/u, 'the other pending kind keeps its existing behaviour')
+    assert.match(h.sent[0]!.text, /Work has started on a new request/u, 'the other pending kind keeps its existing behaviour')
+    assert.doesNotMatch(h.sent[0]!.text, /folded|more event\(s\)|\[Superagent/u)
     assert.deepEqual((await h.store.read()).pending, [])
 
     // Replaying the same cycle after the digest is suppressed and a later tick
@@ -1100,7 +1135,7 @@ test('retractDeferred drops stale findings snapshots from the quiet-hours buffer
     const next = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 5 }))
     assert.equal(next.outcome, 'sent')
     assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /overall review \(cycle 5\) for feature `demo` recorded findings/u)
+    assert.match(h.sent[1]!.text, /The overall review \(cycle 5\) found issues that still need to be addressed/u)
   } finally {
     await h.close()
   }
@@ -1152,16 +1187,17 @@ test('retractDeferred drops stale findings snapshots from the rate-limit buffer 
     assert.equal(due.digests.length, 1)
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.match(h.sent[1]!.text, /^## Progress summary$/mu)
+    assert.match(h.sent[1]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
     assert.doesNotMatch(h.sent[1]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
 
     const later = await h.policy.tick({ now: NOW + 20 * MINUTE })
     assert.equal(later.digests.length, 1, 'the deferred progress notice leaves on its next refilled window')
     assert.equal(later.sent.length, 0)
     assert.equal(h.sent.length, 3)
-    assert.match(h.sent[2]!.text, /run started/u)
+    assert.match(h.sent[2]!.text, /Work has started on a new request/u)
     for (const message of h.sent.slice(2)) {
-      assert.doesNotMatch(message.text, /overall review.*recorded findings/u,
+      assert.doesNotMatch(message.text, /overall review \(cycle \d+\) found issues/u,
         'the current findings cycle is not repeated by later ticks')
     }
     assert.equal((await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))).outcome, 'suppressed')

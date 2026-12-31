@@ -76,6 +76,210 @@ const NEEDS_HUMAN_REASON_LIMIT = 88
 const NEEDS_HUMAN_STEP_LIMIT = 100
 /** Longest dispatch-failed detail shown inline in a needs-human message. */
 const NEEDS_HUMAN_DETAIL_LIMIT = 160
+/** Longest raw technical fact kept for a card's collapsed technical details. */
+const TECHNICAL_DETAIL_LIMIT = 240
+
+/**
+ * The short field labels of a human-readable information notice.
+ *
+ * `post` messages, text fallbacks and the display-only cards (ticket 03) all
+ * read these labels, so the same fact reads identically at every outlet.
+ */
+export interface NotificationFieldLabels {
+  /** Label of the one-sentence human summary of an interrupt or failure. */
+  whatHappened: string
+  /** Label of the current state of an ordinary progress notice. */
+  now: string
+  /** Label of what the recipient has to do (or that nothing is needed). */
+  needYou: string
+  /** Label of what happens next. */
+  next: string
+  /** Label of whether the recipient has to act on an interrupt or failure. */
+  needYouAction: string
+  /** Label of the secondary requirement identifier line. */
+  requirement: string
+  /** Label of the default-collapsed raw technical facts on a card. */
+  technicalDetails: string
+}
+
+/**
+ * The fixed short labels of a human-readable information notice.
+ * @param language - Host output language.
+ * @returns the labels, each already ending in its colon.
+ */
+export function notificationFieldLabels(language: HostLanguage): NotificationFieldLabels {
+  const zh = language === 'zh'
+  return {
+    whatHappened: zh ? '发生了什么：' : 'What happened:',
+    now: zh ? '现在：' : 'Now:',
+    needYou: zh ? '需要你做什么：' : 'What you need to do:',
+    next: zh ? '接下来：' : 'Next:',
+    needYouAction: zh ? '需要你操作吗：' : 'Do you need to do anything:',
+    requirement: zh ? '需求：' : 'Requirement:',
+    technicalDetails: zh ? '技术详情：' : 'Technical details:',
+  }
+}
+
+/** Presentation role of one derived notification content, for cards and posts. */
+export type NotificationTone = 'info' | 'alert' | 'delivery' | 'decision'
+
+/** The three fixed delivery lines plus the Domain Lead's written title/summary. */
+export interface NotificationDeliveryContent {
+  /** The Domain Lead's written delivery title (never a feature slug). */
+  title: string
+  /** The Domain Lead's written one-sentence delivery summary. */
+  summary: string
+  /** Fixed result line: the overall review passed. */
+  result: string
+  /** Fixed action line: nothing for a human to do. */
+  action: string
+}
+
+/**
+ * The shared human-readable content derived once for posts, cards and text
+ * fallbacks (notification-readability/02).
+ *
+ * `title`, `summary`, `nextStep` and `technicalDetails` are the single source
+ * the display-only cards (ticket 03) reuse; `post` templates and text
+ * fallbacks render the same fields with the fixed labels from
+ * {@link notificationFieldLabels}. Raw stop reasons, Worker details and the
+ * requirement slug only ever live in `technicalDetails` (or the secondary
+ * `requirement` metadata), never in a title or the first paragraph.
+ */
+export interface NotificationContent {
+  /** Event title: human-readable, never a bare feature slug, without `##`. */
+  title: string
+  /** One human sentence saying what this notice is about. */
+  summary: string
+  /** What the recipient should do, or that nothing is needed right now. */
+  action: string
+  /** Whether a human decision or action is required (not merely informed). */
+  needsAction: boolean
+  /** Current state sentence of an ordinary progress notice (`started` / `completed`). */
+  now?: string
+  /** What happens next (or the card's next-step sentence). */
+  nextStep: string
+  /** Secondary requirement slug; never used as the title. */
+  requirement: string
+  /** Optional human display title from the feature spec, when present. */
+  displayTitle?: string
+  /** Raw technical facts for a card's default-collapsed technical details. */
+  technicalDetails: string[]
+  /** Structured delivery fields, present for `run.completed`. */
+  delivery?: NotificationDeliveryContent
+  /** The written request carried by a needs-human escalation, when present. */
+  decision?: NotificationWrittenRequest
+  /** Presentation role for cards; pure progress is always `info`. */
+  tone: NotificationTone
+}
+
+/** The localised human phrasing of known stop reasons. */
+export function describeStopReason(stopReason: string | undefined, language: HostLanguage): string {
+  const zh = language === 'zh'
+  const reason = compactText(stopReason)
+  if (reason === '') {
+    return zh
+      ? '这次工作暂时停了下来，具体原因还在确认。'
+      : 'This work has paused for now; the exact cause is still being checked.'
+  }
+  if (reason === 'no-progressable-work') {
+    return zh
+      ? '目前没有可以继续推进的工作，正在等待其他工作完成或资源空出来。'
+      : 'There is no work that can move forward right now; it is waiting for other work to finish or for a free slot.'
+  }
+  if (reason === 'dispatch-failed') {
+    return zh
+      ? '这次工作在真正开始执行之前遇到了阻碍，所以暂时没法开始。'
+      : 'This work hit an obstacle before it could start executing, so it cannot begin yet.'
+  }
+  if (reason === 'verification-failed' || reason.startsWith('verification-failed:')) {
+    return zh
+      ? '集成后的验证没有通过，还需要再处理。'
+      : 'Post-integration verification did not pass, so more work is needed.'
+  }
+  if (reason === 'verification-superseded') {
+    return zh
+      ? '验证期间代码有了新的变化，上一次验证结果作废，需要重新验证。'
+      : 'The code changed during verification, so that verification result was superseded and needs to run again.'
+  }
+  if (reason === 'review-findings') {
+    return zh
+      ? '整体评审发现还有一些问题需要处理，所以这次工作还不能交付。'
+      : 'The overall review found issues that still need to be addressed, so this work cannot be delivered yet.'
+  }
+  if (reason === 'soft-stop' || reason === 'hard-stop') {
+    return zh ? '这次工作已按你的要求停下。' : 'This work was stopped as requested.'
+  }
+  if (reason === 'aborted') {
+    return zh ? '这次工作中途被中止了。' : 'This work was aborted partway through.'
+  }
+  if (reason === 'host-restart-recovery') {
+    return zh
+      ? '服务重启后，这次工作没能自动接着跑。'
+      : 'This work could not resume automatically after the service restarted.'
+  }
+  if (reason === 'integration-failed') {
+    return zh
+      ? '整合这次改动时没有成功，所以这次工作停下了。'
+      : 'Integrating the changes did not succeed, so this work stopped.'
+  }
+  if (reason === 'worker-timeout') {
+    return zh
+      ? '执行这项工作花的时间太长，已经超时停下。'
+      : 'The work took too long and stopped on a timeout.'
+  }
+  if (reason === 'task-blocked') {
+    return zh ? '其中一项工作需要人先看一下。' : 'One piece of work needs a person to look at it first.'
+  }
+  if (reason === 'task-needs-decision') {
+    return zh ? '其中一项工作在等你的决定。' : 'One piece of work is waiting for your decision.'
+  }
+  if (reason === 'task-failed' || reason === 'run-failed') {
+    return zh
+      ? '有工作没有顺利完成，所以这次推进停下了。'
+      : 'Some work did not finish successfully, so this work stopped.'
+  }
+  if (reason === 'repair-failed') {
+    return zh
+      ? '自动修复没有成功，所以这次工作停下了。'
+      : 'The automatic repair did not succeed, so this work stopped.'
+  }
+  if (reason === 'no-ready-tasks') {
+    return zh
+      ? '目前没有准备就绪、可以马上开始的工作。'
+      : 'There is no ready work that can start right now.'
+  }
+  // Unknown reasons stay opaque: never echo the raw token into human copy.
+  return zh
+    ? '这次工作中途停下了，具体原因还在确认。'
+    : 'This work stopped partway through; the exact cause is still being checked.'
+}
+
+/** The localised human phrasing of known orchestrator-failure kinds. */
+export function describeOrchestratorFailureKind(
+  kind: string | undefined,
+  language: HostLanguage,
+): string {
+  const zh = language === 'zh'
+  switch (kind) {
+    case 'launch-failed':
+      return zh ? '自动助手没能启动起来。' : 'The assistant could not be launched.'
+    case 'run-start-failed':
+      return zh ? '自动助手已经启动，但这项工作的推进没能开始。' : 'The assistant launched, but this work could not begin.'
+    case 'model-error':
+      return zh ? '自动助手在中途遇到模型错误，没能继续。' : 'The assistant hit a model error and could not continue.'
+    case 'report-missing':
+      return zh
+        ? '自动助手结束时没有交回结果，所以这次工作没有完成。'
+        : 'The assistant ended without returning a result, so this work did not finish.'
+    case 'contract-tag-missing':
+      return zh
+        ? '这项工作的仓库还没有登记约定标记，所以暂时不能自动开始。'
+        : 'A repository for this work has no contract tag yet, so it cannot start automatically.'
+    default:
+      return zh ? '这次自动推进没有顺利完成，具体原因还在确认。' : 'The automated work did not complete successfully; the exact cause is still being checked.'
+  }
+}
 
 /** The four fixed labels of a human decision request, in one language. */
 export interface HumanDecisionLineLabels {
@@ -281,15 +485,262 @@ function humanDecisionRecordRows(
   return rows
 }
 
+/** The event-first human title of one `run.lifecycle` phase. */
+function lifecycleHeadline(phase: string | undefined, displayTitle: string, language: HostLanguage): string {
+  const zh = language === 'zh'
+  const topic = displayTitle
+  switch (phase) {
+    case 'started':
+      if (zh) return topic === '' ? '新需求已开始推进' : `「${topic}」已开始推进`
+      return topic === '' ? 'Work has started on a new request' : `${topic} has started`
+    case 'completed':
+      if (zh) return topic === '' ? '本轮工作已完成' : `「${topic}」本轮工作已完成`
+      return topic === '' ? 'This round of work is complete' : `${topic}: this round of work is complete`
+    case 'stopped':
+      if (zh) return topic === '' ? '这次工作暂时停住了' : `「${topic}」暂时停住了`
+      return topic === '' ? 'This work has paused for now' : `${topic} has paused for now`
+    case 'needs-decision':
+      if (zh) return topic === '' ? '有一件事需要你决定' : `「${topic}」需要你决定`
+      return topic === '' ? 'Something needs your decision' : `${topic} needs your decision`
+    case 'findings':
+      if (zh) return topic === '' ? '整体评审还有问题待处理' : `「${topic}」整体评审还有问题待处理`
+      return topic === ''
+        ? 'The overall review still has issues to address'
+        : `${topic}: the overall review still has issues to address`
+    default:
+      return zh ? '有新的进展' : 'There is an update'
+  }
+}
+
+/**
+ * Derive the shared human-readable content of one notification event.
+ *
+ * This is the one source for the title, summary, next step and technical
+ * details that the single post templates, grouped summaries and the
+ * display-only cards (ticket 03) all reuse. Titles are event-first and never a
+ * bare feature slug; the slug stays in the secondary `requirement` metadata
+ * (and in `technicalDetails` for raw card details). Known stop reasons and
+ * orchestrator failure kinds map to normal sentences, unknown ones use a
+ * generic fallback that never echoes the raw token, and raw `detail` / Worker
+ * messages only ever appear in `technicalDetails`.
+ * @param event - the detected event.
+ * @param language - Host output language.
+ * @returns the shared human content.
+ */
+export function deriveNotificationContent(event: NotifyEvent, language: HostLanguage): NotificationContent {
+  const zh = language === 'zh'
+  const requirement = compactText(event.feature)
+  const displayTitle = compactText(event.displayTitle)
+  const optionalTitle = displayTitle === '' ? {} : { displayTitle }
+  switch (event.kind) {
+    case 'run.completed': {
+      const delivery = event.delivery
+      if (delivery === undefined) {
+        throw new TypeError(
+          'superagent-workbench: a delivery message requires the Domain Lead\'s written title and summary; '
+            + 'none was recorded, so no delivery message is sent.',
+        )
+      }
+      const title = requireWrittenText(delivery.title, 'delivery title')
+      const summary = requireWrittenText(delivery.summary, 'delivery summary')
+      const result = zh ? '整体验收通过。' : 'the overall review passed.'
+      const action = zh ? '无需处理。' : 'nothing to do.'
+      return {
+        title,
+        summary,
+        action,
+        needsAction: false,
+        nextStep: zh ? '交付已经完成，无需再做其他操作。' : 'The delivery is complete; no further action is needed.',
+        requirement,
+        ...optionalTitle,
+        technicalDetails: [],
+        delivery: { title, summary, result, action },
+        tone: 'delivery',
+      }
+    }
+    case 'run.orchestrator-failed': {
+      const failure = event.orchestratorFailure
+      const failureKind = compactText(failure?.kind)
+      const rawMessage = compactText(failure?.message)
+      const technicalDetails: string[] = []
+      if (requirement !== '') {
+        technicalDetails.push(zh ? `需求标识：\`${requirement}\`` : `Requirement identifier: \`${requirement}\``)
+      }
+      if (failureKind !== '') {
+        technicalDetails.push(zh ? `失败类型：\`${failureKind}\`` : `Failure type: \`${failureKind}\``)
+      }
+      if (rawMessage !== '') {
+        technicalDetails.push(zh
+          ? `原始信息：${truncateText(rawMessage, TECHNICAL_DETAIL_LIMIT)}`
+          : `Original message: ${truncateText(rawMessage, TECHNICAL_DETAIL_LIMIT)}`)
+      }
+      return {
+        title: zh
+          ? (displayTitle === '' ? '这次自动推进没有成功' : `「${displayTitle}」这次没能自动推进`)
+          : (displayTitle === '' ? 'The automated work did not complete' : `${displayTitle} could not proceed automatically`),
+        summary: sentenceEnd(describeOrchestratorFailureKind(failureKind === '' ? undefined : failureKind, language), language),
+        action: zh
+          ? '请到「待你处理」确认原因后重新授权或重试这次工作；也可以直接在这个对话里回一句你的决定。'
+          : 'Open "waiting for you", confirm the cause, then re-authorize or retry the run; '
+            + 'you can also reply in this chat with your decision.',
+        needsAction: true,
+        nextStep: zh
+          ? '重新授权或重试后，领域主责会继续推进这项工作。'
+          : 'Once you re-authorize or retry, the Domain Lead will carry this work forward.',
+        requirement,
+        ...optionalTitle,
+        technicalDetails,
+        tone: 'alert',
+      }
+    }
+    case 'run.needs-human': {
+      const written = writtenHumanRequest(event)
+      if (written !== undefined) {
+        return {
+          title: written.title,
+          summary: written.decide,
+          action: written.howToReply,
+          needsAction: true,
+          nextStep: written.recommendation,
+          requirement,
+          ...optionalTitle,
+          technicalDetails: [],
+          decision: written,
+          tone: 'decision',
+        }
+      }
+      const rows = needsHumanRows(event, language)
+      const nextStep = sentenceEnd(needsHumanNextStep(event, language), language)
+      return {
+        title: zh ? '有事项需要你处理' : 'Some items need your attention',
+        summary: rows.length === 0
+          ? (zh ? '有事项需要你来处理。' : 'Some items need your attention.')
+          : `${rows.join(zh ? '；' : '; ')}${zh ? '。' : '.'}`,
+        action: nextStep,
+        needsAction: true,
+        nextStep,
+        requirement,
+        ...optionalTitle,
+        technicalDetails: [],
+        tone: 'decision',
+      }
+    }
+    case 'run.lifecycle': {
+      const phase = event.lifecycle?.phase
+      if (phase !== 'started' && phase !== 'completed' && phase !== 'stopped' && phase !== 'needs-decision'
+        && phase !== 'findings') {
+        throw new TypeError(
+          `superagent-workbench: cannot render the run.lifecycle phase ${JSON.stringify(phase)}.`,
+        )
+      }
+      const title = lifecycleHeadline(phase, displayTitle, language)
+      if (phase === 'started' || phase === 'completed') {
+        const now = phase === 'started'
+          ? (zh
+            ? '领域主责已经开始推进这项工作，接下来会继续往下做。'
+            : 'The Domain Lead has started this work and will keep it moving.')
+          : (zh
+            ? '这项工作已经完成，领域主责正在收尾并整理交付说明。'
+            : 'This work is complete; the Domain Lead is wrapping up and preparing the delivery note.')
+        const nextStep = phase === 'started'
+          ? (zh
+            ? '需要你拍板时，会另发带前因后果的决策卡。'
+            : 'If your decision is needed, a separate decision card with the context will follow.')
+          : (zh
+            ? '交付说明随后会单独发来；需要你拍板时，会另发带前因后果的决策卡。'
+            : 'The delivery note will follow as its own message; if your decision is needed, a separate decision card with the context will follow.')
+        return {
+          title,
+          summary: now,
+          now,
+          action: zh ? '暂时不需要你操作。' : 'Nothing is needed from you right now.',
+          needsAction: false,
+          nextStep,
+          requirement,
+          ...optionalTitle,
+          technicalDetails: [],
+          tone: 'info',
+        }
+      }
+      const stopReason = compactText(event.lifecycle?.stopReason)
+      const detail = compactText(event.lifecycle?.detail)
+      const technicalDetails: string[] = []
+      if (requirement !== '') {
+        technicalDetails.push(zh ? `需求标识：\`${requirement}\`` : `Requirement identifier: \`${requirement}\``)
+      }
+      if (stopReason !== '') {
+        technicalDetails.push(zh ? `停住原因：\`${stopReason}\`` : `Stop reason: \`${stopReason}\``)
+      }
+      if (detail !== '') {
+        technicalDetails.push(zh
+          ? `原始说明：${truncateText(detail, TECHNICAL_DETAIL_LIMIT)}`
+          : `Original detail: ${truncateText(detail, TECHNICAL_DETAIL_LIMIT)}`)
+      }
+      let summary: string
+      let nextStep: string
+      if (phase === 'findings') {
+        const cycle = event.lifecycle?.cycle
+        const cycleLabel = cycle === undefined ? '' : (zh ? `（第 ${cycle} 轮）` : ` (cycle ${cycle})`)
+        summary = zh
+          ? `整体评审${cycleLabel}发现还有一些问题需要处理，所以这次工作还不能交付。`
+          : `The overall review${cycleLabel} found issues that still need to be addressed, so this work cannot be delivered yet.`
+        if (stopReason !== '' && stopReason !== 'review-findings') {
+          summary += zh
+            ? `另外，${describeStopReason(stopReason, 'zh')}`
+            : ` ${describeStopReason(stopReason, 'en')}`
+        } else if (stopReason === '' && detail !== '') {
+          summary += zh ? '另外，这次工作也已经停住。' : ' This work has also paused for another reason.'
+        }
+        nextStep = zh
+          ? '领域主责会先处理这些发现的问题（改票、补票或安排返工）；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
+          : 'The Domain Lead is looking into these review issues first (editing or adding tickets, or arranging the rework); '
+            + 'if your decision is needed, a separate decision card with the context will follow.'
+      } else if (phase === 'needs-decision') {
+        summary = stopReason === '' || stopReason === 'no-progressable-work'
+          ? (zh
+            ? '这次工作停在了需要你决定的地方，领域主责正在整理前因后果。'
+            : 'This work is waiting on a decision from you; the Domain Lead is putting the context together.')
+          : describeStopReason(stopReason, language)
+        nextStep = zh
+          ? '领域主责会先处理这次停住；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
+          : 'The Domain Lead is looking into this stop first; if your decision is needed, a separate decision card with the context will follow.'
+      } else {
+        summary = describeStopReason(stopReason, language)
+        nextStep = zh
+          ? '领域主责会先处理这次停住；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
+          : 'The Domain Lead is looking into this stop first; if your decision is needed, a separate decision card with the context will follow.'
+      }
+      const needsDecision = phase === 'needs-decision'
+      return {
+        title,
+        summary,
+        action: needsDecision
+          ? (zh
+            ? '需要你决定；领域主责会先整理好前因后果，并另发带背景的决策卡，你在卡片上回复即可。'
+            : 'Yes, your decision is needed; the Domain Lead will put the context together and send a separate decision card with the background, which you can reply on.')
+          : (zh
+            ? '暂时不需要你操作；需要你拍板时，会另发带前因后果的决策卡。'
+            : 'Nothing is needed from you right now; if your decision is needed, a separate decision card with the context will follow.'),
+        needsAction: needsDecision,
+        nextStep,
+        requirement,
+        ...optionalTitle,
+        technicalDetails,
+        tone: 'alert',
+      }
+    }
+  }
+}
+
 /**
  * Render one event as a self-contained Feishu Markdown message.
  *
- * The heading, bold fact labels, list and inline code (the feature, ticket ids
- * and state tokens) let the gateway render a `post`; a missing or blank
- * optional summary sentence simply leaves the plain template. The template
- * always states the feature, what happened and what a human must do (or that
- * nothing is required); `zh` and `en` have their own copy. Ticket text
- * (titles) is rendered verbatim. No template appends a local entry path.
+ * Informational `post` messages (progress, interrupts, failures and grouped
+ * summaries) are human-first: event title, short bold labels, sentences and
+ * blank lines; raw stop reasons, Worker details and the feature slug never
+ * appear in the title or first paragraph. Ticket text (titles) and written
+ * decision / delivery text is rendered verbatim. No template appends a local
+ * entry path.
  * @param event - the detected event.
  * @param language - Host output language.
  * @returns the message body.
@@ -339,7 +790,8 @@ export function renderDeliveryNotification(event: NotifyEvent, language: HostLan
       `superagent-workbench: a delivery message requires a run.completed event, got ${JSON.stringify(event.kind)}.`,
     )
   }
-  const delivery = event.delivery
+  const content = deriveNotificationContent(event, language)
+  const delivery = content.delivery
   if (delivery === undefined) {
     throw new TypeError(
       'superagent-workbench: a delivery message requires the Domain Lead\'s written title and summary; '
@@ -347,63 +799,59 @@ export function renderDeliveryNotification(event: NotifyEvent, language: HostLan
     )
   }
   const zh = language === 'zh'
-  const title = requireWrittenText(delivery.title, 'delivery title')
-  const summary = requireWrittenText(delivery.summary, 'delivery summary')
   return [
-    `## ${title}`,
+    `## ${delivery.title}`,
     '',
-    `**${zh ? '交付了什么：' : 'What was delivered:'}** ${summary}`,
-    `**${zh ? '结果如何：' : 'The result:'}** ${zh ? '整体验收通过。' : 'the overall review passed.'}`,
-    `**${zh ? '是否需要人操作：' : 'Do you need to do anything:'}** ${zh ? '无需处理。' : 'nothing to do.'}`,
+    `**${zh ? '交付了什么：' : 'What was delivered:'}** ${delivery.summary}`,
+    `**${zh ? '结果如何：' : 'The result:'}** ${delivery.result}`,
+    `**${zh ? '是否需要人操作：' : 'Do you need to do anything:'}** ${delivery.action}`,
     '',
   ].join('\n')
 }
 
 /**
- * Render one system-level orchestrator failure as a short alert
- * (human-friendly-notifications/04).
+ * Render one system-level orchestrator failure as a short human alert
+ * (human-friendly-notifications/04, notification-readability/02).
  *
- * Two lines only: what happened and what the person should do. It is not a
- * four-line decision request and does not list tickets or statistics; the
- * recorded failure message is the "what happened" fact. Quiet hours and the
- * phone layout apply exactly as to every other notification.
+ * An event title plus two short labelled lines: the readable one-sentence
+ * summary and what the person should do. The raw failure kind and Worker
+ * message never enter the title or first paragraph; they are only part of the
+ * derived `technicalDetails` a display card may show collapsed. It is not a
+ * four-line decision request and does not list tickets or statistics.
  * @param event - a `run.orchestrator-failed` event.
  * @param language - Host output language.
  */
 export function renderOrchestratorFailureAlert(event: NotifyEvent, language: HostLanguage): string {
-  const zh = language === 'zh'
-  const detail = compactText(event.orchestratorFailure?.message)
-  const what = detail === ''
-    ? (zh ? '编排者未能启动或完成这次运行。' : 'the orchestrator could not start or finish this run.')
-    : detail
-  const action = zh
-    ? '请到「待你处理」确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。'
-    : 'open "waiting for you", confirm the cause, then re-authorize or retry the run; '
-      + 'you can also reply in this chat with your decision.'
+  const content = deriveNotificationContent(event, language)
+  const labels = notificationFieldLabels(language)
   return [
-    `## ${zh ? '[Superagent 编排者失败]' : '[Superagent orchestrator failed]'}`,
+    `## ${content.title}`,
     '',
-    `**${zh ? '出了什么事：' : 'What happened:'}** ${sentenceEnd(what, language)}`,
-    `**${zh ? '需要你做什么：' : 'What you need to do:'}** ${action}`,
+    `**${labels.whatHappened}** ${content.summary}`,
+    '',
+    `**${labels.needYou}** ${content.action}`,
     '',
   ].join('\n')
 }
 
 /**
  * Render one `run.lifecycle` key milestone as a plain, button-less Feishu
- * Markdown message (feishu-human-loop/01).
+ * Markdown `post` message (feishu-human-loop/01, notification-readability/02).
  *
- * `started` and `completed` are pure progress: what happened plus that the
- * Domain Lead is carrying on. `stopped` and `needs-decision` are interrupt
- * notices: they name what happened (the recorded stop reason and readable
- * detail when present), say the Domain Lead is handling it, and promise a
- * separate decision card with context only when a person's decision is needed.
- * The message never carries buttons or a card action; the stop detail is
- * collapsed to one trimmed line and bounded so a long raw error cannot flood
- * the chat.
+ * `started` and `completed` are ordinary progress: an event-first title plus
+ * short "Now / What you need to do / Next" labels, saying that nothing is
+ * needed right now and that a separate context-rich decision card follows only
+ * when a person must decide. `stopped`, `needs-decision` and `findings` are
+ * interrupt notices: an event-first title, one readable "What happened"
+ * sentence (known stop reasons mapped to normal sentences, unknown ones a
+ * generic fallback), what the Domain Lead does next, and whether the person
+ * has to act now. The raw stop reason, detail and slug never enter the title,
+ * first paragraph or labels; a card may show them only in its collapsed
+ * technical details via {@link deriveNotificationContent}. The post never
+ * carries buttons or a card action.
  * @param event - a `run.lifecycle` event.
  * @param language - Host output language.
- * @returns the message body: a heading plus fixed-label lines.
+ * @returns the message body: event title, short bold labels and blank lines.
  */
 export function renderRunLifecycleNotification(event: NotifyEvent, language: HostLanguage): string {
   if (event.kind !== 'run.lifecycle') {
@@ -411,69 +859,24 @@ export function renderRunLifecycleNotification(event: NotifyEvent, language: Hos
       `superagent-workbench: a run milestone message requires a run.lifecycle event, got ${JSON.stringify(event.kind)}.`,
     )
   }
-  const phase = event.lifecycle?.phase
-  if (phase !== 'started' && phase !== 'completed' && phase !== 'stopped' && phase !== 'needs-decision'
-    && phase !== 'findings') {
-    throw new TypeError(
-      `superagent-workbench: cannot render the run.lifecycle phase ${JSON.stringify(phase)}.`,
-    )
-  }
+  const content = deriveNotificationContent(event, language)
+  const labels = notificationFieldLabels(language)
   const zh = language === 'zh'
-  const feature = compactText(event.feature)
-  const heading = zh ? zhTitle(event) : enTitle(event)
-  const stopReason = compactText(event.lifecycle?.stopReason)
-  const detail = truncateText(compactText(event.lifecycle?.detail), NEEDS_HUMAN_DETAIL_LIMIT)
-  const lines: string[] = [`## ${heading}`, '']
-  if (phase === 'started') {
-    lines.push(zh
-      ? `**发生了什么：** feature \`${feature}\` 的 run 已经开始运行。`
-      : `**What happened:** the run for feature \`${feature}\` has started.`)
-    lines.push(zh
-      ? '**DL 正在处理：** 领域主责（DL）会继续推进这次 run；需要你拍板时会另发带前因后果的决策卡。'
-      : '**The Domain Lead is handling it:** the Domain Lead is carrying this run forward; if your decision is needed, a separate decision card with the context will follow.')
-  } else if (phase === 'completed') {
-    lines.push(zh
-      ? `**发生了什么：** feature \`${feature}\` 的 run 已经完成。`
-      : `**What happened:** the run for feature \`${feature}\` has completed.`)
-    lines.push(zh
-      ? '**DL 正在处理：** 领域主责（DL）会继续收尾并给出交付说明；需要你拍板时会另发带前因后果的决策卡。'
-      : '**The Domain Lead is handling it:** the Domain Lead is wrapping up and will provide the delivery note; if your decision is needed, a separate decision card with the context will follow.')
-  } else if (phase === 'findings') {
-    // The overall-review findings interrupt (feishu-human-loop/02): what
-    // happened is the review conclusion (with the cycle when known), then the
-    // same promise as every interrupt — the Domain Lead handles it first and a
-    // context-rich decision card follows only when a person must decide.
-    const cycle = event.lifecycle?.cycle
-    const cycleLabel = cycle === undefined
-      ? ''
-      : (zh ? `（第 ${cycle} 轮）` : ` (cycle ${cycle})`)
-    const stopContext = stopReason === '' && detail === ''
-      ? ''
-      : (zh
-        ? `另外，这次 run 也已经停住${stopReason === '' ? '' : `（原因：\`${stopReason}\`）`}${detail === '' ? '。' : `：${detail}。`}`
-        : ` The run also stopped for another reason${stopReason === '' ? '' : ` (reason: \`${stopReason}\`)`}${detail === '' ? '.' : `: ${detail}.`}`)
-    lines.push(zh
-      ? `**发生了什么：** feature \`${feature}\` 的整体评审${cycleLabel}结论为 findings，还有问题需要处理，这次 run 还不能交付。${stopContext}`
-      : `**What happened:** the overall review${cycleLabel} for feature \`${feature}\` recorded findings: there are still issues to address, so this run cannot be delivered yet.${stopContext}`)
-    lines.push(zh
-      ? '**DL 正在处理：** 领域主责（DL）会先处理这些 findings（改票、补票或安排返工）；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
-      : '**The Domain Lead is handling it:** the Domain Lead is looking into these findings first (editing or adding tickets, or arranging the rework); if your decision is needed, a separate decision card with the context will follow.')
+  const phase = event.lifecycle?.phase
+  const lines: string[] = [`## ${content.title}`, '']
+  // The slug is only a secondary identifier and only when no human display
+  // title exists; it is never the heading.
+  if (content.displayTitle === undefined && content.requirement !== '') {
+    lines.push(`**${labels.requirement}** \`${content.requirement}\``, '')
+  }
+  if (phase === 'started' || phase === 'completed') {
+    lines.push(`**${labels.now}** ${content.now ?? content.summary}`, '')
+    lines.push(`**${labels.needYou}** ${content.action}`, '')
+    lines.push(`**${labels.next}** ${content.nextStep}`, '')
   } else {
-    const label = phase === 'needs-decision'
-      ? (zh ? '停在待决定状态（`needs-decision`）' : 'stopped at `needs-decision`')
-      : (zh ? '已经停住（`stopped`）' : 'stopped (`stopped`)')
-    const reason = stopReason === ''
-      ? ''
-      : (zh ? `，原因：\`${stopReason}\`` : `, reason: \`${stopReason}\``)
-    const detailLine = detail === ''
-      ? ''
-      : (zh ? `：${detail}` : `: ${detail}`)
-    lines.push(zh
-      ? `**发生了什么：** feature \`${feature}\` 的 run ${label}${reason}${detailLine}。`
-      : `**What happened:** the run for feature \`${feature}\` ${label}${reason}${detailLine}.`)
-    lines.push(zh
-      ? '**DL 正在处理：** 领域主责（DL）会先处理这次停住；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
-      : '**The Domain Lead is handling it:** the Domain Lead is looking into this stop first; if your decision is needed, a separate decision card with the context will follow.')
+    lines.push(`**${labels.whatHappened}** ${content.summary}`, '')
+    lines.push(`**${labels.next}** ${content.nextStep}`, '')
+    lines.push(`**${labels.needYouAction}** ${content.action}`, '')
   }
   lines.push('')
   return lines.join('\n')
@@ -770,25 +1173,24 @@ function blockedOptionConsequence(
     : 'follow the next step; the ticket leaves `blocked` and continues'
 }
 
-/** A bullet list of what a grouped Markdown message asks a human / Domain Lead to do. */
-function markdownActionBullets(events: readonly NotifyEvent[], language: HostLanguage): string[] {
-  const zh = language === 'zh'
-  const bullets: string[] = []
-  for (const event of events) {
-    if (event.kind === 'run.completed') continue
-    if (event.kind === 'run.needs-human') {
-      const written = writtenHumanRequest(event)
-      if (written !== undefined) {
-        pushUnique(bullets, sentenceEnd(written.howToReply, language))
-        continue
-      }
-      pushUnique(bullets, sentenceEnd(needsHumanNextStep(event, language), language))
-      continue
-    }
-    pushUnique(bullets, sentenceEnd(whatToDo(event, language), language))
+/** Which top-level section of a grouped message one event belongs to. */
+type GroupedSection = 'action' | 'alert' | 'progress'
+
+interface GroupedNotificationItem {
+  event: NotifyEvent
+  content: NotificationContent
+  section: GroupedSection
+}
+
+/** Events that need a person come first, then things worth noting, then plain progress. */
+function groupedSectionOf(event: NotifyEvent): GroupedSection {
+  if (event.kind === 'run.needs-human' || event.kind === 'run.orchestrator-failed') return 'action'
+  if (event.kind === 'run.lifecycle') {
+    const phase = event.lifecycle?.phase
+    if (phase === 'needs-decision') return 'action'
+    if (phase === 'stopped' || phase === 'findings') return 'alert'
   }
-  if (bullets.length === 0) bullets.push(zh ? '以上事件均无需处理。' : 'nothing to do for these events.')
-  return bullets
+  return 'progress'
 }
 
 /** Append a value once, keeping first-seen order. */
@@ -810,11 +1212,16 @@ function capitalizeFirst(text: string): string {
 
 /**
  * Render several events of one feature (normally one coalescing window) as a
- * single message.
+ * single human-readable `post` message.
  *
- * The message lists every event, so a reader does not have to know how many
- * status changes the window swallowed. Events of different features are also
- * supported so a caller cannot lose one by passing an accidental mix.
+ * Events are grouped by requirement with a readable requirement title (the
+ * feature's `displayTitle` when present, otherwise the event title plus the
+ * slug as a secondary identifier). Everything that needs a person comes first
+ * (written requests keep their written title and four lines), then things
+ * worth noting, then ordinary progress. The message never explains the
+ * coalescing window, counts events or folds lines; a pure-progress message
+ * closes with one "nothing is needed right now" line and a message with any
+ * action item never carries that line.
  * @param events - the events sharing one due time, in submission order.
  * @param language - Host output language.
  * @returns the message body.
@@ -823,29 +1230,15 @@ export function renderCoalescedNotification(
   events: readonly NotifyEvent[],
   language: HostLanguage,
 ): string {
-  const list = requireGroupableEvents(events)
-  const zh = language === 'zh'
-  const features = featureNames(list)
-  const scope = features.join(zh ? '、' : ', ')
-  const title = zh
-    ? `[Superagent 进度汇总] ${scope} 有 ${list.length} 件事`
-    : `[Superagent progress summary] ${scope} has ${list.length} event(s)`
-  const intro = zh
-    ? `这个 feature 在合并窗口内发生了 ${list.length} 件事：`
-    : `This feature produced ${list.length} event(s) inside the coalescing window:`
-  const lines: string[] = [`## ${title}`, '', `**${intro}**`, '']
-  for (const event of list) lines.push(...groupedEventLines(event, language))
-  lines.push('')
-  lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
-  for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
-  lines.push(...markdownReplyOptions(list, language))
-  return `${lines.join('\n')}\n`
+  return renderGroupedNotification(requireGroupableEvents(events), language, 'coalesced')
 }
 
 /**
- * Render overflow events as one digest. A feature shows at most two event
- * lines; the remainder is counted in "另有 N 条事件被折叠" so the digest stays
- * short no matter how noisy the period was.
+ * Render overflow events as one human-readable digest `post` message.
+ *
+ * The digest uses the same requirement grouping and ordering as the coalesced
+ * message and lists every event; it no longer explains that events were
+ * folded or caps each requirement with an internal count.
  * @param events - the rate-limited events folded into this digest.
  * @param language - Host output language.
  * @returns the message body.
@@ -854,79 +1247,116 @@ export function renderDigestNotification(
   events: readonly NotifyEvent[],
   language: HostLanguage,
 ): string {
-  const list = requireGroupableEvents(events)
+  return renderGroupedNotification(requireGroupableEvents(events), language, 'digest')
+}
+
+function renderGroupedNotification(
+  list: readonly NotifyEvent[],
+  language: HostLanguage,
+  mode: 'coalesced' | 'digest',
+): string {
   const zh = language === 'zh'
-  const groups = groupByFeature(list)
-  const scope = [...groups.values()].map(group => group[0].feature).join(zh ? '、' : ', ')
-  const title = zh
-    ? `[Superagent 事件摘要] ${scope} · ${list.length} 条事件`
-    : `[Superagent event digest] ${scope} · ${list.length} event(s)`
-  const lines: string[] = [
-    `## ${title}`,
-    '',
-    zh
-      ? `另有 ${list.length} 条事件被折叠为这一条摘要，没有逐条发送。`
-      : `${list.length} more event(s) were folded into this single digest instead of being sent one by one.`,
-    '',
-  ]
-  for (const group of groups.values()) {
-    const feature = group[0].feature
-    const heading = zh ? `feature ${feature}（${group.length} 条）：` : `feature ${feature} (${group.length}):`
-    lines.push(heading)
-    const shown = group.slice(0, 2)
-    for (const event of shown) lines.push(...groupedEventLines(event, language))
-    const hidden = group.length - shown.length
-    if (hidden > 0) {
-      lines.push(zh
-        ? `- 该 feature 另有 ${hidden} 条事件被折叠。`
-        : `- ${hidden} more event(s) of this feature were folded.`)
+  const items: GroupedNotificationItem[] = list.map(event => ({
+    event,
+    content: deriveNotificationContent(event, language),
+    section: groupedSectionOf(event),
+  }))
+  const title = mode === 'digest'
+    ? (zh ? '进展摘要' : 'Progress summary')
+    : (zh ? '近期的进展' : 'Recent progress')
+  const lines: string[] = [`## ${title}`, '']
+  const sectionTitles: Record<GroupedSection, string> = {
+    action: zh ? '需要你决定或处理' : 'Needs your decision or action',
+    alert: zh ? '需要留意' : 'Worth noting',
+    progress: zh ? '普通进展' : 'Progress',
+  }
+  for (const section of ['action', 'alert', 'progress'] as const) {
+    const sectionItems = items.filter(item => item.section === section)
+    if (sectionItems.length === 0) continue
+    lines.push(`**${sectionTitles[section]}**`, '')
+    const groups = new Map<string, GroupedNotificationItem[]>()
+    for (const item of sectionItems) {
+      const key = featureKey(item.event)
+      const group = groups.get(key)
+      if (group === undefined) groups.set(key, [item])
+      else group.push(item)
     }
-    lines.push('')
+    for (const group of groups.values()) {
+      lines.push(`### ${groupedRequirementTitle(group, language)}`, '')
+      for (const item of group) lines.push(...groupedEventLines(item, language), '')
+    }
   }
-  lines.push(zh ? '**需要你做什么：**' : '**What you need to do:**')
-  for (const bullet of markdownActionBullets(list, language)) lines.push(`- ${bullet}`)
-  lines.push(...markdownReplyOptions(list, language))
-  return `${lines.join('\n')}\n`
+  const hasAction = items.some(item => item.section === 'action')
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  if (!hasAction) {
+    // A pure progress (or notable-but-informational) summary says once, at
+    // the end, that the reader does not have to do anything; with any action
+    // item the contradictory no-action line is never emitted.
+    lines.push('', zh ? '目前不需要你操作。' : 'Nothing is needed from you right now.')
+  }
+  const replies = markdownReplyOptions(list, language)
+  if (replies.length > 0) lines.push(...replies)
+  return `${lines.join('\n').replace(/\n+$/u, '')}\n`
 }
 
-/**
- * The list lines for one event in a coalesced message or digest.
- *
- * A needs-human event expands to the same compact ticket / finding lines the
- * single message uses; every other event keeps its original single summary
- * line.
- */
-function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[] {
-  if (event.kind !== 'run.needs-human') return [`- ${eventSummary(event, language)}`]
-  if (writtenHumanRequest(event) !== undefined) return decisionGroupedLines(event, language)
-  const rows = needsHumanRows(event, language)
-  if (rows.length === 0) {
-    return [`- [**${kindLabel(event, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
-  }
-  const label = kindLabel(event, language)
-  return rows.map(row => `- [**${label}**] ${row}`)
+/** The readable requirement heading of one group inside a section. */
+function groupedRequirementTitle(group: readonly GroupedNotificationItem[], language: HostLanguage): string {
+  const displayTitle = group
+    .map(item => item.content.displayTitle)
+    .find(title => title !== undefined && title !== '')
+  if (displayTitle !== undefined) return displayTitle
+  const first = group[0]
+  const feature = compactText(first.event.feature)
+  const eventTitle = first.content.title
+  if (feature === '') return eventTitle
+  return language === 'zh'
+    ? `${eventTitle} · 需求 \`${feature}\``
+    : `${eventTitle} · requirement \`${feature}\``
 }
 
-/**
- * One written request inside a coalesced or digest message.
- *
- * The quiet-hours digest is the only grouped shape a request can reach (a human
- * configured the allow list to hold needs-human back at night). It still shows
- * the written title and the four lines, never a ticket fact, so the content
- * survives the digest unchanged.
- */
-function decisionGroupedLines(event: NotifyEvent, language: HostLanguage): string[] {
-  const decision = writtenHumanRequest(event)
-  if (decision === undefined) return []
-  const labels = humanDecisionLineLabels(language)
-  const label = kindLabel(event, language)
-  return [
-    `- [**${label}**] ${decision.title}`,
-    `  - **${labels.decide}** ${decision.decide}`,
-    `  - **${labels.whyNow}** ${decision.whyNow}`,
-    `  - **${labels.recommendation}** ${decision.recommendation}`,
-    `  - **${labels.howToReply}** ${decision.howToReply}`,
-  ]
+/** The list lines of one event inside its requirement group. */
+function groupedEventLines(item: GroupedNotificationItem, language: HostLanguage): string[] {
+  const zh = language === 'zh'
+  const { event, content } = item
+  const labels = notificationFieldLabels(language)
+  if (item.section === 'action') {
+    if (event.kind === 'run.needs-human') {
+      const written = writtenHumanRequest(event)
+      if (written !== undefined) {
+        const decisionLabels = humanDecisionLineLabels(language)
+        return [
+          `- **${written.title}**`,
+          `  - **${decisionLabels.decide}** ${written.decide}`,
+          `  - **${decisionLabels.whyNow}** ${written.whyNow}`,
+          `  - **${decisionLabels.recommendation}** ${written.recommendation}`,
+          `  - **${decisionLabels.howToReply}** ${written.howToReply}`,
+        ]
+      }
+      const rows = needsHumanRows(event, language)
+      const lines = [`- **${content.title}**`]
+      if (rows.length === 0) lines.push(`  - ${content.summary}`)
+      else for (const row of rows) lines.push(`  - ${row}`)
+      lines.push(`  - **${labels.needYou}** ${content.action}`)
+      return lines
+    }
+    return [
+      `- **${content.title}**`,
+      `  - **${labels.whatHappened}** ${content.summary}`,
+      `  - **${labels.needYou}** ${content.action}`,
+    ]
+  }
+  if (item.section === 'alert') {
+    // Interrupts keep their human summary and what the Domain Lead does next;
+    // they never repeat a per-item "nothing to do" line.
+    return [
+      `- **${content.title}**`,
+      `  - **${labels.whatHappened}** ${content.summary}`,
+      `  - **${labels.next}** ${content.nextStep}`,
+    ]
+  }
+  return [zh
+    ? `- **${content.title}**：${content.summary}`
+    : `- **${content.title}**: ${content.summary}`]
 }
 
 function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {

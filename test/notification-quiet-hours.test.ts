@@ -259,18 +259,20 @@ function orchestratorFailedEvent(workspace: string, feature: string, version: st
   }
 }
 
+/** Count the top-level event items of a human-readable summary. */
 function bulletLines(text: string): number {
-  return text.split('\n').filter(line => line.startsWith('- [')).length
+  return text.split('\n').filter(line => line.startsWith('- **')).length
 }
 
+/** Count the event items listed under one requirement's `###` heading. */
 function featureBulletLines(text: string, feature: string): number {
   const lines = text.split('\n')
-  const start = lines.findIndex(line => line.startsWith(`feature ${feature} (`))
+  const start = lines.findIndex(line => line.startsWith('### ') && line.includes(`requirement \`${feature}\``))
   if (start < 0) return 0
   let count = 0
   for (let index = start + 1; index < lines.length; index += 1) {
-    if (lines[index].startsWith('feature ')) break
-    if (lines[index].startsWith('- [')) count += 1
+    if (lines[index].startsWith('### ') || lines[index].startsWith('**')) break
+    if (lines[index].startsWith('- **')) count += 1
   }
   return count
 }
@@ -415,7 +417,7 @@ test('at night nothing is delivered; every kind waits for the morning digest', a
   }
 })
 
-test('at 08:00 exactly one digest goes out, grouped by feature with at most two lines each', async () => {
+test('at 08:00 exactly one digest goes out, grouped by requirement with every event in plain language', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
@@ -445,18 +447,24 @@ test('at 08:00 exactly one digest goes out, grouped by feature with at most two 
     assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning emits exactly one digest')
     assert.equal(h.sent.length, 1)
     const text = h.sent[0].text
-    assert.match(text, /\[Superagent event digest\]/u)
-    assert.match(text, /10 more event\(s\) were folded into this single digest/u)
-    assert.match(text, /feature feature-a \(4\):/u)
-    assert.match(text, /feature feature-d \(3\):/u)
-    assert.equal(bulletLines(text), 7, 'two lines for each of four features, two of them capped')
+    assert.match(text, /^## Progress summary$/mu, 'the digest has a human heading, never the old machine prefix')
+    assert.match(text, /^\*\*Needs your decision or action\*\*$/mu)
+    assert.doesNotMatch(text, /\[Superagent|folded|more event\(s\)|feature feature-|has 10 event/u,
+      'the digest no longer explains folding, caps or internal counts')
+    assert.equal(bulletLines(text), 10, 'all ten events are listed as plain items, none capped or folded')
     for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
-      assert.ok(featureBulletLines(text, feature) <= 2, `${feature} shows at most two lines`)
+      assert.match(text, new RegExp(`^### Some items need your attention · requirement \`${feature}\`$`, 'mu'),
+        `${feature} is grouped under a readable requirement heading`)
     }
-    assert.equal(featureBulletLines(text, 'feature-a'), 2)
-    assert.equal(featureBulletLines(text, 'feature-d'), 2)
-    assert.match(text, /2 more event\(s\) of this feature were folded/u)
-    assert.match(text, /1 more event\(s\) of this feature were folded/u)
+    assert.equal(featureBulletLines(text, 'feature-a'), 4, 'feature-a keeps all four events')
+    assert.equal(featureBulletLines(text, 'feature-b'), 2, 'feature-b keeps both events')
+    assert.equal(featureBulletLines(text, 'feature-c'), 1, 'feature-c keeps its single event')
+    assert.equal(featureBulletLines(text, 'feature-d'), 3, 'feature-d keeps all three events')
+    for (const id of ['a1', 'a2', 'a3', 'a4', 'b1', 'b2', 'c1', 'd1', 'd2', 'd3']) {
+      assert.ok(text.includes('`' + id + '`'), `${id} is named once in the digest`)
+    }
+    assert.doesNotMatch(text, /Nothing is needed from you right now|目前不需要你操作/u,
+      'a digest with items needing a decision never claims no action is needed')
 
     assert.equal((await h.pending()).length, 0)
     const state = await h.store.read()
@@ -534,7 +542,17 @@ test('allow: [] suppresses every kind at night and still emits one digest in the
     assert.equal(digest.digests.length, 1, 'the two non-delivery events are one digest')
     assert.equal(digest.sent.length, 1, 'the delivery result is its own three-line message')
     assert.equal(h.sent.length, 2)
-    assert.ok(h.sent.some(message => /needs a human/u.test(message.text)))
+    const digestMessage = h.sent.find(message => /^## Progress summary$/mu.test(message.text))
+    assert.ok(digestMessage, 'the morning digest is a human-readable summary')
+    assert.match(digestMessage.text, /^\*\*Needs your decision or action\*\*$/mu)
+    assert.match(digestMessage.text, /Some items need your attention/u, 'the needs-human item is listed in plain language')
+    assert.match(digestMessage.text, /`01-first` · 01-first title — blocked: waiting for a human/u,
+      'the ticket line stays readable instead of using an internal kind label')
+    assert.match(digestMessage.text, /The automated work did not complete/u,
+      'the orchestrator failure is listed by its human title')
+    assert.match(digestMessage.text, /The assistant hit a model error and could not continue\./u)
+    assert.doesNotMatch(digestMessage.text, /\[Superagent|folded|feature feature-|`model-error`/u,
+      'no old machine prefix, folding wording or raw failure token appears')
     assert.ok(h.sent.some(message => /^## demo delivery$/mu.test(message.text)))
     const state = await h.store.read()
     assert.equal(Object.keys(state.lastSent).length, 3, 'all three suppressed kinds are still recorded')
@@ -696,7 +714,11 @@ test('a daytime window that comes due after 22:00 is deferred to the morning dig
 
     await h.policy.tick({ now: AT_0800 })
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
+    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
+      'the digest no longer speaks of folding or internal counts')
+    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
+    assert.match(h.sent[0].text, /`02-draft` · Draft follow-up/u)
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()

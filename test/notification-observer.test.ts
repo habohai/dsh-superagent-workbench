@@ -890,10 +890,13 @@ test('review findings send one immediate button-less interrupt and drafts still 
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
     const message = h.sent[0]!
-    assert.match(message.text, /overall review findings/u)
-    assert.match(message.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
-    assert.match(message.text, /Domain Lead is handling it/u)
+    assert.match(message.text, /^## The overall review still has issues to address$/mu,
+      'an event-first human title, never the raw findings token')
+    assert.match(message.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
+    assert.match(message.text, /The Domain Lead is looking into these review issues first/u)
     assert.match(message.text, /separate decision card with the context will follow/u)
+    assert.doesNotMatch(message.text, /\[Superagent|`review-findings`|`findings`/u,
+      'no old prefix and no raw findings token appears in the human post')
     assert.equal(message.text.includes('"tag"'), false, 'plain Markdown, never a card')
     assert.equal(message.text.includes('"behaviors"'), false, 'no button callbacks')
     assert.equal(message.card, undefined, 'the findings interrupt carries no interactive card')
@@ -958,8 +961,8 @@ test('findings notify once per review cycle even without a run; restarts are sil
     assert.deepEqual(first.events[0]!.tickets, [])
     assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /overall review findings/u)
-    assert.match(h.sent[0]!.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+    assert.match(h.sent[0]!.text, /^## The overall review still has issues to address$/mu)
+    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
     assert.equal((await h.store.read()).pending.length, 0)
 
     // Repeated observations and a Host restart re-derive the same version and
@@ -981,7 +984,7 @@ test('findings notify once per review cycle even without a run; restarts are sil
     assert.equal(nextCycle.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-5')
     assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /overall review \(cycle 5\) for feature `demo` recorded findings/u)
+    assert.match(h.sent[1]!.text, /^\*\*What happened:\*\* The overall review \(cycle 5\) found issues that still need to be addressed/mu)
 
     // A pass supersedes the findings conclusion: no findings interrupt, and
     // with unfinished tickets there is no delivery either.
@@ -1069,8 +1072,13 @@ test('observer keeps the current findings cycle buffered in quiet hours, retract
     const dawn = await h.tick(morning)
     assert.equal(dawn.digests.length, 1, 'the still-current findings cycle leaves in the morning digest')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.match(h.sent[0]!.text, /^## Progress summary$/mu, 'the dawn digest is a human-readable summary')
+    assert.match(h.sent[0]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
     assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the superseded findings snapshot is never sent')
+    assert.doesNotMatch(h.sent[0]!.text, /folded|more event\(s\)|\[Superagent/u,
+      'the digest no longer explains folding or internal counts')
+    assert.match(h.sent[0]!.text, /^Nothing is needed from you right now\.$/mu,
+      'a pure-noting digest says once that no action is needed')
     assert.deepEqual((await h.store.read()).pending, [])
 
     // The same cycle replayed after the digest is already sent stays silent.
@@ -1567,8 +1575,12 @@ test('a run start is one windowed milestone; waiting states, repeats and a Host 
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /run started/u)
-    assert.match(h.sent[0]!.text, /Domain Lead is handling it/u)
+    assert.match(h.sent[0]!.text, /^## Work has started on a new request$/mu,
+      'the windowed start is a human-readable progress post, never a raw run status')
+    assert.match(h.sent[0]!.text, /^\*\*Now:\*\* The Domain Lead has started this work and will keep it moving\.$/mu)
+    assert.match(h.sent[0]!.text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+    assert.doesNotMatch(h.sent[0]!.text, /\[Superagent|run started|What happened:|Domain Lead is handling it/u,
+      'the start uses the Now / What you need to do / Next progress labels')
     assert.deepEqual((await h.store.read()).pending, [])
 
     const replayAfterSend = await h.restart().observe(h.workspace, FEATURE)
@@ -1602,10 +1614,16 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
     assert.equal(stopped.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:stopped')
     assert.deepEqual(stopped.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /run stopped/u)
-    assert.match(h.sent[0]!.text, /no-progressable-work/u)
-    assert.match(h.sent[0]!.text, /Domain Lead is handling/u)
-    assert.match(h.sent[0]!.text, /decision card/u)
+    assert.match(h.sent[0]!.text, /^## This work has paused for now$/mu,
+      'an event-first human title, never a raw run status')
+    assert.match(h.sent[0]!.text,
+      /^\*\*What happened:\*\* There is no work that can move forward right now; it is waiting for other work to finish or for a free slot\.$/mu,
+      'the known stop reason maps to a normal sentence')
+    assert.match(h.sent[0]!.text, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
+    assert.match(h.sent[0]!.text, /separate decision card with the context will follow/u)
+    assert.doesNotMatch(h.sent[0]!.text,
+      /\[Superagent|no-progressable-work|ticket 01 failed and needs the Domain Lead|`stopped`/u,
+      'the raw stop reason, raw Worker detail and state token stay out of the human post')
     const pendingAfterStop = (await h.store.read()).pending
     assert.equal(pendingAfterStop.length, 1, 'the earlier start remains buffered and is not overwritten')
     assert.equal(pendingAfterStop[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:started')
@@ -1613,7 +1631,7 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 2, 'both the start and the stop are delivered, each once')
-    assert.equal(h.sent.some(message => /run started/u.test(message.text)), true)
+    assert.equal(h.sent.some(message => /Work has started on a new request/u.test(message.text)), true)
   } finally {
     await h.close()
   }
@@ -1640,7 +1658,15 @@ test('needs-decision is an immediate run interrupt and legacy startedAt-only rec
       'a legacy record without grantId falls back to startedAt')
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /needs a decision/u)
+    assert.match(h.sent[0]!.text, /^## Something needs your decision$/mu,
+      'an event-first human title, never a raw run status')
+    assert.match(h.sent[0]!.text,
+      /^\*\*What happened:\*\* This work stopped partway through; the exact cause is still being checked\.$/mu,
+      'the unknown stop reason uses a readable fallback that never echoes the raw token')
+    assert.match(h.sent[0]!.text, /^\*\*Do you need to do anything:\*\* Yes, your decision is needed/mu)
+    assert.doesNotMatch(h.sent[0]!.text,
+      /\[Superagent|ticket-needs-decision|the Worker needs the Domain Lead to answer|`needs-decision`/u,
+      'the raw stop reason, raw Worker detail and state token stay out of the human post')
     assert.equal((await h.store.read()).pending.length, 0)
 
     const replay = await h.restart().observe(h.workspace, FEATURE)
@@ -1705,8 +1731,14 @@ test('an open orchestrator failure already expressing the stop suppresses the ge
       'only the existing short alert is sent for the same terminal fact')
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /orchestrator/u)
-    assert.doesNotMatch(h.sent[0]!.text, /run stopped/u)
+    assert.match(h.sent[0]!.text, /^## The automated work did not complete$/mu,
+      'the orchestrator failure is a short human alert')
+    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu,
+      'the known failure kind maps to a normal sentence')
+    assert.match(h.sent[0]!.text, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
+    assert.doesNotMatch(h.sent[0]!.text,
+      /\[Superagent|`model-error`|the orchestrator crashed|run stopped/u,
+      'no raw failure token, raw Worker message or generic lifecycle interrupt appears')
   } finally {
     await h.close()
   }

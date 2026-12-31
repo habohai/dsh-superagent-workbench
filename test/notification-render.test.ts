@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  deriveNotificationContent,
   humanDecisionLineLabels,
+  notificationFieldLabels,
   renderCoalescedNotification,
   renderDigestNotification,
   renderHumanDecisionDetail,
@@ -393,33 +395,69 @@ test('a delivery result is never coalesced or digested', () => {
   )
 })
 
-test('an orchestrator failure is a short alert: what happened and what you need to do', () => {
+test('an orchestrator failure is a short human alert: what happened and what you need to do', () => {
   const zh = renderNotification(orchestratorFailedEvent(), 'zh')
   const en = renderNotification(orchestratorFailedEvent(), 'en')
   assert.equal(zh, [
-    '## [Superagent 编排者失败]',
+    '## 这次自动推进没有成功',
     '',
-    '**出了什么事：** repository "repo" has no contract tag。',
-    '**需要你做什么：** 请到「待你处理」确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。',
+    '**发生了什么：** 这项工作的仓库还没有登记约定标记，所以暂时不能自动开始。',
+    '',
+    '**需要你做什么：** 请到「待你处理」确认原因后重新授权或重试这次工作；也可以直接在这个对话里回一句你的决定。',
     '',
   ].join('\n'))
   assert.equal(en, [
-    '## [Superagent orchestrator failed]',
+    '## The automated work did not complete',
     '',
-    '**What happened:** repository "repo" has no contract tag.',
-    '**What you need to do:** open "waiting for you", confirm the cause, then re-authorize or retry the run; '
+    '**What happened:** A repository for this work has no contract tag yet, so it cannot start automatically.',
+    '',
+    '**What you need to do:** Open "waiting for you", confirm the cause, then re-authorize or retry the run; '
       + 'you can also reply in this chat with your decision.',
     '',
   ].join('\n'))
   for (const [label, text] of [['zh', zh], ['en', en]] as const) {
-    assert.doesNotMatch(text, /model-distillation-v2|contract-tag-missing|\bfeature\b|feature：/u,
-      `${label}: no feature directory or raw kind token`)
-    assert.doesNotMatch(text, /回复选项|Reply options|^1\. \*\*/mu, `${label}: not a four-line decision card`)
-    assert.equal(text.split('\n').filter(line => line.trim() !== '').length, 3, `${label}: heading plus two lines`)
+    // The raw failure kind and Worker message only belong in a card's
+    // collapsed technical details, never in the title or first paragraph.
+    assert.doesNotMatch(text, /\[Superagent|编排者失败|orchestrator failed|model-distillation-v2|contract-tag-missing|repository "repo" has no contract tag|\bfeature\b/u,
+      `${label}: no old template prefix, raw kind, raw Worker message or feature slug`)
+    assert.doesNotMatch(text, /出了什么事|回复选项|Reply options|^1\. \*\*/mu, `${label}: not the old alert or a four-line decision card`)
+    assert.equal(text.split('\n').filter(line => line.trim() !== '').length, 3, `${label}: heading plus two short lines`)
+  }
+
+  // The shared derivation offers the same human summary and next step to
+  // cards, with the raw facts available only as technical details.
+  for (const language of ['zh', 'en'] as const) {
+    const content = deriveNotificationContent(orchestratorFailedEvent(), language)
+    assert.equal(content.title, language === 'zh' ? '这次自动推进没有成功' : 'The automated work did not complete')
+    assert.doesNotMatch(`${content.title}\n${content.summary}\n${content.action}`, /contract-tag-missing|repository "repo"|model-distillation-v2/u)
+    assert.equal(content.needsAction, true)
+    assert.equal(content.tone, 'alert')
+    const details = content.technicalDetails.join('\n')
+    assert.match(details, /contract-tag-missing/u, `${language}: raw kind is kept in technical details`)
+    assert.match(details, /repository "repo" has no contract tag/u, `${language}: raw message is kept in technical details`)
+    assert.match(details, /model-distillation-v2/u, `${language}: slug is only technical details`)
   }
 })
 
-test('coalesced and digest messages without needs-human are Feishu Markdown with bold event labels', () => {
+test('unknown orchestrator failure kinds use a readable fallback that never echoes the raw token', () => {
+  const event = orchestratorFailedEvent({
+    orchestratorFailure: {
+      kind: 'some-new-internal-kind' as never,
+      message: 'raw Worker diagnostic with tokens',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderNotification(event, language)
+    const content = deriveNotificationContent(event, language)
+    assert.equal(text.includes('some-new-internal-kind'), false, `${language}: raw kind token stays hidden`)
+    assert.equal(text.includes('raw Worker diagnostic'), false, `${language}: raw Worker detail stays hidden`)
+    assert.match(content.summary, language === 'zh' ? /具体原因还在确认/u : /exact cause is still being checked/u)
+    assert.match(content.technicalDetails.join('\n'), /some-new-internal-kind/u, `${language}: raw kind is still available as technical detail`)
+  }
+})
+
+test('coalesced and digest messages group by requirement with readable titles and no scheduling jargon', () => {
   const events = [
     orchestratorFailedEvent(),
     orchestratorFailedEvent({ stateVersion: 'orchestrator-failed:model-error:2026-12-22T11:00:00.000Z' }),
@@ -433,51 +471,32 @@ test('coalesced and digest messages without needs-human are Feishu Markdown with
       const label = `${name}/${language}`
       assertSupportedMarkdown(text, label)
       assertNoLocalPathsOrEntry(text, label)
-      assert.match(text, /^## \[Superagent /mu, `${label}: heading`)
-      if (name === 'coalesced') {
-        assert.match(
-          text,
-          zh
-            ? /^\*\*这个 feature 在合并窗口内发生了 2 件事：\*\*$/mu
-            : /^\*\*This feature produced 2 event\(s\) inside the coalescing window:\*\*$/mu,
-          `${label}: bold coalesced intro`,
-        )
-      }
-      assert.match(
-        text,
-        zh ? /^- \[\*\*编排者失败\*\*\] /mu : /^- \[\*\*orchestrator failed\*\*\] /mu,
-        `${label}: bold orchestrator-failure event label`,
-      )
-      assert.doesNotMatch(
-        text,
-        /批次推进|batch advanced|连续验证失败|verification failed twice/u,
-        `${label}: no retired event label survives`,
-      )
-      assert.match(
-        text,
-        zh ? /^\*\*需要你做什么：\*\*$/mu : /^\*\*What you need to do:\*\*$/mu,
-        `${label}: bold what-you-need-to-do section`,
-      )
-      assert.match(
-        text,
-        zh ? /^- 请到「待你处理」/mu : /^- open "waiting for you"/mu,
-        `${label}: the short alert action bullet`,
-      )
-      assert.match(text, /model-distillation-v2/u, `${label}: feature fact`)
-      assert.match(text, /repository "repo" has no contract tag/u, `${label}: the recorded failure fact`)
-      assert.equal(optionLines(text).length, 0, `${label}: no needs-human reply options`)
+      assert.match(text, zh
+        ? new RegExp(`^## ${name === 'coalesced' ? '近期的进展' : '进展摘要'}$`, 'mu')
+        : new RegExp(`^## ${name === 'coalesced' ? 'Recent progress' : 'Progress summary'}$`, 'mu'), `${label}: human heading`)
+      assert.doesNotMatch(text, /\[Superagent|合并窗口|coalescing window|被折叠|folded|有 \d+ 件事|has \d+ event|event\(s\)|feature /u,
+        `${label}: no internal scheduling wording or counts`)
+      assert.match(text, zh
+        ? /^### 这次自动推进没有成功 · 需求 `model-distillation-v2`$/mu
+        : /^### The automated work did not complete · requirement `model-distillation-v2`$/mu,
+      `${label}: fallback requirement heading uses the event title and keeps the slug secondary`)
+      assert.match(text, zh ? /^\*\*需要你决定或处理\*\*$/mu : /^\*\*Needs your decision or action\*\*$/mu, `${label}: action section`)
+      assert.match(text, zh
+        ? /这项工作的仓库还没有登记约定标记，所以暂时不能自动开始。/u
+        : /A repository for this work has no contract tag yet, so it cannot start automatically\./u, `${label}: mapped human failure sentence`)
+      assert.match(text, zh ? /^  - \*\*发生了什么：\*\* /mu : /^  - \*\*What happened:\*\* /mu, `${label}: short label`)
+      assert.match(text, zh ? /^  - \*\*需要你做什么：\*\* /mu : /^  - \*\*What you need to do:\*\* /mu, `${label}: action line`)
+      assert.equal(text.includes('contract-tag-missing'), false, `${label}: raw failure kind stays out of the post`)
+      assert.equal(text.includes('repository "repo" has no contract tag'), false, `${label}: raw Worker message stays out of the post`)
+      assert.doesNotMatch(text, /目前不需要你操作|暂时不需要你操作|Nothing is needed from you right now|nothing to do/u,
+        `${label}: an action-needed summary never says no action is needed`)
+      assert.equal(optionLines(text).length, 0, `${label}: no legacy needs-human reply options`)
     }
   }
-  const coalescedZh = renderCoalescedNotification(events, 'zh')
-  assert.match(coalescedZh, /^## \[Superagent 进度汇总\] model-distillation-v2 有 2 件事$/mu)
-  const digestZh = renderDigestNotification(events, 'zh')
-  assert.match(digestZh, /^## \[Superagent 事件摘要\] model-distillation-v2 · 2 条事件$/mu)
-  assert.match(digestZh, /^另有 2 条事件被折叠为这一条摘要，没有逐条发送。$/mu)
-  assert.match(digestZh, /^feature model-distillation-v2（2 条）：$/mu)
 })
 
-test('mixed coalesced and digest messages keep the needs-human 04 reply options', () => {
-  const events = [orchestratorFailedEvent(), needsHumanEvent()]
+test('mixed coalesced and digest messages put items needing a person first and keep 04 reply options', () => {
+  const events = [needsHumanEvent(), orchestratorFailedEvent()]
   for (const language of ['zh', 'en'] as const) {
     const zh = language === 'zh'
     for (const [name, text] of [
@@ -487,12 +506,17 @@ test('mixed coalesced and digest messages keep the needs-human 04 reply options'
       const label = `${name}/${language}`
       assertSupportedMarkdown(text, label)
       assertNoLocalPathsOrEntry(text, label)
-      assert.match(text, zh ? /^\*\*需要你做什么：\*\*$/mu : /^\*\*What you need to do:\*\*$/mu, `${label}: bold action section`)
+      assert.match(text, zh ? /^\*\*需要你决定或处理\*\*$/mu : /^\*\*Needs your decision or action\*\*$/mu, `${label}: action section first`)
+      assert.match(text, zh ? /^  - \*\*需要你做什么：\*\* /mu : /^  - \*\*What you need to do:\*\* /mu, `${label}: bold action label`)
       assert.match(text, zh ? /^\*\*回复选项\*\*/mu : /^\*\*Reply options\*\*/mu, `${label}: 04 reply block`)
       assert.equal(optionLines(text).length, 3, `${label}: three reply options`)
-      assert.match(text, zh ? /^- \[\*\*需要人处理\*\*\] /mu : /^- \[\*\*needs a human\*\*\] /mu, `${label}: bold needs-human label`)
-      assert.match(text, zh ? /^- \[\*\*编排者失败\*\*\] /mu : /^- \[\*\*orchestrator failed\*\*\] /mu, `${label}: bold orchestrator label`)
       assert.match(text, zh ? /^1\. \*\*按建议处理\*\*/mu : /^1\. \*\*Act on the suggestion\*\*/mu, `${label}: option semantics`)
+      assert.match(text, /`model-distillation-v2\/44` · /u, `${label}: legacy needs-human ticket row survives`)
+      assert.match(text, zh ? /这次自动推进没有成功/u : /The automated work did not complete/u, `${label}: human failure title`)
+      assert.doesNotMatch(text, /\[Superagent|\[\*\*needs a human\*\*\]|\[\*\*needs-human|\[\*\*orchestrator failed\*\*\]/u,
+        `${label}: no old bracket kind labels or template prefix`)
+      assert.doesNotMatch(text, /目前不需要你操作|Nothing is needed from you right now/u,
+        `${label}: a summary with an action item never claims no action is needed`)
     }
   }
 })
@@ -919,27 +943,50 @@ function lifecycleEvent(
   }
 }
 
-for (const [phase, zhLabel, enLabel] of [
-  ['started', 'run 开始', 'run started'],
-  ['completed', 'run 完成', 'run completed'],
-  ['stopped', 'run 停住', 'run stopped'],
-  ['needs-decision', 'run 待决定', 'run needs a decision'],
-  ['findings', '整体评审 findings', 'overall review findings'],
-] as const) {
-  test(`run.lifecycle ${phase} renders a plain button-less milestone in zh and en`, () => {
+const LIFECYCLE_HEADLINES: Record<string, readonly [string, string]> = {
+  started: ['新需求已开始推进', 'Work has started on a new request'],
+  completed: ['本轮工作已完成', 'This round of work is complete'],
+  stopped: ['这次工作暂时停住了', 'This work has paused for now'],
+  'needs-decision': ['有一件事需要你决定', 'Something needs your decision'],
+  findings: ['整体评审还有问题待处理', 'The overall review still has issues to address'],
+}
+
+for (const phase of ['started', 'completed', 'stopped', 'needs-decision', 'findings'] as const) {
+  test(`run.lifecycle ${phase} renders a plain button-less human post in zh and en`, () => {
     const event = lifecycleEvent(phase)
     const zh = renderNotification(event, 'zh')
-    assert.match(zh, new RegExp(`^## \\[Superagent ${zhLabel}\\] demo$`, 'mu'))
-    assert.match(zh, /^\*\*发生了什么：\*\*/mu)
-    assert.match(zh, /^\*\*DL 正在处理：\*\*/mu)
-    assert.match(zh, /决策卡/u)
     const en = renderNotification(event, 'en')
-    assert.match(en, new RegExp(`^## \\[Superagent ${enLabel}\\] demo$`, 'mu'))
-    assert.match(en, /^\*\*What happened:\*\*/mu)
-    assert.match(en, /^\*\*The Domain Lead is handling it:\*\*/mu)
-    assert.match(en, /decision card/u)
-
+    assert.equal(zh.split('\n')[0], `## ${LIFECYCLE_HEADLINES[phase]![0]}`, 'zh: event-first heading, never the slug')
+    assert.equal(en.split('\n')[0], `## ${LIFECYCLE_HEADLINES[phase]![1]}`, 'en: event-first heading, never the slug')
+    assert.match(zh, /^\*\*需求：\*\* `demo`$/mu, 'zh: the slug is only a secondary identifier')
+    assert.match(en, /^\*\*Requirement:\*\* `demo`$/mu, 'en: the slug is only a secondary identifier')
+    assert.doesNotMatch(zh, /\[Superagent|^## .*demo/mu, 'zh: no old prefix and no slug in the title')
+    assert.doesNotMatch(en, /\[Superagent|^## .*demo/mu, 'en: no old prefix and no slug in the title')
+    if (phase === 'started' || phase === 'completed') {
+      assert.match(zh, /^\*\*现在：\*\* /mu)
+      assert.match(zh, /^\*\*需要你做什么：\*\* 暂时不需要你操作。$/mu)
+      assert.match(zh, /^\*\*接下来：\*\* /mu)
+      assert.match(en, /^\*\*Now:\*\* /mu)
+      assert.match(en, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+      assert.match(en, /^\*\*Next:\*\* /mu)
+      assert.doesNotMatch(zh, /\*\*发生了什么：\*\*|\*\*需要你操作吗：\*\*/u, 'progress uses the Now / What you need to do / Next short labels')
+      assert.match(zh, /需要你拍板时，会另发带前因后果的决策卡/u)
+      assert.match(en, /separate decision card with the context will follow/u)
+    } else {
+      assert.match(zh, /^\*\*发生了什么：\*\* /mu)
+      assert.match(zh, /^\*\*接下来：\*\* /mu)
+      assert.match(zh, /^\*\*需要你操作吗：\*\* /mu)
+      assert.match(en, /^\*\*What happened:\*\* /mu)
+      assert.match(en, /^\*\*Next:\*\* /mu)
+      assert.match(en, /^\*\*Do you need to do anything:\*\* /mu)
+      assert.match(zh, /决策卡/u)
+      assert.match(en, /decision card/u)
+      assert.equal(zh.includes('已经停住（`stopped`）'), false, 'zh: no raw state token')
+      assert.equal(en.includes('stopped (`stopped`)'), false, 'en: no raw state token')
+    }
     for (const [language, text] of [['zh', zh], ['en', en]] as const) {
+      assert.doesNotMatch(text, /no-progressable-work|the change needs the Domain Lead|`stopped`|`needs-decision`/u,
+        `${language}: raw stop reason, raw detail and state tokens stay out of the post`)
       assert.equal(text.includes('"tag"'), false, `${language}: no card JSON`)
       assert.equal(text.includes('"behaviors"'), false, `${language}: no card actions`)
       assert.equal(text.includes('"type": "button"'), false, `${language}: no buttons`)
@@ -950,15 +997,27 @@ for (const [phase, zhLabel, enLabel] of [
   })
 }
 
-test('the lifecycle stop phases name the reason and detail on one trimmed line and stay bounded', () => {
+test('lifecycle stop phases map known reasons to human sentences and never echo raw internals', () => {
   for (const phase of ['stopped', 'needs-decision'] as const) {
     const zh = renderNotification(lifecycleEvent(phase), 'zh')
-    assert.match(zh, /`no-progressable-work`/u)
-    assert.match(zh, /the change needs the Domain Lead before the run can continue\./u)
-    assert.match(zh, /请留意后续消息/u)
     const en = renderNotification(lifecycleEvent(phase), 'en')
-    assert.match(en, /`no-progressable-work`/u)
-    assert.match(en, /the change needs the Domain Lead before the run can continue\./u)
+    for (const text of [zh, en]) {
+      assert.equal(text.includes('no-progressable-work'), false, 'raw stop reason stays out of the post')
+      assert.equal(text.includes('the change needs the Domain Lead'), false, 'raw detail stays out of the post')
+      assert.equal(text.includes('`stopped`'), false)
+      assert.equal(text.includes('`needs-decision`'), false)
+    }
+    assert.match(zh, /^\*\*发生了什么：\*\* /mu)
+    if (phase === 'stopped') {
+      assert.match(zh, /目前没有可以继续推进的工作，正在等待其他工作完成或资源空出来。/u)
+      assert.match(en, /There is no work that can move forward right now; it is waiting for other work to finish or for a free slot\./u)
+      assert.match(zh, /请留意后续消息/u)
+    } else {
+      assert.match(zh, /这次工作停在了需要你决定的地方，领域主责正在整理前因后果。/u)
+      assert.match(en, /This work is waiting on a decision from you; the Domain Lead is putting the context together\./u)
+      assert.match(zh, /^\*\*需要你操作吗：\*\* 需要你决定/mu)
+      assert.match(en, /^\*\*Do you need to do anything:\*\* Yes, your decision is needed/mu)
+    }
     assert.match(en, /separate decision card with the context will follow/u)
   }
 
@@ -966,52 +1025,89 @@ test('the lifecycle stop phases name the reason and detail on one trimmed line a
     ...lifecycleEvent('stopped'),
     lifecycle: { phase: 'stopped' },
   }, 'zh')
-  assert.match(minimal, /已经停住（`stopped`）/u)
-  assert.equal(minimal.includes('原因：'), false, 'a missing stop reason degrades gracefully')
+  assert.match(minimal, /^\*\*发生了什么：\*\* 这次工作暂时停了下来，具体原因还在确认。$/mu)
+  assert.match(minimal, /^\*\*需要你操作吗：\*\* 暂时不需要你操作；需要你拍板时，会另发带前因后果的决策卡。$/mu)
+  assert.equal(minimal.includes('no-progressable-work'), false)
 
+  // A known reason maps to a normal sentence; a long raw detail is kept only
+  // in the bounded technical details a card may show collapsed.
   const long = renderNotification({
     ...lifecycleEvent('stopped'),
     lifecycle: { phase: 'stopped', stopReason: 'task-failed', detail: 'x'.repeat(400) },
   }, 'en')
-  const detailLine = long.split('\n').find(line => line.startsWith('**What happened:**')) ?? ''
-  assert.ok(detailLine.length < 260, 'a long raw stop detail is truncated')
-  assert.match(detailLine, /…/u)
+  const whatLine = long.split('\n').find(line => line.startsWith('**What happened:**')) ?? ''
+  assert.ok(whatLine.length < 260, 'the human summary line stays short')
+  assert.match(whatLine, /Some work did not finish successfully, so this work stopped\./u)
+  assert.equal(long.includes('x'.repeat(20)), false, 'raw detail is not part of the post')
+  const content = deriveNotificationContent({
+    ...lifecycleEvent('stopped'),
+    lifecycle: { phase: 'stopped', stopReason: 'task-failed', detail: 'x'.repeat(400) },
+  }, 'en')
+  const details = content.technicalDetails.join('\n')
+  assert.match(details, /Stop reason: `task-failed`/u)
+  assert.match(details, /Original detail: x+…/u)
+  assert.ok(details.length < 400, 'technical details keep the raw detail bounded')
 })
 
-test('the lifecycle pure-progress phases say what happened, that the DL is handling it and promise a separate card when needed', () => {
+test('an unknown stop reason uses a readable fallback that never exposes the raw token', () => {
+  const event: NotifyEvent = {
+    ...lifecycleEvent('stopped'),
+    lifecycle: { phase: 'stopped', stopReason: 'brand-new-internal-reason', detail: 'Worker failed with secret-token-123' },
+  }
+  for (const language of ['zh', 'en'] as const) {
+    const text = renderNotification(event, language)
+    const content = deriveNotificationContent(event, language)
+    assert.equal(text.includes('brand-new-internal-reason'), false, `${language}: raw token stays out of the post`)
+    assert.equal(text.includes('secret-token-123'), false, `${language}: raw Worker detail stays out of the post`)
+    assert.match(content.summary, language === 'zh' ? /具体原因还在确认/u : /exact cause is still being checked/u)
+    const details = content.technicalDetails.join('\n')
+    assert.match(details, /brand-new-internal-reason/u, `${language}: raw reason is still available as technical detail`)
+    assert.match(details, /secret-token-123/u, `${language}: raw detail is still available as technical detail`)
+    assert.equal(text.includes('brand-new-internal-reason'), false)
+  }
+})
+
+test('the lifecycle pure-progress phases say what is happening now, that nothing is needed and promise a separate card when needed', () => {
   const startedZh = renderNotification(lifecycleEvent('started'), 'zh')
-  assert.match(startedZh, /已经开始运行/u)
-  assert.match(startedZh, /DL 正在处理/u)
-  assert.match(startedZh, /需要你拍板时会另发带前因后果的决策卡/u)
+  assert.match(startedZh, /^\*\*现在：\*\* 领域主责已经开始推进这项工作/mu)
+  assert.match(startedZh, /^\*\*需要你做什么：\*\* 暂时不需要你操作。$/mu)
+  assert.match(startedZh, /^\*\*接下来：\*\* 需要你拍板时，会另发带前因后果的决策卡。$/mu)
   assert.equal(startedZh.includes('请留意后续消息'), false)
+  assert.doesNotMatch(startedZh, /feature|run 已经|已经运行|发生了什么/u, 'no internal subject or raw status')
   const startedEn = renderNotification(lifecycleEvent('started'), 'en')
-  assert.match(startedEn, /has started\./u)
-  assert.match(startedEn, /separate decision card with the context will follow/u)
+  assert.match(startedEn, /^\*\*Now:\*\* The Domain Lead has started this work/mu)
+  assert.match(startedEn, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+  assert.match(startedEn, /^\*\*Next:\*\* If your decision is needed, a separate decision card with the context will follow\.$/mu)
+  assert.doesNotMatch(startedEn, /\bfeature\b|has started running|has started\.$/mu)
 
   const completedZh = renderNotification(lifecycleEvent('completed'), 'zh')
-  assert.match(completedZh, /已经完成/u)
-  assert.match(completedZh, /DL 正在处理/u)
+  assert.match(completedZh, /^\*\*现在：\*\* 这项工作已经完成，领域主责正在收尾并整理交付说明。$/mu)
+  assert.match(completedZh, /^\*\*需要你做什么：\*\* 暂时不需要你操作。$/mu)
+  assert.match(completedZh, /^\*\*接下来：\*\* 交付说明随后会单独发来；需要你拍板时，会另发带前因后果的决策卡。$/mu)
   const completedEn = renderNotification(lifecycleEvent('completed'), 'en')
-  assert.match(completedEn, /has completed\./u)
-  assert.match(completedEn, /delivery note/u)
+  assert.match(completedEn, /^\*\*Now:\*\* This work is complete; the Domain Lead is wrapping up and preparing the delivery note\.$/mu)
+  assert.match(completedEn, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
+  assert.match(completedEn, /^\*\*Next:\*\* The delivery note will follow as its own message/mu)
+  assert.match(completedEn, /decision card/u)
 })
 
 test('the findings interrupt says what happened, that the DL is handling it and promises a separate context-rich decision card', () => {
   const event = lifecycleEvent('findings')
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /^## \[Superagent 整体评审 findings\] demo$/mu)
-  assert.match(zh, /^\*\*发生了什么：\*\* feature `demo` 的整体评审（第 3 轮）结论为 findings，还有问题需要处理，这次 run 还不能交付。$/mu)
-  assert.match(zh, /^\*\*DL 正在处理：\*\* 领域主责（DL）会先处理这些 findings/mu)
-  assert.match(zh, /需要你决定时会另发带前因后果的决策卡/u)
-  assert.match(zh, /请留意后续消息/u)
+  assert.equal(zh.split('\n')[0], '## 整体评审还有问题待处理')
+  assert.match(zh, /^\*\*发生了什么：\*\* 整体评审（第 3 轮）发现还有一些问题需要处理，所以这次工作还不能交付。$/mu)
+  assert.match(zh, /^\*\*接下来：\*\* 领域主责会先处理这些发现的问题（改票、补票或安排返工）；需要你决定时会另发带前因后果的决策卡，请留意后续消息。$/mu)
+  assert.match(zh, /^\*\*需要你操作吗：\*\* 暂时不需要你操作；需要你拍板时，会另发带前因后果的决策卡。$/mu)
   assert.equal(zh.includes('`review-findings`'), false, 'the generic stop copy is not repeated for the same fact')
+  assert.equal(zh.includes('findings'), false, 'no raw phase token in the Chinese post')
   assert.equal(zh.includes('原因：'), false)
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /^## \[Superagent overall review findings\] demo$/mu)
-  assert.match(en, /^\*\*What happened:\*\* the overall review \(cycle 3\) for feature `demo` recorded findings: there are still issues to address, so this run cannot be delivered yet\.$/mu)
-  assert.match(en, /^\*\*The Domain Lead is handling it:\*\* the Domain Lead is looking into these findings first/mu)
+  assert.equal(en.split('\n')[0], '## The overall review still has issues to address')
+  assert.match(en, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
+  assert.match(en, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
   assert.match(en, /separate decision card with the context will follow/u)
+  assert.equal(en.includes('findings'), false, 'no raw phase token in the English post')
   for (const text of [zh, en]) {
     assert.equal(text.includes('"tag"'), false)
     assert.equal(text.includes('"behaviors"'), false)
@@ -1024,12 +1120,12 @@ test('the findings interrupt says what happened, that the DL is handling it and 
   }
 
   const legacy = renderNotification({ ...event, lifecycle: { phase: 'findings' } }, 'zh')
-  assert.match(legacy, /整体评审结论为 findings/u, 'a missing cycle degrades gracefully without inventing a number')
+  assert.match(legacy, /整体评审发现还有一些问题需要处理/u, 'a missing cycle degrades gracefully without inventing a number')
   const legacyEn = renderNotification({ ...event, lifecycle: { phase: 'findings' } }, 'en')
-  assert.match(legacyEn, /the overall review for feature `demo` recorded findings/u)
+  assert.match(legacyEn, /The overall review found issues that still need to be addressed/u)
 })
 
-test('a findings interrupt that also carries another run stop names both facts on bounded lines', () => {
+test('a findings interrupt that also carries another run stop maps both facts without raw internals', () => {
   const event: NotifyEvent = {
     ...lifecycleEvent('findings'),
     stateVersion: 'run-lifecycle:review:findings:cycle-3:stop:grant:grant-run-1:stopped',
@@ -1042,57 +1138,268 @@ test('a findings interrupt that also carries another run stop names both facts o
     },
   }
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /结论为 findings/u)
-  assert.match(zh, /另外，这次 run 也已经停住（原因：`no-progressable-work`）：the change needs the Domain Lead before the run can continue\./u)
+  assert.match(zh, /^\*\*发生了什么：\*\* 整体评审（第 3 轮）发现还有一些问题需要处理，所以这次工作还不能交付。另外，目前没有可以继续推进的工作，正在等待其他工作完成或资源空出来。$/mu)
   assert.match(zh, /决策卡/u)
   const en = renderNotification(event, 'en')
-  assert.match(en, /recorded findings/u)
-  assert.match(en, /The run also stopped for another reason \(reason: `no-progressable-work`\): the change needs the Domain Lead before the run can continue\./u)
+  assert.match(en, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\. There is no work that can move forward right now; it is waiting for other work to finish or for a free slot\.$/mu)
+  for (const text of [zh, en]) {
+    assert.equal(text.includes('no-progressable-work'), false, 'raw stop reason stays out of the post')
+    assert.equal(text.includes('the change needs the Domain Lead'), false, 'raw detail stays out of the post')
+    assert.equal(text.includes('`stopped`'), false)
+  }
 
   const minimal = renderNotification({
     ...event,
     lifecycle: { phase: 'findings', cycle: 3 },
   }, 'en')
   assert.equal(minimal.includes('another reason'), false)
-  const long = renderNotification({
+  assert.equal(minimal.includes('另外'), false)
+
+  // An unknown second stop maps to a generic fallback; the long raw detail is
+  // bounded in the technical details, never in the summary paragraph.
+  const longEvent: NotifyEvent = {
     ...event,
-    lifecycle: { phase: 'findings', cycle: 3, stopReason: 'soft-stop', detail: 'y'.repeat(400) },
-  }, 'en')
+    lifecycle: { phase: 'findings', cycle: 3, stopReason: 'future-unknown-reason', detail: 'y'.repeat(400) },
+  }
+  const long = renderNotification(longEvent, 'en')
   const whatLine = long.split('\n').find(line => line.startsWith('**What happened:**')) ?? ''
-  assert.ok(whatLine.length < 420, 'a long raw stop detail is truncated')
-  assert.match(whatLine, /…/u)
+  assert.ok(whatLine.length < 420, 'the human summary paragraph stays bounded')
+  assert.match(whatLine, /This work stopped partway through; the exact cause is still being checked\./u)
+  assert.equal(long.includes('future-unknown-reason'), false, 'unknown raw token stays hidden')
+  assert.equal(long.includes('y'.repeat(20)), false, 'raw detail stays out of the post')
+  const content = deriveNotificationContent(longEvent, 'en')
+  assert.match(content.technicalDetails.join('\n'), /future-unknown-reason/u)
+  assert.match(content.technicalDetails.join('\n'), /y+…/u)
 })
 
-test('lifecycle interrupts survive coalesced and digest rendering without a button or ticket row', () => {
+test('lifecycle interrupts survive coalesced and digest rendering as human requirements without buttons or raw tokens', () => {
   const events = [
     lifecycleEvent('stopped', { stateVersion: 'run-lifecycle:grant:g1:stopped' }),
     lifecycleEvent('needs-decision', { stateVersion: 'run-lifecycle:grant:g1:needs-decision' }),
     lifecycleEvent('findings'),
   ]
   for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
     const coalesced = renderCoalescedNotification(events, language)
-    assert.match(coalesced, /`stopped`/u)
-    assert.match(coalesced, /`needs-decision`/u)
-    assert.match(coalesced, /整体评审 findings|overall review findings/u)
-    assert.match(coalesced, /cycle 3|第 3 轮/u)
-    assert.match(coalesced, /决策卡|decision card/u)
-    assert.equal(coalesced.includes('"tag"'), false)
-    assert.equal(coalesced.includes('"type": "button"'), false)
+    for (const text of [coalesced]) {
+      assert.doesNotMatch(text, /\[Superagent|`stopped`|`needs-decision`|no-progressable-work|the change needs the Domain Lead|合并窗口|被折叠|folded/u)
+      assert.match(text, zh ? /目前没有可以继续推进的工作/u : /There is no work that can move forward right now/u, 'mapped stop reason')
+      assert.match(text, zh ? /这次工作停在了需要你决定的地方/u : /This work is waiting on a decision from you/u, 'mapped needs-decision sentence')
+      assert.match(text, zh ? /整体评审（第 3 轮）发现还有一些问题需要处理/u : /The overall review \(cycle 3\) found issues that still need to be addressed/u, 'findings with cycle')
+      assert.match(text, /决策卡|decision card/u)
+      assert.match(text, zh ? /^\*\*需要留意\*\*$/mu : /^\*\*Worth noting\*\*$/mu)
+      assert.equal(text.includes('"tag"'), false)
+      assert.equal(text.includes('"type": "button"'), false)
+    }
+    // The needs-decision interrupt asks for a decision, so the summary with
+    // it must not close with a contradictory no-action line.
+    assert.equal(/目前不需要你操作|Nothing is needed from you right now/u.test(coalesced), false)
 
     const digest = renderDigestNotification(events.slice(0, 2), language)
-    assert.match(digest, /`stopped`/u)
-    assert.match(digest, /`needs-decision`/u)
+    assert.doesNotMatch(digest, /\[Superagent|`stopped`|`needs-decision`|no-progressable-work|the change needs the Domain Lead|folded|被折叠/u)
+    assert.match(digest, zh ? /这次工作停在了需要你决定的地方/u : /This work is waiting on a decision from you/u)
+    assert.match(digest, zh ? /目前没有可以继续推进的工作/u : /There is no work that can move forward right now/u)
     assert.match(digest, /决策卡|decision card/u)
     assert.equal(digest.includes('"tag"'), false)
     assert.equal(digest.includes('"type": "button"'), false)
+    assert.equal(/目前不需要你操作|Nothing is needed from you right now/u.test(digest), false)
 
-    // A digest shows at most two lines per feature, so the findings interrupt
-    // is rendered on its own digest here to check its compact wording.
+    // A digest that only carries informational alerts still lists the answers
+    // and says once that no action is needed.
+    const stoppedOnly = renderDigestNotification([lifecycleEvent('stopped')], language)
+    assert.match(stoppedOnly, zh ? /目前没有可以继续推进的工作/u : /There is no work that can move forward right now/u)
+    const noAction = zh ? /目前不需要你操作。/gu : /Nothing is needed from you right now\./gu
+    assert.equal((stoppedOnly.match(noAction) ?? []).length, 1, 'the no-action closing appears once')
+    assert.match(stoppedOnly, zh ? /^\*\*需要留意\*\*$/mu : /^\*\*Worth noting\*\*$/mu)
+
     const findingsDigest = renderDigestNotification([lifecycleEvent('findings')], language)
-    assert.match(findingsDigest, /整体评审 findings|overall review findings/u)
-    assert.match(findingsDigest, /cycle 3|第 3 轮/u)
+    assert.match(findingsDigest, zh ? /整体评审还有问题待处理/u : /The overall review still has issues to address/u)
+    assert.match(findingsDigest, zh ? /第 3 轮/u : /cycle 3/u)
     assert.match(findingsDigest, /决策卡|decision card/u)
     assert.equal(findingsDigest.includes('"tag"'), false)
     assert.equal(findingsDigest.includes('"type": "button"'), false)
+  }
+})
+
+test('displayTitle is preferred for the human heading and the slug stays a secondary identifier', () => {
+  const titled = { displayTitle: '登录改造' }
+  for (const phase of ['started', 'completed', 'stopped', 'needs-decision', 'findings'] as const) {
+    const zh = renderNotification(lifecycleEvent(phase, titled), 'zh')
+    const en = renderNotification(lifecycleEvent(phase, titled), 'en')
+    assert.ok(zh.split('\n')[0]!.includes('登录改造'), `${phase}: zh heading uses displayTitle`)
+    assert.ok(en.split('\n')[0]!.includes('登录改造'), `${phase}: en heading carries displayTitle verbatim (no translation)`)
+    assert.equal(zh.split('\n')[0]!.includes('demo'), false, `${phase}: slug is not the heading`)
+    assert.equal(zh.includes('**需求：**'), false, `${phase}: slug line is omitted when a human title exists`)
+    assert.equal(en.includes('**Requirement:**'), false, `${phase}: slug line is omitted when a human title exists`)
+  }
+  assert.equal(renderNotification(lifecycleEvent('started', titled), 'zh').split('\n')[0], '## 「登录改造」已开始推进')
+  assert.equal(renderNotification(lifecycleEvent('started', { displayTitle: 'Login revamp' }), 'en').split('\n')[0], '## Login revamp has started')
+  assert.equal(renderNotification(lifecycleEvent('completed', { displayTitle: 'Login revamp' }), 'en').split('\n')[0], '## Login revamp: this round of work is complete')
+  assert.equal(renderNotification(lifecycleEvent('findings', titled), 'zh').split('\n')[0], '## 「登录改造」整体评审还有问题待处理')
+
+  // A written delivery title always wins over displayTitle.
+  const delivery = renderNotification(completedEvent({ displayTitle: '不该覆盖交付标题' }), 'zh')
+  assert.equal(delivery.split('\n')[0], `## ${DELIVERY_TITLE}`)
+  assert.equal(delivery.includes('不该覆盖交付标题'), false)
+
+  // Failure alerts also prefer the human title; the slug stays out of the post.
+  const failure = renderNotification(orchestratorFailedEvent(titled), 'zh')
+  assert.equal(failure.split('\n')[0], '## 「登录改造」这次没能自动推进')
+  assert.equal(failure.includes('model-distillation-v2'), false)
+  assert.equal(deriveNotificationContent(orchestratorFailedEvent(titled), 'zh').requirement, FEATURE,
+    'the slug is still available as secondary metadata for cards')
+})
+
+test('the shared derivation gives cards the same title, summary, next step and technical details as the posts', () => {
+  const stopped = lifecycleEvent('stopped')
+  for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
+    const content = deriveNotificationContent(stopped, language)
+    const text = renderNotification(stopped, language)
+    const labels = notificationFieldLabels(language)
+    assert.equal(text.startsWith(`## ${content.title}\n`), true, `${language}: the post heading is the derived title`)
+    assert.equal(text.includes(content.summary), true, `${language}: the post reuses the derived summary`)
+    assert.equal(text.includes(content.nextStep), true, `${language}: the post reuses the derived next step`)
+    assert.equal(content.requirement, 'demo')
+    assert.equal(content.tone, 'alert')
+    assert.equal(content.needsAction, false)
+    assert.match(`${content.title}\n${content.summary}\n${content.nextStep}\n${content.action}`, zh
+      ? /停住|可以继续推进|领域主责/u
+      : /paused|move forward|Domain Lead/u)
+    assert.doesNotMatch(`${content.title}\n${content.summary}\n${content.nextStep}\n${content.action}`,
+      /no-progressable-work|the change needs the Domain Lead|`demo`/u, `${language}: raw facts never enter the main fields`)
+    const details = content.technicalDetails.join('\n')
+    assert.match(details, /no-progressable-work/u)
+    assert.match(details, /the change needs the Domain Lead before the run can continue\./u, `${language}: detail is compacted to one line`)
+    assert.match(details, /`demo`/u)
+    for (const label of [labels.whatHappened, labels.now, labels.needYou, labels.next, labels.needYouAction, labels.requirement, labels.technicalDetails]) {
+      assert.match(label, /[:：]$/u, `${language}: every short label ends in its colon`)
+    }
+
+    const findings = deriveNotificationContent(lifecycleEvent('findings'), language)
+    assert.equal(findings.tone, 'alert')
+    assert.equal(findings.needsAction, false)
+    assert.match(findings.summary, zh ? /整体评审（第 3 轮）/u : /overall review \(cycle 3\)/u)
+    assert.doesNotMatch(`${findings.title}\n${findings.summary}\n${findings.nextStep}\n${findings.action}`, /findings/u)
+    assert.match(findings.technicalDetails.join('\n'), /`demo`/u)
+
+    const delivery = deriveNotificationContent(completedEvent(), language)
+    assert.equal(delivery.title, DELIVERY_TITLE)
+    assert.equal(delivery.summary, DELIVERY_SUMMARY)
+    assert.equal(delivery.tone, 'delivery')
+    assert.equal(delivery.needsAction, false)
+    assert.equal(delivery.technicalDetails.length, 0)
+    assert.equal(delivery.delivery?.title, DELIVERY_TITLE)
+    assert.equal(delivery.delivery?.summary, DELIVERY_SUMMARY)
+    assert.equal(delivery.delivery?.result, zh ? '整体验收通过。' : 'the overall review passed.')
+    assert.equal(delivery.delivery?.action, zh ? '无需处理。' : 'nothing to do.')
+
+    const started = deriveNotificationContent(lifecycleEvent('started'), language)
+    assert.equal(started.tone, 'info')
+    assert.equal(started.needsAction, false)
+    assert.match(started.now ?? '', zh ? /领域主责已经开始推进/u : /Domain Lead has started/u)
+    assert.equal(started.summary, started.now)
+    assert.match(started.nextStep, zh ? /决策卡/u : /decision card/u)
+  }
+
+  // The written request is passed through for cards without changes.
+  const decision = deriveNotificationContent(decisionEvent(), 'zh')
+  assert.equal(decision.title, '选择这次验收的范围')
+  assert.equal(decision.tone, 'decision')
+  assert.equal(decision.needsAction, true)
+  assert.equal(decision.decision?.title, '选择这次验收的范围')
+  assert.equal(renderNotification(decisionEvent(), 'zh').startsWith(`## ${decision.title}\n`), true)
+})
+
+test('summaries put items that need a person before ordinary progress and never contradict themselves', () => {
+  const titled = { displayTitle: '登录改造' }
+  const started = lifecycleEvent('started', { ...titled, stateVersion: 'run-lifecycle:g1:started' })
+  const completed = lifecycleEvent('completed', { ...titled, stateVersion: 'run-lifecycle:g1:completed' })
+  const decision = decisionEvent({ displayTitle: '登录改造', stateVersion: 'needs-human:hd-aaa@v2' })
+
+  for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
+    // A pure progress summary closes with one no-action line and never repeats it per item.
+    const pure = renderDigestNotification([started, completed], language)
+    const noAction = zh ? /目前不需要你操作。/gu : /Nothing is needed from you right now\./gu
+    assert.equal((pure.match(noAction) ?? []).length, 1, `${language}: pure progress says no action once`)
+    assert.equal(pure.includes('`demo`'), false, `${language}: a displayTitle group heading needs no slug`)
+    assert.match(pure, /^### 登录改造$/mu)
+    assert.doesNotMatch(pure, zh ? /暂时不需要你操作|需要你做什么|做了什么/u : /What you need to do|What happened/u,
+      `${language}: no per-item action labels or repeated no-action sentences`)
+    assert.doesNotMatch(pure, /\[Superagent|合并窗口|coalescing window|被折叠|folded|有 \d+ 件事|event\(s\)|feature /u)
+    assert.doesNotMatch(pure, /决策卡|decision card/u, `${language}: pure progress promises no decision card per item`)
+    assert.ok(pure.includes('登录改造'))
+
+    // With a written decision request the written title + four lines come
+    // first and the contradictory no-action closing is never emitted.
+    const mixed = renderCoalescedNotification([started, decision, completed], language)
+    const decisionIndex = mixed.indexOf('选择这次验收的范围')
+    const fourLabels = humanDecisionLineLabels(language)
+    for (const label of [fourLabels.decide, fourLabels.whyNow, fourLabels.recommendation, fourLabels.howToReply]) {
+      assert.ok(mixed.includes(`**${label}**`), `${language}: ${label} is kept`)
+    }
+    const decisionLines = [
+      '是否允许把验收范围扩大到 src/outside-scope.ts？',
+      '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+      '把写范围扩大到 src/outside-scope.ts 后重跑这张票。',
+      '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    ]
+    for (const line of decisionLines) assert.ok(mixed.includes(line), `${language}: written line survives`)
+    assert.ok(mixed.includes('  - **'), `${language}: the four written lines stay a nested list under the written title`)
+    const actionHeading = zh ? '**需要你决定或处理**' : '**Needs your decision or action**'
+    const progressHeading = zh ? '**普通进展**' : '**Progress**'
+    assert.ok(mixed.indexOf(actionHeading) >= 0, `${language}: action section exists`)
+    assert.ok(mixed.indexOf(progressHeading) >= 0, `${language}: progress section exists`)
+    assert.ok(mixed.indexOf(actionHeading) < mixed.indexOf(progressHeading), `${language}: action section before progress`)
+    assert.ok(decisionIndex >= 0 && mixed.indexOf(progressHeading) > decisionIndex, `${language}: written decision comes before progress items`)
+    assert.doesNotMatch(mixed, /目前不需要你操作|暂时不需要你操作|无需操作|Nothing is needed from you right now|nothing to do|Nothing to do/u,
+      `${language}: a summary with a decision never says no action is needed`)
+    assert.doesNotMatch(mixed, /\[Superagent|合并窗口|coalescing window|被折叠|folded|有 \d+ 件事|event\(s\)|feature |\[\*\*/u)
+    // The written title appears as the decision item and as the group heading fallback.
+    assert.ok(mixed.includes('- **选择这次验收的范围**'), `${language}: written title leads the decision item`)
+  }
+
+  // Across requirements, a decision request is still listed before another
+  // requirement's ordinary progress; each requirement keeps its own heading.
+  const otherStarted: NotifyEvent = {
+    ...lifecycleEvent('started', { stateVersion: 'run-lifecycle:g2:started' }),
+    feature: 'other-feature',
+    displayTitle: '另一个需求',
+  }
+  const decisionOther: NotifyEvent = {
+    ...decisionEvent({ stateVersion: 'needs-human:hd-bbb@v1' }),
+    feature: 'other-feature',
+  }
+  const crossZh = renderDigestNotification([otherStarted, decisionOther], 'zh')
+  assert.ok(crossZh.indexOf('选择这次验收的范围') < crossZh.indexOf('**普通进展**'), 'decisions across requirements still come first')
+  assert.ok(crossZh.indexOf('**需要你决定或处理**') < crossZh.indexOf('**普通进展**'))
+  assert.ok(crossZh.indexOf('### 另一个需求') > crossZh.indexOf('**普通进展**'), 'the progress requirement keeps its readable displayTitle')
+  assert.equal(crossZh.includes('目前不需要你操作'), false, 'a decision anywhere removes the no-action closing')
+  assert.match(crossZh, /^### 另一个需求$/mu)
+  assert.doesNotMatch(crossZh, /feature other-feature|feature `other-feature`/u)
+})
+
+test('grouped requirement headings fall back to the event title with the slug only as a secondary identifier', () => {
+  const events = [
+    lifecycleEvent('started', { stateVersion: 'run-lifecycle:g1:started' }),
+    lifecycleEvent('completed', { stateVersion: 'run-lifecycle:g1:completed' }),
+  ]
+  for (const language of ['zh', 'en'] as const) {
+    const zh = language === 'zh'
+    for (const [name, text] of [
+      ['coalesced', renderCoalescedNotification(events, language)],
+      ['digest', renderDigestNotification(events, language)],
+    ] as const) {
+      const label = `${name}/${language}`
+      assert.match(text, zh
+        ? /^### 新需求已开始推进 · 需求 `demo`$/mu
+        : /^### Work has started on a new request · requirement `demo`$/mu, `${label}: event title first, slug secondary`)
+      assert.equal(text.split('\n')[0]!.includes('demo'), false, `${label}: the main heading never uses the slug`)
+      assert.doesNotMatch(text, /\[Superagent|合并窗口|coalescing window|被折叠|folded|有 \d+ 件事|event\(s\)|feature /u,
+        `${label}: no internal scheduling wording`)
+      assert.doesNotMatch(text, /暂时不需要你操作|需要你做什么|做了什么/u, `${label}: no per-item action/no-action repetition`)
+      assert.match(text, zh ? /普通进展/u : /Progress/u)
+    }
   }
 })
