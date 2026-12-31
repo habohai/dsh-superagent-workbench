@@ -86,6 +86,28 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /会话里拍板/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /不碰任何票、run 或授权/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /只在对话里说一遍不会发飞书/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /运行授权、needs-decision 票、重大修复请求等持久人类决定仍走这条入口或现有的飞书授权卡\/决策卡与总控/u,
+    'request_human_decision is the explicit entry for persistent human decisions, with the existing Feishu cards and controller')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /显式决策提问双通道/u,
+    'the description names the dual-channel explicit decision question for real-time DL decisions')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /原生 ask_user_question/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /\[DL-DECISION\]/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /普通 grill、澄清、选候选与初始化提问不得带该标记/u,
+    'ordinary questions never carry the explicit decision marker')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /定稿提问列出本次待定稿的票并至少提供「定稿」「先放着」/u,
+    'the finalisation question lists the tickets and offers 定稿 and 先放着')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /只有用户明确选择或回答「定稿」后才用 set_execution 把票改为 pending/u,
+    'only an explicit 定稿 choice or answer lets set_execution move tickets to pending')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /拆票\/建票确认、选择「先放着」、沉默、跳过或时间流逝都不算同意/u,
+    'ticket confirmations, 先放着, silence, skip and time passing are not consent')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /定稿只把 draft 推为 pending，与运行授权分开/u,
+    'finalising is separate from run authorization')
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /不并入 \/workspace-dispatch、派发选择或运行授权问题/u,
+    'the finalisation question never merges /workspace-dispatch or authorization questions')
+  assert.doesNotMatch(TASK_TOOL_DESCRIPTION_ZH, /唯一的人类升级入口|唯一的人类升级/u,
+    'request_human_decision is no longer described as the sole human escalation entry')
+  assert.doesNotMatch(TASK_TOOL_DESCRIPTION_ZH, /凡需要人在会话里拍板的事都必须走这个入口/u,
+    'persistent request_human_decision is no longer the only route for a person to settle a session question')
 })
 
 test('the DL skill copy marks transient finalisation questions and keeps persistent decisions on request_human_decision', () => {
@@ -111,6 +133,42 @@ test('the DL skill copy marks transient finalisation questions and keeps persist
   assert.match(WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH, /四行/u)
   assert.match(WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH, /短暂的定稿\/重定稿提问不同/u,
     'workspace-dispatch distinguishes transient finalisation questions from persistent decisions')
+})
+
+test('the two finalisation-aware Chinese skill descriptions route real-time decisions to the explicit decision question and persistent decisions to request_human_decision', () => {
+  for (const [name, text] of [
+    ['workspace-to-tickets', WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH],
+    ['workspace-report-bug', WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH],
+  ] as const) {
+    assert.match(text, /显式决策提问双通道/u, `${name} names the dual-channel explicit decision question`)
+    assert.match(text, /同一问题会同时出现在 DSH 与飞书[^。]*先答生效/u, `${name} offers the marked question on DSH and Feishu with first answer wins`)
+    assert.match(text, /定稿、重定稿、改范围等/u, `${name} names finalisation, re-finalisation and scope change as real-time decisions`)
+    assert.match(text, /提问(?:必须)?列出本次待定稿的[^。]*票[^。]*至少提供「定稿」「先放着」/u,
+      `${name} lists the tickets to finalise and offers 定稿 and 先放着`)
+    assert.match(text, /只有用户明确选择或回答「定稿」之(?:后|后才)/u,
+      `${name} requires an explicit 定稿 choice or answer before set_execution pending`)
+    assert.match(text, /选择「先放着」、沉默、跳过、未作答或时间流逝都不算同意/u,
+      `${name} says 先放着, silence, skip, unanswered question and time passing are not consent`)
+    assert.match(text, /定稿只把 draft 推为 pending，与运行授权分开/u, `${name} separates finalising from run authorization`)
+    assert.match(text, /定稿提问[^。]*不并入[^。]*\/workspace-dispatch[^。]*运行授权问题/u,
+      `${name} keeps /workspace-dispatch and authorization questions out of the finalisation question`)
+    assert.match(text, /运行授权、needs-decision 票、重大修复等持久拍板仍走 superagent_task 的 request_human_decision/u,
+      `${name} keeps persistent decisions on request_human_decision`)
+    assert.match(text, /现有的飞书授权卡\/决策卡与总控/u, `${name} keeps the existing Feishu cards and controller for persistent decisions`)
+    assert.match(text, /request_human_decision 只负责这些持久人类决定，不覆盖上面的实时拍板/u,
+      `${name} scopes request_human_decision to persistent decisions rather than every escalation`)
+    assert.doesNotMatch(text, /唯一/u, `${name} no longer calls request_human_decision the only escalation entry`)
+    assert.doesNotMatch(text, /(?:定稿|重定稿)[^。]{0,100}request_human_decision|request_human_decision[^。]{0,100}(?:定稿|重定稿)/u,
+      `${name} never routes finalisation through request_human_decision`)
+  }
+  assert.match(WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH, /此前的拆票确认、\/workspace-dispatch 勾选、选择「先放着」、沉默、跳过、未作答或时间流逝都不算同意/u,
+    'workspace-to-tickets rejects the earlier breakdown confirmation, dispatch selection, 先放着, silence, skip and time passing as consent')
+  assert.match(WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH, /只有用户明确选择或回答「定稿」之后，才对每张列出的票调用 superagent_task 的 set_execution（state: pending）定稿/u,
+    'workspace-to-tickets calls set_execution pending only after an explicit 定稿 answer')
+  assert.match(WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH, /建票\/导入确认、选择「先放着」、沉默、跳过、未作答或时间流逝都不算同意/u,
+    'workspace-report-bug rejects ticket creation/import confirmation, 先放着, silence, skip and time passing as consent')
+  assert.match(WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH, /只有用户明确选择或回答「定稿」之后才调用 superagent_task 的 set_execution（state: pending）定稿/u,
+    'workspace-report-bug calls set_execution pending only after an explicit 定稿 answer')
 })
 
 test('the Chinese superagent_workspace description documents the delivery-summary entry', () => {

@@ -477,6 +477,70 @@ test('the Chinese request_human_decision copy names the four lines and the no-st
   assert.match(definition.description, /Worker 报 needs-decision/u)
   assert.match(definition.description, /会话里拍板/u)
   assert.match(definition.description, /只在对话里说一遍不会发飞书/u)
+  assert.match(definition.description, /运行授权、needs-decision 票、重大修复请求等持久人类决定仍走这条入口或现有的飞书授权卡\/决策卡与总控/u,
+    'request_human_decision is scoped to persistent human decisions with the existing Feishu cards and controller')
+  assert.match(definition.description, /显式决策提问双通道/u,
+    'the description names the explicit decision question dual channel for real-time DL decisions')
+  assert.match(definition.description, /原生 ask_user_question/u)
+  assert.match(definition.description, /\[DL-DECISION\]/u)
+  assert.match(definition.description, /定稿、重定稿、改范围/u,
+    'the description names finalisation, re-finalisation and scope change as real-time decisions')
+  assert.match(definition.description, /「定稿」「先放着」/u,
+    'the finalisation question offers 定稿 and 先放着')
+  assert.match(definition.description, /只有用户明确选择或回答「定稿」后才用 set_execution 把票改为 pending/u,
+    'only an explicit 定稿 choice or answer lets set_execution move tickets to pending')
+  assert.match(definition.description, /拆票\/建票确认、选择「先放着」、沉默、跳过或时间流逝都不算同意/u,
+    'ticket confirmations, 先放着, silence, skip and time passing are not consent')
+  assert.match(definition.description, /定稿只把 draft 推为 pending，与运行授权分开/u,
+    'finalising is separate from run authorization')
+  assert.match(definition.description, /不并入 \/workspace-dispatch、派发选择或运行授权问题/u,
+    'the finalisation question does not merge /workspace-dispatch or authorization questions')
+  assert.doesNotMatch(definition.description, /唯一的人类升级入口|唯一的人类升级/u,
+    'request_human_decision is no longer described as the only human escalation entry')
+  assert.doesNotMatch(definition.description, /凡需要人在会话里拍板的事都必须走这个入口/u,
+    'not every question a person settles in the session is forced through request_human_decision')
+})
+
+test('the English superagent_task description distinguishes persistent decisions from marked real-time decision questions', () => {
+  const definition = registeredTaskTool('en')
+  assert.match(definition.description, /explicit durable human-decision entry/u)
+  assert.match(definition.description, /run authorization, a major repair request/u)
+  assert.match(definition.description, /not the only|not the sole|is not the only/u)
+  assert.match(definition.description, /real-time decision question/u)
+  assert.match(definition.description, /dual channel/u)
+  assert.match(definition.description, /\[DL-DECISION\]/u)
+  assert.match(definition.description, /Finalise option/u)
+  assert.match(definition.description, /Leave-for-now/u)
+  assert.match(definition.description, /separate from run authorization/u)
+  assert.match(definition.description, /never includes \/workspace-dispatch, a dispatch choice, or an authorization question/u)
+  assert.doesNotMatch(definition.description, /only human escalation/u)
+  assert.doesNotMatch(definition.description, /every question a person must settle in the session has to go through this entry/u)
+})
+
+test('report_bug tells the Domain Lead to use the marked explicit decision question before finalising to pending', async () => {
+  const definition = registeredTaskDefinition(
+    { reportBug: async () => bugReportResult([]) } as unknown as TaskOperations,
+    {} as TaskWorktreeOperations,
+  )
+  const value = await definition.execute({
+    action: 'report_bug',
+    feature: 'demo',
+    title: 'Host fixture fails',
+    phenomenon: 'The existing host fixture stops matching.',
+    reproduction: '1) run the host test 2) observe the mismatch',
+    expected: 'The fixture keeps matching.',
+    actual: 'The fixture fails.',
+    regressionOf: '无',
+    discoverySource: 'a user report on 2026-12-22',
+  }, toolExec()) as { message: string }
+  assert.match(value.message, /stays draft until the human explicitly says 「定稿」/)
+  assert.match(value.message, /ask the human whether demo\/13 is OK to finalise/u)
+  assert.match(value.message, /ask_user_question card whose header carries \[DL-DECISION\]/u)
+  assert.match(value.message, /「定稿」 and 「先放着」/u)
+  assert.match(value.message, /only after the human explicitly selects or answers 「定稿」/u)
+  assert.match(value.message, /superagent_task action set_execution with task demo\/13 and state pending/u)
+  assert.match(value.message, /does not authorize a run/u)
+  assert.match(value.message, /do not present \/workspace-dispatch as the next step until it is pending/u)
 })
 
 test('request_human_decision forwards the written text and returns the record without a ticket change', async () => {
