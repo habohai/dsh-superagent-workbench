@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1871,6 +1871,186 @@ test('observe, buildObservation and observeBatchAdvance skip archived features b
       { feature: FEATURE, keep: [] },
     ], 'an active observation still retracts stale deferred notifications')
     assert.equal(h.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+
+/* ------------------------------------------------------------------------- *
+ * Optional spec display title (notification-readability/01)
+ * ------------------------------------------------------------------------- */
+
+/** The real `.scratch/<feature>/spec.md` path of one harness workspace. */
+function specPathOf(h: Harness): string {
+  return join(h.workspace, '.scratch', FEATURE, 'spec.md')
+}
+
+test('observe reads the optional display title from the real feature spec.md header and carries it on events', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const spec = [
+      '# demo',
+      '',
+      '**Display title:**   飞书通知更清楚，更像给人看的消息   ',
+      '',
+      'Status: draft',
+      '',
+      '**Depends on:** 无',
+      '',
+      '## Problem Statement',
+      '',
+      '**Display title:** 正文里的这一行不是标题',
+      '',
+    ].join('\n')
+    await writeFile(specPathOf(h), spec, 'utf8')
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(observation.displayTitle, '飞书通知更清楚，更像给人看的消息',
+      'the observer carries the trimmed header title on the observation')
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(observed.error, undefined)
+    assert.equal(observed.events.length, 1)
+    const [event] = observed.events
+    assert.equal(event!.kind, 'run.completed')
+    assert.equal(event!.displayTitle, '飞书通知更清楚，更像给人看的消息',
+      'the detected event carries the title on to the policy and renderer')
+    assert.equal(event!.delivery?.title, '交付完成', 'the written delivery title stays untouched')
+    assert.equal(event!.stateVersion, 'completed:review-1',
+      'the display title does not enter the state version')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.deepEqual(h.warnings, [], 'a readable spec header warns about nothing')
+    assert.equal(await readFile(specPathOf(h), 'utf8'), spec,
+      'reading the title never rewrites, trims or normalizes spec.md on disk')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a missing spec, a spec without the field and a blank or multi-line field keep displayTitle absent and notifications flowing', async () => {
+  const variants: Array<[string, string | undefined]> = [
+    ['no spec.md at all', undefined],
+    ['a spec without the field', '# demo\n\nStatus: draft\n\n**Depends on:** 无\n\n## Problem Statement\n\nNothing yet.\n'],
+    ['a spec with a blank display title', '# demo\n\n**Display title:**    \n\nStatus: draft\n\n## Problem Statement\n'],
+    ['a spec whose title label is blank with a following line', '# demo\n\n**Display title:**\n飞书通知更清楚\n\nStatus: draft\n\n## Problem Statement\n'],
+    ['a display title only in the body', '# demo\n\nStatus: draft\n\n## Problem Statement\n\n**Display title:** 正文里的行\n'],
+  ]
+  for (const [label, content] of variants) {
+    const h = await harness()
+    try {
+      await h.subscribe()
+      if (content !== undefined) await writeFile(specPathOf(h), content, 'utf8')
+
+      const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+      assert.equal(Object.hasOwn(observation, 'displayTitle'), false,
+        `${label}: the observation has no displayTitle property`)
+
+      const observed = await h.observer.observe(h.workspace, FEATURE)
+      assert.equal(observed.error, undefined, `${label}: observation still succeeds`)
+      assert.equal(observed.events.length, 1, `${label}: the notification is still produced`)
+      const [event] = observed.events
+      assert.equal(event!.kind, 'run.completed', label)
+      assert.equal(Object.hasOwn(event!, 'displayTitle'), false,
+        `${label}: the event has no displayTitle property`)
+      assert.equal(event!.delivery?.title, '交付完成', `${label}: the written delivery title is unchanged`)
+      assert.equal(event!.stateVersion, 'completed:review-1',
+        `${label}: the state version is exactly the title-less version`)
+      assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
+        `${label}: the notification is still sent`)
+      assert.equal(h.sent.length, 1, `${label}: exactly one message`)
+      assert.deepEqual(h.warnings, [], `${label}: an absent or blank title is silent`)
+
+      if (content === undefined) {
+        await assert.rejects(readFile(specPathOf(h), 'utf8'), { code: 'ENOENT' },
+          `${label}: observing never creates a spec.md`)
+      } else {
+        assert.equal(await readFile(specPathOf(h), 'utf8'), content,
+          `${label}: observing never edits spec.md`)
+      }
+    } finally {
+      await h.close()
+    }
+  }
+})
+
+test('an unreadable spec.md only logs a readable warning; observation and sending continue without a display title', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    // A directory where the spec file would be makes readFile fail (EISDIR).
+    await mkdir(specPathOf(h), { recursive: true })
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(Object.hasOwn(observation, 'displayTitle'), false,
+      'a read failure leaves the observation without a display title')
+    assert.equal(observation.tickets.length, 1, 'all other facts are still observed')
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(observed.error, undefined, 'the read failure never fails observation or detection')
+    assert.equal(observed.events.length, 1)
+    const [event] = observed.events
+    assert.equal(event!.kind, 'run.completed')
+    assert.equal(Object.hasOwn(event!, 'displayTitle'), false)
+    assert.equal(event!.delivery?.title, '交付完成')
+    assert.equal(event!.stateVersion, 'completed:review-1')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
+      'the notification is still delivered despite the unreadable spec')
+    assert.equal(h.sent.length, 1)
+
+    const titleWarnings = h.warnings.filter(warning => warning.includes('display title'))
+    assert.equal(titleWarnings.length, 2,
+      'each observation (buildObservation, then observe) logs exactly one readable warning for the failed read')
+    for (const warning of titleWarnings) {
+      assert.match(warning, /reading the display title of feature demo failed/u)
+      assert.match(warning, /observed without a display title/u)
+    }
+    assert.equal(h.warnings.length, titleWarnings.length,
+      'the failed display-title read does not disturb any other part of observation or delivery')
+  } finally {
+    await h.close()
+  }
+})
+
+test('displayTitle is display-only: changing or removing it keeps the state version, dedupe and notification count unchanged', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const specWith = (title: string): string => `# demo\n\n**Display title:** ${title}\n\nStatus: draft\n`
+
+    await writeFile(specPathOf(h), specWith('第一版可读标题'), 'utf8')
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(first.events.length, 1)
+    assert.equal(first.events[0]!.displayTitle, '第一版可读标题')
+    assert.equal(first.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(h.sent.length, 1)
+
+    // Editing the display title changes only the display hint: same version, no second message.
+    await writeFile(specPathOf(h), specWith('第二版可读标题'), 'utf8')
+    const second = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(second.events.length, 1)
+    assert.equal(second.events[0]!.displayTitle, '第二版可读标题')
+    assert.equal(second.events[0]!.stateVersion, 'completed:review-1',
+      'a different display title derives the exact same state version')
+    assert.equal(h.sent.length, 1, 'a changed display title never sends an extra notification')
+
+    // Removing the field changes only the display hint again: same version, still no second message.
+    await writeFile(specPathOf(h), '# demo\n\nStatus: draft\n', 'utf8')
+    const third = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(third.events.length, 1)
+    assert.equal(Object.hasOwn(third.events[0]!, 'displayTitle'), false)
+    assert.equal(third.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(third.events[0]!.delivery?.title, '交付完成')
+    assert.equal(h.sent.length, 1, 'removing the display title never re-sends the notification')
+
+    // A fresh observer over the same durable state (Host restart) stays silent as well.
+    const restarted = h.restart()
+    const fourth = await restarted.observe(h.workspace, FEATURE)
+    assert.equal(fourth.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(h.sent.length, 1, 'the title never affects dedupe across a restart')
+    assert.deepEqual(h.warnings, [])
   } finally {
     await h.close()
   }
