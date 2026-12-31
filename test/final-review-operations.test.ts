@@ -110,6 +110,57 @@ function draftTask(number: string): TaskView {
   })
 }
 
+/** The retired generic finalisation wording that the closeout must not use. */
+const OLD_FINALISATION_WORDING = /OK to finalise|explicit yes|after human approval|explicitly approves|explicitly says they are OK/i
+
+/**
+ * Assert one closeout `nextActions` entry states the marked explicit decision
+ * question for finalising drafts: the tickets it lists, the two options, the
+ * non-consent cases, the draft-only transition's separation from run
+ * authorization, and the persistent-decision entry that stays separate.
+ */
+function assertMarkedFinalisationGuidance(action: string, ticketIds: readonly string[], label: string): void {
+  assert.ok(action.includes('ask_user_question'), `${label}: names the native ask_user_question`)
+  assert.ok(action.includes('[DL-DECISION]'), `${label}: names the canonical [DL-DECISION] marker`)
+  assert.match(action, /accepted localized marker at the start of the header/, `${label}: accepts a localized marker`)
+  for (const id of ticketIds) {
+    assert.ok(action.includes(id), `${label}: lists the ticket ${id} to finalise`)
+  }
+  assert.ok(action.includes('「定稿」'), `${label}: offers the explicit 「定稿」 choice`)
+  assert.ok(action.includes('「先放着」'), `${label}: offers the 「先放着」 choice`)
+  assert.match(action, /Only after the human explicitly selects or answers 「定稿」/, `${label}: requires an explicit 「定稿」`)
+  assert.match(action, /superagent_task action set_execution/, `${label}: names the set_execution transition`)
+  assert.match(action, /state pending/, `${label}: moves the listed tickets to pending`)
+  assert.match(
+    action,
+    /choosing 「先放着」, silence, a skip, an unanswered or timed-out question, or time passing is not consent/,
+    `${label}: every non-consent case (leave-for-now, silence, skip, timeout, time passing) is named`,
+  )
+  assert.match(action, /stay draft/, `${label}: the tickets stay draft without an explicit 「定稿」`)
+  assert.match(
+    action,
+    /Finalising only moves draft to pending and is separate from run authorization/,
+    `${label}: finalising is only draft -> pending and separate from run authorization`,
+  )
+  assert.match(
+    action,
+    /never includes \/workspace-dispatch, a dispatch choice, or an authorization question/,
+    `${label}: the finalisation question excludes dispatch and authorization`,
+  )
+  assert.match(
+    action,
+    /request_human_decision/,
+    `${label}: persistent human decisions still use request_human_decision`,
+  )
+  assert.match(
+    action,
+    /existing Feishu authorization\/decision cards/,
+    `${label}: persistent human decisions still use the existing cards`,
+  )
+  assert.match(action, /never through the finalisation question/, `${label}: persistent decisions stay out of the finalisation question`)
+  assert.doesNotMatch(action, OLD_FINALISATION_WORDING, `${label}: the retired generic wording is gone`)
+}
+
 function cloneTask(entry: TaskView): TaskView {
   return {
     ...entry,
@@ -859,10 +910,67 @@ test('a pass review covers the finalised Task set and lists the excluded draft w
       /demo\/06 \(06\) — Task 06: draft; did not take part in this review\./,
       'the closeout names the draft number and says it took no part',
     )
-    assert.ok(
-      result.closeout.nextActions.some(action => /Finalise the draft Tasks \(demo\/06\)/.test(action)),
-      'the closeout keeps the draft as an explicit next action',
+    const draftGuidance = result.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/06)'))
+    assert.ok(draftGuidance, 'the closeout keeps the draft as an explicit next action')
+    assertMarkedFinalisationGuidance(draftGuidance, ['demo/06'], 'leftover draft beside a recorded pass')
+    for (const action of result.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+    }
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a pending draft beside an unfinished finalised Task gets the marked explicit decision guidance', async () => {
+  const h = await harness({
+    tasks: [
+      task({ number: '01', execution: 'pending', eligibility: 'ready', ready: true }),
+      draftTask('02'),
+    ],
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, false)
+    assert.equal(status.reviewable, false)
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/02'])
+    const draftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/02)'))
+    assert.ok(draftGuidance, 'the pending draft is an explicit next action even while other work is unfinished')
+    assertMarkedFinalisationGuidance(draftGuidance, ['demo/02'], 'pending draft beside unfinished work')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+    }
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('review-generated finding Tasks that are still draft get the marked explicit decision guidance', async () => {
+  const h = await harness({
+    tasks: [doneTask('01'), draftTask('02'), draftTask('03')],
+    review: earlierFindingsReview(['01'], ['02', '03']),
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.review?.verdict, 'findings')
+    assert.equal(status.reviewStale, false)
+    assert.equal(status.allDone, true, 'the finalised Task set is still done and integrated')
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/02', 'demo/03'])
+
+    const findingGuidance = status.closeout.nextActions.find(action => action.includes('The new finding Tasks (demo/02, demo/03)'))
+    assert.ok(findingGuidance, 'the findings closeout keeps the finding Tasks as an explicit finalisation action')
+    assertMarkedFinalisationGuidance(findingGuidance, ['demo/02', 'demo/03'], 'finding Tasks still draft')
+    assert.match(
+      findingGuidance,
+      /start as drafts and stay draft until the human explicitly selects or answers 「定稿」/,
+      'the finding Tasks stay draft until an explicit 「定稿」',
     )
+    assert.match(findingGuidance, /record the next overall review cycle before the final PR\/merge/)
+    const findingDraftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/02, demo/03)'))
+    assert.ok(findingDraftGuidance, 'the same drafts are listed by the general draft next action')
+    assertMarkedFinalisationGuidance(findingDraftGuidance, ['demo/02', 'demo/03'], 'draft finding Tasks listed as drafts')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no findings closeout next action uses the retired generic wording')
+    }
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
@@ -879,6 +987,12 @@ test('an all-draft feature is refused with no finalised Task tickets, not unfini
     assert.match(status.message, /no finalised Task tickets/)
     assert.doesNotMatch(status.message, /Not done:/, 'nothing is reported as an unfinished Task')
     assert.match(status.message, /Excluded draft Tasks \(2;/)
+    const allDraftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise at least one draft'))
+    assert.ok(allDraftGuidance, 'the all-draft closeout tells the Domain Lead how to finalise at least one draft')
+    assertMarkedFinalisationGuidance(allDraftGuidance, ['demo/01', 'demo/02'], 'all-draft closeout')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no all-draft closeout next action uses the retired generic wording')
+    }
 
     await assert.rejects(
       h.operations.record({
@@ -894,6 +1008,7 @@ test('an all-draft feature is refused with no finalised Task tickets, not unfini
         assert.equal(error.code, 'no-finalised-tasks')
         assert.match(error.message, /no finalised Task tickets/)
         assert.doesNotMatch(error.message, /Not done:/, 'the reason is unfinalised, not unfinished')
+        assertMarkedFinalisationGuidance(error.message, ['demo/01', 'demo/02'], 'no-finalised-tasks review refusal')
         assert.deepEqual(error.details.draftTaskIds, ['demo/01', 'demo/02'])
         return true
       },
