@@ -462,18 +462,37 @@ export function deriveWorkspaceSessions(input: WorkspaceSessionsInput): Workspac
   }
 }
 
+/**
+ * Name-only reference to one archived feature of the shared Workspace
+ * projection.
+ *
+ * Archived features are skipped as soon as the `.archive.json` marker is
+ * found, before any ticket, spec, run, review or repair projection is derived
+ * or any cold-storage content is read. This reference therefore carries the
+ * feature name and nothing else: no `tasks`, no `counts`, no `flags` and no
+ * spec budget. It only lets consumers that must exclude archived runs (run
+ * activity) know which feature names are archived; the model-facing
+ * `superagent_status` Workspace output drops the list entirely.
+ */
+export interface WorkspaceArchivedFeature {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+}
+
 /** The Workspace-level aggregate returned by the projection reader. */
 export interface WorkspaceFeatureState {
   workspace: string
   /** Every non-archived feature projection, sorted by feature name. */
   features: FeatureState[]
   /**
-   * The read-only archive list: every archived feature projection (with the
-   * `archived` flag set), sorted by feature name. Archived features are left
-   * out of `features` and out of `sessions`; this is the data source for the
-   * panel's archived list.
+   * Name-only references to the archived features of this Workspace, sorted
+   * by feature name. Archived features are left out of `features`, out of
+   * `sessions`, out of the hygiene sweep and out of the retro facts; deriving
+   * them never reads tickets, spec, run, review or repair projections, so this
+   * list is only `{ feature }` per archived name and never cold content. The
+   * `superagent_status` tool omits it from its Workspace output.
    */
-  archived: FeatureState[]
+  archived: WorkspaceArchivedFeature[]
   /** The Workspace-level Session section (not repeated per feature). */
   sessions: WorkspaceSessionsView
   /**
@@ -968,13 +987,22 @@ export function createFeatureStateOperations(
     const zombieDays = resolveZombieDays(zombieDaysOverride)
     const names = await listFeatureNames(input.workspace)
     const features: FeatureState[] = []
-    const archived: FeatureState[] = []
+    const archived: WorkspaceArchivedFeature[] = []
     const sessionFacts: FeatureSessionsInput[] = []
     const hygieneFacts: HygieneSweepFeatureFact[] = []
     // The retro due count reads the same derived stage (and the current pass
     // review's recordedAt that made it done) this pass already computed.
     const retroFacts: RetroDoneFeatureFact[] = []
     for (const name of names) {
+      // Check the archive marker before deriving anything for this feature.
+      // An archived feature (modern cold storage, or a legacy marker whose
+      // spec / tickets still sit in the live directory) must not cost a
+      // ticket, spec, run, review or repair projection read. Only its name
+      // stays in the shared Workspace projection for run activity.
+      if (await isFeatureArchived(input.workspace, name)) {
+        archived.push({ feature: name })
+        continue
+      }
       const derived = await deriveOne(
         input.agent,
         input.workspace,
@@ -987,10 +1015,10 @@ export function createFeatureStateOperations(
         input.signal,
       )
       if (derived.state.flags.includes('archived')) {
-        // Full reads skip an archived feature: it stays out of `features`,
-        // out of the Session section and out of the hygiene sweep (cold
-        // storage is already outside the working set).
-        archived.push(derived.state)
+        // The marker appeared between the check above and the derivation:
+        // keep the full read's skip semantics, but never retain the derived
+        // state for an archived feature.
+        archived.push({ feature: name })
         continue
       }
       features.push(derived.state)

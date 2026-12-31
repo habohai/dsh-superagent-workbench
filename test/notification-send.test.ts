@@ -11,13 +11,16 @@ import type { NotifyEvent } from '../src/notification-events.js'
 import {
   createNotificationSender,
   NOTIFY_SENDER_SERVICE_NAME,
+  notificationBatchIdempotencyKey,
+  notificationIdempotencyKey,
   renderCoalescedNotification,
+  renderDigestNotification,
   renderNotification,
 } from '../src/notification-send.js'
 import type { NotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
+import { NotificationStore, dedupeKey, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
 import type { NotificationKey, NotificationSubscription } from '../src/notification-store.js'
 import {
   createToolNotifyTransport,
@@ -28,6 +31,19 @@ import type {
   NotifyTransport,
   NotifyTransportMessage,
 } from '../src/notification-transport.js'
+import {
+  createLarkCliNotifyTransport,
+  LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+  larkCliIdempotencyKey,
+  splitPostMarkdown,
+} from '../src/notification-lark.js'
+import type {
+  LarkPostPayload,
+  NotifySubprocessHandle,
+  NotifySubprocessRuntime,
+  NotifySubprocessSpawnSpec,
+} from '../src/notification-lark.js'
+import { Config as ConfigSchema } from '../src/config.js'
 
 const SESSION = 'main-session'
 const CHAT = 'oc_demo_chat'
@@ -36,6 +52,105 @@ const FEATURE = 'demo'
 const NOW = '2026-12-21T12:00:00.000Z'
 
 type ExecuteInput = Parameters<NotifyToolExecutor['execute']>[0]
+
+interface DecisionButton {
+  tag?: string
+  type?: string
+  width?: string
+  disabled?: boolean
+  text: { content: string }
+  value: Record<string, unknown>
+  behaviors?: Array<{ type?: string; value?: Record<string, unknown> }>
+}
+
+interface DecisionColumn {
+  tag?: string
+  width?: string
+  weight?: number
+  elements?: DecisionButton[]
+}
+
+interface DecisionColumnSet {
+  tag: string
+  flex_mode?: string
+  content?: string
+  columns?: DecisionColumn[]
+}
+
+/**
+ * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
+ * rows of direct buttons (Card 2.0, `flex_mode: 'none'`, weight 1 each) and
+ * every button fills its column (`width: 'fill'`).
+ */
+function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: string): DecisionColumn[][] {
+  const rows = elements.filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 2, `${message}: two button rows`)
+  assert.equal(elements.some(element => element.tag === 'action'), false, `${message}: no legacy action + bisected rows`)
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'], `${message}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], `${message}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button']],
+      `${message}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill']],
+      `${message}: every button fills its equal-width column`,
+    )
+  }
+  const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
+  assert.deepEqual(layout[1], layout[0], `${message}: both rows share the same column edges`)
+  return rows.map(row => row.columns ?? [])
+}
+
+function columnButtons(columns: DecisionColumn[][]): DecisionButton[] {
+  return columns
+    .flatMap(row => row.flatMap(column => (column.elements ?? []).filter(element => element.tag === 'button')))
+    .map(button => button.value === undefined && button.behaviors?.[0]?.value !== undefined
+      ? { ...button, value: button.behaviors[0].value }
+      : button)
+}
+
+
+/**
+ * The legacy per-ticket card's three-button rows: one Card 2.0 `column_set`
+ * per actionable item with `flex_mode: 'none'`, three `weighted` columns of
+ * weight 1 and one `width: 'fill'` button per column. Callback payloads are
+ * read from `behaviors[0].value` by `columnButtons`.
+ */
+function assertNeedsHumanButtonRows(
+  elements: readonly DecisionColumnSet[],
+  expectedRows: number,
+  message: string,
+): DecisionButton[] {
+  const rows = elements.filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, expectedRows, `${message}: one row per actionable item`)
+  assert.equal(elements.some(element => element.tag === 'action'), false, `${message}: no Card 1.0 action row`)
+  for (const row of rows) {
+    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
+    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted', 'weighted'], `${message}: weighted columns`)
+    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1, 1], `${message}: equal column weights`)
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
+      [['button'], ['button'], ['button']],
+      `${message}: one direct button per column`,
+    )
+    assert.deepEqual(
+      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
+      [['fill'], ['fill'], ['fill']],
+      `${message}: every button fills its equal-width column`,
+    )
+    for (const button of (row.columns ?? []).flatMap(column => column.elements ?? [])) {
+      assert.equal(button.value, undefined, `${message}: Card 2.0 buttons use behaviors, not a top-level value`)
+      assert.equal(button.behaviors?.[0]?.type, 'callback', `${message}: callback behaviors`)
+      assert.notEqual(button.behaviors?.[0]?.value, undefined, `${message}: callback payload in behaviors[0].value`)
+    }
+  }
+  return columnButtons(rows.map(row => row.columns ?? []))
+}
 
 interface Harness {
   root: string
@@ -110,8 +225,12 @@ function completedEvent(workspace: string, overrides: Partial<NotifyEvent> = {})
     workspace,
     feature: FEATURE,
     stateVersion: 'completed:review-2',
-    tickets: [{ id: '01-first', title: 'First ticket', execution: 'done', file: `.scratch/${FEATURE}/issues/01-first.md` }],
+    tickets: [],
     review: { verdict: 'pass', cycle: 2 },
+    delivery: {
+      title: '登录改造已完成',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
     ...overrides,
   }
 }
@@ -143,6 +262,51 @@ function orchestratorFailedEvent(workspace: string, overrides: Partial<NotifyEve
   }
 }
 
+/**
+ * Mirror of habo-assistant's `decideReply` markers (`src/format/decide.ts`).
+ *
+ * The gateway repository is outside this workspace, so the test copies only the
+ * pure decision table: supported Markdown markers turn a reply into a Feishu
+ * `post`; a header + delimiter table would be a table, which Feishu `post`
+ * cannot render and this ticket forbids.
+ */
+const GATEWAY_MARKERS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['bold', /\*\*[^*\n]+\*\*/],
+  ['italic', /(?:^|[^*\w])\*[^*\n]+\*(?!\*)/],
+  ['strike', /~~[^~\n]+~~/],
+  ['inline-code', /`[^`\n]+`/],
+  ['code-block', /```/],
+  ['heading', /^#{1,6}\s+\S/m],
+  ['list', /^\s*(?:[-*+]|\d+\.)\s+\S/m],
+  ['quote', /^\s*>\s+\S/m],
+  ['link', /\[[^\]\n]+\]\([^)\n]+\)/],
+]
+
+function gatewayMarkdownMarkers(text: string): string[] {
+  return GATEWAY_MARKERS.filter(([, pattern]) => pattern.test(text)).map(([name]) => name)
+}
+
+function gatewayHasMarkdownTable(text: string): boolean {
+  const lines = text.split('\n')
+  for (let index = 1; index < lines.length; index += 1) {
+    const header = lines[index - 1] ?? ''
+    const delimiter = lines[index] ?? ''
+    if ((header.match(/\|/g) ?? []).length < 2) continue
+    if (!/^\s*\|?[\s:-]*-[\s|:-]*\|?\s*$/.test(delimiter)) continue
+    if (!/[-]{2,}/.test(delimiter)) continue
+    return true
+  }
+  return false
+}
+
+/** Same post/text decision as the gateway's `decideReply`. */
+function gatewayReplyKind(text: string): 'text' | 'post' {
+  if (text.trim() === '') return 'text'
+  const hasMarker = gatewayMarkdownMarkers(text).length > 0
+  if (!hasMarker && !gatewayHasMarkdownTable(text)) return 'text'
+  return 'post'
+}
+
 interface RecordingTransport {
   transport: NotifyTransport
   sent: NotifyTransportMessage[]
@@ -151,6 +315,7 @@ interface RecordingTransport {
     code?: string
     detail?: string
     error?: Error
+    messageId?: string
   }
 }
 
@@ -169,7 +334,10 @@ function recordingTransport(state: RecordingTransport['state'] = {}): RecordingT
             ...(state.detail === undefined ? {} : { detail: state.detail }),
           }
         }
-        return { delivered: true }
+        return {
+          delivered: true,
+          ...(state.messageId === undefined ? {} : { messageId: state.messageId }),
+        }
       },
     },
     sent,
@@ -197,84 +365,281 @@ test('the sender is provided under a stable Host service name', () => {
   assert.equal(NOTIFY_SENDER_SERVICE_NAME, 'superagentNotify')
 })
 
-test('the Chinese template states the feature, what happened, the human action and an entry', () => {
+test('the Chinese template is a concise one-screen summary without local paths or an entry field', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'zh')
-  assert.match(text, /\[Superagent 需要人处理\] demo/u)
-  assert.match(text, /feature：demo/u)
-  assert.match(text, /发生了什么：/u)
-  assert.match(text, /需要你做什么：/u)
-  assert.match(text, /01-first/u)
-  assert.match(text, /被阻塞（blocked）/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /在这个对话里回一句你的处置意见/u)
+  assert.match(text, /^## \[Superagent 需要人处理\] demo$/mu)
+  assert.match(text, /^- `01-first` · First ticket — 被阻塞（blocked）：等待人工处置$/mu)
+  assert.match(text, /^\*\*下一步：\*\* ./mu)
+  assert.match(text, /^\*\*回复选项\*\*：回复 `1` 按建议 \/ `2` 拒绝 \/ `3` 挂起$/mu)
+  assert.match(text, /^1\. \*\*按建议处理\*\*/mu)
+  assert.match(text, /^2\. \*\*拒绝\*\*/mu)
+  assert.match(text, /^3\. \*\*挂起\*\*/mu)
+  assert.doesNotMatch(text, /\/Users\/|\.scratch\/|worker-session:/u)
+  assert.doesNotMatch(text, /^入口：|^Entry: /mu)
   assert.doesNotMatch(text, /What happened/u)
+  assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears only once')
 })
 
-test('the English template states the feature, what happened, the human action and an entry', () => {
+test('the English template is a concise one-screen summary without local paths or an entry field', () => {
   const event = needsHumanEvent('/workspace/demo')
   const text = renderNotification(event, 'en')
-  assert.match(text, /\[Superagent needs a human\] demo/u)
-  assert.match(text, /feature: demo/u)
-  assert.match(text, /What happened:/u)
-  assert.match(text, /What you need to do:/u)
-  assert.match(text, /01-first/u)
-  assert.match(text, /blocked/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo\/issues\/01-first\.md/u)
-  assert.match(text, /reply in this chat/u)
+  assert.match(text, /^## \[Superagent needs a human\] demo$/mu)
+  assert.match(text, /^- `01-first` · First ticket — blocked: waiting for a human$/mu)
+  assert.match(text, /^\*\*Next step:\*\* ./mu)
+  assert.match(text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion \/ `2` to decline \/ `3` to hold$/mu)
+  assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
+  assert.match(text, /^2\. \*\*Decline\*\*/mu)
+  assert.match(text, /^3\. \*\*Hold\*\*/mu)
+  assert.doesNotMatch(text, /\/Users\/|\.scratch\/|worker-session:/u)
+  assert.doesNotMatch(text, /^Entry: /mu)
   assert.doesNotMatch(text, /需要你做什么/u)
+  assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears only once')
 })
 
-test('the completed template says nothing is required', () => {
+test('needs-human notifications are Feishu post Markdown: heading, bold, list and inline code, with no table', () => {
+  const blocked = needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+  })
+  const review = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:review@findings@cycle-3',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision' },
+  })
+  const dispatch = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
+  })
+  const draftOnly = needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+  })
+  for (const [name, event] of [
+    ['blocked', blocked],
+    ['review findings', review],
+    ['dispatch failed', dispatch],
+    ['draft', draftOnly],
+  ] as const) {
+    for (const language of ['zh', 'en'] as const) {
+      const text = renderNotification(event, language)
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${name}/${language}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${name}/${language}: a bold marker is present`)
+      assert.ok(markers.includes('list'), `${name}/${language}: a list marker is present`)
+      assert.ok(markers.includes('inline-code'), `${name}/${language}: an inline-code marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${name}/${language}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${name}/${language}: the gateway routes this to a post`)
+    }
+  }
+})
+
+test('the non-needs-human single notifications also route to Feishu post Markdown', () => {
+  const workspace = '/workspace/demo'
+  const completed = completedEvent(workspace)
+  const orchestrator = orchestratorFailedEvent(workspace)
+  const events: NotifyEvent[] = [completed, orchestrator]
+
+  for (const event of events) {
+    for (const language of ['zh', 'en'] as const) {
+      const label = `${event.kind}/${language}`
+      const text = renderNotification(event, language)
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
+      assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
+    }
+  }
+
+  for (const language of ['zh', 'en'] as const) {
+    for (const text of [
+      renderCoalescedNotification([orchestrator, needsHumanEvent(workspace)], language),
+      renderDigestNotification([orchestrator, needsHumanEvent(workspace)], language),
+    ]) {
+      const label = `grouped/${language}`
+      const markers = gatewayMarkdownMarkers(text)
+      assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
+      assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
+      assert.ok(markers.includes('list'), `${label}: a list marker is present`)
+      assert.ok(markers.includes('inline-code'), `${label}: an inline-code marker is present`)
+      assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+      assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
+      assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
+    }
+  }
+})
+
+test('the reply options stay specific to this event and explain one short consequence per choice', () => {
+  const blocked = renderNotification(needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+  }), 'zh')
+  assert.match(blocked, /^1\. \*\*按建议处理\*\*：解冲突后 `requeue_integration`.*票回到 `review`/mu)
+  assert.match(blocked, /^2\. \*\*拒绝\*\*：不按建议处理.*`cancel`.*`dropped`/mu)
+  assert.match(blocked, /^3\. \*\*挂起\*\*：.*不会重复提醒/mu)
+  const blockedOptions = blocked.split('\n').filter(line => /^\d\. \*\*/.test(line)).join('\n')
+  assert.doesNotMatch(blockedOptions, /01-first|First ticket/u, 'reply options do not repeat the ticket title')
+  assert.doesNotMatch(blockedOptions, /^.*票 `01-first`/mu)
+  assert.doesNotMatch(blocked, /回一句处置意见/u)
+
+  const review = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:review@findings@cycle-3',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision' },
+  }), 'en')
+  assert.match(review, /^1\. \*\*Act on the suggestion\*\*: .*The overall review findings \(cycle 3\): edit or add tickets/mu)
+  assert.match(review, /^2\. \*\*Decline\*\*: .*The overall review findings \(cycle 3\): do not adopt them/mu)
+  assert.match(review, /`superagent_review`/u)
+  const reviewOne = review.split('\n').find(line => line.startsWith('1. ')) ?? ''
+  assert.doesNotMatch(reviewOne, /Draft follow-up|02-draft/u, 'option 1 does not repeat the draft ticket title')
+
+  const dispatch = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
+    tickets: [],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', detail: 'the requirement worktree is dirty: src/a.ts' },
+  }), 'en')
+  assert.match(dispatch, /^1\. \*\*Act on the suggestion\*\*: Fix the failure.*re-authorizes or retries the run/mu)
+  assert.match(dispatch, /^2\. \*\*Decline\*\*: Do not retry; the run stays stopped/mu)
+
+  const draft = renderNotification(needsHumanEvent('/workspace/demo', {
+    stateVersion: 'needs-human:02-draft@draft#0~Draft follow-up',
+    deferred: true,
+    tickets: [{ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }],
+  }), 'zh')
+  assert.match(draft, /^1\. \*\*按建议处理\*\*：审阅后用.*`set_execution` 把它定稿为 `pending`.*可调度/mu)
+  assert.match(draft, /^2\. \*\*拒绝\*\*：不定稿.*`cancel`/mu)
+  const draftOptions = draft.split('\n').filter(line => /^\d\. \*\*/.test(line)).join('\n')
+  assert.doesNotMatch(draftOptions, /02-draft|Draft follow-up/u, 'reply options do not repeat the draft ticket title')
+})
+
+test('the needs-human template shows one short ticket line, a single next step and no raw execution sections', () => {
+  const event = needsHumanEvent('/workspace/demo', {
+    tickets: [
+      {
+        id: '01-first',
+        title: 'First ticket',
+        execution: 'blocked',
+        blockedCause: 'integration-conflict',
+        file: `.scratch/${FEATURE}/issues/01-first.md`,
+        lastExecution: 4,
+        lastExecutionStatus: 'blocked',
+        lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts. This second sentence is not shown.',
+        lastExecutionUnresolved: ['resolve the conflict in src/a.ts'],
+        lastExecutionContinuation: 'resolve the conflict, then requeue the integration',
+      },
+      {
+        id: '02-second',
+        title: 'Second ticket',
+        execution: 'needs-decision',
+        file: `.scratch/${FEATURE}/issues/02-second.md`,
+        lastExecution: 3,
+        lastExecutionStatus: 'needs-decision',
+        lastExecutionSummary: 'needs a wider write scope: src/outside.ts',
+      },
+    ],
+  })
+
+  const zh = renderNotification(event, 'zh')
+  assert.match(zh, /^- `01-first` · First ticket — 被阻塞（blocked）：合并冲突（integration-conflict）；the merge of task\/01 conflicted in src\/a\.ts\.$/mu)
+  assert.match(zh, /^- `02-second` · Second ticket — 等待决策（needs-decision）：needs a wider write scope: src\/outside\.ts$/mu)
+  assert.match(zh, /^\*\*下一步：\*\* resolve the conflict, then requeue the integration；在对话里回答待决问题，由领域主责用 `superagent_task` 的 `answer` 写进票并回到 `pending` 重跑。$/mu)
+  assert.match(zh, /requeue_integration/u)
+  assert.match(zh, /`answer`/u)
+  assert.doesNotMatch(zh, /未决|后续建议|最新执行摘要/u)
+  assert.doesNotMatch(zh, /resolve the conflict in src\/a\.ts/u, 'the unresolved item stays in the ticket')
+  assert.doesNotMatch(zh, /This second sentence is not shown/u, 'only the summary first sentence is quoted')
+  assert.doesNotMatch(zh, /^入口：/mu)
+  assert.equal((zh.match(/First ticket/gu) ?? []).length, 1, 'the first ticket title appears once')
+  assert.equal((zh.match(/Second ticket/gu) ?? []).length, 1, 'the second ticket title appears once')
+  assert.doesNotMatch(zh, /回一句你的处置意见/u)
+
+  const en = renderNotification(event, 'en')
+  assert.match(en, /^- `01-first` · First ticket — blocked: merge conflict \(integration-conflict\); the merge of task\/01 conflicted in src\/a\.ts\.$/mu)
+  assert.match(en, /^- `02-second` · Second ticket — needs-decision: needs a wider write scope: src\/outside\.ts$/mu)
+  assert.match(en, /^\*\*Next step:\*\* resolve the conflict, then requeue the integration; answer the open question/mu)
+  assert.match(en, /`answer`/u)
+  assert.doesNotMatch(en, /unresolved|suggested continuation|latest execution summary/iu)
+  assert.doesNotMatch(en, /resolve the conflict in src\/a\.ts/u, 'the unresolved item stays in the ticket')
+  assert.doesNotMatch(en, /This second sentence is not shown/u, 'only the summary first sentence is quoted')
+  assert.doesNotMatch(en, /^Entry: /mu)
+  assert.equal((en.match(/First ticket/gu) ?? []).length, 1, 'the first ticket title appears once')
+  assert.equal((en.match(/Second ticket/gu) ?? []).length, 1, 'the second ticket title appears once')
+})
+
+test('coalesced and digest templates reuse the concise ticket line, next step and reply block', () => {
+  const event = needsHumanEvent('/workspace/demo', {
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+      lastExecution: 4,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: 'the merge of task/01 conflicted in src/a.ts',
+    }],
+  })
+  for (const text of [
+    renderCoalescedNotification([event], 'en'),
+    renderDigestNotification([event], 'en'),
+  ]) {
+    assert.match(text, /merge conflict \(integration-conflict\)/u)
+    assert.match(text, /the merge of task\/01 conflicted in src\/a\.ts/u)
+    assert.match(text, /resolve the merge conflict, then have the Domain Lead `requeue_integration`; the ticket returns to `review`/u)
+    assert.match(text, /^\*\*What you need to do:\*\*$/mu)
+    assert.match(text, /^\*\*Reply options\*\*/mu)
+    assert.match(text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(text, /^3\. \*\*Hold\*\*/mu)
+    assert.match(text, /`01-first` · First ticket/u)
+    assert.doesNotMatch(text, /^Entry: /mu)
+    assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u)
+    assert.equal((text.match(/First ticket/gu) ?? []).length, 1, 'the ticket title appears once in the grouped message')
+  }
+})
+
+test('the delivery template is three lines built from the written title and summary', () => {
   const zh = renderNotification(completedEvent('/workspace/demo'), 'zh')
-  assert.match(zh, /交付完成/u)
-  assert.match(zh, /1 张票全部为 done/u)
-  assert.match(zh, /第 2 轮整体评审为 pass/u)
-  assert.match(zh, /无需处理/u)
+  assert.equal(zh, [
+    '## 登录改造已完成',
+    '',
+    '**交付了什么：** 新的登录流程已经上线，旧入口仍然可用。',
+    '**结果如何：** 整体验收通过。',
+    '**是否需要人操作：** 无需处理。',
+    '',
+  ].join('\n'))
+  assert.doesNotMatch(zh, /回复选项|Reply options|demo|01-first|\.scratch\//u,
+    'no reply options, no feature directory and no ticket id')
 
   const en = renderNotification(completedEvent('/workspace/demo'), 'en')
-  assert.match(en, /delivery complete/u)
-  assert.match(en, /all 1 tickets of this feature are done/u)
-  assert.match(en, /overall review cycle 2 passed/u)
-  assert.match(en, /nothing to do/u)
+  assert.equal(en, [
+    '## 登录改造已完成',
+    '',
+    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
+    '**The result:** the overall review passed.',
+    '**Do you need to do anything:** nothing to do.',
+    '',
+  ].join('\n'))
 })
 
-test('the batch-advanced template names the batch and says the controller continues', () => {
-  const event = completedEvent('/workspace/demo', {
-    kind: 'batch.advanced',
-    stateVersion: 'batch-advanced:batch-9:demo@2026-12-21T10:00:00.000Z',
-    tickets: [],
-    review: undefined,
-    batch: { batchId: 'batch-9', reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-  })
-  const zh = renderNotification(event, 'zh')
-  assert.match(zh, /批次推进/u)
-  assert.match(zh, /batch-9/u)
-  assert.match(zh, /无需处理/u)
-  const en = renderNotification(event, 'en')
-  assert.match(en, /batch advanced/u)
-  assert.match(en, /batch-9/u)
-  assert.match(en, /nothing to do/u)
-})
-
-test('the failed template names the streak and asks for a decision', () => {
-  const event = needsHumanEvent('/workspace/demo', {
-    kind: 'run.failed',
-    stateVersion: 'failed:01-first:4',
-    tickets: [{ id: '01-first', title: 'First ticket', execution: 'blocked', file: `.scratch/${FEATURE}/issues/01-first.md` }],
-    verificationFailures: 2,
-  })
-  const zh = renderNotification(event, 'zh')
-  assert.match(zh, /连续验证失败/u)
-  assert.match(zh, /连续 2 次集成后验证失败/u)
-  assert.match(zh, /修代码还是只重跑验证/u)
-  const en = renderNotification(event, 'en')
-  assert.match(en, /verification failed twice/u)
-  assert.match(en, /failed post-integration verification 2 times in a row/u)
-  assert.match(en, /fix the code or only re-run verification/u)
-})
-
-test('the orchestrator-failed template names the failure kind and message and asks for a decision', () => {
+test('the orchestrator-failed template is a short alert: what happened and what you need to do', () => {
   const event = orchestratorFailedEvent('/workspace/demo', {
     stateVersion: 'orchestrator-failed:contract-tag-missing:2026-12-22T10:00:00.000Z',
     orchestratorFailure: {
@@ -284,20 +649,21 @@ test('the orchestrator-failed template names the failure kind and message and as
     },
   })
   const zh = renderNotification(event, 'zh')
-  assert.match(zh, /\[Superagent 编排者失败\] demo/u)
-  assert.match(zh, /编排者失败（contract-tag-missing）：repository "repo" has no contract tag。/u)
-  assert.match(zh, /待你处理/u)
-  assert.match(zh, /重新授权或重试 run/u)
-  assert.match(zh, /\/workspace\/demo\/\.scratch\/demo（也可直接回复这里）/u)
+  assert.match(zh, /^## \[Superagent 编排者失败\]$/mu)
+  assert.match(zh, /^\*\*出了什么事：\*\* repository "repo" has no contract tag。$/mu)
+  assert.match(zh, /^\*\*需要你做什么：\*\* 请到「待你处理」/mu)
+  assert.doesNotMatch(zh, /\/workspace\/demo|\.scratch\/|^入口：|`contract-tag-missing`|demo/u,
+    'the alert names no feature directory and no raw kind token')
 
   const en = renderNotification(event, 'en')
-  assert.match(en, /\[Superagent orchestrator failed\] demo/u)
-  assert.match(en, /the orchestrator failed \(contract-tag-missing\): repository "repo" has no contract tag\./u)
+  assert.match(en, /^## \[Superagent orchestrator failed\]$/mu)
+  assert.match(en, /^\*\*What happened:\*\* repository "repo" has no contract tag\.$/mu)
+  assert.match(en, /^\*\*What you need to do:\*\* open "waiting for you"/mu)
   assert.match(en, /re-authorize or retry the run/u)
   assert.match(en, /reply in this chat/u)
 })
 
-test('the dispatch-failed template renders the stop reason and the feature entry', () => {
+test('the dispatch-failed template renders the stop reason without a local entry', () => {
   const event = needsHumanEvent('/workspace/demo', {
     kind: 'run.needs-human',
     stateVersion: 'needs-human:run@dispatch-failed@2026-12-21T10:00:00.000Z',
@@ -309,10 +675,10 @@ test('the dispatch-failed template renders the stop reason and the feature entry
     },
   })
   const text = renderNotification(event, 'en')
-  assert.match(text, /dispatch-failed/u)
-  assert.match(text, /src\/a\.ts/u)
-  assert.match(text, /\/workspace\/demo\/\.scratch\/demo \(or just reply/u)
-  assert.match(text, /no ticket needs to change/u)
+  assert.match(text, /^- run stopped before dispatching a Worker \(`dispatch-failed`\): the requirement worktree is dirty: src\/a\.ts$/mu)
+  assert.match(text, /^\*\*Next step:\*\* fix the failure/mu)
+  assert.match(text, /no ticket change needed/u)
+  assert.doesNotMatch(text, /Entry: |\/workspace\/demo|\.scratch\/|worker-session:/u)
 })
 
 test('the orchestrator-failed template is the fixed template and dedupes by state version', async () => {
@@ -325,7 +691,7 @@ test('the orchestrator-failed template is the fixed template and dedupes by stat
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
     assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
-    assert.match(transport.sent[0].text, /orchestrator failed \(model-error\)/u)
+    assert.match(transport.sent[0].text, /^\*\*What happened:\*\* the orchestrator stopped on a model error\.$/mu)
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
@@ -346,9 +712,11 @@ test('send, sendMany and publish deliver exactly the fixed templates', async () 
     assert.equal(sent.outcome, 'sent')
     assert.equal(direct.sent[0].text, renderNotification(event, 'en'))
 
+    // A delivery result is never grouped, so the coalesced case uses two
+    // human-waiting events.
     const grouped = recordingTransport()
-    const first = completedEvent(h.workspace, { stateVersion: 'completed:review-3' })
-    const second = completedEvent(h.workspace, { stateVersion: 'completed:review-4' })
+    const first = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
+    const second = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:02-second@blocked#4' })
     const many = await sender(h, grouped.transport).sendMany([first, second], { chatId: CHAT, threadId: THREAD })
     assert.equal(many.outcome, 'sent')
     assert.equal(grouped.sent[0].text, renderCoalescedNotification([first, second], 'en'))
@@ -376,7 +744,8 @@ test('a subscribed event is sent once and recorded in the dedupe table', async (
     assert.equal(transport.sent.length, 1)
     assert.equal(transport.sent[0].chatId, CHAT)
     assert.equal(transport.sent[0].threadId, THREAD)
-    assert.match(transport.sent[0].text, /feature: demo/u)
+    assert.match(transport.sent[0].text, /^## 登录改造已完成$/mu)
+    assert.match(transport.sent[0].text, /^\*\*What was delivered:\*\*/mu)
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
   } finally {
     await h.close()
@@ -840,9 +1209,1104 @@ test('the sender renders and delivers through the tool transport end to end', as
     const body = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
     assert.equal(body.chat, THREAD, 'the thread-targeted event names the topic id')
     assert.match(body.text, /\[Superagent 需要人处理\] demo/u)
-    assert.match(body.text, /需要你做什么/u)
+    assert.match(body.text, /^\*\*下一步：\*\*/mu)
     assert.match(body.text, /01-first/u)
     assert.equal(await h.operations.needsSend(key(h, { eventKind: 'run.needs-human' }), 'needs-human:01-first@blocked#2'), false)
+  } finally {
+    await h.close()
+  }
+})
+
+/** Fake DSH subprocess for the lark-cli transport in the sender tests. */
+class RecordingLarkSubprocess implements NotifySubprocessRuntime {
+  readonly calls: NotifySubprocessSpawnSpec[] = []
+
+  spawn(spec: NotifySubprocessSpawnSpec): NotifySubprocessHandle {
+    this.calls.push(spec)
+    const reader = { readFrom: () => ({ text: '' }) }
+    return {
+      collected: { stdout: reader, stderr: reader },
+      done: Promise.resolve({ exitCode: 0, signal: null }),
+      terminate: () => undefined,
+    }
+  }
+}
+
+function larkBody(spec: NotifySubprocessSpawnSpec): string {
+  return typeof spec.stdio.stdin === 'object' ? spec.stdio.stdin.data : ''
+}
+
+function larkPost(spec: NotifySubprocessSpawnSpec): LarkPostPayload {
+  return JSON.parse(larkBody(spec)) as LarkPostPayload
+}
+
+function larkFlag(argv: readonly string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag)
+  return index === -1 ? undefined : argv[index + 1]
+}
+
+function simpleOperations(): Pick<NotifyOperations, 'needsSend' | 'markSent'> {
+  return {
+    async needsSend() {
+      return true
+    },
+    async markSent() {
+      return true
+    },
+  }
+}
+
+function simpleSender(
+  transport: NotifyTransport,
+  language: 'en' | 'zh' = 'en',
+  warnings: string[] = [],
+): NotificationSender {
+  return createNotificationSender({
+    store: {} as NotificationStore,
+    operations: simpleOperations(),
+    transport,
+    language,
+    warn: (message) => {
+      warnings.push(message)
+    },
+  })
+}
+
+test('the sender attaches a stable, bounded idempotency key derived from the dedupe key and stateVersion', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = sender(h, transport.transport)
+    const first = needsHumanEvent(h.workspace)
+    const target = { chatId: CHAT, threadId: THREAD }
+    const result = await notifications.send(first, target)
+    assert.equal(result.outcome, 'sent')
+    const key = transport.sent[0].idempotencyKey
+    assert.ok(key !== undefined)
+    assert.equal(key, notificationIdempotencyKey(first, target))
+    assert.ok(key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+
+    const another = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
+    assert.notEqual(notificationIdempotencyKey(another, target), key,
+      'a new state version gets a new key')
+    assert.notEqual(notificationIdempotencyKey(first, { chatId: 'oc_other_chat', threadId: THREAD }), key,
+      'a different target chat gets a different key')
+    assert.equal(notificationIdempotencyKey(first, target), key, 'the same event and target are stable')
+
+    const repeated = await notifications.send(first, target)
+    assert.equal(repeated.outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1, 'the sender still dedupes a delivered state version')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a coalesced or digest send carries one stable key covering every contained state version', () => {
+  const target = { chatId: CHAT, threadId: THREAD }
+  const a = completedEvent('/workspace/demo', { stateVersion: 'completed:review-2' })
+  const b = completedEvent('/workspace/demo', { stateVersion: 'completed:review-3' })
+  const key = notificationBatchIdempotencyKey([a, b], target)
+  assert.ok(key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  assert.equal(notificationBatchIdempotencyKey([b, a], target), key, 'event order does not change the key')
+  assert.notEqual(notificationBatchIdempotencyKey([a], target), key,
+    'a grouped message differs from a single-event message')
+  assert.equal(notificationBatchIdempotencyKey([a], target), notificationIdempotencyKey(a, target),
+    'a batch of one event uses the single-event key')
+})
+
+test('the default notify config is lark-cli and delivers without any feishu_send_to_chat tool', async () => {
+  const validate = ConfigSchema as unknown as (value: unknown) => {
+    notify: { larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[]; cardCallbacks: boolean } }
+  }
+  const config = validate({})
+  assert.equal(config.notify.larkCli.transport, 'lark-cli')
+  assert.deepEqual(config.notify.larkCli, {
+    transport: 'lark-cli',
+    command: 'lark-cli',
+    profile: '',
+    chatAllowlist: [],
+    cardCallbacks: false,
+  })
+
+  let gatewayCalls = 0
+  const gateway: NotifyToolExecutor = {
+    async execute() {
+      gatewayCalls += 1
+      return { results: [{ result: { isError: false } }] }
+    },
+  }
+  // The gateway transport still exists, but the default path never receives it.
+  createToolNotifyTransport({ tools: gateway })
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: '',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const result = await notifications.send(completedEvent('/workspace/demo'), { chatId: CHAT })
+  assert.equal(result.outcome, 'sent')
+  assert.equal(gatewayCalls, 0, 'the default path never calls feishu_send_to_chat')
+  assert.equal(fake.calls.length, 1)
+  assert.equal(fake.calls[0].argv.includes('+messages-send'), true)
+  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post')
+})
+
+test('all four event kinds are delivered as post JSON through the lark-cli transport', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const workspace = '/workspace/demo'
+  const lifecycleKey = 'run-lifecycle:grant:grant-run-1:stopped'
+  const lifecycleEvent: NotifyEvent = {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: 'demo',
+    stateVersion: lifecycleKey,
+    itemKey: lifecycleKey,
+    tickets: [],
+    lifecycle: { phase: 'stopped', stopReason: 'no-progressable-work' },
+  }
+  const events: NotifyEvent[] = [
+    needsHumanEvent(workspace),
+    completedEvent(workspace),
+    orchestratorFailedEvent(workspace),
+    lifecycleEvent,
+  ]
+  assert.deepEqual(events.map(event => event.kind), [
+    'run.needs-human',
+    'run.completed',
+    'run.orchestrator-failed',
+    'run.lifecycle',
+  ])
+
+  for (const event of events) {
+    const result = await notifications.send(event, { chatId: CHAT })
+    assert.equal(result.outcome, 'sent', event.kind)
+  }
+  assert.equal(fake.calls.length, events.length)
+  const expectedTitles = [
+    '[Superagent needs a human] demo',
+    '登录改造已完成',
+    '[Superagent orchestrator failed]',
+    '[Superagent run stopped] demo',
+  ]
+  for (const [index, event] of events.entries()) {
+    const spec = fake.calls[index]
+    assert.equal(spec.argv.includes('+messages-send'), true)
+    assert.equal(larkFlag(spec.argv, '--as'), 'bot')
+    assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
+    assert.equal(larkFlag(spec.argv, '--msg-type'), 'post')
+    assert.equal(larkFlag(spec.argv, '--content'), '-')
+    assert.equal(spec.argv.includes('--markdown'), false)
+    const key = larkFlag(spec.argv, '--idempotency-key')
+    assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+    const expected = splitPostMarkdown(renderNotification(event, 'en'))
+    const payload = larkPost(spec)
+    assert.equal(payload.zh_cn.title, expectedTitles[index], `${event.kind}: the heading is the post title`)
+    assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]],
+      `${event.kind}: the remaining Markdown is the md content`)
+    assert.ok(expected.body.trim().length > 0)
+    assert.equal(expected.body.includes(expectedTitles[index]), false,
+      `${event.kind}: the title is not repeated in the body`)
+  }
+  const needsHumanPost = larkPost(fake.calls[0])
+  assert.equal(needsHumanPost.zh_cn.title, '[Superagent needs a human] demo')
+  const needsHumanBody = needsHumanPost.zh_cn.content[0][0].text
+  assert.doesNotMatch(needsHumanBody, /^## /mu, 'the title heading is not repeated in the body')
+  assert.match(needsHumanBody, /^\*\*Next step:\*\*/mu)
+  assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
+  assert.match(needsHumanBody, /`superagent_task`/u)
+  assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
+
+  const lifecyclePost = larkPost(fake.calls[3])
+  const lifecycleBody = lifecyclePost.zh_cn.content[0][0].text
+  assert.match(lifecycleBody, /^\*\*What happened:\*\*/mu)
+  assert.match(lifecycleBody, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(lifecycleBody, /separate decision card with the context will follow/u)
+  assert.equal(lifecycleBody.includes('"tag"'), false, 'the milestone is plain Markdown, never a Feishu card')
+  assert.equal(lifecycleBody.includes('"behaviors"'), false, 'the milestone carries no button callbacks')
+})
+
+test('a findings interrupt is sent as a plain post through lark-cli with no interactive card or button callbacks', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const workspace = '/workspace/demo'
+  const key = 'run-lifecycle:review:findings:cycle-3'
+  const findings: NotifyEvent = {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: 'demo',
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: { phase: 'findings', cycle: 3 },
+  }
+  const result = await notifications.send(findings, { chatId: CHAT })
+  assert.equal(result.outcome, 'sent')
+  assert.equal(result.eventKind, 'run.lifecycle')
+  assert.equal(fake.calls.length, 1)
+  const spec = fake.calls[0]!
+  assert.equal(spec.argv.includes('+messages-send'), true)
+  assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'never an interactive card')
+  const payload = larkPost(spec)
+  assert.equal(payload.zh_cn.title, '[Superagent overall review findings] demo')
+  const body = payload.zh_cn.content[0][0].text
+  assert.match(body, /^\*\*What happened:\*\* the overall review \(cycle 3\) for feature `demo` recorded findings/mu)
+  assert.match(body, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(body, /separate decision card with the context will follow/u)
+  assert.equal(body.includes('"tag"'), false, 'plain Markdown, never a Feishu card')
+  assert.equal(body.includes('"behaviors"'), false, 'the interrupt carries no button callbacks')
+  assert.ok(larkFlag(spec.argv, '--idempotency-key') !== undefined)
+})
+
+test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {
+  const workspace = '/workspace/demo'
+  const first = needsHumanEvent(workspace)
+  // A delivery result is never grouped, so this grouped message carries two
+  // human-waiting events.
+  const second = needsHumanEvent(workspace, {
+    stateVersion: 'needs-human:02-second@blocked#3',
+    tickets: [
+      { id: '02-second', title: 'Second ticket', execution: 'blocked', file: '.scratch/demo/issues/02-second.md' },
+    ],
+  })
+
+  const coalescedFake = new RecordingLarkSubprocess()
+  const coalesced = simpleSender(createLarkCliNotifyTransport({
+    subprocess: coalescedFake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  }))
+  const coalescedResult = await coalesced.sendMany([first, second], { chatId: CHAT }, { mode: 'coalesced' })
+  assert.equal(coalescedResult.outcome, 'sent')
+  assert.equal(coalescedFake.calls.length, 1)
+  const coalescedSpec = coalescedFake.calls[0]
+  assert.equal(larkFlag(coalescedSpec.argv, '--msg-type'), 'post')
+  assert.equal(larkFlag(coalescedSpec.argv, '--content'), '-')
+  assert.equal(coalescedSpec.argv.includes('--markdown'), false)
+  const coalescedKey = larkFlag(coalescedSpec.argv, '--idempotency-key')
+  assert.ok(coalescedKey !== undefined && coalescedKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  const coalescedExpected = splitPostMarkdown(renderCoalescedNotification([first, second], 'en'))
+  const coalescedPayload = larkPost(coalescedSpec)
+  assert.equal(coalescedPayload.zh_cn.title, '[Superagent progress summary] demo has 2 event(s)')
+  assert.equal(coalescedPayload.zh_cn.title, coalescedExpected.title)
+  assert.deepEqual(coalescedPayload.zh_cn.content, [[{ tag: 'md', text: coalescedExpected.body }]],
+    'the exact coalesced Markdown body is on stdin')
+  const coalescedBody = coalescedPayload.zh_cn.content[0][0].text
+  assert.equal(coalescedBody.includes(coalescedPayload.zh_cn.title), false, 'the title is not in the body')
+  assert.match(coalescedBody, /has 2 event\(s\)|2 event/u)
+  assert.match(coalescedBody, /`superagent_task`/u, 'the needs-human Markdown options survive')
+  assert.match(coalescedBody, /^\*\*Reply options\*\*/mu)
+
+  const digestFake = new RecordingLarkSubprocess()
+  const digest = simpleSender(createLarkCliNotifyTransport({
+    subprocess: digestFake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  }))
+  const digestResult = await digest.sendMany([second, first], { chatId: CHAT }, { mode: 'digest' })
+  assert.equal(digestResult.outcome, 'sent')
+  assert.equal(digestFake.calls.length, 1)
+  const digestSpec = digestFake.calls[0]
+  assert.equal(larkFlag(digestSpec.argv, '--msg-type'), 'post')
+  assert.equal(larkFlag(digestSpec.argv, '--content'), '-')
+  assert.equal(digestSpec.argv.includes('--markdown'), false)
+  const digestKey = larkFlag(digestSpec.argv, '--idempotency-key')
+  assert.ok(digestKey !== undefined && digestKey.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  const digestExpected = splitPostMarkdown(renderDigestNotification([second, first], 'en'))
+  const digestPayload = larkPost(digestSpec)
+  assert.equal(digestPayload.zh_cn.title, '[Superagent event digest] demo · 2 event(s)')
+  assert.equal(digestPayload.zh_cn.title, digestExpected.title)
+  assert.deepEqual(digestPayload.zh_cn.content, [[{ tag: 'md', text: digestExpected.body }]])
+  const digestBody = digestPayload.zh_cn.content[0][0].text
+  assert.match(digestBody, /folded into this single digest/u)
+  assert.match(digestBody, /`superagent_task`/u)
+})
+
+/* -------------------------------------------------------------------------- */
+/* needs-human interactive cards (needs-human-notifications/06)               */
+/* -------------------------------------------------------------------------- */
+
+test('a ready card callback sends the needs-human card and records its action mapping after delivery', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const clock = Date.parse(NOW)
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => true },
+      now: () => clock,
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'the ready consumer turns the needs-human message into a card')
+
+    const card = message.card as Record<string, unknown>
+    const header = card.header as { title: { content: string } }
+    assert.equal(header.title.content, '[Superagent needs a human] demo')
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
+    const cardBody = (card.body as { elements?: DecisionColumnSet[] } | undefined)?.elements ?? []
+    const buttons = assertNeedsHumanButtonRows(cardBody, 1, 'needs-human card')
+    assert.equal(buttons.length, 3)
+    assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.equal(buttons.every(button => button.value.kind === 'superagent-needs-human'), true)
+
+    assert.equal(message.text, renderNotification(event, 'en'), 'the 04 Markdown fallback stays in the message')
+    assert.match(message.text, /\*\*Reply options\*\*/u)
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    const record = records[0]
+    assert.equal(record.actionId, buttons[0].value.actionId)
+    assert.equal(record.feature, event.feature)
+    assert.equal(record.workspace, event.workspace)
+    assert.equal(record.stateVersion, event.stateVersion)
+    assert.equal(record.chatId, CHAT)
+    assert.equal(record.threadId, THREAD)
+    assert.equal(record.eventKind, 'run.needs-human')
+    assert.equal(record.itemKind, 'ticket')
+    assert.equal(record.ticketId, '01-first')
+    assert.equal(record.consumed, undefined)
+    assert.equal(record.createdAt, new Date(clock).toISOString())
+    assert.equal(record.expiresAt, new Date(clock + 30 * 24 * 60 * 60 * 1000).toISOString())
+    assert.match(record.choiceSemantics.act, /follow the next step|superagent_task|按上面的下一步处置/u)
+    assert.match(record.choiceSemantics.decline, /cancel|dropped/u)
+    assert.match(record.choiceSemantics.hold, /不改票|no ticket change/u)
+    assert.equal(record.choiceLabels.act, 'Act on the suggestion')
+    assert.deepEqual(Object.keys(state.lastSent), [JSON.stringify([CHAT, event.workspace, event.feature, event.kind])])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a card receipt carrying message_id still settles the notification and records its action mapping', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_card_sent' })
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: () => undefined,
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.deepEqual(Object.keys(result).sort(), ['chatId', 'eventKind', 'outcome', 'stateVersion', 'threadId'],
+      'the sender result shape is unchanged by the additive transport messageId')
+    assert.equal(transport.sent.length, 1)
+    assert.ok(transport.sent[0].card !== undefined, 'the interactive card was the delivered message')
+    const state = await h.store.read()
+    assert.equal(Object.values(state.cardActions).length, 1, 'the delivered card still records its buttons')
+    assert.equal(
+      await h.operations.needsSend(key(h, { eventKind: 'run.needs-human' }), event.stateVersion),
+      false,
+      'the delivered card still marks the state version as sent',
+    )
+    assert.equal(transport.state.messageId, 'om_card_sent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a not-ready card consumer falls back to the 04 Markdown with 1/2/3 options and one warning', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => false },
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined, 'no interactive card is sent before the consumer is ready')
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    assert.match(transport.sent[0].text, /^\*\*Reply options\*\*: reply `1`/mu)
+    assert.match(transport.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
+    assert.match(transport.sent[0].text, /^2\. \*\*Decline\*\*/mu)
+    assert.match(transport.sent[0].text, /^3\. \*\*Hold\*\*/mu)
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /falls back to the Markdown text with 1\/2\/3 options/u.test(message)))
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no dead button mapping is recorded')
+  } finally {
+    await h.close()
+  }
+})
+
+test('with cards disabled no warning is logged and non-needs-human events never get a card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+    })
+    const human = await notifications.send(needsHumanEvent(h.workspace), { chatId: CHAT, threadId: THREAD })
+    assert.equal(human.outcome, 'sent')
+    assert.equal(transport.sent[0].card, undefined)
+    assert.match(transport.sent[0].text, /^\*\*Reply options\*\*/mu)
+    assert.equal(warnings.length, 0, 'cards disabled is the normal 04 text path, not a fallback warning')
+
+    const completedTransport = recordingTransport()
+    const withCards = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: completedTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const done = completedEvent(h.workspace, { stateVersion: 'completed:review-5' })
+    const doneResult = await withCards.send(done, { chatId: CHAT, threadId: THREAD })
+    assert.equal(doneResult.outcome, 'sent')
+    assert.equal(completedTransport.sent[0].card, undefined, 'run.completed keeps the text/markdown path')
+    assert.equal(completedTransport.sent[0].text, renderNotification(done, 'en'))
+    assert.deepEqual((await h.store.read()).cardActions, {})
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed card delivery records no action mapping and leaves the state version unsent', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ delivered: false, code: 'command-failed', detail: 'interactive send failed' })
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      warn: (message) => {
+        warnings.push(message)
+      },
+      cards: { isReady: () => true },
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'failed')
+    assert.ok(transport.sent[0].card !== undefined, 'the failed attempt was a card')
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'buttons from an undelivered card are never recorded')
+    assert.equal(state.lastSent[dedupeKey({
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace: h.workspace,
+      feature: FEATURE,
+      eventKind: 'run.needs-human',
+    })], undefined)
+    assert.ok(warnings.some(message => /was not delivered/u.test(message)))
+  } finally {
+    await h.close()
+  }
+})
+
+test('an all-needs-human group uses one card; a mixed group keeps the 04 coalesced Markdown text', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const first = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#30' })
+    const second = needsHumanEvent(h.workspace, {
+      stateVersion: 'needs-human:02-second@failed#1',
+      tickets: [{ id: '02-second', title: 'Second ticket', execution: 'failed' }],
+    })
+    const cardTransport = recordingTransport()
+    const cardSender = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: cardTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const grouped = await cardSender.sendMany([first, second], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(grouped.outcome, 'sent')
+    assert.equal(cardTransport.sent.length, 1)
+    assert.ok(cardTransport.sent[0].card !== undefined, 'an all-needs-human group renders one card')
+    const groupedCard = cardTransport.sent[0].card as Record<string, unknown>
+    assert.equal(groupedCard.schema, '2.0')
+    assert.deepEqual(groupedCard.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(groupedCard.elements, undefined, 'Card 2.0 elements live in body.elements')
+    const groupButtons = assertNeedsHumanButtonRows(
+      (groupedCard.body as { elements?: DecisionColumnSet[] } | undefined)?.elements ?? [],
+      2,
+      'grouped needs-human card',
+    )
+    assert.equal(groupButtons.length, 6, 'two actionable tickets give two rows of three buttons')
+    assert.equal(groupButtons.some(button => button.text.content.startsWith('01-first · ')), true)
+    assert.equal(groupButtons.some(button => button.text.content.startsWith('02-second · ')), true)
+    const groupedState = await h.store.read()
+    assert.equal(Object.keys(groupedState.cardActions).length, 2)
+    assert.deepEqual(groupedState.cardActions[groupButtons[0].value.actionId as string].stateVersion, first.stateVersion)
+
+    const mixedTransport = recordingTransport()
+    const mixedSender = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: mixedTransport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const third = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:03-third@blocked#1', tickets: [{ id: '03-third', title: 'Third ticket', execution: 'blocked' }] })
+    const failure = orchestratorFailedEvent(h.workspace, { stateVersion: 'orchestrator-failed:model-error:2026-12-22T11:00:00.000Z' })
+    const mixed = await mixedSender.sendMany([third, failure], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(mixed.outcome, 'sent')
+    assert.equal(mixedTransport.sent.length, 1)
+    assert.equal(mixedTransport.sent[0].card, undefined, 'a mixed group is not partially turned into a card')
+    assert.equal(mixedTransport.sent[0].text, renderCoalescedNotification([third, failure], 'en'))
+    assert.match(mixedTransport.sent[0].text, /^\*\*Reply options\*\*/mu)
+    const mixedState = await h.store.read()
+    assert.equal(mixedState.cardActions[groupButtons[0].value.actionId as string].stateVersion, first.stateVersion)
+    assert.equal(Object.values(mixedState.cardActions).some(record => record.stateVersion === third.stateVersion), false)
+  } finally {
+    await h.close()
+  }
+})
+
+/** One escalated human decision request event. */
+function decisionEvent(
+  workspace: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      source: 'needs-decision',
+      task: '03-decide',
+      title,
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+
+test('each escalated request is its own message and keeps its own dedupe slot', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const recording = recordingTransport()
+    const notify = sender(h, recording.transport)
+    const first = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, 'hd-bbb', 1, 'Pick the release branch')
+
+    assert.equal((await notify.publish(first)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 1)
+    assert.equal(recording.sent[0]?.text, renderNotification(first, 'en'))
+    assert.match(recording.sent[0]?.text ?? '', /## Choose the write scope/u)
+
+    // A second request is a second message, not a merged progress summary.
+    assert.equal((await notify.publish(second)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 2)
+    assert.match(recording.sent[1]?.text ?? '', /## Pick the release branch/u)
+
+    // Publishing the first request again must stay suppressed: the second
+    // request's slot did not overwrite its version.
+    assert.equal((await notify.publish(first)).results[0]?.outcome, 'suppressed')
+    assert.equal(recording.sent.length, 2)
+    assert.equal((await notify.publish(second)).results[0]?.outcome, 'suppressed')
+
+    // A real update of one request sends exactly one new message.
+    const updated = decisionEvent(h.workspace, 'hd-aaa', 2, 'Choose the write scope')
+    assert.equal((await notify.publish(updated)).results[0]?.outcome, 'sent')
+    assert.equal(recording.sent.length, 3)
+    assert.match(recording.sent[2]?.text ?? '', /## Choose the write scope/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision card keeps the four-line text, the 2×2 buttons and its detail payload', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'a ready consumer turns a decision request into a card')
+    const card = message.card as {
+      config: Record<string, unknown>
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; layout?: string; actions?: Array<{ type?: string; text: { content: string }; value: Record<string, unknown> }> }>
+      body?: { elements: Array<{ tag: string; layout?: string; actions?: Array<{ type?: string; text: { content: string }; value: Record<string, unknown> }> }> }
+    }
+    assert.equal(card.header.title.content, 'Choose the write scope')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    const columns = assertEqualColumnGrid(card.body?.elements ?? card.elements, 'decision card')
+    const buttons = columnButtons(columns)
+    assert.deepEqual(buttons.map(button => button.text.content), [
+      'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    ])
+    assert.equal(buttons[0].type, 'primary')
+    assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
+    assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
+
+    assert.equal(message.text, renderNotification(event, 'en'), 'the four-line text stays the fallback')
+    assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
+    for (const deadButton of ['按建议办', '看详情', '我有其他想法', '先放着', 'See details']) {
+      assert.equal(message.text.includes(deadButton), false, 'the text fallback carries no button label')
+    }
+    const serializedCard = JSON.stringify(card)
+    for (const technical of ['03-decide', 'needs-decision', '.scratch/', 'demo']) {
+      assert.equal(serializedCard.includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'decision:hd-aaa')
+    assert.equal(records[0].detail?.task, 'demo/03-decide')
+    assert.equal(records[0].detail?.version, 1)
+    assert.equal(records[0].detail?.label, 'See details')
+    assert.equal(records[0].consumed, undefined)
+    assert.equal(records[0].detail?.sends, undefined)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a conversation decision card records no ticket number and stays a four-line message', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event: NotifyEvent = {
+      ...decisionEvent(h.workspace, 'hd-conv', 1, 'Open a separate repair ticket?'),
+      humanDecision: {
+        id: 'hd-conv',
+        version: 1,
+        sourceKind: 'conversation',
+        topic: 'open-repair-ticket',
+        title: 'Open a separate repair ticket?',
+        decide: 'Should this acceptance fix become its own repair ticket?',
+        whyNow: 'The repair would touch the integration script, outside this feature.',
+        recommendation: 'Open one repair ticket and keep this feature closed.',
+        howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      },
+    }
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.equal(message.text, renderNotification(event, 'en'))
+    assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
+    assert.ok(message.card !== undefined, 'the four-line card is still offered')
+    const serialized = JSON.stringify(message.card)
+    for (const technical of ['open-repair-ticket', 'conversation', 'demo', '.scratch/', '/Users/']) {
+      assert.equal(serialized.includes(technical), false, `${technical} stays off the conversation card`)
+    }
+    const state = await h.store.read()
+    const record = Object.values(state.cardActions)[0]
+    assert.equal(record.itemKind, 'human-decision')
+    assert.equal(record.detail?.requestId, 'hd-conv')
+    assert.equal(record.detail?.version, 1)
+    assert.equal(record.detail?.task, undefined, 'a conversation card records no ticket number')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed decision card send degrades to clean four-line text in the same delivery', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'card-then-text',
+      async send(message) {
+        sent.push(message)
+        return message.card === undefined
+          ? { delivered: true }
+          : { delivered: false, code: 'command-failed', detail: 'the interactive card was rejected' }
+      },
+    }
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(sent.length, 2, 'the card attempt and then the text fallback')
+    assert.ok(sent[0].card !== undefined)
+    assert.equal(sent[1].card, undefined, 'no buttons on the fallback message')
+    assert.equal(sent[1].text, renderNotification(event, 'en'))
+    assert.equal(sent[1].text.trimEnd().split('\n').length, 6)
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(sent[1].text.includes(deadButton), false, 'no dead button hint in the text')
+    }
+    assert.match(sent[1].idempotencyKey ?? '', /:text$/u, 'the fallback derives its own stable key')
+    assert.notEqual(sent[1].idempotencyKey, sent[0].idempotencyKey, 'the fallback is its own message')
+    assert.ok(
+      larkCliIdempotencyKey(sent[1]).length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT,
+      'the transport still emits a key within the provider limit',
+    )
+    assert.ok(warnings.some(message => /could not be delivered/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines as text/u.test(message)))
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'a card that never went out records no clickable buttons')
+    assert.equal(
+      await h.operations.needsSend(
+        key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }),
+        event.stateVersion,
+      ),
+      false,
+      'the delivered text still records the state version',
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('a decision request without a ready consumer is clean four-line text with no dead buttons', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => false },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined)
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    assert.equal(transport.sent[0].text.trimEnd().split('\n').length, 6)
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(transport.sent[0].text.includes(deadButton), false)
+    }
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no fake detail entry is recorded')
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines/u.test(message)))
+  } finally {
+    await h.close()
+  }
+})
+
+test('two decision requests never share one card, even on a coalesced send', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const first = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, 'hd-bbb', 1, 'Pick the release branch')
+    const result = await notifications.sendMany([first, second], { chatId: CHAT, threadId: THREAD }, { mode: 'coalesced' })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined, 'one message per decision; the grouped text is used')
+    assert.equal(transport.sent[0].text, renderCoalescedNotification([first, second], 'en'))
+    assert.ok(transport.sent[0].text.includes('Choose the write scope'))
+    assert.ok(transport.sent[0].text.includes('Pick the release branch'))
+    assert.deepEqual((await h.store.read()).cardActions, {})
+  } finally {
+    await h.close()
+  }
+})
+
+test('the decision message has no technical field even when the event carries one', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const recording = recordingTransport()
+    const notify = sender(h, recording.transport)
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    event.tickets = [{
+      id: '03-decide',
+      title: 'Choose the write scope',
+      execution: 'needs-decision',
+      file: `.scratch/${FEATURE}/issues/03-decide.md`,
+    }]
+    assert.equal((await notify.publish(event)).results[0]?.outcome, 'sent')
+    const text = recording.sent[0]?.text ?? ''
+    for (const technical of ['03-decide', 'superagent', 'needs-decision', '.scratch/']) {
+      assert.equal(text.includes(technical), false, `${technical} stays out of the sent body`)
+    }
+    assert.match(text, /^## Choose the write scope$/mu)
+  } finally {
+    await h.close()
+  }
+})
+
+/** One open major repair request event carrying the controller's written text. */
+function repairEvent(workspace: string, id: string, version: number, title: string): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:repair:${id}@v${version}`,
+    itemKey: `repair:${id}`,
+    tickets: [],
+    majorRepair: {
+      id,
+      version,
+      task: '06',
+      title,
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    },
+  }
+}
+/** The system-written authorization request event. */
+function authorizationEvent(workspace: string, version: number): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:hd-auth@v${version}`,
+    itemKey: 'decision:hd-auth',
+    tickets: [],
+    humanDecision: {
+      id: 'hd-auth',
+      version,
+      source: 'authorization',
+      task: 'authorization',
+      title: 'Run authorization needed',
+      decide: 'Should I authorize one run for this work now?',
+      whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+      recommendation: 'My recommendation: authorize one run so the ready work can start.',
+      howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    },
+  }
+}
+
+test('an authorization request is sent as its four-line card and deduped by id and version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = authorizationEvent(h.workspace, 1)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'the authorization request is one interactive card')
+    const card = message.card as {
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; content?: string; layout?: string; actions?: Array<{ type?: string; text: { content: string } }> }>
+      body?: { elements: Array<{ tag: string; content?: string; layout?: string; actions?: Array<{ type?: string; text: { content: string } }> }> }
+    }
+    const elements = card.body?.elements ?? card.elements
+    assert.equal(card.header.title.content, 'Run authorization needed')
+    assert.deepEqual(elements[0].content?.split('\n'), [
+      '**What you need to decide:** Should I authorize one run for this work now?',
+      '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
+      '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
+      '**How you can reply:** Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+        + '"Leave it for now" to hold.',
+    ])
+    assertEqualColumnGrid(elements, 'authorization card')
+    for (const technical of [FEATURE, '.scratch/', '/workspace/', 'superagent_', 'demo/']) {
+      assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const state = await h.store.read()
+    const records = Object.values(state.cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'decision:hd-auth')
+
+    // Repeating the same version sends nothing; a rewritten request (a new
+    // version) sends exactly one more message.
+    assert.equal((await notifications.send(event, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(
+      (await notifications.send(authorizationEvent(h.workspace, 2), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(transport.sent.length, 2)
+    assert.equal(
+      (await notifications.send(authorizationEvent(h.workspace, 2), { chatId: CHAT, threadId: THREAD })).outcome,
+      'suppressed',
+    )
+    assert.equal(transport.sent.length, 2, 'a new version is sent once, never repeatedly')
+  } finally {
+    await h.close()
+  }
+})
+test('a major repair request is one card plus its four-line text with its own click slot', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const event = repairEvent(h.workspace, 'rr-aaa', 1, 'Allow the extra write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'a written repair request reuses the decision card')
+    const card = message.card as {
+      config: Record<string, unknown>
+      header: { title: { content: string } }
+      elements: Array<{ tag: string; layout?: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }>
+      body?: { elements: Array<{ tag: string; layout?: string; actions?: Array<{ text: { content: string }; value: Record<string, unknown> }> }> }
+    }
+    assert.equal(card.header.title.content, 'Allow the extra write scope')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assertEqualColumnGrid(card.body?.elements ?? card.elements, 'the same 2x2 equal-width layout')
+    assert.equal(message.text, renderNotification(event, 'en'))
+    assert.equal(message.text.trimEnd().split('\n').length, 6)
+    // Opaque action ids are a digest of the event identity; a short task
+    // number like "06" can legitimately appear inside the hex digest.
+    const serializedCard = JSON.stringify(card).replace(/nh_[0-9a-f]+/gu, '')
+    for (const technical of ['06', 'demo', '.scratch/', 'needs-decision', 'superagent_task']) {
+      assert.equal(serializedCard.includes(technical), false, `${technical} stays off the card`)
+    }
+
+    const records = Object.values((await h.store.read()).cardActions)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].itemKind, 'human-decision')
+    assert.equal(records[0].itemKey, 'repair:rr-aaa', 'the repair source keeps its own dedupe slot')
+    assert.equal(records[0].detail?.requestId, 'rr-aaa')
+    assert.equal(records[0].detail?.task, 'demo/06')
+    assert.equal(
+      await h.operations.needsSend(
+        key(h, { eventKind: 'run.needs-human', itemKey: 'repair:rr-aaa' }),
+        event.stateVersion,
+      ),
+      false,
+      'the delivered version is recorded under the repair slot',
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('a major repair request without a ready consumer is clean four-line text with no dead buttons', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => false },
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = repairEvent(h.workspace, 'rr-aaa', 1, 'Allow the extra write scope')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(transport.sent[0].card, undefined)
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'))
+    for (const deadButton of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(transport.sent[0].text.includes(deadButton), false)
+    }
+    assert.deepEqual((await h.store.read()).cardActions, {}, 'no fake detail entry is recorded')
+    assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
+    assert.ok(warnings.some(message => /four written lines/u.test(message)),
+      'the warning names the four written lines, not the legacy 1/2/3 block')
   } finally {
     await h.close()
   }

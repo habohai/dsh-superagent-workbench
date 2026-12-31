@@ -9,9 +9,11 @@ import type { WorkspaceRunExecution, RunStateHelpers } from '../src/workspace-ru
 import { createWorkerDispatch } from '../src/workspace-run/worker-dispatch.js'
 import { createWorkerOperations } from '../src/worker-operations.js'
 import type { WorkerDispatchResult } from '../src/worker-operations.js'
-import { validateWorkerReport } from '../src/worker-report.js'
+import { parseWorkerReportOutput, validateWorkerReport } from '../src/worker-report.js'
+import { verifyReportCommits } from '../src/task-integration.js'
 import { readWorkerSessionEvidence } from '../src/worker-session-record.js'
 import { TASK_PACKET_REPORT_RULES } from '../src/task-packet-operations.js'
+import { WORKBENCH_SUBAGENT_AGENT_PRESET } from '../src/orchestrator.js'
 
 /** The settled Ticket as the Worker left it: blocked, needs-decision or failed. */
 function settledTicket(execution: string): TaskView {
@@ -205,19 +207,22 @@ function createWatchdogHarness(options: {
     output?: readonly { type: 'text'; text: string }[]
   }>
   events?: Array<{ type: string; time: number; data?: unknown }>
+  /** Fake DSH `agentPresets` service; omit it for a preset-less Host. */
+  agentPresets?: { select: () => Promise<string> }
 }) {
   const reports: Array<Record<string, unknown>> = []
   const executions: string[] = []
   const interrupts: string[] = []
   const discarded: string[] = []
-  let activationSpec: { signal: AbortSignal } | undefined
+  let activationSpec: { signal: AbortSignal; agentPreset?: string } | undefined
   const ctx = {
     logger: { warn: () => {} },
+    get: (name: string) => (name === 'agentPresets' ? options.agentPresets : undefined),
     agents: options.events === undefined
       ? { get: () => undefined }
       : { get: () => ({ session: { readEvents: async () => options.events } }) },
     subagents: {
-      startActivation: async (spec: { signal: AbortSignal }) => {
+      startActivation: async (spec: { signal: AbortSignal; agentPreset?: string }) => {
         activationSpec = spec
         return { result: options.result(spec.signal), dispose: async () => {} }
       },
@@ -304,6 +309,42 @@ test('worker.timeoutMs aborts the in-flight Worker, records blocked with elapsed
   assert.match(String(harness.reports[0]?.summary), /worker-timeout/u)
   assert.match(String(harness.reports[0]?.summary), /last progress: tool call bash/u)
   assert.match(String(harness.reports[0]?.summary), /timed out after \d+ms/u)
+})
+
+test('the Worker spawn passes the workbench agent preset when the Host composes presets', async () => {
+  const presetService = { select: async () => 'selected' }
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    agentPresets: presetService,
+    result: async () => ({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: JSON.stringify({
+        status: 'blocked',
+        artifacts: [],
+        verification: [],
+        unresolved: ['Blocked probe.'],
+        continuation: 'Needs a person.',
+      }) }],
+    }),
+  })
+
+  const result = await harness.dispatch()
+
+  assert.equal(harness.activationSpec()?.agentPreset, WORKBENCH_SUBAGENT_AGENT_PRESET,
+    'the Worker spawn explicitly selects the CUA-free workbench preset')
+  assert.equal(result.outcome, 'blocked', 'the preset deployment leaves the dispatch behavior unchanged')
+})
+
+test('a preset-less Host keeps the inherited Worker composition', async () => {
+  const harness = createWatchdogHarness({
+    timeoutMs: 0,
+    result: async () => ({ stopReason: 'completed', output: [] }),
+  })
+
+  await harness.dispatch()
+
+  assert.equal(harness.activationSpec()?.agentPreset, undefined,
+    'without an agentPresets service the spawn spec carries no agentPreset field')
 })
 
 test('worker.timeoutMs=0 disables the watchdog and a normal Worker result is unchanged', async () => {
@@ -504,6 +545,28 @@ test('a queued worktree request that completes after cancellation never dispatch
   assert.match(fixture.run.warnings.join(' '), /was cancelled \(prerequisite-dropped\)/u)
 })
 
+test('a worktree request that completes after a run stop never dispatches a Worker', async () => {
+  const fixture = createFixture('pending')
+  fixture.run.plans.set('demo/01', planFor())
+  fixture.run.stop = { reason: 'worker-timeout', taskId: 'demo/01', message: 'Worker timed out.' }
+  const request = {
+    id: 'queue-1',
+    status: 'done',
+    kind: 'worktree',
+  } as unknown as Parameters<ReturnType<typeof createWorkerDispatch>['applyWorktreeRequest']>[0]
+
+  await fixture.dispatch.applyWorktreeRequest(request, {
+    requestId: 'queue-1',
+    purpose: 'worktree',
+    taskId: 'demo/01',
+  })
+
+  assert.equal(fixture.workerCalls.length, 0, 'a stopped run dispatches no new Worker for the finished worktree')
+  assert.equal(fixture.run.stop.reason, 'worker-timeout', 'the observed stop reason is kept')
+  assert.match(fixture.run.warnings.join(' '), /finished after the run stopped \(worker-timeout\)/u)
+  assert.match(fixture.run.warnings.join(' '), /worktree, branch and scene are preserved/u)
+})
+
 test('a dispatch error caused by cancellation is recorded, not turned into a run stop', async () => {
   const fixture = createFixture('dropped', { ticket: { stage: 'ended', waitsFor: undefined } })
   const item = {
@@ -573,6 +636,140 @@ test('the Task Packet Delivery contract carries the all-skipped rule', () => {
   assert.ok(TASK_PACKET_REPORT_RULES.some(rule => (
     /8 skipped \/ 0 passed/.test(rule) && /not a verification pass/i.test(rule)
   )))
+})
+
+const EMBEDDED_REPORT = {
+  status: 'done',
+  artifacts: ['repo-a: src/task-01.ts'],
+  verification: ['node --test: 5 passed'],
+  unresolved: [],
+  continuation: 'Ready for integration.',
+}
+
+function textOutput(text: string) {
+  return [{ type: 'text' as const, text }]
+}
+
+test('a pure JSON Report is parsed exactly as before, with or without a code fence', () => {
+  const json = JSON.stringify(EMBEDDED_REPORT)
+  for (const text of [json, '```json\n' + json + '\n```', '```\n' + json + '\n```']) {
+    const parsed = parseWorkerReportOutput(textOutput(text))
+    assert.equal(parsed.ok, true, text)
+    if (parsed.ok) assert.deepEqual(parsed.report, EMBEDDED_REPORT)
+  }
+})
+
+test('a natural-language prefix before the Report is tolerated (07 "All checks" / "All accept" regressions)', () => {
+  const json = JSON.stringify(EMBEDDED_REPORT)
+  for (const text of [
+    'All checks passed and the change is ready for integration.\n\n' + json,
+    'All acceptance criteria are satisfied.\n\n' + json,
+    'All checks passed.\n\n' + json + '\n\nLet me know if you need anything else.',
+    'All accept.\n\n' + json + '\n',
+  ]) {
+    const parsed = parseWorkerReportOutput(textOutput(text))
+    assert.equal(parsed.ok, true, text)
+    if (parsed.ok) {
+      assert.equal(parsed.report.status, 'done')
+      assert.deepEqual(parsed.report.verification, EMBEDDED_REPORT.verification)
+    }
+  }
+})
+
+test('a Markdown-fenced Report surrounded by prose is extracted and validated', () => {
+  const text = 'Here is the final Report.\n\n```json\n'
+    + JSON.stringify(EMBEDDED_REPORT)
+    + '\n```\n\nThat concludes the Task.'
+  const parsed = parseWorkerReportOutput(textOutput(text))
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.deepEqual(parsed.report, EMBEDDED_REPORT)
+})
+
+test('several top-level JSON objects: the last one is the Report and nested objects are not candidates', () => {
+  const earlier = { ...EMBEDDED_REPORT, continuation: 'Earlier draft.' }
+  const last = { ...EMBEDDED_REPORT, continuation: 'Final Report.' }
+  const text = 'Earlier draft: ' + JSON.stringify(earlier)
+    + '\n\nExample config: {"a":{"b":1}}\n\nFinal answer:\n' + JSON.stringify(last)
+  const parsed = parseWorkerReportOutput(textOutput(text))
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.equal(parsed.report.continuation, 'Final Report.')
+})
+
+test('the last top-level object is validated and an earlier valid Report is never substituted', () => {
+  const parsed = parseWorkerReportOutput(textOutput(
+    JSON.stringify(EMBEDDED_REPORT) + '\n\nTrailing note: {"note":"not a Report"}',
+  ))
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.reason, /unexpected field "note"/u)
+})
+
+test('braces inside JSON strings and nested objects do not break the extraction walk', () => {
+  const report = {
+    ...EMBEDDED_REPORT,
+    artifacts: ['repo-a: src/{widget}.ts'],
+    unresolved: ['A note with } and { braces.'],
+  }
+  const parsed = parseWorkerReportOutput(textOutput(
+    'Note: {"example":{"nested":true}}\n\n' + JSON.stringify(report),
+  ))
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.equal(parsed.report.artifacts[0], 'repo-a: src/{widget}.ts')
+})
+
+test('malformed, missing or empty JSON still fails with a readable reason', () => {
+  const malformed = parseWorkerReportOutput(textOutput(
+    'All checks passed.\n\n{"status":"done","artifacts":[',
+  ))
+  assert.equal(malformed.ok, false)
+  if (!malformed.ok) assert.match(malformed.reason, /not valid JSON/u)
+
+  const proseOnly = parseWorkerReportOutput(textOutput('The work is finished; trust me.'))
+  assert.equal(proseOnly.ok, false)
+  if (!proseOnly.ok) assert.match(proseOnly.reason, /not valid JSON/u)
+
+  const empty = parseWorkerReportOutput([])
+  assert.equal(empty.ok, false)
+  if (!empty.ok) assert.match(empty.reason, /contains no Report JSON/u)
+})
+
+test('extraction does not relax the Report schema or the needs/status rules', () => {
+  const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['invalid status', { ...EMBEDDED_REPORT, status: 'complete' }, /status must be one of/u],
+    ['invalid needs value', { ...EMBEDDED_REPORT, needs: ['maybe'] }, /needs\[0\] must be one of/u],
+    ['needs conflicting with done', { ...EMBEDDED_REPORT, needs: ['answer'] }, /conflicts with Report status/u],
+    ['non-array verification', { ...EMBEDDED_REPORT, verification: 'all good' }, /verification must be an array/u],
+    ['unexpected field', { ...EMBEDDED_REPORT, extra: true }, /unexpected field/u],
+  ]
+  for (const [label, value, reason] of cases) {
+    const parsed = parseWorkerReportOutput(textOutput('Prose.\n\n' + JSON.stringify(value)))
+    assert.equal(parsed.ok, false, label)
+    if (!parsed.ok) assert.match(parsed.reason, reason, label)
+  }
+  const missing = { ...EMBEDDED_REPORT } as Record<string, unknown>
+  delete missing.artifacts
+  const parsed = parseWorkerReportOutput(textOutput('Prose.\n\n' + JSON.stringify(missing)))
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.reason, /artifacts must be an array/u)
+})
+
+test('a prose-wrapped done Report without commits still fails the commit gate', async () => {
+  const parsed = parseWorkerReportOutput(textOutput(
+    'All checks passed.\n\n' + JSON.stringify(EMBEDDED_REPORT),
+  ))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.report.commits, undefined, 'extraction never invents commit evidence')
+  const gate = await verifyReportCommits({
+    commits: parsed.report.commits ?? [],
+    repos: [],
+    runner: {
+      run: async () => {
+        throw new Error('an empty commit list is refused before any git command runs')
+      },
+    },
+  })
+  assert.equal(gate.ok, false)
+  assert.match(gate.problems.join(' '), /the done Report lists no commits in commits/u)
 })
 
 

@@ -13,6 +13,7 @@ import {
   runPlan,
   scriptedWorker,
   ticketBody,
+  waitFor,
 } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -21,6 +22,35 @@ const RUN_TOOL = 'superagent_run'
 const CONTEXT_TOOL = 'superagent_context'
 const REVIEW_TOOL = 'superagent_review'
 const REVIEW_HEADING = '# Read-only auxiliary review'
+const DELIVERY_WAKE_MARKER = 'SUPERAGENT_DELIVERY_SUMMARY'
+const DELIVERY_WAKE_FEATURE_PREFIX = 'SUPERAGENT_DELIVERY_SUMMARY_FEATURE '
+/** Host service the delivery-summary write re-observes through. */
+const NOTIFY_OBSERVER_SERVICE = 'superagentNotifyObserver'
+
+/**
+ * Delivery-summary wake messages the Host queued to a Domain Lead Session.
+ *
+ * The real Host delivers the wake as a Host-authored user message (its source is
+ * the plugin's `superagent-delivery-wake`), so the scripted model sees it in the
+ * turn's message list. A message stays in the history of every later turn, so
+ * count it once by its exact text.
+ */
+const deliveryWakes = []
+const seenDeliveryWakes = new Set()
+
+function noteDeliveryWakes(options) {
+  for (const message of options.messages ?? []) {
+    if (message.role !== 'user') continue
+    const blocks = typeof message.content === 'string'
+      ? [{ type: 'text', text: message.content }]
+      : message.content ?? []
+    const text = blocks.filter(block => block?.type === 'text').map(block => block.text).join('')
+    if (!text.includes(DELIVERY_WAKE_MARKER)) continue
+    if (seenDeliveryWakes.has(text)) continue
+    seenDeliveryWakes.add(text)
+    deliveryWakes.push(text)
+  }
+}
 
 /** A complete finding-task draft: a review ticket missing any field is refused. */
 function findingTask(title, overrides = {}) {
@@ -31,6 +61,53 @@ function findingTask(title, overrides = {}) {
     acceptance: ['The finding is resolved and covered by a test.'],
     ...overrides,
   }
+}
+
+/** The retired generic finalisation wording that the closeout must not use. */
+const OLD_FINALISATION_WORDING = /OK to finalise|explicit yes|after human approval|explicitly approves|explicitly says they are OK/i
+
+/**
+ * Assert one closeout `nextActions` entry states the marked explicit decision
+ * question for finalising drafts: the tickets it lists, the two options, the
+ * non-consent cases, the draft-only transition's separation from run
+ * authorization, and the persistent-decision entry that stays separate.
+ */
+function assertMarkedFinalisationGuidance(action, ticketIds, label) {
+  assert.ok(action.includes('ask_user_question'), `${label}: names the native ask_user_question`)
+  assert.ok(action.includes('[DL-DECISION]'), `${label}: names the canonical [DL-DECISION] marker`)
+  assert.match(action, /accepted localized marker at the start of the header/, `${label}: accepts a localized marker`)
+  for (const id of ticketIds) {
+    assert.ok(action.includes(id), `${label}: lists the ticket ${id} to finalise`)
+  }
+  assert.ok(action.includes('「定稿」'), `${label}: offers the explicit 「定稿」 choice`)
+  assert.ok(action.includes('「先放着」'), `${label}: offers the 「先放着」 choice`)
+  assert.match(action, /Only after the human explicitly selects or answers 「定稿」/, `${label}: requires an explicit 「定稿」`)
+  assert.match(action, /superagent_task action set_execution/, `${label}: names the set_execution transition`)
+  assert.match(action, /state pending/, `${label}: moves the listed tickets to pending`)
+  assert.match(
+    action,
+    /choosing 「先放着」, silence, a skip, an unanswered or timed-out question, or time passing is not consent/,
+    `${label}: every non-consent case (leave-for-now, silence, skip, timeout, time passing) is named`,
+  )
+  assert.match(action, /stay draft/, `${label}: the tickets stay draft without an explicit 「定稿」`)
+  assert.match(
+    action,
+    /Finalising only moves draft to pending and is separate from run authorization/,
+    `${label}: finalising is only draft -> pending and separate from run authorization`,
+  )
+  assert.match(
+    action,
+    /never includes \/workspace-dispatch, a dispatch choice, or an authorization question/,
+    `${label}: the finalisation question excludes dispatch and authorization`,
+  )
+  assert.match(action, /request_human_decision/, `${label}: persistent human decisions still use request_human_decision`)
+  assert.match(
+    action,
+    /existing Feishu authorization\/decision cards/,
+    `${label}: persistent human decisions still use the existing cards`,
+  )
+  assert.match(action, /never through the finalisation question/, `${label}: persistent decisions stay out of the finalisation question`)
+  assert.doesNotMatch(action, OLD_FINALISATION_WORDING, `${label}: the retired generic wording is gone`)
 }
 
 let host
@@ -98,6 +175,7 @@ function registerAdapter(provider, handler) {
 
 function providerHandler({ worker = scriptedWorker(), reviewer } = {}) {
   return async function* handler(options) {
+    noteDeliveryWakes(options)
     const text = promptText(options)
     if (text.includes(REVIEW_HEADING)) {
       if (reviewer === undefined) throw new Error('the test was not prepared for an auxiliary reviewer turn')
@@ -529,15 +607,25 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.ok(value.closeout.unresolved.some(item => item.includes(findings[1])))
   assert.ok(value.closeout.nextActions.some(action => /new Task|finding|review/i.test(action)))
   assert.ok(value.closeout.nextActions.some(action => /PR|merge/i.test(action)))
-  const finaliseAction = value.closeout.nextActions.find(action => action.includes('set_execution'))
-  assert.ok(finaliseAction, 'the finding-task nextActions tell the Domain Lead how to finalise the draft Tasks')
-  assert.match(finaliseAction, /draft Tasks \(demo\/02, demo\/03\)/)
-  assert.match(finaliseAction, /asks? the human whether those tickets are OK to finalise/,
-    'the nextActions tell the Domain Lead to ask the human before finalising')
-  assert.match(finaliseAction, /only after an explicit yes/,
-    'the nextActions finalise the draft Tasks only after explicit human approval')
-  assert.match(finaliseAction, /state pending/)
-  assert.match(finaliseAction, /\/workspace-dispatch/)
+  const finaliseActions = value.closeout.nextActions.filter(action => action.includes('set_execution'))
+  assert.equal(finaliseActions.length, 2,
+    'both the leftover-draft and the finding-task nextActions tell the Domain Lead how to finalise drafts')
+  const draftFinaliseAction = finaliseActions.find(action => action.includes('Finalise the draft Tasks (demo/02, demo/03)'))
+  assert.ok(draftFinaliseAction, 'the draft nextAction lists both finding Tasks still draft')
+  assertMarkedFinalisationGuidance(draftFinaliseAction, ['demo/02', 'demo/03'], 'finding Tasks listed as drafts')
+  const findingFinaliseAction = finaliseActions.find(action => action.includes('The new finding Tasks (demo/02, demo/03)'))
+  assert.ok(findingFinaliseAction, 'the finding-task nextAction lists both new finding Tasks')
+  assert.match(findingFinaliseAction, /start as drafts and stay draft until the human explicitly selects or answers 「定稿」/,
+    'the finding Tasks stay draft until an explicit 「定稿」')
+  assertMarkedFinalisationGuidance(findingFinaliseAction, ['demo/02', 'demo/03'], 'review-generated finding Tasks')
+  for (const action of value.closeout.nextActions) {
+    assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+  }
+  for (const taskId of ['demo/02', 'demo/03']) {
+    const stillDraft = tasks.find(candidate => candidate.id === taskId)
+    assert.equal(stillDraft?.execution, 'draft', `${taskId} is not finalised by the review or by silence`)
+    assert.equal(stillDraft?.ready, false, `${taskId} does not become ready without an explicit 「定稿」`)
+  }
   assert.deepEqual(
     value.closeout.excludedDrafts.map(draft => draft.number).sort(),
     ['02', '03'],
@@ -778,6 +866,18 @@ test('a leftover draft ticket does not block the overall review and is listed wi
   assert.deepEqual(status.result.value.unfinalisedTaskIds, ['demo/02'])
   assert.deepEqual(status.result.value.closeout.excludedDrafts.map(draft => draft.number), ['02'])
   assert.equal(status.result.value.tasks.find(task => task.id === 'demo/02')?.finalised, false)
+  const leftoverDraftAction = status.result.value.closeout.nextActions
+    .find(action => action.includes('Finalise the draft Tasks (demo/02)'))
+  assert.ok(leftoverDraftAction, 'the leftover draft is an explicit closeout next action')
+  assertMarkedFinalisationGuidance(leftoverDraftAction, ['demo/02'], 'leftover draft closeout')
+  for (const action of status.result.value.closeout.nextActions) {
+    assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+  }
+  assert.equal(
+    status.result.value.tasks.find(task => task.id === 'demo/02')?.execution,
+    'draft',
+    'a draft left alone by the human stays draft',
+  )
 
   const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
   assert.equal(recorded.isError, false, recorded.text)
@@ -828,11 +928,18 @@ test('an all-draft feature is refused with a readable no-finalised reason', asyn
   assert.deepEqual([...status.result.value.unfinalisedTaskIds].sort(), ['demo/01', 'demo/02'])
   assert.match(status.result.value.message, /no finalised Task tickets/)
   assert.doesNotMatch(status.result.value.message, /Not done:/)
+  const allDraftAction = status.result.value.closeout.nextActions.find(action => action.includes('Finalise at least one draft'))
+  assert.ok(allDraftAction, 'the all-draft closeout tells the Domain Lead how to finalise at least one draft')
+  assertMarkedFinalisationGuidance(allDraftAction, ['demo/01', 'demo/02'], 'all-draft closeout')
+  for (const action of status.result.value.closeout.nextActions) {
+    assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no all-draft closeout next action uses the retired generic wording')
+  }
 
   const refused = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
   assert.equal(refused.isError, true)
   assert.match(refused.text, /no finalised Task tickets/i)
   assert.doesNotMatch(refused.text, /Not done:/i, 'the reason is unfinalised, not unfinished')
+  assertMarkedFinalisationGuidance(refused.text, ['demo/01', 'demo/02'], 'no-finalised-tasks review refusal')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false)
 })
 
@@ -1201,4 +1308,119 @@ test('a findings review never converges a stopped verification-failed run', asyn
     findings.result.value.closeout.unresolved.some(item => /Last run stopped \(verification-failed/u.test(item)),
     `the stopped run is not silently hidden: ${findings.text}`,
   )
+})
+
+test('a pass review wakes the Workspace Domain Lead once to write the missing delivery summary', async () => {
+  const seen = deliveryWakes.length
+  const provider = nextProvider('delivery-wake')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-delivery-wake', provider)
+
+  // A second Workspace with its own bound Domain Lead: it must never receive
+  // this feature's delivery request.
+  const otherProvider = nextProvider('delivery-wake-other')
+  const otherCalls = registerAdapter(otherProvider, providerHandler({ worker: scriptedWorker() }))
+  await createBoundWorkspace('review-delivery-wake-other', otherProvider)
+
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(recorded.isError, false, recorded.text)
+  await waitFor(() => deliveryWakes.length === seen + 1, 'the delivery-summary wake')
+  const wake = deliveryWakes[seen]
+  assert.equal(wake.split('\n')[0], DELIVERY_WAKE_MARKER)
+  assert.match(wake, /superagent_workspace action set-delivery-summary/u)
+  assert.match(wake, /feature demo/u)
+  const featureLine = wake.split('\n')[1]
+  assert.ok(featureLine.startsWith(DELIVERY_WAKE_FEATURE_PREFIX))
+  assert.deepEqual(JSON.parse(featureLine.slice(DELIVERY_WAKE_FEATURE_PREFIX.length)), {
+    workspace,
+    feature: 'demo',
+    cycle: 1,
+    reviewFile: '.scratch/demo/reviews/code-review.md',
+  })
+  assert.equal(
+    otherCalls.some(options => promptText(options).includes(DELIVERY_WAKE_MARKER)),
+    false,
+    'the other Workspace Domain Lead never receives this delivery request',
+  )
+
+  // A repeated review record is the same feature / review cycle: at most one
+  // wake, even though the review write path reaches the wake again.
+  const retry = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(retry.isError, false, retry.text)
+  assert.equal(retry.result.value.alreadyRecorded, true)
+  await agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, seen + 1, 'the same review cycle is woken once')
+
+  // The Domain Lead then writes the title and sentence through the existing
+  // entry point: the wake is never repeated and the existing delivery
+  // observation still runs exactly once for that write.
+  const observer = ctx.get(NOTIFY_OBSERVER_SERVICE)
+  assert.ok(observer, 'the plugin installs the notification observer')
+  const observations = []
+  const rawObserve = observer.observe
+  observer.observe = function (observedWorkspace, observedFeature) {
+    observations.push({ workspace: observedWorkspace, feature: observedFeature })
+    return rawObserve.call(this, observedWorkspace, observedFeature)
+  }
+  try {
+    const written = await callTool(ctx, agent, WORKSPACE_TOOL, {
+      action: 'set-delivery-summary',
+      feature: 'demo',
+      title: 'Build header delivered',
+      summary: 'The header build is done and integrated.',
+    })
+    assert.equal(written.isError, false, written.text)
+    assert.equal(written.result.value.deliverySummary.title, 'Build header delivered')
+    await waitFor(
+      () => observations.length === 1,
+      'the existing delivery observation after the summary write',
+    )
+    assert.deepEqual(observations[0], { workspace, feature: 'demo' })
+  } finally {
+    observer.observe = rawObserve
+  }
+  await agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, seen + 1, 'writing the summary never wakes the Domain Lead again')
+})
+
+test('findings and an existing delivery summary never wake the Domain Lead for delivery text', async () => {
+  const findingsStart = deliveryWakes.length
+  const findingsProvider = nextProvider('delivery-wake-findings')
+  registerAdapter(findingsProvider, providerHandler({ worker: scriptedWorker() }))
+  const findingsRun = await createBoundWorkspace('review-delivery-wake-findings', findingsProvider)
+  await writeTicket(findingsRun.workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(findingsRun.agent, 'demo', ['01'])
+  const findings = await callTool(ctx, findingsRun.agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The overall review recorded one gap.',
+    findings: ['The header validation is missing.'],
+  }))
+  assert.equal(findings.isError, false, findings.text)
+  await findingsRun.agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, findingsStart, 'a findings verdict asks for no delivery text')
+
+  const summaryStart = deliveryWakes.length
+  const summaryProvider = nextProvider('delivery-wake-summary')
+  registerAdapter(summaryProvider, providerHandler({ worker: scriptedWorker() }))
+  const summaryRun = await createBoundWorkspace('review-delivery-wake-summary', summaryProvider)
+  await writeTicket(summaryRun.workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(summaryRun.agent, 'demo', ['01'])
+  const written = await callTool(ctx, summaryRun.agent, WORKSPACE_TOOL, {
+    action: 'set-delivery-summary',
+    feature: 'demo',
+    title: 'Build header delivered',
+    summary: 'The header build is done and integrated.',
+  })
+  assert.equal(written.isError, false, written.text)
+  const recorded = await callTool(ctx, summaryRun.agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(recorded.isError, false, recorded.text)
+  await summaryRun.agent.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(deliveryWakes.length, summaryStart, 'a feature that already has delivery text is never woken')
 })

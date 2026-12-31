@@ -24,6 +24,17 @@
  * every other Session receives the role marker alone. It never falls back to
  * the `superagent-authority` status / options command, because that command
  * would add two command records to the Session timeline.
+ *
+ * `controller-feishu-binding-status` is the controller Feishu channel's
+ * binding read: it returns the exact payload of the `superagent-workspace`
+ * command action of the same name (the configured dedicated-bot profile, the
+ * persisted binding, the discovery candidates and their readable failure) and
+ * keeps that command's admission - only the current Portfolio Controller's
+ * live Session may read, a subagent origin is refused and no Agent is ever
+ * created. It takes no request field, so opening the panel reads the binding
+ * without adding a command record to the Session timeline. The bind, rebind
+ * and unbind writes stay on the command bridge; this channel accepts no write
+ * action.
  */
 
 import type { FeatureFlag, FeatureStage, FeatureStateCounts } from './feature-state.js'
@@ -335,6 +346,7 @@ export const WORKSPACE_PANEL_READ_ACTIONS = [
   'state',
   'notify-status',
   'notify-quiet-hours',
+  'controller-feishu-binding-status',
 ] as const
 
 /** One read the panel may make through the remote route. */
@@ -348,6 +360,11 @@ export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[numbe
  * its optional feature filter and an optional explicit conversation. The
  * read route grants the same Workspace / role admission as the command, so a
  * Client cannot widen its scope by using the read channel.
+ *
+ * `controller-feishu-binding-status` is global to the controller role rather
+ * than to one Workspace, so it accepts none of these fields: the Host reads the
+ * acting Session from `sessionId` alone, exactly like the command, whose only
+ * optional field (`chatId`) belongs to the bind write and never to this read.
  */
 export interface WorkspacePanelReadRequest {
   action: WorkspacePanelReadAction

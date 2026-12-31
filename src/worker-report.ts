@@ -2,7 +2,13 @@
  * Structured Worker Report contract.
  *
  * A Worker submits its Report as one JSON object in the final assistant
- * message. The JSON schema describes the Report shape; this module adds the
+ * message. The message may wrap that object in natural-language prose or a
+ * markdown code fence: the Worker reader takes the LAST syntactically valid
+ * top-level JSON object and then applies the same strict schema and business
+ * rules. Fields are never relaxed: `status`, `artifacts`, `verification`,
+ * `commits` and `needs` must still be valid.
+ *
+ * The JSON schema describes the Report shape; this module adds the
  * business rules the schema cannot express: `done` requires non-empty
  * verification evidence from checks that actually ran, all-skipped evidence
  * (for example Playwright `8 skipped / 0 passed`) is not a verification pass,
@@ -195,9 +201,11 @@ export type FinalAssistantJson =
   | { ok: false; reason: string }
 
 /**
- * Read the single JSON object the Worker or reviewer must put in its final
- * assistant message. Text blocks are joined in order; optional surrounding
- * markdown code fences are removed, but prose around the JSON is not accepted.
+ * Read a final assistant message whose whole text is one JSON object (or one
+ * optional markdown code fence around it). Text blocks are joined in order.
+ * This strict reader is what the auxiliary reviewer uses; Worker reports may
+ * additionally surround the object with prose and go through
+ * `parseWorkerReportOutput`, which extracts the last valid top-level object.
  * @param output - the child's final assistant output blocks.
  * @returns the parsed JSON value or a human-readable invalidity reason.
  */
@@ -217,15 +225,94 @@ export function parseFinalAssistantJsonOutput(output: readonly ContentBlock[]): 
 }
 
 /**
+ * One syntactically valid top-level JSON object found in a message.
+ * `start` is the offset of its opening brace and `end` the offset just past
+ * its closing brace.
+ */
+interface EmbeddedJsonObject {
+  start: number
+  end: number
+  value: unknown
+}
+
+/**
+ * Locate the syntactically valid top-level JSON objects in one message.
+ *
+ * The scan is a string-aware brace walk, not a regular expression, so braces
+ * inside JSON strings never end a candidate early. A candidate that parses as
+ * JSON and is nested inside another parsed candidate is dropped, leaving only
+ * the outer object. Invalid candidates are skipped so a later valid object can
+ * still be found. Only `JSON.parse` runs: nothing is evaluated and no source
+ * other than the given message text is read.
+ * @param text - the Worker's final assistant text.
+ * @returns valid top-level objects in document order.
+ */
+function topLevelJsonObjects(text: string): EmbeddedJsonObject[] {
+  const found: EmbeddedJsonObject[] = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor)
+    if (start === -1) break
+    let next = start + 1
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (char === '\\') escaped = true
+        else if (char === '"') inString = false
+        continue
+      }
+      if (char === '"') {
+        inString = true
+        continue
+      }
+      if (char === '{') {
+        depth += 1
+        continue
+      }
+      if (char !== '}') continue
+      depth -= 1
+      if (depth !== 0) continue
+      try {
+        found.push({ start, end: index + 1, value: JSON.parse(text.slice(start, index + 1)) as unknown })
+        // A valid object already covers everything nested inside it.
+        next = index + 1
+      } catch {
+        // Not valid JSON at this position; keep scanning inside and after it.
+      }
+      break
+    }
+    cursor = next
+  }
+  return found.filter(candidate => !found.some(other => (
+    other.start <= candidate.start
+    && candidate.end <= other.end
+    && (other.start < candidate.start || other.end > candidate.end)
+  )))
+}
+
+/**
  * Parse the Worker Report JSON from the final assistant output and apply the
- * Task Packet Report rules. An empty, non-JSON, or invalid Report is rejected.
+ * Task Packet Report rules. A pure JSON message (optionally fenced) is parsed
+ * exactly as before. Otherwise the LAST syntactically valid top-level JSON
+ * object in the message is taken, so a Report may be wrapped in prose or a
+ * code fence; that object still goes through the original strict validation.
+ * If several top-level objects exist the last one is the Report and is never
+ * silently replaced by an earlier one when it fails validation. When no valid
+ * object exists the strict reader's readable reason is returned.
  * @param output - the Worker's final assistant output blocks.
  * @returns the normalized Report or a human-readable invalidity reason.
  */
 export function parseWorkerReportOutput(output: readonly ContentBlock[]): WorkerReportValidation {
   const parsed = parseFinalAssistantJsonOutput(output)
-  if (!parsed.ok) return parsed
-  return validateWorkerReport(parsed.value)
+  if (parsed.ok) return validateWorkerReport(parsed.value)
+  const text = extractTextContent(output, { trim: true }).trim()
+  const embedded = text === '' ? undefined : topLevelJsonObjects(text).at(-1)
+  if (embedded === undefined) return parsed
+  return validateWorkerReport(embedded.value)
 }
 
 /**

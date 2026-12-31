@@ -8,11 +8,13 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { FEATURE_DEPENDENCY_STATES } from './feature-schedulability.js'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
   PORTFOLIO_CONTROLLER_ACTIONS,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  isActiveFeatureDirectory,
   isPortfolioControllerSession,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
@@ -57,6 +59,26 @@ export function selectRepairLedgerRequests(
     .sort((left, right) => (
       right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id)
     ))
+}
+
+/**
+ * Narrow ledger rows to requests of existing, unarchived features.
+ *
+ * The repair-request ledger is durable history and is never rewritten here:
+ * this filters only the read view, so a request whose feature was archived or
+ * whose feature directory was deleted stays in the ledger but is no longer
+ * returned by the default `repair_requests` action.
+ * @param requests - already selected ledger rows.
+ * @returns the rows whose feature directory exists and carries no archive marker.
+ */
+export async function selectActiveRepairRequests(
+  requests: readonly RepairRequest[],
+): Promise<RepairRequest[]> {
+  const active: RepairRequest[] = []
+  for (const request of requests) {
+    if (await isActiveFeatureDirectory(request.workspace, request.feature)) active.push(request)
+  }
+  return active
 }
 
 /** Readable one-line summary of the ledger rows returned by the read action. */
@@ -112,6 +134,51 @@ const PORTFOLIO_SCHEDULABILITY_PROBLEM_SCHEMA = {
   },
 } as const
 
+/**
+ * One provider behind a feature dependency verdict (`FeatureDependencyProvider`).
+ * `archived` / `reviewed` are present only when true; the progress counters are
+ * always present.
+ */
+const PORTFOLIO_DEPENDENCY_PROVIDER_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    feature: { type: 'string', required: true },
+    archived: { type: 'boolean' },
+    done: { type: 'number', required: true },
+    total: { type: 'number', required: true },
+    reviewed: { type: 'boolean' },
+  },
+} as const
+
+/** The one structured wait condition, present exactly for a waiting verdict. */
+const PORTFOLIO_DEPENDENCY_WAITING_ON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    ref: { type: 'string', required: true },
+  },
+} as const
+
+/**
+ * The derived same-Workspace feature dependency behind a schedulability
+ * verdict (`FeatureDependencyStatus`). `state` is always present; `providers`
+ * accompanies `satisfied` / `waiting`, `path` a `cycle`, `ref` an `unresolved`
+ * or `cross-workspace` declaration, and `waitingOn` a `waiting` verdict.
+ */
+const PORTFOLIO_DEPENDENCY_STATUS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    state: { type: 'string', required: true, enum: FEATURE_DEPENDENCY_STATES },
+    providers: { type: 'array', items: PORTFOLIO_DEPENDENCY_PROVIDER_SCHEMA },
+    path: { type: 'array', items: { type: 'string' } },
+    ref: { type: 'string' },
+    waitingOn: PORTFOLIO_DEPENDENCY_WAITING_ON_SCHEMA,
+  },
+} as const
+
 const PORTFOLIO_SCHEDULABILITY_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -121,6 +188,7 @@ const PORTFOLIO_SCHEDULABILITY_SCHEMA = {
     reason: { type: 'string', required: true },
     nextStep: { type: 'string', required: true },
     problems: { type: 'array', items: PORTFOLIO_SCHEDULABILITY_PROBLEM_SCHEMA },
+    dependency: PORTFOLIO_DEPENDENCY_STATUS_SCHEMA,
   },
 } as const
 
@@ -173,6 +241,18 @@ const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
     requestedBy: { type: 'string', required: true },
     cause: { type: 'string' },
     files: { type: 'array', items: { type: 'string' } },
+    human: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        title: { type: 'string', required: true },
+        decide: { type: 'string', required: true },
+        whyNow: { type: 'string', required: true },
+        recommendation: { type: 'string', required: true },
+        howToReply: { type: 'string', required: true },
+        version: { type: 'number', required: true },
+      },
+    },
     settledAt: { type: 'string' },
     settledBy: { type: 'string' },
     resolution: { type: 'string' },
@@ -388,7 +468,7 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
 } as const
 
 /** English tail documenting the repair-request action. */
-const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
+export const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
   + 'Action "repair_requests" reads the repair-request ledger (read-only) across Workspaces, optionally filtered '
   + 'by an explicit workspace root and requestStatus (open / accepted / rejected / stale); it returns the records '
   + 'so the controller can see a settled request without reading the file, and it never writes or settles anything. '
@@ -397,19 +477,27 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
   + 'risk (routine or major), phenomenon, evidence and suggestion. It dedupes on (workspace, feature, task, kind) '
   + 'and refreshes the existing open request instead of adding a row. A routine request only records open; a major '
   + 'request also produces a need_you row marked as needing approval and never enters any execution queue until a '
-  + 'human explicitly approves it. The controller may create open only; accepted / rejected / stale belong to the '
-  + 'owning Workspace Domain Lead. It writes repair-requests.json and never edits a ticket, file or code.'
+  + 'human explicitly approves it. For a major request also pass humanTitle, humanDecide, humanWhyNow, '
+  + 'humanRecommendation and humanHowToReply: the written plain-language title plus the four lines that become the '
+  + 'single human notification of that open request (never a directory, ticket id, Worker, UUID, raw error or tool '
+  + 'name). Omitting them records the request without notifying anyone; a routine request never notifies. Settling '
+  + 'the request stops the notification, and a card click is only a conversation reply, never an approval. The '
+  + 'controller may create open only; accepted / rejected / stale belong to the owning Workspace Domain Lead. It '
+  + 'writes repair-requests.json and never edits a ticket, file or code.'
 
 /** Chinese tail documenting the repair-request action. */
-const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
+export const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
   + 'action "repair_requests" 只读读取跨 Workspace 的修复请求台账，可用显式 workspace 根路径与 requestStatus'
   + '（open / accepted / rejected / stale）过滤；它返回记录，让总控不必读文件也能看到已结算的请求，绝不写或结算任何东西。'
   + 'action "requestRepair" 为所属 Workspace 的领域主责留下一条结构化修复请求：'
   + 'workspace、feature、task、kind（ticket / spec / docs / conflict / config / authorization / refactor / branch）、'
   + 'risk（routine 或 major）、phenomenon、evidence 与 suggestion。它按 (workspace, feature, task, kind) 去重，'
   + '同键再来会刷新现有 open 请求而不是新增条目。routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，'
-  + '且在人类明确批准前绝不进入任何执行队列。总控只能创建 open；accepted / rejected / stale 只能由所属 Workspace '
-  + '的领域主责写。它写 repair-requests.json，绝不改票、改文件或改代码。'
+  + '且在人类明确批准前绝不进入任何执行队列。major 请求还要传 humanTitle、humanDecide、humanWhyNow、'
+  + 'humanRecommendation 与 humanHowToReply：这组人话标题 + 四行就是该 open 请求唯一一条人类通知的全部内容'
+  + '（绝不出现目录名、票号、Worker、UUID、报错原文或工具名）。不写这组字段仍会记台账，但不会通知任何人；'
+  + 'routine 请求永远不通知。请求结算或关闭后不再通知；卡片按钮只是对话回复，绝不等于批准。总控只能创建 open；'
+  + 'accepted / rejected / stale 只能由所属 Workspace 的领域主责写。它写 repair-requests.json，绝不改票、改文件或改代码。'
 
 /** English description of the Portfolio Controller scheduling tool (base text). */
 const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
@@ -431,6 +519,29 @@ const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persi
 
 /** Chinese text for the Portfolio Controller scheduling tool description. */
 export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径与 owner（human 或 domain-lead）过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）；每行带当前 ready、planRequired（每个需要 Task Packet 输入的 pending Task）与 runTriggers（该 feature 为什么还需要一次 run），delegate 前按它重读当前前沿，不要只信自动调度唤醒的 ready 快照。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的领域主责，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且需要一次 run（有 ready 票、有待集成 review 票，或有验证失败的 blocked 票；后两种用空计划），并按当前 status.planRequired 前沿组 plan；delegate 会重读该前沿，缺 pending Task 的 plan 在签发 grant 或改动批次条目前以 plan-stale 拒绝。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通领域主责都会被拒绝。"
+
+/**
+ * Whether the model supplied any part of a repair request's human text.
+ *
+ * The five values are all-or-nothing: passing only some of them lets
+ * `normalizeRepairRequestHuman` refuse the call with a readable reason instead
+ * of silently persisting a half-written notification.
+ * @param args - validated `requestRepair` arguments.
+ * @returns true when at least one written field is present.
+ */
+function humanTextProvided(args: {
+  humanTitle?: string
+  humanDecide?: string
+  humanWhyNow?: string
+  humanRecommendation?: string
+  humanHowToReply?: string
+}): boolean {
+  return args.humanTitle !== undefined
+    || args.humanDecide !== undefined
+    || args.humanWhyNow !== undefined
+    || args.humanRecommendation !== undefined
+    || args.humanHowToReply !== undefined
+}
 
 /**
  * Register the Portfolio Controller scheduling tool.
@@ -534,6 +645,41 @@ export function registerPortfolioControllerTools(
         description: localizeHostText(ctx,
           'Optional files or modules involved in the repair request, used to find earlier records by write scope. May be empty; entries must be non-empty single-line paths.',
           '修复请求涉及的文件或模块，用于按写范围检索同类历史。允许为空；每个条目必须是非空单行路径。',
+        ),
+      },
+      humanTitle: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Plain-language title of the human notification for a major repair request (required together with the four human lines). It is the message heading, so never put a directory, ticket id, Worker, UUID, raw error or tool name in it.',
+          'major 修复请求的人类通知标题（与四行一起必填）。它会是消息标题，所以绝不要写目录名、票号、Worker、UUID、报错原文或工具名。',
+        ),
+      },
+      humanDecide: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Line 1 of the human notification: what the person must decide. One line, plain language.',
+          '人类通知第 1 行：要你决定什么。一行、人话。',
+        ),
+      },
+      humanWhyNow: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Line 2 of the human notification: why this needs the person now. One line, plain language.',
+          '人类通知第 2 行：为什么现在需要你。一行、人话。',
+        ),
+      },
+      humanRecommendation: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Line 3 of the human notification: your recommendation. One line, plain language; it is a suggestion the person may decline.',
+          '人类通知第 3 行：我的建议。一行、人话；只是建议，人可以拒绝。',
+        ),
+      },
+      humanHowToReply: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Line 4 of the human notification: how the person can reply, at most three options.',
+          '人类通知第 4 行：你可以怎么回，最多三个选项。',
         ),
       },
       evidence: {
@@ -687,10 +833,13 @@ export function registerPortfolioControllerTools(
           )
         }
         const state = await ledgerStore.read()
-        const requests = selectRepairLedgerRequests(Object.values(state.requests), {
+        const selected = selectRepairLedgerRequests(Object.values(state.requests), {
           ...(args.workspace === undefined ? {} : { workspace: args.workspace }),
           ...(args.requestStatus === undefined ? {} : { status: args.requestStatus }),
         })
+        // Only requests of existing, unarchived features enter the default
+        // read view; the ledger itself is left untouched.
+        const requests = await selectActiveRepairRequests(selected)
         return {
           action: PORTFOLIO_REPAIR_LEDGER_ACTION,
           message: repairRequestLedgerSummary(requests),
@@ -710,6 +859,17 @@ export function registerPortfolioControllerTools(
           suggestion: args.suggestion ?? '',
           ...(args.cause === undefined ? {} : { cause: args.cause }),
           ...(args.files === undefined ? {} : { files: args.files }),
+          ...(humanTextProvided(args)
+            ? {
+                human: {
+                  title: args.humanTitle,
+                  decide: args.humanDecide,
+                  whyNow: args.humanWhyNow,
+                  recommendation: args.humanRecommendation,
+                  howToReply: args.humanHowToReply,
+                },
+              }
+            : {}),
           signal: exec.signal,
         })
         // The ledger was written above. Tell the Host to wake the owning

@@ -172,6 +172,127 @@ test('ticket-creation skills keep a new draft and ask the human before any set_e
   assert.match(reportBug, /after `import_issue_apply` returns it/)
 })
 
+test('DL-facing skills emit the explicit decision marker for finalisation questions and keep persistent decisions on request_human_decision', () => {
+  const markerHeading = '## Decision markers for finalisation questions'
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+    ['workspace-dispatch', workspaceDispatch],
+  ] as const) {
+    assert.match(body, /\[DL-DECISION\]/, `${name} names the canonical explicit decision marker`)
+    assert.match(body, /set that question's `header` to `\[DL-DECISION\]`/,
+      `${name} puts the canonical marker in the ask_user_question header`)
+    for (const localized of ['【定稿确认】', '【重定稿确认】', '【需要你拍板】', '【待用户确认】', '[Decision needed]', '[Needs your decision]']) {
+      assert.ok(body.includes(localized), `${name} lists the accepted localized marker ${localized}`)
+    }
+    assert.match(body, /Ordinary grill, clarification, candidate-selection and initialisation\s+questions must not carry the marker/,
+      `${name} forbids the marker on ordinary grill, clarification, selection and init questions`)
+    assert.match(body, /Persistent decisions[\s\S]{0,260}?still go through `superagent_task` `request_human_decision`/,
+      `${name} keeps persistent needs-decision/authorization decisions on request_human_decision`)
+    assert.match(body, /never use the marked `ask_user_question` for\s+those/,
+      `${name} keeps the marked native question for transient decisions only`)
+    assert.doesNotMatch(body, /(?:finalis\w*|定稿)[^.\n。]{0,120}request_human_decision|request_human_decision[^.\n。]{0,120}(?:finalis\w*|定稿)/i,
+      `${name} does not route finalisation through request_human_decision`)
+  }
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    const headingAt = body.indexOf(markerHeading)
+    assert.ok(headingAt > 0, `${name} carries the decision marker rule section`)
+    const flow = body.slice(0, headingAt)
+    const markerRules = body.slice(headingAt)
+    assert.match(flow, /ask\s+the human\s+whether[\s\S]{0,240}?explicit decision question/i,
+      `${name} asks whether to finalise through the explicit decision question`)
+    assert.match(flow, /native\s+`ask_user_question`/,
+      `${name} asks the finalisation question through the native ask_user_question tool`)
+    assert.match(flow, /\[DL-DECISION\]/,
+      `${name} tells the Domain Lead to mark the finalisation question header`)
+    assert.match(flow, /accepted localized marker at the\s+start of the header/,
+      `${name} mentions accepted localized marker alternatives`)
+    assert.match(flow, /dual channel|dual-channel/i,
+      `${name} says the finalisation question reaches both DSH and Feishu`)
+    assert.match(flow, /first answer on either side wins/,
+      `${name} keeps the first answer wins rule for the explicit decision question`)
+    assert.match(flow, /list every ticket it asks to finalise|lists every ticket it asks to finalise/,
+      `${name} lists every ticket the finalisation question asks to finalise`)
+    assert.match(flow, /「定稿」 and 「先放着」/,
+      `${name} offers at least the options 定稿 and 先放着`)
+    assert.match(flow, /explicitly selects (?:the|or)\s*「定稿」/,
+      `${name} requires an explicit 定稿 selection or answer`)
+    assert.match(flow, /not (?:that )?approval|is not approval/i,
+      `${name} says the earlier human confirmation is not finalisation approval`)
+    assert.match(flow, /choosing 「先放着」[\s\S]{0,160}?(?:or an empty or timed-out answer|a skip)[\s\S]{0,120}?(?:not approval|not approval either|is not approval)/,
+      `${name} says choosing 先放着, silence, a skip or an unanswered question is not consent`)
+    assert.match(flow, /or\s+time passing is not (?:approval|approval either|consent)/i,
+      `${name} says time passing is not consent to finalise`)
+    assert.match(flow, /only moves[\s\S]{0,160}?`?draft`?\s+to\s+`pending`/i,
+      `${name} keeps finalising as the draft to pending transition only`)
+    assert.match(flow, /not run authorization/i,
+      `${name} separates finalising from run authorization`)
+    assert.doesNotMatch(flow, /finalise and run|finalised and run|可以跑|定稿开跑/i,
+      `${name} no longer asks whether to finalise and run in one question`)
+    assert.doesNotMatch(flow, /only after (?:the human|an) explicitly says?\s*(?:yes|可以)/i,
+      `${name} no longer accepts a bare yes in conversation as finalisation consent`)
+
+    assert.match(markerRules, /explicit decision question on both channels/,
+      `${name} describes the marked question as a dual-channel explicit decision question`)
+    assert.match(markerRules, /must list the tickets it asks to finalise and offer at\s+least the options 「定稿」 and 「先放着」/,
+      `${name} marker rules list the tickets and offer 定稿 and 先放着`)
+    assert.match(markerRules, /Only an explicit 「定稿」 choice or\s+answer is consent/,
+      `${name} marker rules accept only an explicit 定稿 choice or answer`)
+    assert.match(markerRules, /「先放着」, silence, a skip, an empty or timed-out answer,\s+or time passing is not/,
+      `${name} marker rules reject 先放着, silence, skip, timeout and time passing`)
+    assert.match(markerRules, /it is not run authorization, and a finalisation question never\s+includes `\/workspace-dispatch`, a dispatch choice, or an authorization\s+question/,
+      `${name} marker rules keep run authorization and /workspace-dispatch out of the finalisation question`)
+    assert.match(markerRules, /Persistent decisions[\s\S]{0,260}?still go through `superagent_task` `request_human_decision`/,
+      `${name} keeps persistent decisions on request_human_decision`)
+    assert.match(markerRules, /run\s+authorization, a major repair request/,
+      `${name} names run authorization and major repairs as persistent decisions`)
+    assert.match(markerRules, /existing Feishu authorization\/decision\s+cards and controller/,
+      `${name} keeps the existing Feishu cards and controller for persistent decisions`)
+    assert.match(markerRules, /`request_human_decision` remains the explicit\s+entry for persistent human decisions/,
+      `${name} scopes request_human_decision to persistent human decisions`)
+  }
+  const toTicketsFlow = toTickets.slice(0, toTickets.indexOf(markerHeading))
+  assert.match(toTicketsFlow, /marked `ask_user_question` listing these\s+tickets with at least 「定稿」 and 「先放着」/,
+    'workspace-to-tickets keeps the explicit decision question marked and lists the options when restating the next step')
+  assert.match(toTicketsFlow, /Only after the human explicitly selects or answers\s+「定稿」 to that question, make the `set_execution` calls from step 7/,
+    'workspace-to-tickets calls set_execution only after the human explicitly chooses or answers 定稿')
+  assert.match(toTicketsFlow, /does not create Task worktrees/,
+    'workspace-to-tickets still does not create worktrees or start a run')
+  const reportBugFlow = reportBug.slice(0, reportBug.indexOf(markerHeading))
+  assert.match(reportBugFlow, /same\s+marked\s+`ask_user_question`\s+explicit decision question/,
+    'workspace-report-bug keeps the imported bug ticket finalisation question marked')
+  assert.match(reportBugFlow, /listing this ticket and offering at least\s+「定稿」 and 「先放着」/,
+    'workspace-report-bug lists the imported ticket and the two finalisation options')
+  assert.match(reportBugFlow, /Only after the human explicitly selects or\s+answers 「定稿」 in response to that marked question/,
+    'workspace-report-bug finalises an imported ticket only after an explicit 定稿 answer')
+  assert.match(reportBugFlow, /When asking whether to finalise in step 6\s+and step 7e, use the explicit\s+decision question/,
+    'workspace-report-bug points its closing report step at the explicit decision question')
+})
+
+test('the tasks docs describe the explicit decision question for finalisation and keep persistent decisions on request_human_decision', () => {
+  for (const path of ['docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
+    const text = read(path)
+    assert.match(text, /\[DL-DECISION\]/, `${path} names the explicit decision marker`)
+    assert.match(text, /「定稿」/, `${path} names the 定稿 option`)
+    assert.match(text, /「先放着」/, `${path} names the 先放着 option`)
+    assert.match(text, /显式决策提问双通道|dual-channel explicit decision question/i,
+      `${path} describes the explicit decision question dual channel`)
+    assert.match(text, /只有用户明确选择或回答「定稿」|Only after the human explicitly selects or answers 「定稿」/,
+      `${path} requires an explicit 定稿 choice or answer before finalising`)
+    assert.match(text, /不算同意|is not (?:that approval|consent)/,
+      `${path} says silence, skip, time passing and other confirmations are not consent`)
+    assert.match(text, /与运行授权分开|separate from run authorization/i,
+      `${path} separates finalising from run authorization`)
+    assert.match(text, /定稿提问[^。]*不并入[^。]*\/workspace-dispatch|finalisation question never includes `\/workspace-dispatch`/,
+      `${path} keeps /workspace-dispatch out of the finalisation question`)
+    assert.match(text, /重大修复|major repair/, `${path} names major repair requests as persistent decisions`)
+    assert.match(text, /request_human_decision/, `${path} keeps request_human_decision for persistent decisions`)
+  }
+})
+
 test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
   assert.match(toTickets, /never\s+require a full-suite command such as `pnpm check`/i)
   assert.match(toTickets, /old\s+template/i)
@@ -336,14 +457,18 @@ test('workspace-to-spec drafts a short feature AGENTS.md from the existing spec'
   for (const heading of ['## 目标', '## 已确认决策 / 非目标', '## 关键路径', '## 当前状态', '## 验证要求']) {
     assert.ok(template.includes(heading), `the feature AGENTS.md template has ${heading}`)
   }
-  for (const link of ['[spec.md](spec.md)', '[issues/](issues/)', '[context/](context/)']) {
-    assert.ok(template.includes(link), `the feature AGENTS.md template links ${link}`)
-  }
+  assert.ok(template.includes('[spec.md](spec.md)'), 'the feature AGENTS.md template links the spec')
+  assert.equal(template.includes('[issues/](issues/)'), false, 'the template does not hard-code a future issues path')
+  assert.equal(template.includes('[context/](context/)'), false, 'the template does not hard-code a future context path')
+  assert.equal(template.includes('待补'), false, 'the template has no placeholder text')
+  assert.ok(template.includes('票与执行状态以 Host 投影为准'), 'the template points live ticket/run state to the Host')
+  assert.ok(text.includes('Add `- issues: [issues/](issues/)` and `- context: [context/](context/)` to 关键路径 only when those directories already exist when the draft is written'))
+  assert.ok(text.includes('Never write `待补` or any placeholder path into AGENTS.md'))
   assert.ok(text.includes('With a spec, take the one-line goal from its `Problem Statement` / `Solution`'))
   assert.ok(text.includes('take the confirmed decisions and non-goals from `## 决策 / 非目标` and `## Out of Scope`'))
-  assert.ok(text.includes('take the current state from the spec\'s `Status` line and the tickets'))
-  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and each ticket\'s `**Verify:**` line'))
-  assert.ok(text.includes('written as `待补`'))
+  assert.ok(text.includes('take the status from the spec\'s `Status` line; do not copy ticket `Status` / `Execution` or run state into this file'))
+  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and include any existing ticket `**Verify:**` lines that add requirements'))
+  assert.ok(text.includes('The spec\'s `待补` convention applies only to the spec'))
   assert.ok(text.includes('Never turn an open question, a recommendation, or your own guess into a confirmed decision'))
 })
 
@@ -376,8 +501,10 @@ test('the feature AGENTS.md template stays within the 2KB budget', () => {
   const filled = template.replace(/<[^>\n]+>/gu, '来自现有 spec 或票的一句事实说明')
   const filledBytes = Buffer.byteLength(filled, 'utf8')
   assert.ok(filledBytes <= 2048, `a filled feature AGENTS.md template is ${filledBytes} bytes`)
-  assert.ok(template.includes('## 详情'), 'detail links have their own section')
-  assert.ok(template.includes('[spec.md](spec.md) · [issues/](issues/) · [context/](context/)'))
+  assert.equal(template.includes('## 详情'), false, 'detail links are not duplicated in a second section')
+  assert.equal(template.includes('[issues/](issues/)'), false, 'the template does not hard-code a future issues path')
+  assert.equal(template.includes('[context/](context/)'), false, 'the template does not hard-code a future context path')
+  assert.equal(template.includes('待补'), false, 'the template has no placeholder text')
 })
 
 

@@ -28,7 +28,8 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -47,8 +48,8 @@ import type {
   RepairRequestSettledStatus,
   RepairRequestState,
 } from './repair-requests.js'
-import { PortfolioControllerStore } from './portfolio-controller.js'
-import { createRepairSettlementNotifier } from './planning-wakeup.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
+import { isSameWorkspaceFeatureName } from './feature-schedulability.js'
 import { stripSkillFrontmatter } from './skills.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -160,6 +161,65 @@ export interface BuildRepairReportInput {
   tickets: readonly RepairReportPendingInput[]
   /** Every ledger record; the builder filters by workspace and status. */
   requests: readonly RepairRequest[]
+  /**
+   * Features that still exist and are unarchived in `workspace`. Only requests
+   * whose `feature` is in this set enter the open list and the recently settled
+   * examples. Omitted by pure callers that pass only ledger records; the
+   * read path always supplies the active set it read from disk.
+   */
+  activeFeatures?: ReadonlySet<string> | readonly string[]
+}
+
+/**
+ * Whether one feature is still active for the repair read views: its live
+ * `.scratch/<feature>` directory exists and carries no `.archive.json` marker.
+ *
+ * The archive marker is the sole archive fact: a cold-stored archive (whose
+ * marker stays in the live directory while spec/tickets moved to
+ * `.scratch/archive/<feature>/`) and a legacy marker-only archive are both
+ * inactive. A deleted feature has no live directory. Directory location under
+ * `.scratch/archive/` is never used to guess an archive state, and the ledger
+ * itself is never touched: this only scopes a read.
+ * @param workspaceRoot - canonical Workspace root.
+ * @param feature - feature directory name recorded on the request.
+ * @returns true only when the feature exists and is not archived.
+ */
+export async function isActiveRepairFeature(workspaceRoot: string, feature: string): Promise<boolean> {
+  if (typeof feature !== 'string' || !isSameWorkspaceFeatureName(feature)) return false
+  if (isFeatureArchiveDirectoryName(feature)) return false
+  let info
+  try {
+    info = await stat(join(workspaceRoot, '.scratch', feature))
+  } catch {
+    return false
+  }
+  if (!info.isDirectory()) return false
+  try {
+    return !(await isFeatureArchived(workspaceRoot, feature))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve the subset of `features` that is still active in `workspaceRoot`.
+ * Only the named features are probed, so a report never scans every feature
+ * directory. An unreadable or deleted feature is excluded (fail closed): the
+ * read views only show requests whose feature is provably live and unarchived.
+ * @param workspaceRoot - canonical Workspace root.
+ * @param features - feature names named by ledger records being read.
+ * @returns the names that exist and carry no archive marker.
+ */
+export async function activeRepairFeatures(
+  workspaceRoot: string,
+  features: Iterable<string>,
+): Promise<Set<string>> {
+  const active = new Set<string>()
+  const unique = [...new Set(features)]
+  await Promise.all(unique.map(async (feature) => {
+    if (await isActiveRepairFeature(workspaceRoot, feature)) active.add(feature)
+  }))
+  return active
 }
 
 /** Runtime seams the read-only report needs. */
@@ -184,13 +244,14 @@ export interface WorkspaceRepairDeps extends RepairReportDeps {
     run<T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T>
   }
   /**
-   * Reverse notification called after a settle has been written. It must not
-   * throw; even when it does, the settle still succeeds and only a readable
-   * warning is logged. When omitted, `registerWorkspaceRepairTools` wires the
-   * Host notifier (controller Session prompt + durable notification journal).
+   * Optional test-only hook called after a settle has been written. It must
+   * not throw; even when it does, the settle still succeeds and only a
+   * readable warning is logged. Production installs no notifier at all:
+   * `SUPERAGENT_REPAIR_SETTLED` is pure information and is never sent, never
+   * wakes an Agent and never enters the model context.
    */
   notifySettled?: (request: RepairRequest) => Promise<unknown>
-  /** Readable logger for a notification failure that escaped the notifier. */
+  /** Readable logger for a notification failure that escaped the test hook. */
   warn?: (message: string, detail?: unknown) => void
 }
 
@@ -323,12 +384,16 @@ function latestSettled(
  */
 export function buildRepairReport(input: BuildRepairReportInput): RepairReport {
   const rows = sortedPendingRows(input.tickets)
-  const accepted = latestSettled(input.workspace, input.requests, 'accepted')
-  const rejected = latestSettled(input.workspace, input.requests, 'rejected')
-  const stale = latestSettled(input.workspace, input.requests, 'stale')
+  const active = input.activeFeatures === undefined ? undefined : new Set(input.activeFeatures)
+  const requests = active === undefined
+    ? input.requests
+    : input.requests.filter(request => active.has(request.feature))
+  const accepted = latestSettled(input.workspace, requests, 'accepted')
+  const rejected = latestSettled(input.workspace, requests, 'rejected')
+  const stale = latestSettled(input.workspace, requests, 'stale')
   return {
     workspace: input.workspace,
-    open: sortedOpenRequests(input.workspace, input.requests),
+    open: sortedOpenRequests(input.workspace, requests),
     pending: {
       rows,
       blocked: rows.filter(row => row.execution === 'blocked' || row.execution === 'failed').length,
@@ -364,6 +429,14 @@ export async function readRepairReport(
     }),
     deps.repairRequests.read(),
   ])
+  const requests = Object.values(state.requests)
+  // Only requests of features that still exist and carry no archive marker
+  // enter the open list or the recently settled examples. Archived and
+  // deleted features stay in the ledger untouched; this is a read filter.
+  const activeFeatures = await activeRepairFeatures(
+    needYou.workspace,
+    requests.filter(request => request.workspace === needYou.workspace).map(request => request.feature),
+  )
   return buildRepairReport({
     workspace: needYou.workspace,
     tickets: needYou.tasks.map((task: TaskView): RepairReportPendingInput => ({
@@ -372,7 +445,8 @@ export async function readRepairReport(
       execution: task.execution,
       ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
     })),
-    requests: Object.values(state.requests),
+    requests,
+    activeFeatures,
   })
 }
 
@@ -438,10 +512,10 @@ async function settleWorkspaceRepairRequestAs(
       ...(input.now === undefined ? {} : { now: input.now }),
     })
   })
-  // The terminal ledger write above is the settle. The reverse notification is
-  // best effort: a failed or missing controller never turns the settled write
-  // into a failed tool call, and the notifier records a readable failure for
-  // its own retry instead of dropping it.
+  // The terminal ledger write above is the settle. Production installs no
+  // notification hook: settling is pure information the Host has already
+  // handled (no send, no wake, no context). An injected test hook stays best
+  // effort and never turns the settled write into a failed tool call.
   if (deps.notifySettled !== undefined) {
     try {
       await deps.notifySettled(settled)
@@ -725,29 +799,11 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
  * @param deps - the Workspace binding, the `need_you` scan and the ledger.
  */
 export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): WorkspaceRepairDeps {
-  // The settle path gets the Host reverse notifier by default: the settle is
-  // already written, so every notification failure is caught and logged in the
-  // durable journal. Tests may inject their own `notifySettled` seam.
-  let notifySettled = deps.notifySettled
-  let warn = deps.warn
-  if (notifySettled === undefined) {
-    const notifier = createRepairSettlementNotifier({
-      controller: new PortfolioControllerStore(),
-      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
-      warn: (message, detail) => ctx.logger.warn(message, detail),
-    })
-    notifySettled = request => notifier.notifySettled(request)
-    warn = warn ?? ((message, detail) => ctx.logger.warn(message, detail))
-    ctx.effect(() => {
-      void notifier.retryPending()
-      return () => notifier.stop()
-    }, 'superagent: repair settlement notifications')
-  }
-  const settleDeps: WorkspaceRepairDeps = {
-    ...deps,
-    ...(notifySettled === undefined ? {} : { notifySettled }),
-    ...(warn === undefined ? {} : { warn }),
-  }
+  // Settling is a pure informational change: the Host has already handled it,
+  // so production installs no notifier. Nothing is sent, no Agent is woken and
+  // nothing enters the model context; the settled ledger stays queryable. The
+  // optional `notifySettled` seam remains only as an injected test hook.
+  const settleDeps: WorkspaceRepairDeps = { ...deps }
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_REPAIR_TOOL_NAME,
     description: localizeHostText(ctx, REPAIR_TOOL_DESCRIPTION, REPAIR_TOOL_DESCRIPTION_ZH),

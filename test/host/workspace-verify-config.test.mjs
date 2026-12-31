@@ -254,6 +254,14 @@ test('invalid verify-config input is refused readably and an unauthorized Sessio
     },
     { args: { timing: 'closeout' }, expected: /"reason" is required/ },
     { args: { reason: 'nothing' }, expected: /nothing to change/ },
+    {
+      args: { repos: [{ slot: 'repo-a', command: 'pnpm test', timeoutMs: 10, affected: { command: '   ' } }], reason: 'x' },
+      expected: /"affected" needs a non-empty string command/,
+    },
+    {
+      args: { repos: [{ slot: 'repo-a', command: 'pnpm test', timeoutMs: 10, affected: { command: 'pnpm test', map: { 'src/x.ts': [] } } }], reason: 'x' },
+      expected: /"affected"\.map entry for pattern "src\/x\.ts" must be a non-empty array/,
+    },
   ]
   for (const { args, expected } of cases) {
     const refused = await callTool(ctx, lead, WORKSPACE_TOOL, { action: 'set-verify-config', ...args })
@@ -363,6 +371,122 @@ test('set-verify-config writes the optional setup convention, get-verify-config 
   assert.equal(fourth.isError, false, fourth.text)
   assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].setup, 'uv sync')
   assert.equal(fourth.result.value.verifyConfig.repos['repo-b'].command, 'mvn verify')
+})
+
+test('set-verify-config writes the optional affected selection, get-verify-config reads it back, and partial updates keep it', async () => {
+  const fixture = await twoSlotWorkspace('verify-config-affected')
+  const { lead, root, configPath } = fixture
+
+  const affected = {
+    command: 'pnpm exec vitest run {tests}',
+    timeoutMs: 600_000,
+    map: {
+      'src/task-verification.ts': ['test/task-verification.test.ts'],
+      'src/**/*.ts': ['test/task-verification.test.ts', 'test/workspace-verify-config.test.ts'],
+    },
+  }
+
+  const written = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    timing: 'closeout',
+    repos: [
+      { slot: 'repo-a', command: 'pnpm check', timeoutMs: 1_800_000, affected },
+      { slot: 'repo-b', command: 'mvn verify', timeoutMs: 22_000 },
+    ],
+    reason: '用户确认：repo-a 的 affected 选测配置',
+  })
+  assert.equal(written.isError, false, written.text)
+  assert.deepEqual(written.result.value.verifyConfig.repos['repo-a'].affected, affected,
+    'set-verify-config accepts the optional affected selection and returns it')
+  assert.equal('affected' in written.result.value.verifyConfig.repos['repo-b'], false,
+    'a slot without an affected selection keeps the old shape')
+  assert.match(written.result.value.verifyConfigAudit[0], /"affected":/)
+  assert.match(written.text, /"affected":/)
+
+  const read = await callTool(ctx, lead, WORKSPACE_TOOL, { action: 'get-verify-config' })
+  assert.equal(read.isError, false, read.text)
+  assert.equal(read.result.value.verifyConfigStatus, 'valid')
+  assert.deepEqual(read.result.value.verifyConfig.repos['repo-a'].affected, affected,
+    'get-verify-config returns the affected selection')
+  assert.match(read.text, /pnpm exec vitest run/)
+
+  const expected = {
+    timing: 'closeout',
+    repos: {
+      'repo-a': { command: 'pnpm check', timeoutMs: 1_800_000, affected },
+      'repo-b': { command: 'mvn verify', timeoutMs: 22_000 },
+    },
+  }
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), expected)
+  const parsed = await verifyConfigModule.readWorkspaceVerifyConfig(root)
+  assert.equal(parsed.status, 'valid')
+  assert.deepEqual(parsed.config, expected)
+
+  // Partial updates of command / timeoutMs / setup keep the existing affected selection.
+  const commandOnly = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', command: 'pnpm check --new' }],
+    reason: '用户确认：只改 repo-a 的验证命令',
+  })
+  assert.equal(commandOnly.isError, false, commandOnly.text)
+  assert.equal(commandOnly.result.value.verifyConfig.repos['repo-a'].command, 'pnpm check --new')
+  assert.deepEqual(commandOnly.result.value.verifyConfig.repos['repo-a'].affected, affected,
+    'a command-only partial update keeps affected')
+
+  const timeoutOnly = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', timeoutMs: 900_000 }],
+    reason: '用户确认：只改 repo-a 的全量 timeoutMs',
+  })
+  assert.equal(timeoutOnly.isError, false, timeoutOnly.text)
+  assert.equal(timeoutOnly.result.value.verifyConfig.repos['repo-a'].timeoutMs, 900_000)
+  assert.deepEqual(timeoutOnly.result.value.verifyConfig.repos['repo-a'].affected, affected,
+    'a timeoutMs-only partial update keeps affected')
+
+  const setupOnly = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', setup: 'pnpm install' }],
+    reason: '用户确认：只改 repo-a 的 setup',
+  })
+  assert.equal(setupOnly.isError, false, setupOnly.text)
+  assert.equal(setupOnly.result.value.verifyConfig.repos['repo-a'].setup, 'pnpm install')
+  assert.deepEqual(setupOnly.result.value.verifyConfig.repos['repo-a'].affected, affected,
+    'a setup-only partial update keeps affected')
+
+  const afterPartials = await callTool(ctx, lead, WORKSPACE_TOOL, { action: 'get-verify-config' })
+  assert.equal(afterPartials.isError, false, afterPartials.text)
+  assert.deepEqual(afterPartials.result.value.verifyConfig.repos['repo-a'].affected, affected)
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).repos['repo-a'].affected, affected)
+
+  // An explicit affected row replaces the stored selection (and an omitted
+  // affected.timeoutMs falls back to the slot's timeoutMs).
+  const replaced = {
+    command: 'pnpm exec vitest run --project unit {tests}',
+    timeoutMs: 120_000,
+    map: { 'src/tools.ts': ['test/workspace-verify-config.test.ts'] },
+  }
+  const updated = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', affected: replaced }],
+    reason: '用户确认：更新 repo-a 的 affected 选测配置',
+  })
+  assert.equal(updated.isError, false, updated.text)
+  assert.deepEqual(updated.result.value.verifyConfig.repos['repo-a'].affected, replaced)
+  assert.equal(updated.result.value.verifyConfig.repos['repo-a'].command, 'pnpm check --new')
+  assert.equal(updated.result.value.verifyConfig.repos['repo-a'].timeoutMs, 900_000)
+  assert.equal(updated.result.value.verifyConfig.repos['repo-a'].setup, 'pnpm install')
+
+  const defaulted = await callTool(ctx, lead, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', affected: { command: 'pnpm test {tests}', map: { 'src/x.ts': ['test/x.test.ts'] } } }],
+    reason: '用户确认：affected 省略 timeoutMs',
+  })
+  assert.equal(defaulted.isError, false, defaulted.text)
+  assert.deepEqual(defaulted.result.value.verifyConfig.repos['repo-a'].affected, {
+    command: 'pnpm test {tests}',
+    timeoutMs: 900_000,
+    map: { 'src/x.ts': ['test/x.test.ts'] },
+  }, 'an omitted affected.timeoutMs defaults to the slot timeoutMs')
 })
 
 test('a setup-only Host write leaves the profile verify config effective and visibility reports the profile or unconfigured', async () => {

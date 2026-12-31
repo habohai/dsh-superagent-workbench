@@ -121,6 +121,28 @@ function commandError(text: string): RemoteResult<CommandExecution> {
   }
 }
 
+/**
+ * Status payload the fake `controller-feishu-binding-status` command answers.
+ * The route fixture below uses a different chatId, so each scenario proves
+ * which channel produced the binding the section shows.
+ */
+const BINDING_STATUS_COMMAND_VALUE = {
+  action: 'controller-feishu-binding-status',
+  bound: true,
+  state: 'bound',
+  binding: {
+    chatId: 'oc_command',
+    profile: 'free-bot',
+    botOpenId: 'ou_dedicated',
+    source: 'manual',
+    boundAt: '2026-12-30T00:00:00.000Z',
+  },
+  profile: 'free-bot',
+  botOpenId: 'ou_dedicated',
+  candidates: [{ chatId: 'oc_command', name: 'Owner chat' }],
+  message: 'controller Feishu binding status',
+}
+
 function initWorkspace(workspace: WorkspaceRecord) {
   return {
     root: workspace.root,
@@ -277,6 +299,9 @@ function createHarness(
       return commandSuccess(workspace === undefined
         ? { workspace: '', tasks: [] }
         : { workspace: workspace.root, tasks: [] })
+    }
+    if (request.action === 'controller-feishu-binding-status') {
+      return commandSuccess(BINDING_STATUS_COMMAND_VALUE)
     }
     return commandError(`Unsupported Workspace action ${request.action}`)
   }
@@ -957,5 +982,194 @@ test('notify-status and notify-quiet-hours use the read route and fall back to c
     const commands = harness.parsedRequests().map(request => request.action)
     assert.ok(commands.includes('notify-status'), 'a missing route falls back to the notify-status command')
     assert.ok(commands.includes('notify-quiet-hours'), 'a missing route falls back to the quiet-hours command')
+  })
+})
+
+/**
+ * Answer the route reads a controller panel makes around the Feishu channel
+ * section, so a binding-status scenario only has to shadow that one action.
+ */
+function controllerReadResponse(
+  url: URL,
+  harness: ReturnType<typeof createHarness>,
+  workspace: WorkspaceRecord,
+): FakeResponse | undefined {
+  const action = url.searchParams.get('action')
+  const sessionId = url.searchParams.get('sessionId') ?? ''
+  if (action === 'overview') {
+    return jsonResponse({ role: 'controller', workspaces: harness.list(), init: harness.statusResult(sessionId) })
+  }
+  if (action === 'need-you') return jsonResponse({ workspace: workspace.root, tasks: [] })
+  if (action === 'authority') {
+    return jsonResponse({
+      role: 'controller',
+      status: { openDecisions: [], message: 'no run authority' },
+      options: { workspaces: [], message: 'no option' },
+    })
+  }
+  if (action === 'notify-status') {
+    return jsonResponse({
+      action: 'status',
+      workspace: workspace.root,
+      subscriptions: [],
+      bound: false,
+      unboundReason: {
+        code: 'notify-conversation-unbound',
+        kind: 'conversation-unbound',
+        message: 'The controller has no notification target yet.',
+      },
+      message: 'notification state',
+    })
+  }
+  if (action === 'notify-quiet-hours') {
+    return jsonResponse({
+      action: 'quiet-hours',
+      settings: { enabled: false, start: '22:00', end: '08:00' },
+      digestAt: '08:00',
+      stored: false,
+      message: 'defaults',
+    })
+  }
+  return undefined
+}
+
+test('the controller binding status read uses the read route, falls back to its command when the route is missing and surfaces a real route error', async () => {
+  const workspace = newWorkspace({ title: 'Binding Remote' })
+  const harness = createHarness([workspace], {
+    '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, source: 'state' }),
+  })
+  const routeStatus = {
+    action: 'controller-feishu-binding-status',
+    bound: true,
+    state: 'bound',
+    binding: {
+      chatId: 'oc_route',
+      profile: 'free-bot',
+      botOpenId: 'ou_dedicated',
+      source: 'manual',
+      boundAt: '2026-12-30T00:00:00.000Z',
+    },
+    profile: 'free-bot',
+    botOpenId: 'ou_dedicated',
+    candidates: [{ chatId: 'oc_route', name: 'Owner chat' }],
+    message: 'controller Feishu binding status',
+  }
+  const bindingCommandCount = () => harness.parsedRequests()
+    .filter(request => request.action === 'controller-feishu-binding-status').length
+  const bindingReads = (calls: FetchCall[]) => calls.filter(
+    call => new URL(call.url).searchParams.get('action') === 'controller-feishu-binding-status',
+  )
+
+  // 1. The route answers: the mount read and the manual reload never reach
+  //    commands.execute, so no `Superagent 工作台` command record is produced.
+  const routeCalls: FetchCall[] = []
+  const routeFetch = createFetch(async (url) => {
+    const shared = controllerReadResponse(url, harness, workspace)
+    if (shared !== undefined) return shared
+    assert.equal(url.searchParams.get('action'), 'controller-feishu-binding-status')
+    return jsonResponse(routeStatus)
+  }, routeCalls)
+  const routeMod = loadClient({ fetch: routeFetch })
+  await renderPanel(routeMod, harness, {}, async (container) => {
+    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
+    assert.ok(section, 'the controller panel renders the Feishu channel section')
+    assert.match(
+      section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '',
+      /oc_route/,
+      'the route payload is shown after the existing readControllerFeishuBindingStatus validation',
+    )
+    assert.equal(bindingCommandCount(), 0, 'the mount read never calls commands.execute')
+
+    const reads = bindingReads(routeCalls)
+    assert.equal(reads.length, 1, 'the mount read uses the route exactly once')
+    const readUrl = new URL(reads[0]!.url)
+    assert.equal(readUrl.pathname, READ_PATH)
+    assert.equal(readUrl.searchParams.get('sessionId'), 'session-1')
+    assert.equal(readUrl.searchParams.get('path'), null, 'the route read carries no request field')
+    assert.equal(readUrl.searchParams.get('chatId'), null, 'the read never sends the write-only chatId')
+
+    await click(buttonByText(section, 'Reload'))
+    assert.equal(bindingReads(routeCalls).length, 2, 'the manual reload is another route read')
+    assert.equal(bindingCommandCount(), 0, 'the reload never calls commands.execute either')
+    assert.match(section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_route/)
+  })
+
+  // 2. The route is not registered (404): the same read falls back to the
+  //    existing superagent-workspace command, whose payload is shown.
+  const fallbackCalls: FetchCall[] = []
+  const fallbackFetch = createFetch(async (url) => {
+    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
+      return { ok: false, status: 404, text: async () => '' }
+    }
+    const shared = controllerReadResponse(url, harness, workspace)
+    assert.ok(shared, `unexpected route read ${url.pathname}`)
+    return shared
+  }, fallbackCalls)
+  const fallbackMod = loadClient({ fetch: fallbackFetch })
+  await renderPanel(fallbackMod, harness, {}, async (container) => {
+    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
+    assert.ok(section, 'the fallback still renders the Feishu channel section')
+    assert.equal(bindingReads(fallbackCalls).length, 1, 'the unavailable route was tried first')
+    assert.match(
+      section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '',
+      /oc_command/,
+      'a missing route falls back to the binding status command payload',
+    )
+    assert.equal(bindingCommandCount(), 1, 'exactly one binding status command is sent')
+  })
+
+  // 3. A real route error (a non-controller Session) is shown and never
+  //    silently retried as a command.
+  const errorCalls: FetchCall[] = []
+  const errorFetch = createFetch(async (url) => {
+    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
+      return jsonResponse({
+        error: {
+          code: 'not-main-session',
+          message: 'Only the current Portfolio Controller Session may read the controller Feishu binding.',
+        },
+      }, 403)
+    }
+    const shared = controllerReadResponse(url, harness, workspace)
+    assert.ok(shared, `unexpected route read ${url.pathname}`)
+    return shared
+  }, errorCalls)
+  const errorMod = loadClient({ fetch: errorFetch })
+  await renderPanel(errorMod, harness, {}, async (container) => {
+    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
+    assert.ok(section, 'the real error keeps the Feishu channel section')
+    const alert = section.querySelector('[data-controller-feishu-binding-read-error]')
+    assert.ok(alert, 'a real route error renders the readable read error')
+    assert.equal(alert.getAttribute('role'), 'alert')
+    assert.match(alert.textContent ?? '', /Only the current Portfolio Controller Session may read/)
+    assert.equal(section.querySelector('[data-controller-feishu-binding-body]'), null, 'no binding is fabricated')
+    assert.equal(bindingReads(errorCalls).length, 1, 'the route was attempted once')
+    assert.equal(bindingCommandCount(), 1, 'a real route error never falls back to the command')
+  })
+
+  // 4. A route payload that breaks the existing shape is rejected by the same
+  //    readControllerFeishuBindingStatus validation, not rendered.
+  const malformedCalls: FetchCall[] = []
+  const malformedFetch = createFetch(async (url) => {
+    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
+      return jsonResponse({ action: 'controller-feishu-binding-status', state: 'bound', message: 'broken' })
+    }
+    const shared = controllerReadResponse(url, harness, workspace)
+    assert.ok(shared, `unexpected route read ${url.pathname}`)
+    return shared
+  }, malformedCalls)
+  const malformedMod = loadClient({ fetch: malformedFetch })
+  await renderPanel(malformedMod, harness, {}, async (container) => {
+    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
+    assert.ok(section, 'the section stays mounted for a rejected payload')
+    const alert = section.querySelector('[data-controller-feishu-binding-read-error]')
+    assert.ok(alert, 'a malformed route payload renders the read error')
+    assert.match(
+      alert.textContent ?? '',
+      /Unexpected response from the controller Feishu binding status operation/,
+      'the route payload still goes through readControllerFeishuBindingStatus',
+    )
+    assert.equal(section.querySelector('[data-controller-feishu-binding-body]'), null)
+    assert.equal(bindingCommandCount(), 1, 'a malformed payload does not fall back to the command either')
   })
 })

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -256,6 +256,61 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
 
   const ledgerAfterMajor = JSON.parse(await readFile(ledgerPath, 'utf8'))
   assert.equal(ledgerAfterMajor.requests[majorValue.request.id].status, 'open', 'need_you is read-only')
+  assert.equal(ledgerAfterMajor.requests[majorValue.request.id].human, undefined,
+    'a major request without the written block records no human text')
+
+  // A major request may carry the controller's written title + four lines; they
+  // are persisted on the row and are the only content of the human notification.
+  const humanArgs = {
+    task: 'demo/04',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: '.scratch/demo/issues/04.md line 12: TypeError: undefined is not a function',
+    suggestion: 'Ask the human before changing the boundary.',
+    humanTitle: 'Allow the extra write scope',
+    humanDecide: 'May this repair touch code outside the ticket write scope?',
+    humanWhyNow: 'Without it the rerun is refused again.',
+    humanRecommendation: 'Widen this one scope, then let the Domain Lead close it.',
+    humanHowToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }
+  const withHuman = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, humanArgs))
+  assert.equal(withHuman.isError, false, withHuman.text)
+  const humanValue = withHuman.result.value
+  assert.deepEqual(humanValue.request.human, {
+    title: 'Allow the extra write scope',
+    decide: 'May this repair touch code outside the ticket write scope?',
+    whyNow: 'Without it the rerun is refused again.',
+    recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    version: 1,
+  })
+  assert.match(humanValue.message, /written title and four lines/u)
+  const ledgerAfterHuman = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.deepEqual(ledgerAfterHuman.requests[humanValue.request.id].human, humanValue.request.human,
+    'the written block is persisted on the ledger row')
+
+  // A partial written block is refused readably and never writes a half row.
+  const ledgerBeforePartial = Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length
+  const partial = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    task: 'demo/05',
+    risk: 'major',
+    humanTitle: 'Only a title',
+  }))
+  assert.equal(partial.isError, true, partial.text)
+  assert.match(partial.text, /requires humanDecide/u)
+  assert.equal(
+    Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length,
+    ledgerBeforePartial,
+    'a refused partial block writes no row',
+  )
+  const blankLine = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    ...humanArgs,
+    task: 'demo/05',
+    humanWhyNow: '   ',
+  }))
+  assert.equal(blankLine.isError, true, blankLine.text)
+  assert.match(blankLine.text, /non-empty humanWhyNow/u)
 
   // No execution queue was touched: no run record and no unexpired grant exists
   // for the feature the major request names.
@@ -303,4 +358,74 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
     ledgerSize,
     'a non-controller call writes no row',
   )
+})
+
+test('need_you and repair_requests only surface open major requests of existing unarchived features', async () => {
+  const { workspace } = await createBoundWorkspace('repair-archive-filter')
+  const controller = await ensureController()
+  const ledgerPath = join(host.home, 'data', 'dsh-superagent-workbench', 'repair-requests.json')
+  const marker = `${JSON.stringify({ archivedAt: '2026-12-31T10:00:00.000Z', archivedBy: controllerSessionId })}\n`
+  const features = ['live', 'legacy-archived', 'cold-archived', 'deleted-feature']
+  for (const feature of features) {
+    await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
+    await writeFile(join(workspace, '.scratch', feature, 'spec.md'), `# ${feature}\n\nBuild the widget.\n`, 'utf8')
+  }
+  const recorded = new Map()
+  for (const feature of features) {
+    const result = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+      feature,
+      task: `${feature}/01`,
+      kind: 'authorization',
+      risk: 'major',
+      phenomenon: `The ${feature} change moves an authorization boundary.`,
+    }))
+    assert.equal(result.isError, false, result.text)
+    recorded.set(feature, result.result.value.request.id)
+  }
+
+  // Legacy marker-only archive: spec and tickets stay readable in the live directory.
+  await writeFile(join(workspace, '.scratch', 'legacy-archived', '.archive.json'), marker, 'utf8')
+  // Modern compacted archive: live content moves to cold storage and the marker stays.
+  const coldArchive = join(workspace, '.scratch', 'archive', 'cold-archived')
+  await mkdir(coldArchive, { recursive: true })
+  await import('node:fs/promises').then(({ rename }) => Promise.all([
+    rename(join(workspace, '.scratch', 'cold-archived', 'spec.md'), join(coldArchive, 'spec.md')),
+    rename(join(workspace, '.scratch', 'cold-archived', 'issues'), join(coldArchive, 'issues')),
+  ]))
+  await writeFile(join(workspace, '.scratch', 'cold-archived', '.archive.json'), marker, 'utf8')
+  // Deleted feature directory: the ledger keeps the record, the directory is gone.
+  await rm(join(workspace, '.scratch', 'deleted-feature'), { recursive: true, force: true })
+
+  const ledgerBefore = await readFile(ledgerPath, 'utf8')
+  const needYou = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'need_you', workspace })
+  assert.equal(needYou.isError, false, needYou.text)
+  const approvalRows = needYou.result.value.tasks.filter(row => row.source === 'repair-request')
+  assert.deepEqual(approvalRows.map(row => row.id), [recorded.get('live')],
+    'only the active feature keeps its major approval row')
+  assert.equal(needYou.result.value.tasks.some(row => row.feature !== 'live'), false)
+
+  const ledgerRead = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'repair_requests',
+    workspace,
+  })
+  assert.equal(ledgerRead.isError, false, ledgerRead.text)
+  assert.deepEqual(ledgerRead.result.value.requests.map(row => row.id), [recorded.get('live')],
+    'the default repair_requests read view omits archived and deleted feature records')
+
+  const openRead = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'repair_requests',
+    workspace,
+    requestStatus: 'open',
+  })
+  assert.equal(openRead.isError, false, openRead.text)
+  assert.deepEqual(openRead.result.value.requests.map(row => row.id), [recorded.get('live')],
+    'workspace and requestStatus filters keep working on the active read view')
+
+  const ledgerAfter = await readFile(ledgerPath, 'utf8')
+  assert.equal(ledgerAfter, ledgerBefore, 'reads neither delete nor rewrite the durable ledger')
+  const stored = JSON.parse(ledgerAfter)
+  for (const feature of features) {
+    const id = recorded.get(feature)
+    assert.equal(stored.requests[id].status, 'open', `${feature} record is kept in the ledger`)
+  }
 })

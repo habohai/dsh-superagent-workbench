@@ -499,6 +499,16 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       }
       return
     }
+    if (run.stop !== undefined) {
+      // A worktree request that settles after the run stopped does not start a
+      // new Worker: a stop dispatches no new Task, and the created worktree,
+      // task branch and scene stay preserved for the next run to reuse.
+      const message = `Task ${taskId} worktree request ${request.id} finished after the run stopped `
+        + `(${run.stop.reason}); no Worker is dispatched for it by this stopped run. `
+        + 'The Task worktree, branch and scene are preserved.'
+      if (!warnings.includes(message)) warnings.push(message)
+      return
+    }
     if (basePlan === undefined) {
       const message = `Task ${taskId} became ready without a Task Packet input; describe its plan and start a new explicit run.`
       run.stop = run.stop ?? { reason: 'plan-required', taskId, message }

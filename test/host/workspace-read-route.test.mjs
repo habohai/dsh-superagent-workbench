@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -76,10 +76,10 @@ async function boundLead(result, initiatorId) {
   return agent
 }
 
-async function newAgent(sessionId, cwd) {
+async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
     sessionId,
-    meta: { cwd },
+    meta: { cwd, ...meta },
     agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
   })
   handles.push(handle)
@@ -109,11 +109,12 @@ function readUrl(query, path = pluginModule.WORKSPACE_PANEL_READ_PATH) {
 }
 
 async function readRoute(query, options = {}) {
-  const response = await ctx.webServer.readResource(
+  const target = options.ctx ?? ctx
+  const response = await target.webServer.readResource(
     new Request(readUrl(query, options.path ?? pluginModule.WORKSPACE_PANEL_READ_PATH), {
       method: options.method ?? 'GET',
     }),
-    ctx.connection.browserPeer,
+    target.connection.browserPeer,
   )
   const text = await response.text()
   let value
@@ -125,9 +126,12 @@ async function readRoute(query, options = {}) {
   return { response, status: response.status, text, value }
 }
 
-async function waitForRoute() {
+async function waitForRoute(target) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const result = await readRoute({ sessionId: 'route-ready-probe', action: 'overview' })
+    const result = await readRoute(
+      { sessionId: 'route-ready-probe', action: 'overview' },
+      target === undefined ? {} : { ctx: target },
+    )
     if (result.response.headers.get('content-type')?.includes('application/json') === true) return
     await new Promise(resolve => setTimeout(resolve, 20))
   }
@@ -1068,6 +1072,9 @@ test('the read route and command fallback return a Domain Lead its open major re
   const lead = await boundLead(created, 'route-repair-approval-agent')
   const canonical = await realpath(root)
 
+  // The active feature exists on disk: the panel only surfaces repair
+  // requests whose feature is still live and unarchived.
+  await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
   const ledgerDir = join(host.home, 'data', 'dsh-superagent-workbench')
   await mkdir(ledgerDir, { recursive: true })
   const request = (id, risk, task, phenomenon) => ({
@@ -1128,6 +1135,125 @@ test('the read route and command fallback return a Domain Lead its open major re
   assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same approval rows')
 })
 
+test('the panel need-you read hides archived and deleted feature repair requests while active todos remain', async () => {
+  const base = await freshDir('read-repair-active-scope')
+  const root = join(base, 'feat-repair-active-scope')
+  const initiator = await newAgent('route-repair-scope-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Repair Scope Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const lead = await boundLead(created, 'route-repair-scope-agent')
+  const canonical = await realpath(root)
+  const scratch = join(canonical, '.scratch')
+
+  // Active feature: a person-stage ticket and a major repair request both show.
+  const activeIssues = join(scratch, 'active', 'issues')
+  await mkdir(activeIssues, { recursive: true })
+  await writeFile(join(activeIssues, '01-blocked.md'), needYouTicket('01', 'Active blocked ticket', 'blocked'), 'utf8')
+
+  const marker = feature => JSON.stringify({
+    archivedAt: '2026-12-22T08:00:00.000Z',
+    archivedBy: 'controller-session',
+    feature,
+    workspace: canonical,
+  })
+
+  // Modern archive: marker plus cold-stored spec / tickets, no live content.
+  const modernCold = join(scratch, 'archive', 'archived-modern')
+  await mkdir(join(modernCold, 'issues'), { recursive: true })
+  await writeFile(join(modernCold, 'spec.md'), '# Archived modern\n', 'utf8')
+  await writeFile(join(modernCold, 'issues', '01-open.md'), needYouTicket('01', 'Archived modern blocked', 'blocked'), 'utf8')
+  await mkdir(join(scratch, 'archived-modern'), { recursive: true })
+  await writeFile(join(scratch, 'archived-modern', '.archive.json'), marker('archived-modern'), 'utf8')
+
+  // Legacy marker-only archive: the marker sits beside still-live tickets.
+  const legacyIssues = join(scratch, 'archived-legacy', 'issues')
+  await mkdir(legacyIssues, { recursive: true })
+  await writeFile(join(legacyIssues, '01-open.md'), needYouTicket('01', 'Archived legacy blocked', 'blocked'), 'utf8')
+  await writeFile(join(scratch, 'archived-legacy', '.archive.json'), marker('archived-legacy'), 'utf8')
+
+  // 'deleted-feature' has no directory under .scratch at all.
+  const ledgerDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(ledgerDir, { recursive: true })
+  const request = (id, workspace, feature, risk) => ({
+    id,
+    workspace,
+    feature,
+    task: `${feature}/01`,
+    kind: 'authorization',
+    risk,
+    status: 'open',
+    phenomenon: `Pending ${risk} repair request for ${feature}.`,
+    evidence: `.scratch/${feature}/issues/01-open.md`,
+    suggestion: 'Ask a person.',
+    createdAt: '2026-12-22T08:00:00.000Z',
+    requestedBy: 'controller-session',
+  })
+  const ledgerPath = join(ledgerDir, 'repair-requests.json')
+  await writeFile(ledgerPath, `${JSON.stringify({
+    version: 1,
+    requests: {
+      'repair-active-major': request('repair-active-major', canonical, 'active', 'major'),
+      'repair-active-routine': request('repair-active-routine', canonical, 'active', 'routine'),
+      'repair-archived-modern': request('repair-archived-modern', canonical, 'archived-modern', 'major'),
+      'repair-archived-legacy': request('repair-archived-legacy', canonical, 'archived-legacy', 'major'),
+      'repair-deleted-feature': request('repair-deleted-feature', canonical, 'deleted-feature', 'major'),
+    },
+  }, null, 2)}\n`, 'utf8')
+  const ledgerBefore = await readFile(ledgerPath, 'utf8')
+
+  const route = await readRoute({ sessionId: lead.id, action: 'need-you' })
+  assert.equal(route.status, 200, route.text)
+  const ids = route.value.tasks.map(row => row.id)
+  assert.ok(ids.includes('repair-active-major'), 'the active feature major request stays a human todo')
+  assert.equal(ids.includes('repair-active-routine'), false, 'a routine request is still not a need-you row')
+  assert.equal(ids.includes('repair-archived-modern'), false, 'a modern archive request is hidden')
+  assert.equal(ids.includes('repair-archived-legacy'), false, 'a legacy marker-only archive request is hidden')
+  assert.equal(ids.includes('repair-deleted-feature'), false, 'a deleted feature request is hidden')
+  assert.ok(ids.includes('active/01'), 'active feature ticket todos still show')
+  assert.equal(ids.includes('archived-modern/01'), false)
+  assert.equal(ids.includes('archived-legacy/01'), false)
+  assert.equal(route.value.workspace, canonical)
+  const activeRepair = route.value.tasks.find(row => row.id === 'repair-active-major')
+  assert.equal(activeRepair.source, 'repair-request')
+  assert.equal(activeRepair.feature, 'active')
+  assert.equal(activeRepair.execution, 'needs-approval')
+  assert.equal(activeRepair.approvalRequired, true)
+
+  const viaCommand = await callPanel(ctx, lead, { action: 'need-you' })
+  assert.equal(viaCommand.ok, true, viaCommand.text)
+  assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same filtered rows')
+  assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore, 'filtering the read view never rewrites the ledger')
+
+  // The Portfolio Controller aggregate goes through the same panel read and
+  // must drop the same historical approval rows across Workspaces.
+  const controllerId = 'route-repair-scope-controller'
+  await writeFile(join(ledgerDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: {
+      sessionId: controllerId,
+      name: 'portfolio-controller',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      promptedAt: '2026-12-20T00:00:00.000Z',
+    },
+  }), 'utf8')
+  const controller = await newAgent(controllerId, base)
+  assert.equal(controller.id, controllerId)
+  const controllerRoute = await readRoute({ sessionId: controllerId, action: 'need-you' })
+  assert.equal(controllerRoute.status, 200, controllerRoute.text)
+  const ownRows = controllerRoute.value.tasks.filter(row => row.workspace === canonical)
+  const repairIds = ownRows.filter(row => row.source === 'repair-request').map(row => row.id)
+  assert.deepEqual(repairIds, ['repair-active-major'],
+    'the controller aggregate shows the active major request and hides archived or deleted requests')
+  assert.ok(ownRows.some(row => row.id === 'active/01'), 'the controller still sees the active ticket todo')
+  assert.equal(ownRows.some(row => row.id === 'archived-modern/01' || row.id === 'archived-legacy/01'), false)
+  assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore, 'the controller read never rewrites the ledger')
+})
+
 test('the read route serves notify-status and notify-quiet-hours with the command JSON and authorization', async () => {
   const base = await freshDir('notify-read-route')
   const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
@@ -1177,7 +1303,7 @@ test('the read route serves notify-status and notify-quiet-hours with the comman
   assert.equal(controllerStatus.value.action, 'status')
   assert.equal(controllerStatus.value.workspace, rootA)
   assert.equal(controllerStatus.value.feature, 'alpha')
-  assert.equal(controllerStatus.value.bound, false, 'no gateway binding exists in this Host home')
+  assert.equal(controllerStatus.value.bound, false, 'no controller Feishu binding exists in this Host home (the dedicated bot profile is not configured)')
   assert.equal(typeof controllerStatus.value.unboundReason?.message, 'string')
   assert.deepEqual(controllerStatus.value.subscriptions, [])
   assert.equal(controllerStatus.value.workspaceSwitch, false, 'the read returns the default-off workspace switch')
@@ -1333,4 +1459,252 @@ test('the controller-session read returns the recorded controller id without wri
 
   const afterCommands = await Promise.all([commandCount(lead), commandCount(other)])
   assert.deepEqual(afterCommands, beforeCommands, 'controller-session reads write no command/run records')
+})
+
+
+/** A fake lark-cli that answers the dedicated-bot bot lookup and one owner p2p chat. */
+async function installReadRouteFakeLarkCli(home, options) {
+  const dir = await mkdtemp(join(home, 'fake-lark-read-route-'))
+  const scriptPath = join(dir, 'lark-cli.mjs')
+  await writeFile(scriptPath, [
+    '#!/usr/bin/env node',
+    'const args = process.argv.slice(2)',
+    `const botOpenId = ${JSON.stringify(options.botOpenId)}`,
+    `const chatId = ${JSON.stringify(options.chatId)}`,
+    `const name = ${JSON.stringify(options.name)}`,
+    "if (args.includes('/open-apis/bot/v3/info')) {",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'bot', data: { open_id: botOpenId } }))",
+    "} else if (args.includes('+chat-list')) {",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'user', data: { has_more: false, chats: [",
+    "    { chat_id: chatId, chat_mode: 'p2p', chat_status: 'normal', name, p2p_target_type: 'bot', p2p_target_id: botOpenId },",
+    '  ] } }))',
+    '} else {',
+    "  process.stdout.write(JSON.stringify({ ok: true }))",
+    '}',
+  ].join('\n') + '\n', 'utf8')
+  await chmod(scriptPath, 0o755)
+  return scriptPath
+}
+
+test('the read route serves controller-feishu-binding-status for the current controller only and writes nothing', async () => {
+  const base = await freshDir('binding-read-route')
+  const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(stateDir, { recursive: true })
+  const controllerStatePath = join(stateDir, 'portfolio-controller.json')
+  const bindingPath = join(stateDir, 'controller-feishu-binding.json')
+  const controllerId = 'route-binding-controller'
+  const controllerRecord = sessionId => JSON.stringify({
+    version: 1,
+    controller: { sessionId, name: 'portfolio-controller' },
+  })
+  await writeFile(controllerStatePath, controllerRecord(controllerId), 'utf8')
+
+  const controller = await newAgent(controllerId, base)
+  const lead = await newAgent('route-binding-lead', base)
+  const worker = await newAgent('route-binding-worker', base, { origin: 'subagent' })
+  const commandCount = async agent => (await agent.session.readEvents())
+    .filter(event => event.type === 'command/run').length
+  const readerAgents = [controller, lead, worker]
+  const agentsBefore = ctx.agents.list().map(entry => entry.id).sort()
+  const commandsBefore = await Promise.all(readerAgents.map(commandCount))
+  const stateBefore = await snapshotDirectory(stateDir)
+
+  // The controller reads the command's payload: no dedicated bot is configured
+  // in this Host, so the persisted state is unset and the candidate discovery
+  // reports its own readable failure while the read still succeeds.
+  const route = await readRoute({ sessionId: controllerId, action: 'controller-feishu-binding-status' })
+  assert.equal(route.status, 200, route.text)
+  assert.equal(route.value.action, 'controller-feishu-binding-status')
+  assert.equal(route.value.bound, false)
+  assert.equal(route.value.state, 'unset')
+  assert.match(route.value.unboundReason, /No controller Feishu binding has been saved yet/)
+  assert.equal('binding' in route.value, false, 'an unbound read carries no binding')
+  assert.equal('profile' in route.value, false, 'this Host configures no dedicated-bot profile')
+  assert.equal('botOpenId' in route.value, false)
+  assert.deepEqual(route.value.candidates, [])
+  assert.equal(route.value.candidatesError.code, 'profile-unconfigured')
+  assert.match(route.value.candidatesError.message, /notify\.larkCli\.profile is not configured/)
+  assert.match(route.value.message, /unbound/)
+  assert.match(route.value.message, /Candidates unavailable/)
+
+  // A Session that is not the current controller gets the command's refusal.
+  const leadRead = await readRoute({ sessionId: lead.id, action: 'controller-feishu-binding-status' })
+  assert.equal(leadRead.status, 403, leadRead.text)
+  assert.equal(leadRead.value.error.code, 'not-main-session')
+  assert.match(leadRead.value.error.message, /not-main-session/)
+  assert.match(leadRead.value.error.message, /not the current Portfolio Controller/)
+
+  // The read takes no request field at all: chatId belongs to the bind write,
+  // and a path / Workspace would name a scope this global read never has.
+  const withPath = await readRoute({
+    sessionId: controllerId,
+    action: 'controller-feishu-binding-status',
+    path: base,
+  })
+  assert.equal(withPath.status, 400, withPath.text)
+  assert.match(withPath.value.error.message, /controller-feishu-binding-status read accepts no path/)
+  for (const extra of [
+    { workspace: base },
+    { feature: 'demo' },
+    { chatId: 'oc_one' },
+    { chatId: 'oc_one', threadId: 't1' },
+  ]) {
+    const withField = await readRoute({
+      sessionId: controllerId,
+      action: 'controller-feishu-binding-status',
+      ...extra,
+    })
+    assert.equal(withField.status, 400, withField.text)
+    assert.match(withField.value.error.message, /controller-feishu-binding-status accepts no request fields/)
+  }
+
+  // The existing admission errors are unchanged.
+  const missingSession = await readRoute({ action: 'controller-feishu-binding-status' })
+  assert.equal(missingSession.status, 400)
+  assert.equal(missingSession.value.error.code, 'invalid-request')
+  const notLive = await readRoute({
+    sessionId: 'route-binding-status-missing',
+    action: 'controller-feishu-binding-status',
+  })
+  assert.equal(notLive.status, 404, notLive.text)
+  assert.equal(notLive.value.error.code, 'session-not-live')
+  assert.equal(ctx.agents.get('route-binding-status-missing'), undefined, 'the read never creates an Agent')
+
+  // The three binding writes stay on the command bridge: the read route
+  // accepts none of them and no alternative write action exists.
+  for (const writeAction of [
+    'controller-feishu-binding-bind',
+    'controller-feishu-binding-unbind',
+    'controller-feishu-binding-rebind',
+  ]) {
+    const refused = await readRoute({ sessionId: controllerId, action: writeAction })
+    assert.equal(refused.status, 400, refused.text)
+    assert.match(refused.value.error.message, /Unsupported Workspace read action/)
+  }
+  const bindWithChat = await readRoute({
+    sessionId: controllerId,
+    action: 'controller-feishu-binding-bind',
+    chatId: 'oc_one',
+  })
+  assert.equal(bindWithChat.status, 400, bindWithChat.text)
+
+  // The binding read is read-only: no command/run record, no Agent, no binding
+  // file and no notification / authorization / ticket / run file.
+  assert.deepEqual(ctx.agents.list().map(entry => entry.id).sort(), agentsBefore, 'the reads create no Agent')
+  assert.deepEqual(
+    await Promise.all(readerAgents.map(commandCount)),
+    commandsBefore,
+    'binding read-route calls add no command/run records',
+  )
+  assert.deepEqual(await snapshotDirectory(stateDir), stateBefore, 'the reads change no plugin data file')
+  await assert.rejects(readFile(bindingPath, 'utf8'), /ENOENT/, 'the read never creates the binding file')
+  assert.equal(await readFile(controllerStatePath, 'utf8'), controllerRecord(controllerId))
+
+  // The command entry returns the identical payload; both call the one
+  // binding-management status operation.
+  const command = await callPanel(ctx, controller, { action: 'controller-feishu-binding-status' })
+  assert.equal(command.ok, true, command.text)
+  assert.deepEqual(command.value, route.value, 'the read route returns the exact command payload')
+
+  // A subagent-origin Session is not a human command source even when the
+  // durable record names it as the controller: the command's `not-human-source`
+  // refusal, and still no discovery and no write.
+  await writeFile(controllerStatePath, controllerRecord(worker.id), 'utf8')
+  const subagentRead = await readRoute({ sessionId: worker.id, action: 'controller-feishu-binding-status' })
+  assert.equal(subagentRead.status, 403, subagentRead.text)
+  assert.equal(subagentRead.value.error.code, 'not-human-source')
+  assert.match(subagentRead.value.error.message, /not-human-source/)
+  assert.deepEqual(
+    await snapshotDirectory(stateDir),
+    { ...stateBefore, 'portfolio-controller.json': controllerRecord(worker.id) },
+    'the refused subagent read changes no other plugin data file',
+  )
+  await writeFile(controllerStatePath, controllerRecord(controllerId), 'utf8')
+})
+
+test('the read route returns the bound controller binding exactly as the command does', async () => {
+  const boundHost = await openRealHost({ extraPatch: WEBSERVER_PATCH })
+  const boundHandles = []
+  try {
+    const boundCtx = boundHost.ctx
+    const profile = 'read-route-dedicated-bot'
+    const botOpenId = 'ou_read_route_bot'
+    const chatId = 'oc_read_route_chat'
+    const base = await mkdtemp(join(boundHost.home, 'binding-bound-read-'))
+    const dataDir = join(boundHost.home, 'data', 'dsh-superagent-workbench')
+    await mkdir(dataDir, { recursive: true })
+    const controllerId = 'route-binding-bound-controller'
+    await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
+      version: 1,
+      controller: { sessionId: controllerId, name: 'portfolio-controller' },
+    }), 'utf8')
+    const bindingPath = join(dataDir, 'controller-feishu-binding.json')
+    const boundStateText = JSON.stringify({
+      version: 1,
+      role: 'controller',
+      status: 'bound',
+      binding: {
+        kind: 'p2p',
+        conversation: { chatId },
+        profile,
+        botOpenId,
+        source: 'manual',
+        boundAt: '2026-12-30T00:00:00.000Z',
+      },
+    }, null, 2)
+    await writeFile(bindingPath, boundStateText, 'utf8')
+    const scriptPath = await installReadRouteFakeLarkCli(boundHost.home, {
+      botOpenId,
+      chatId,
+      name: 'Read route bot',
+    })
+    await boundCtx.plugin(pluginModule, pluginModule.Config({
+      notify: { larkCli: { transport: 'lark-cli', command: scriptPath, profile } },
+    }))
+    await waitForRoute(boundCtx)
+    const handle = await boundCtx.agents.create({
+      sessionId: controllerId,
+      meta: { cwd: base },
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    })
+    boundHandles.push(handle)
+    const controller = handle.agent
+    const commandCount = async () => (await controller.session.readEvents())
+      .filter(event => event.type === 'command/run').length
+    const agentsBefore = boundCtx.agents.list().map(entry => entry.id).sort()
+    const commandsBefore = await commandCount()
+
+    // A bound state for the configured dedicated-bot profile: the read route
+    // returns the persisted binding plus the discovered owner p2p candidate.
+    const read = await readRoute(
+      { sessionId: controllerId, action: 'controller-feishu-binding-status' },
+      { ctx: boundCtx },
+    )
+    assert.equal(read.status, 200, read.text)
+    assert.equal(read.value.action, 'controller-feishu-binding-status')
+    assert.equal(read.value.bound, true)
+    assert.equal(read.value.state, 'bound')
+    assert.equal(read.value.binding.chatId, chatId)
+    assert.equal(read.value.binding.profile, profile)
+    assert.equal(read.value.binding.botOpenId, botOpenId)
+    assert.equal(read.value.binding.source, 'manual')
+    assert.equal(read.value.profile, profile)
+    assert.equal(read.value.botOpenId, botOpenId)
+    assert.deepEqual(read.value.candidates, [{ chatId, name: 'Read route bot' }])
+    assert.equal('candidatesError' in read.value, false)
+    assert.match(read.value.message, /Controller Feishu binding: chat oc_read_route_chat/)
+
+    assert.equal(await commandCount(), commandsBefore, 'the binding read adds no command record')
+    assert.deepEqual(boundCtx.agents.list().map(entry => entry.id).sort(), agentsBefore, 'the binding read creates no Agent')
+    assert.equal(await readFile(bindingPath, 'utf8'), boundStateText, 'the read never rewrites the binding file')
+
+    // The command entry returns the identical payload for the same Host state.
+    const command = await callPanel(boundCtx, controller, { action: 'controller-feishu-binding-status' })
+    assert.equal(command.ok, true, command.text)
+    assert.deepEqual(command.value, read.value, 'the read route returns the exact command payload')
+    assert.equal(await readFile(bindingPath, 'utf8'), boundStateText, 'neither entry writes the binding file')
+  } finally {
+    for (const handle of boundHandles.reverse()) await handle.dispose()
+    await boundHost.close()
+  }
 })

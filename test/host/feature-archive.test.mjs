@@ -274,7 +274,7 @@ test('archive-feature compacts into .scratch/archive: SUMMARY, cold tickets, no 
   const before = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(before.isError, false, before.text)
   assert.deepEqual(before.result.value.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
-  assert.deepEqual(before.result.value.archived, [])
+  assert.equal('archived' in before.result.value, false, 'the status tool Workspace output has no archived section')
 
   const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'archive-feature',
@@ -310,16 +310,16 @@ test('archive-feature compacts into .scratch/archive: SUMMARY, cold tickets, no 
   assert.match(sections.get('统计') ?? '', /Tickets: 1 total, 1 done/u)
   assert.match(sections.get('统计') ?? '', /Review cycles: 2/u)
 
-  // Full reads drop it from the scheduling view but keep it in the read-only
-  // archived section; need_you has none of its tickets.
+  // Full reads drop it from the scheduling view and carry no archived section;
+  // need_you has none of its tickets. Naming it explicitly still reads it.
   const after = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(after.isError, false, after.text)
   assert.deepEqual(after.result.value.features.map(feature => feature.feature), ['ready-feature'])
-  assert.deepEqual(after.result.value.archived.map(feature => feature.feature), ['done-feature'])
-  assert.equal(after.result.value.archived[0]?.stage, 'done')
-  assert.deepEqual(after.result.value.archived[0]?.flags, ['archived'])
-  assert.deepEqual(after.result.value.archived[0]?.counts, { total: 1, done: 1, blocked: 0, ready: 0 },
-    'the cold ticket is still read for the archived projection')
+  assert.equal('archived' in after.result.value, false, 'the status tool Workspace output has no archived section')
+  const archivedState = await callTool(ctx, agent, STATUS_TOOL, { feature: 'done-feature' })
+  assert.equal(archivedState.isError, false, archivedState.text)
+  assert.equal(archivedState.result.value.stage, 'done')
+  assert.deepEqual(archivedState.result.value.flags, ['archived'])
   const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
   assert.equal(needYou.isError, false, needYou.text)
   assert.equal(

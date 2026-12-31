@@ -198,6 +198,18 @@ test('superagent_status is registered with optional workspace and feature inputs
     assert.match(definition.description, /read-only|without writing/i)
     assert.equal(definition.isConcurrencySafe?.({}), true, 'the read may run concurrently')
     assert.equal(typeof definition.output.render, 'function')
+    // The Workspace half of the output schema no longer declares an archived
+    // section, and neither description promises one.
+    const schema = definition.output.schema as {
+      oneOf?: Array<{ properties?: Record<string, unknown>; required?: string[] }>
+    }
+    const workspaceSchema = schema.oneOf?.[1]
+    assert.ok(workspaceSchema?.properties !== undefined, 'the Workspace output schema is declared')
+    assert.equal('archived' in (workspaceSchema?.properties ?? {}), false,
+      'the Workspace output schema has no archived property')
+    assert.equal((workspaceSchema?.required ?? []).includes('archived'), false)
+    assert.doesNotMatch(definition.description, /\{ workspace, features, archived|listed only in the read-only archived section|只读的 `archived` 段/u)
+    assert.match(definition.description, /\{ workspace, features, sessions, verify, hygiene, retro \}/u)
   })
 })
 
@@ -211,9 +223,10 @@ test('the tool returns the whole Workspace projection by default and one feature
     const states = createFeatureStateOperations(ctx, { tasks })
 
     const whole = await definition.execute({}, exec) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
+    assert.equal('archived' in whole, false, 'the status tool Workspace output carries no archived section')
+    assert.deepEqual(validateJsonSchemaValue(definition.output.schema, whole), [])
     assert.deepEqual(whole.hygiene, { count: 0 }, 'the status read carries only the hygiene count')
-    assert.deepEqual(whole.archived, [])
     assert.equal(whole.workspace, canonical)
     assert.deepEqual(whole.features.map(feature => feature.feature), ['alpha', 'zeta'])
     assert.deepEqual(
@@ -222,10 +235,13 @@ test('the tool returns the whole Workspace projection by default and one feature
     )
     assert.deepEqual(whole.features[0]?.flags, ['blocked', 'awaiting-human'])
     assert.deepEqual(whole.features[0]?.counts, { total: 1, done: 0, blocked: 1, ready: 0 })
+    const shared = await states.workspace({ agent, workspace: canonical })
+    assert.deepEqual(shared.archived, [], 'the shared projection keeps only the archived names')
+    const { archived: _archived, ...sharedWithoutArchived } = shared
     assert.deepEqual(
       whole,
-      await states.workspace({ agent, workspace: canonical }),
-      'the tool returns exactly the feature-state.ts Workspace projection',
+      sharedWithoutArchived,
+      'the tool returns the feature-state.ts Workspace projection without its internal archived reference list',
     )
 
     const one = await definition.execute({ feature: 'zeta' }, exec) as FeatureState
@@ -372,18 +388,23 @@ test('archive-feature compacts a done feature into cold storage for a bound Doma
     }
     assert.match(summaryText, /done-feature/u, 'SUMMARY.md stays searchable by feature name')
 
-    // Projection: the explicit single-feature read still returns it with the
-    // archived flag; the Workspace list and its archived section are split.
+    // Projection: the explicit single-feature read still returns the archived
+    // feature with its archived flag; the Workspace status output skips it and
+    // carries no archived section at all. The shared projection retains only
+    // the archived name for consumers such as run activity.
     const one = await definition.execute({ feature: 'done-feature' }, execFor(agent)) as FeatureState
     assert.equal(one.stage, 'done')
     assert.deepEqual(one.flags, ['archived'])
     const whole = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'])
+    assert.equal('archived' in whole, false, 'the status tool Workspace output carries no archived section')
     assert.deepEqual(whole.features.map(feature => feature.feature), ['ready-feature'])
-    assert.deepEqual(whole.archived.map(feature => feature.feature), ['done-feature'])
-    assert.equal(whole.archived[0]?.stage, 'done')
-    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
-    // The read route and the tool share this same Workspace projection.
+    const shared = await reader.read({ agent }) as WorkspaceFeatureState
+    assert.deepEqual(shared.archived, [{ feature: 'done-feature' }],
+      'the shared projection keeps only the name of an archived feature, never a full FeatureState or cold content')
+    assert.deepEqual(Object.keys(shared.archived[0] ?? {}), ['feature'])
+    assert.deepEqual(shared.features, whole.features, 'the tool and the shared reader agree on the active features')
+    // The read route and the tool share this same explicit read projection.
     assert.deepEqual(
       await reader.read({ agent, feature: 'done-feature' }),
       one,
@@ -408,7 +429,8 @@ test('archive-feature compacts a done feature into cold storage for a bound Doma
     assert.deepEqual(afterRestore.flags, [])
     const wholeAfterRestore = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
     assert.deepEqual(wholeAfterRestore.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
-    assert.deepEqual(wholeAfterRestore.archived, [])
+    assert.equal('archived' in wholeAfterRestore, false)
+    assert.deepEqual((await reader.read({ agent }) as WorkspaceFeatureState).archived, [])
 
     // Unarchiving a feature that has no marker is a readable no-op.
     const notArchived = await workspaceOperations.unarchiveFeature({ agent, feature: 'ready-feature' })

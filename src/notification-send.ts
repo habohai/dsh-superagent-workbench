@@ -17,25 +17,33 @@
  *
  * The sender never throws and never changes run or ticket state. A transport
  * failure logs one warning and leaves the version unsent, so a later attempt
- * (for example after the Feishu gateway is installed) can deliver it. The
- * coalescing window and the per-chat token bucket live in
- * `src/notification-policy.ts`; quiet hours belong to ticket 05. This module
- * sends whatever the policy asks for.
+ * (for example after lark-cli login is restored) can deliver it. Each send
+ * carries a stable delivery idempotency key derived from the notification
+ * dedupe key plus its state version, so the retry cannot duplicate a message
+ * that lark-cli already accepted. The coalescing window and the per-chat token
+ * bucket live in `src/notification-policy.ts`; quiet hours belong to ticket 05.
+ * This module sends whatever the policy asks for.
  *
  * Every message is a fixed template from `notification-render.ts`: the send
- * path never calls a model. `progress-notify/11` removed the ticket-04 model
- * summary after confirming that the production send path never invoked it.
+ * path never calls a model. A `run.needs-human` template is Feishu Markdown
+ * (heading / bold / list / inline code); the default lark-cli transport sends
+ * the text unchanged as a `--markdown -` post. `progress-notify/11` removed the
+ * ticket-04 model summary after confirming that the production send path never
+ * invoked it.
  */
 
+import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
+import { writtenHumanRequest } from './notification-events.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
   renderCoalescedNotification,
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
-import { notificationTargets } from './notification-store.js'
+import { dedupeKey, notificationTargets, recordNotificationCardActions } from './notification-store.js'
 import type {
+  NotificationCardActionRecord,
   NotificationDeliveryTarget,
   NotificationKey,
   NotificationState,
@@ -43,7 +51,13 @@ import type {
   NotifyEventKind,
 } from './notification-store.js'
 import type { NotifyOperations } from './notify-operations.js'
-import type { NotifyTransport } from './notification-transport.js'
+import type { NotifyTransport, NotifyTransportResult } from './notification-transport.js'
+import {
+  NEEDS_HUMAN_CARD_ACTION_TTL_MS,
+  renderNeedsHumanCard,
+  renderNeedsHumanCardGroup,
+} from './notification-card.js'
+import type { RenderedNeedsHumanCard } from './notification-card.js'
 
 export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
 
@@ -125,6 +139,18 @@ export interface NotificationSender {
 /** Warning sink; defaults to a no-op. */
 export type NotificationWarn = (message: string, detail?: unknown) => void
 
+/**
+ * Readiness of the Host's interactive-card callback consumer
+ * (needs-human-notifications/06).
+ *
+ * `isReady()` is true only after `lark-cli event consume card.action.trigger
+ * --as bot` printed its ready marker on stderr. Absent means card callbacks are
+ * not enabled: the sender keeps the 04 Markdown text path without a warning.
+ */
+export interface NotificationCardReadiness {
+  isReady(): boolean
+}
+
 /** Dependencies of the sender. */
 export interface NotificationSenderDeps {
   /** Durable dedupe memory (ticket 01) so `publish` can find subscribers. */
@@ -137,6 +163,10 @@ export interface NotificationSenderDeps {
   language: HostLanguage
   /** Readable warning sink (the Host logger). */
   warn?: NotificationWarn
+  /** Interactive-card callback readiness; absent = cards are not enabled. */
+  cards?: NotificationCardReadiness
+  /** Clock for card-action expiry metadata; defaults to `Date.now`. */
+  now?: () => number
 }
 
 /**
@@ -146,6 +176,51 @@ export interface NotificationSenderDeps {
  */
 export function createNotificationSender(deps: NotificationSenderDeps): NotificationSender {
   const warn = deps.warn ?? (() => undefined)
+  const nowMs = (): number => (deps.now ?? Date.now)()
+
+  const cardsReady = (): boolean => {
+    if (deps.cards === undefined) return false
+    try {
+      return deps.cards.isReady()
+    } catch {
+      return false
+    }
+  }
+
+  /** What the text-only fallback of one event is, for the warning wording. */
+  const textFallbackShape = (event: NotifyEvent): string => (writtenHumanRequest(event) === undefined
+    ? 'the Markdown text with 1/2/3 options'
+    : 'the four written lines')
+
+  /**
+   * Whether the text fallback of a failed card send can differ from the card
+   * failure at all. A refused / invalid message would fail identically on the
+   * text path, so those two codes are not retried.
+   */
+  const textFallbackMakesSense = (receipt: NotifyTransportResult): boolean => receipt.code !== 'chat-not-allowed'
+    && receipt.code !== 'invalid-message'
+
+  /** Persist the actionId -> feature / stateVersion / chatId / semantics map after a card delivery. */
+  const rememberCard = async (card: RenderedNeedsHumanCard, label: string): Promise<void> => {
+    const stamp = nowMs()
+    const records: NotificationCardActionRecord[] = card.actions.map(action => ({
+      ...action,
+      createdAt: new Date(stamp).toISOString(),
+      expiresAt: new Date(stamp + NEEDS_HUMAN_CARD_ACTION_TTL_MS).toISOString(),
+    }))
+    try {
+      await deps.store.run((state) => {
+        recordNotificationCardActions(state, records)
+      })
+    } catch (error) {
+      // The card is out; without its mapping its buttons are ignored. This is
+      // a warning, not a reason to resend or to fail the whole notification.
+      warn(
+        `superagent-workbench: ${label} was delivered but recording its interactive-card button actions failed: `
+          + `${errorText(error)}. Clicks on its buttons will be ignored.`,
+      )
+    }
+  }
 
   const deliver: (
     event: NotifyEvent,
@@ -193,12 +268,33 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${event.kind} notification for feature ${event.feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
-    let receipt
+    let card: RenderedNeedsHumanCard | undefined
+    if (event.kind === 'run.needs-human' && deps.cards !== undefined) {
+      if (cardsReady()) {
+        try {
+          const rendered = renderNeedsHumanCard(event, deps.language, key.chatId, key.threadId)
+          if (rendered.actions.length > 0) card = rendered
+        } catch (error) {
+          warn(
+            `superagent-workbench: the interactive card for the ${event.kind} notification of feature ${event.feature} `
+              + `could not be rendered, falling back to Markdown: ${errorText(error)}.`,
+          )
+        }
+      } else {
+        warn(
+          `superagent-workbench: the interactive card callback consumer is not ready, so the ${event.kind} notification `
+            + `for feature ${event.feature} falls back to ${textFallbackShape(event)}.`,
+        )
+      }
+    }
+    let receipt: NotifyTransportResult
     try {
       receipt = await deps.transport.send({
         chatId: key.chatId,
         ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
         text,
+        ...(card === undefined ? {} : { card: card.card }),
+        idempotencyKey: notificationIdempotencyKey(event, target),
       })
     } catch (error) {
       const reason = `the notification transport threw: ${errorText(error)}`
@@ -206,6 +302,30 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         `superagent-workbench: the ${event.kind} notification for feature ${event.feature} to chat ${key.chatId} failed: ${reason}.`,
       )
       return { ...base, outcome: 'failed', reason }
+    }
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
+      // A card that could not be delivered must never leave a message whose
+      // buttons cannot be clicked: send the same four written lines as text.
+      warn(
+        `superagent-workbench: the interactive card for the ${event.kind} notification of feature `
+          + `${event.feature} could not be delivered (${receipt.code ?? 'unknown'}): `
+          + `${receipt.detail ?? 'no detail'}. Sending the four written lines as text instead.`,
+      )
+      try {
+        receipt = await deps.transport.send({
+          chatId: key.chatId,
+          ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
+          text,
+          idempotencyKey: `${notificationIdempotencyKey(event, target)}:text`,
+        })
+      } catch (error) {
+        const reason = `the notification transport threw: ${errorText(error)}`
+        warn(
+          `superagent-workbench: the ${event.kind} notification for feature ${event.feature} to chat ${key.chatId} failed: ${reason}.`,
+        )
+        return { ...base, outcome: 'failed', reason }
+      }
+      if (receipt.delivered) card = undefined
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
@@ -217,6 +337,9 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
+    if (card !== undefined) {
+      await rememberCard(card, `the ${event.kind} interactive card for feature ${event.feature}`)
+    }
     try {
       await deps.operations.markSent(key, stateVersion)
     } catch (error) {
@@ -278,12 +401,37 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${needed[0].kind} notification for feature ${feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
-    let receipt
+    let card: RenderedNeedsHumanCard | undefined
+    const hasNeedsHuman = needed.some(event => event.kind === 'run.needs-human')
+    if (hasNeedsHuman && deps.cards !== undefined) {
+      if (needed.every(event => event.kind === 'run.needs-human')) {
+        if (cardsReady()) {
+          try {
+            const rendered = renderNeedsHumanCardGroup(needed, deps.language, target.chatId, target.threadId)
+            if (rendered !== undefined && rendered.actions.length > 0) card = rendered
+          } catch (error) {
+            warn(
+              `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
+                + `could not be rendered, falling back to Markdown: ${errorText(error)}.`,
+            )
+          }
+        } else {
+          warn(
+            `superagent-workbench: the interactive card callback consumer is not ready, so the ${needed.length} `
+              + `notification(s) for feature ${feature} fall back to `
+              + `${needed.some(event => writtenHumanRequest(event) !== undefined) ? 'the four written lines' : 'the Markdown text with 1/2/3 options'}.`,
+          )
+        }
+      }
+    }
+    let receipt: NotifyTransportResult
     try {
       receipt = await deps.transport.send({
         chatId: target.chatId,
         ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
         text,
+        ...(card === undefined ? {} : { card: card.card }),
+        idempotencyKey: notificationBatchIdempotencyKey(needed, target),
       })
     } catch (error) {
       const reason = `the notification transport threw: ${errorText(error)}`
@@ -292,6 +440,29 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
           + `failed: ${reason}.`,
       )
       return { ...base, outcome: 'failed', reason }
+    }
+    if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
+      warn(
+        `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
+          + `could not be delivered (${receipt.code ?? 'unknown'}): ${receipt.detail ?? 'no detail'}. `
+          + 'Sending the grouped text instead.',
+      )
+      try {
+        receipt = await deps.transport.send({
+          chatId: target.chatId,
+          ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
+          text,
+          idempotencyKey: `${notificationBatchIdempotencyKey(needed, target)}:text`,
+        })
+      } catch (error) {
+        const reason = `the notification transport threw: ${errorText(error)}`
+        warn(
+          `superagent-workbench: the ${needed.length} notification(s) for feature ${feature} to chat ${target.chatId} `
+            + `failed: ${reason}.`,
+        )
+        return { ...base, outcome: 'failed', reason }
+      }
+      if (receipt.delivered) card = undefined
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
@@ -303,6 +474,9 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
+    if (card !== undefined) {
+      await rememberCard(card, `the ${needed.length} notification(s) interactive card for feature ${feature}`)
+    }
     for (const event of needed) {
       try {
         await deps.operations.markSent(eventKey(event, target), event.stateVersion)
@@ -393,7 +567,51 @@ export function eventKey(event: NotifyEvent, target: NotificationTarget): Notifi
     workspace: event.workspace,
     feature: event.feature,
     eventKind: event.kind,
+    // One escalated human decision request is its own dedupe slot; every other
+    // event omits it and keeps the spec's four-tuple key.
+    ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
   }
+}
+
+/**
+ * Derive the stable delivery idempotency key of one notification version.
+ *
+ * The material is the notification dedupe key (chat, workspace, feature,
+ * eventKind) plus the event's `stateVersion`, so an unchanged version retried
+ * after a transport failure gets the same key while a new state version gets
+ * a new one. The key is always 50 characters or fewer for lark-cli.
+ * @param event - the rendered event.
+ * @param target - its delivery conversation.
+ * @returns a stable key of at most 50 characters.
+ */
+export function notificationIdempotencyKey(event: NotifyEvent, target: NotificationTarget): string {
+  return notificationDeliveryKey([`${dedupeKey(eventKey(event, target))}\u0000${event.stateVersion}`])
+}
+
+/**
+ * Derive one stable idempotency key for a coalesced / digest message.
+ *
+ * The material covers every event version the single transport call carries
+ * (sorted, so the order of the events does not change the key). A batch of one
+ * event gets the same key as {@link notificationIdempotencyKey}.
+ * @param events - events covered by the grouped message.
+ * @param target - its delivery conversation.
+ * @returns a stable key of at most 50 characters.
+ */
+export function notificationBatchIdempotencyKey(
+  events: readonly NotifyEvent[],
+  target: NotificationTarget,
+): string {
+  const parts = events
+    .map(event => `${dedupeKey(eventKey(event, target))}\u0000${event.stateVersion}`)
+    .sort()
+  return notificationDeliveryKey(parts)
+}
+
+function notificationDeliveryKey(parts: readonly string[]): string {
+  const material = ['superagent-workbench:notification:v1', ...parts].join('\u0001')
+  const digest = createHash('sha256').update(material).digest('hex')
+  return `sa-${digest.slice(0, 47)}`
 }
 
 function errorText(error: unknown): string {

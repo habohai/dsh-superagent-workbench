@@ -17,6 +17,12 @@ import {
   schedulabilityFromTasks,
   schedulabilityTickets,
 } from '../src/feature-schedulability-read.js'
+import {
+  AUTHORIZATION_WORK_TITLE_LIMIT,
+  HUMAN_DECISION_LINE_LIMIT,
+  HUMAN_DECISION_TITLE_LIMIT,
+  HumanDecisionStore,
+} from '../src/human-decisions.js'
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
@@ -126,6 +132,8 @@ interface HomeOptions {
   experience?: TaskExperienceDeps
   /** Extra Host services, for example a subagent interrupt spy. */
   services?: Record<string, unknown>
+  /** Make the Workspace binding refuse the caller with this readable reason. */
+  bindingError?: string
 }
 
 async function withHome<T>(
@@ -156,6 +164,7 @@ async function withHome<T>(
     } as unknown as Context
     const workspaceOperations = {
       async requireBoundMain() {
+        if (options.bindingError !== undefined) throw new Error(options.bindingError)
         return { workspace: { root } }
       },
     } as unknown as WorkspaceOperations
@@ -1463,5 +1472,507 @@ test('the first finalisation names the fixed orchestrator and keeps it for the d
       'the fixed name is derived from its own Session id before any grant exists')
     assert.equal(record.spawnedAt, undefined,
       'with no Portfolio Controller yet, the first delegate materialises the reserved Session')
+  })
+})
+
+test('request_human_decision records the four lines, keeps the execution state and survives a restart', async () => {
+  await withHome('task-human-decision-record', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03', execution: 'needs-decision', title: 'Choose the write scope' },
+    ])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '03-task.md')
+    const before = await readFile(ticketPath, 'utf8')
+    const text = {
+      title: 'Choose the write scope',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    }
+    const result = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+    })
+    assert.equal(result.created, true)
+    assert.equal(result.versionChanged, true)
+    assert.equal(result.changed, true)
+    assert.equal(result.decision.task, 'demo/03')
+    assert.equal(result.decision.version, 1)
+    assert.equal(result.decision.source.kind, 'needs-decision')
+    assert.equal(result.decision.source.task, 'demo/03')
+    assert.equal(result.sourceKind, 'needs-decision')
+    assert.equal(result.decision.details?.execution, 'needs-decision')
+    assert.equal(result.decision.details?.file, '.scratch/demo/issues/03-task.md')
+    assert.equal(result.task?.execution, 'needs-decision', 'the returned Task view is unchanged')
+
+    const after = await readFile(ticketPath, 'utf8')
+    assert.equal(after, before, 'the escalation never rewrites the ticket file')
+
+    // A new store instance reads the same ledger: the record survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[result.decision.id]
+    assert.ok(stored)
+    assert.deepEqual(
+      {
+        title: stored.title,
+        decide: stored.decide,
+        whyNow: stored.whyNow,
+        recommendation: stored.recommendation,
+        howToReply: stored.howToReply,
+      },
+      text,
+    )
+
+    const again = await tasks.requestHumanDecision({ agent, feature: 'demo', task: 'demo/03', ...text })
+    assert.equal(again.created, false)
+    assert.equal(again.versionChanged, false)
+    assert.equal(again.decision.version, 1, 'identical text does not notify again')
+
+    const updated = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      recommendation: 'Widen the write scope to src/outside-scope.ts and rerun the ticket.',
+    })
+    assert.equal(updated.decision.id, result.decision.id, 'the stable id survives an update')
+    assert.equal(updated.decision.version, 2)
+    assert.equal(updated.versionChanged, true)
+    assert.equal(updated.task?.execution, 'needs-decision')
+  })
+})
+
+test('request_human_decision refuses every ticket that is not needs-decision', async () => {
+  await withHome('task-human-decision-refuses', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'pending' },
+      { number: '02', execution: 'blocked' },
+      { number: '04', execution: 'failed' },
+      { number: '05', execution: 'done' },
+    ])
+    for (const task of ['demo/01', 'demo/02', 'demo/04', 'demo/05']) {
+      await assert.rejects(
+        () => tasks.requestHumanDecision({
+          agent,
+          feature: 'demo',
+          task,
+          title: 'A decision',
+          decide: 'Decide this.',
+          whyNow: 'It is needed now.',
+          recommendation: 'Do the safe thing.',
+          howToReply: 'Reply 1 or 2.',
+        }),
+        (error: unknown) => error instanceof TaskOperationError
+          && error.code === 'invalid-transition'
+          && /only a needs-decision Task can be escalated/u.test(error.message),
+        task,
+      )
+    }
+    const state = await new HumanDecisionStore().read()
+    assert.deepEqual(state.requests, {}, 'a refused escalation writes no record')
+  })
+})
+
+test('request_human_decision refuses a caller that is not the bound Domain Lead', async () => {
+  await withHome('task-human-decision-unbound', async (_root, tasks, agent) => {
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        task: 'demo/03',
+        title: 'A decision',
+        decide: 'Decide this.',
+        whyNow: 'It is needed now.',
+        recommendation: 'Do the safe thing.',
+        howToReply: 'Reply 1 or 2.',
+      }),
+      /not-main-session/u,
+    )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        topic: 'open-repair-ticket',
+        title: 'A decision',
+        decide: 'Decide this.',
+        whyNow: 'It is needed now.',
+        recommendation: 'Do the safe thing.',
+        howToReply: 'Reply 1 or 2.',
+      }),
+      /not-main-session/u,
+      'a conversation question is refused for a caller that is not the bound Domain Lead, too',
+    )
+  }, { bindingError: 'not-main-session: Workspace is bound to Domain Lead session-other, not this session.' })
+})
+
+test('request_human_decision records a conversation question without a ticket and survives a restart', async () => {
+  await withHome('task-human-decision-conversation', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done', title: 'Delivered work' }])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const before = await readFile(ticketPath, 'utf8')
+    const text = {
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      detail: 'The repair touches the integration script.',
+    }
+    const result = await tasks.requestHumanDecision({ agent, feature: 'demo', ...text })
+    assert.equal(result.sourceKind, 'conversation')
+    assert.equal(result.task, undefined, 'a conversation question returns no Task view')
+    assert.equal(result.created, true)
+    assert.equal(result.decision.task, undefined, 'no ticket is attached')
+    assert.equal(result.decision.topic, 'open-repair-ticket')
+    assert.deepEqual(result.decision.source, { kind: 'conversation', topic: 'open-repair-ticket' })
+    assert.equal(result.decision.details?.note, text.detail)
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'the existing ticket file is untouched')
+
+    // A new store instance reads the same ledger: the question survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[result.decision.id]
+    assert.ok(stored)
+    assert.equal(stored.topic, 'open-repair-ticket')
+    assert.equal(stored.title, text.title)
+    assert.equal(stored.details?.note, text.detail)
+
+    const again = await tasks.requestHumanDecision({ agent, feature: 'demo', ...text })
+    assert.equal(again.created, false)
+    assert.equal(again.decision.version, 1, 'identical text does not notify again')
+
+    const updated = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      recommendation: 'Open two repair tickets, one per failing check.',
+    })
+    assert.equal(updated.decision.id, result.decision.id, 'the same topic updates the same request')
+    assert.equal(updated.decision.version, 2)
+    assert.equal(updated.sourceKind, 'conversation')
+  })
+})
+
+test('request_human_decision needs exactly one identity and a real feature for a conversation question', async () => {
+  await withHome('task-human-decision-identity', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const text = {
+      title: 'A decision',
+      decide: 'Decide this.',
+      whyNow: 'It is needed now.',
+      recommendation: 'Do the safe thing.',
+      howToReply: 'Reply 1 or 2.',
+    }
+    await assert.rejects(
+      () => tasks.requestHumanDecision({ agent, feature: 'demo', ...text }),
+      (error: unknown) => error instanceof TaskOperationError
+        && error.code === 'invalid-request'
+        && /or a conversation topic/u.test(error.message),
+    )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'demo',
+        task: 'demo/01',
+        topic: 'open-repair-ticket',
+        ...text,
+      }),
+      (error: unknown) => error instanceof TaskOperationError
+        && error.code === 'invalid-request'
+        && /not both/u.test(error.message),
+    )
+    await assert.rejects(
+      () => tasks.requestHumanDecision({
+        agent,
+        feature: 'missing-feature',
+        topic: 'open-repair-ticket',
+        ...text,
+      }),
+      (error: unknown) => error instanceof TaskOperationError && error.code === 'feature-not-found',
+      'a question under a feature the observer never walks would never reach Feishu',
+    )
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
+  })
+})
+
+test('request_human_decision requires a title and all four non-empty lines', async () => {
+  await withHome('task-human-decision-fields', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '03', execution: 'needs-decision' }])
+    for (const field of ['title', 'decide', 'whyNow', 'recommendation', 'howToReply'] as const) {
+      await assert.rejects(
+        () => tasks.requestHumanDecision({
+          agent,
+          feature: 'demo',
+          task: 'demo/03',
+          title: 'A decision',
+          decide: 'Decide this.',
+          whyNow: 'It is needed now.',
+          recommendation: 'Do the safe thing.',
+          howToReply: 'Reply 1 or 2.',
+          [field]: '   ',
+        }),
+        (error: unknown) => error instanceof TaskOperationError
+          && error.code === 'invalid-request'
+          && new RegExp(`${field}`, 'u').test(error.message),
+        field,
+      )
+    }
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization decision the notification observer reads                  */
+/* (human-friendly-notifications/05)                                           */
+/* -------------------------------------------------------------------------- */
+
+/** Every character string a person would read in one authorization request. */
+function authorizationMessage(request: {
+  title: string
+  decide: string
+  whyNow: string
+  recommendation: string
+  howToReply: string
+}): string {
+  return [request.title, request.decide, request.whyNow, request.recommendation, request.howToReply].join('\n')
+}
+
+test('a ready feature without authorization yields the system-written decision and writes it exactly once', async () => {
+  await withHome('task-authorization-decision', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01', title: 'Ready ticket' }])
+    const ticketFile = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const before = await readFile(ticketFile, 'utf8')
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(decision.workspace, root)
+    assert.equal(decision.feature, 'demo')
+    assert.equal(decision.needed, true)
+    assert.equal(decision.reason, 'needs-authorization')
+    const request = decision.request
+    assert.ok(request, 'a needed authorization carries the system-written request')
+    assert.equal(request.source.kind, 'authorization')
+    assert.equal(request.task, 'authorization')
+    assert.deepEqual(request.details?.scope, ['demo/01'])
+    assert.deepEqual(
+      [request.id.startsWith('hd-'), request.version],
+      [true, 1],
+    )
+
+    // The card is generated from the real feature and the TaskView title: the
+    // first work is in the heading, and the feature, ticket title and count are
+    // directly visible without opening "see details". Ticket ids, paths, Worker
+    // and other internal names still stay off it.
+    assert.equal(request.title, '“Ready ticket” needs a run — authorize?')
+    assert.equal(
+      request.decide,
+      'Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “Ready ticket”. Authorize it now?',
+    )
+    assert.equal(request.whyNow, 'Requirement “demo” has no run authorization yet, so I cannot start.')
+    assert.equal(request.recommendation, 'My recommendation: authorize this one run so the listed ready work starts.')
+    assert.match(request.howToReply, /"Act on the suggestion" to authorize this one run and start the listed ready work/u)
+    assert.match(request.howToReply, /"I have another idea" and nothing is authorized yet/u)
+    assert.match(request.howToReply, /"Leave it for now" and nothing runs yet, keeping the current state/u)
+    assert.match(request.howToReply, /"See details" for the full list/u)
+    const message = authorizationMessage(request)
+    assert.equal(message.includes('demo'), true, 'the feature is directly visible on the card')
+    assert.equal(message.includes('Ready ticket'), true, 'the ready ticket title is directly visible on the card')
+    for (const technical of ['demo/01', '.scratch', '01-task', 'worker', 'feishu', 'lark', 'superagent_', 'session:', '/issues']) {
+      assert.equal(message.toLowerCase().includes(technical.toLowerCase()), false, `${technical} stays off the card`)
+    }
+    assert.equal(Array.from(request.title).length <= HUMAN_DECISION_TITLE_LIMIT, true)
+    for (const line of [request.decide, request.whyNow, request.recommendation, request.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true)
+    }
+
+    // The record is durable; the second read keeps the id and version, so the
+    // notification dedupe suppresses a repeat.
+    const stored = await new HumanDecisionStore().read()
+    assert.deepEqual(stored.requests[request.id], request)
+    const again = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(again.needed, true)
+    assert.equal(again.request?.id, request.id)
+    assert.equal(again.request?.version, 1)
+
+    // Reading or writing the decision never changes the ticket.
+    assert.equal(await readFile(ticketFile, 'utf8'), before)
+  })
+})
+
+test('the authorization decision names several ready tickets, lists at most three and keeps every id in the detail scope', async () => {
+  await withHome('task-authorization-multiple', async (root, tasks) => {
+    const titles = ['First ready work', 'Second ready work', 'Third ready work', 'Fourth ready work', 'Fifth ready work']
+    await writeFeature(root, 'demo', titles.map((title, index) => ({
+      number: String(index + 1).padStart(2, '0'),
+      title,
+    })))
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    const request = decision.request
+    assert.ok(request)
+    assert.equal(request.title, '“First ready work” needs a run — authorize?')
+    assert.match(request.decide, /Requirement “demo” has 5 pieces of ready work/u, 'the total count is visible')
+    assert.match(request.decide, /here are the first 3:/u)
+    for (const title of titles.slice(0, 3)) {
+      assert.equal(request.decide.includes(`“${title}”`), true, `${title} is listed`)
+    }
+    for (const title of titles.slice(3)) {
+      assert.equal(authorizationMessage(request).includes(title), false, `${title} stays in see-details`)
+    }
+    assert.match(request.decide, /The full list is under “See details”/u)
+    assert.deepEqual(request.details?.scope, ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'demo/05'],
+      'the detail scope still carries every ready ticket id')
+    for (const title of titles) {
+      assert.equal(authorizationMessage(request).includes(`demo/${title}`), false)
+    }
+    assert.equal(request.version, 1)
+    const again = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(again.request?.version, 1, 'the same titles produce the same text and keep the version')
+  })
+})
+
+test('the authorization decision truncates long TaskView titles to the card limits without losing the ask or the button consequences', async () => {
+  await withHome('task-authorization-long-title', async (root, tasks) => {
+    const longTitle = `A very long ready-ticket title about ${'concrete work '.repeat(8)}`.trim()
+    const longSecond = `Another oversized title ${'that keeps going '.repeat(8)}`.trim()
+    await writeFeature(root, 'demo', [
+      { number: '01', title: longTitle },
+      { number: '02', title: longSecond },
+    ])
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    const request = decision.request
+    assert.ok(request)
+    const clip = (value: string): string => `${Array.from(value).slice(0, AUTHORIZATION_WORK_TITLE_LIMIT - 1).join('')}…`
+    const clippedFirst = clip(longTitle)
+    const clippedSecond = clip(longSecond)
+    assert.equal(request.title, `“${clippedFirst}” needs a run — authorize?`)
+    assert.equal(Array.from(request.title).length <= HUMAN_DECISION_TITLE_LIMIT, true)
+    assert.match(request.title, /authorize\?$/u, 'the title still asks whether to authorize')
+    assert.equal(request.decide.includes(clippedFirst), true)
+    assert.equal(request.decide.includes(clippedSecond), true)
+    for (const line of [request.decide, request.whyNow, request.recommendation, request.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true, 'every line fits its limit')
+      assert.equal(line.includes('\n'), false)
+    }
+    const message = authorizationMessage(request)
+    assert.equal(message.includes(longTitle), false, 'the raw oversized title is not emitted')
+    assert.equal(message.includes(longSecond), false, 'the raw oversized title is not emitted')
+    assert.match(request.recommendation, /authorize this one run so the listed ready work starts/u)
+    assert.match(request.howToReply, /"Act on the suggestion" to authorize this one run and start the listed ready work/u)
+    assert.match(request.howToReply, /"I have another idea" and nothing is authorized yet/u)
+    assert.match(request.howToReply, /"Leave it for now" and nothing runs yet, keeping the current state/u)
+    assert.match(request.howToReply, /"See details" for the full list/u)
+    assert.deepEqual(request.details?.scope, ['demo/01', 'demo/02'])
+  })
+})
+
+test('an effective authorization, a revoked one or a feature that needs no run yields no decision', async () => {
+  await withHome('task-authorization-gates', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01', title: 'Ready ticket' }])
+
+    const { PortfolioRunAuthorityStore, grantPortfolioRunAuthority, revokePortfolioRunAuthority } =
+      await import('../src/portfolio-run-authority.js')
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      grantPortfolioRunAuthority(state, {
+        scope: { kind: 'selected', items: [{ workspace: root, feature: 'demo' }] },
+        grantedBy: 'human',
+      })
+    })
+    const covered = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([covered.needed, covered.reason], [false, 'covered'])
+    assert.equal(covered.request, undefined, 'an authorized feature has nothing to ask')
+
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      revokePortfolioRunAuthority(state, { revokedBy: 'human' })
+    })
+    const revoked = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([revoked.needed, revoked.reason], [false, 'revoked'],
+      'a person who said no is never asked again')
+
+    // A pending batch item for a fresh pair covers it exactly like the
+    // authority does (the revoked authority above still governs the first).
+    await writeFeature(root, 'second', [{ number: '01' }])
+    const { BatchStore, createBatchRecord } = await import('../src/batch-authorization.js')
+    const batch = createBatchRecord({
+      authorizedBy: 'controller-session',
+      invocationSeq: 1,
+      items: [{ workspace: root, feature: 'second' }],
+    })
+    await new BatchStore().run(async (state) => {
+      state.batches[batch.id] = batch
+    })
+    const batched = await tasks.authorizationDecision({ workspace: root, feature: 'second' })
+    assert.deepEqual([batched.needed, batched.reason], [false, 'covered'])
+
+    // An issued run grant covers it too.
+    await writeFeature(root, 'third', [{ number: '01' }])
+    const { RunGrantStore, issueRunGrant } = await import('../src/run-grant.js')
+    await new RunGrantStore().run(async (state) => {
+      const outcome = issueRunGrant(state, {
+        workspace: root,
+        feature: 'third',
+        authorizedBy: 'controller-session',
+      })
+      assert.equal(outcome.ok, true)
+    })
+    const granted = await tasks.authorizationDecision({ workspace: root, feature: 'third' })
+    assert.deepEqual([granted.needed, granted.reason], [false, 'covered'])
+
+    // Nothing is written for a covered / revoked feature.
+    const stored = await new HumanDecisionStore().read()
+    assert.deepEqual(stored.requests, {})
+  })
+})
+
+test('a feature with no run need or no spec produces no authorization decision', async () => {
+  await withHome('task-authorization-none', async (root, tasks) => {
+    // Every ticket is done: the feature needs no run.
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const done = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([done.needed, done.reason], [false, 'no-run-needed'])
+
+    // A pending ticket without the spec.md the controller's run checks require.
+    await writeFeature(root, 'demo', [{ number: '02' }])
+    await rm(join(root, '.scratch', 'demo', 'spec.md'))
+    const noSpec = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([noSpec.needed, noSpec.reason], [false, 'no-spec'])
+
+    // An unknown feature is simply not an authorization row.
+    const missing = await tasks.authorizationDecision({ workspace: root, feature: 'absent' })
+    assert.deepEqual([missing.needed, missing.reason], [false, 'no-run-needed'])
+
+    // An archived feature is cold storage: the row producer skips it, so the
+    // notification source must skip it too (a legacy marker-only archive still
+    // has its live ticket files).
+    const { writeFeatureArchiveMarker } = await import('../src/feature-archive.js')
+    await writeFeature(root, 'wrapped', [{ number: '01' }])
+    await writeFeatureArchiveMarker(root, 'wrapped', { archivedBy: 'planning-session' })
+    const archived = await tasks.authorizationDecision({ workspace: root, feature: 'wrapped' })
+    assert.deepEqual([archived.needed, archived.reason], [false, 'no-run-needed'])
+
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {},
+      'no request is written for a feature that needs no authorization')
+  })
+})
+
+test('the authorization decision refuses an empty explicit workspace and unreadable coverage records', async () => {
+  await withHome('task-authorization-invalid', async (root, tasks) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await assert.rejects(
+      () => tasks.authorizationDecision({ workspace: '   ', feature: 'demo' }),
+      (error: unknown) => error instanceof TaskOperationError && error.code === 'invalid-request',
+    )
+
+    // A corrupt run-authority record makes the coverage question unanswerable:
+    // the gate fails closed instead of inventing a decision (and writes nothing).
+    const { portfolioRunAuthorityStatePath } = await import('../src/portfolio-run-authority.js')
+    const authorityFile = portfolioRunAuthorityStatePath()
+    await mkdir(join(authorityFile, '..'), { recursive: true })
+    await writeFile(authorityFile, '{ not json', 'utf8')
+    const unreadable = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.deepEqual([unreadable.needed, unreadable.reason], [false, 'state-unreadable'])
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
   })
 })

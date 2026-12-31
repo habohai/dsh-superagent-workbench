@@ -13,6 +13,7 @@ import {
   dedupeKey,
   emptyNotificationState,
   featureSwitchEnabled,
+  findNotificationCardAction,
   findSubscription,
   matchingNotificationTargets,
   notificationEnabled,
@@ -21,13 +22,14 @@ import {
   notificationStatePath,
   notificationTargets,
   parseDedupeKey,
+  recordNotificationCardActions,
   setFeatureSwitch,
   setWorkspaceSwitch,
   subscribe,
   unsubscribe,
   workspaceSwitchEnabled,
 } from '../src/notification-store.js'
-import type { NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
+import type { NotificationCardActionRecord, NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
 
 const WORKSPACE = '/workspace/notify-store'
 const CHAT = 'oc_notify_store'
@@ -95,6 +97,7 @@ test('the state file lives in the plugin data directory and an empty state is de
     lastSent: {},
     bucket: {},
     pending: [],
+    cardActions: {},
   })
   await withStateFile(async (file, store) => {
     assert.deepEqual(await store.read(), emptyNotificationState(), 'a missing file reads as the default-off state')
@@ -152,6 +155,7 @@ test('notifications.json persists every state section and two consecutive writes
     assert.equal(first.version, 1)
     assert.deepEqual(Object.keys(first).sort(), [
       'bucket',
+      'cardActions',
       'featureSwitches',
       'lastSent',
       'pending',
@@ -409,7 +413,7 @@ test('a full history of sent versions keeps the latest and does not grow per eve
 test('the dedupe key is the spec four-tuple and ignores the thread', () => {
   assert.equal(dedupeKey(key()), dedupeKey(key({ threadId: 'om_topic' })))
   assert.notEqual(dedupeKey(key()), dedupeKey(key({ feature: 'other' })))
-  assert.notEqual(dedupeKey(key()), dedupeKey(key({ eventKind: 'run.failed' })))
+  assert.notEqual(dedupeKey(key()), dedupeKey(key({ eventKind: 'run.orchestrator-failed' })))
   const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.needs-human' })))
   assert.deepEqual(decoded, {
     chatId: CHAT,
@@ -435,7 +439,7 @@ test('run.orchestrator-failed is a recognised kind with its own dedupe slot', as
     })
     const version = 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'
     await store.run((state) => {
-      notificationMarkSent(state, key({ eventKind: 'run.failed' }), 'failed:01-first:4')
+      notificationMarkSent(state, key({ eventKind: 'run.completed' }), 'completed:review-4')
       notificationMarkSent(state, key({ eventKind: 'run.orchestrator-failed' }), version)
     })
     const state = await store.read()
@@ -446,9 +450,9 @@ test('run.orchestrator-failed is a recognised kind with its own dedupe slot', as
       'a newer orchestrator-failure record notifies again',
     )
     assert.equal(
-      notificationNeedsSend(state, key({ eventKind: 'run.failed' }), version),
+      notificationNeedsSend(state, key({ eventKind: 'run.completed' }), version),
       true,
-      'run.failed and run.orchestrator-failed do not share a dedupe slot',
+      'run.completed and run.orchestrator-failed do not share a dedupe slot',
     )
     const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.orchestrator-failed' })))
     assert.equal(decoded?.eventKind, 'run.orchestrator-failed')
@@ -580,5 +584,424 @@ test('clearFeatureNotifications drops the feature\'s targets, pending entries an
     const again = await store.run(state => clearFeatureNotifications(state, WORKSPACE, 'demo'))
     assert.deepEqual(again.removedSubscriptions, [])
     assert.equal(again.removedPending, 0, 'clearing an already-clear feature is a zero-count no-op')
+  })
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* needs-human card action mappings (needs-human-notifications/06)           */
+/* -------------------------------------------------------------------------- */
+
+function cardRecord(overrides: Partial<NotificationCardActionRecord> = {}): NotificationCardActionRecord {
+  return {
+    actionId: 'nh_0123456789abcdef0123456789abcdef',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.needs-human',
+    stateVersion: 'needs-human:01-first@blocked#1',
+    chatId: CHAT,
+    threadId: 'omt_topic',
+    itemKey: 'ticket:01-first',
+    itemKind: 'ticket',
+    ticketId: '01-first',
+    itemLabel: '01-first',
+    title: '[Superagent needs a human] demo',
+    language: 'en',
+    choiceLabels: { act: 'Act on the suggestion', decline: 'Decline', hold: 'Hold' },
+    choiceSemantics: {
+      act: 'the complete act semantics',
+      decline: 'the complete decline semantics',
+      hold: 'the complete hold semantics',
+    },
+    createdAt: NOW,
+    expiresAt: '2027-01-28T12:00:00.000Z',
+    ...overrides,
+  }
+}
+
+test('card action mappings persist across reads and a missing legacy section reads as empty', async () => {
+  await withStateFile(async (file, store) => {
+    assert.deepEqual((await store.read()).cardActions, {}, 'a missing file has no card mappings')
+    const record = cardRecord()
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+      assert.equal(findNotificationCardAction(state, record.actionId)?.feature, 'demo')
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+
+    // A legacy state file without the cardActions section still reads.
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+    }), 'utf8')
+    const legacy = await new NotificationStore(file).read()
+    assert.deepEqual(legacy.cardActions, {})
+  })
+})
+
+test('a consumed card action mapping is never overwritten by a later record of the same button', async () => {
+  await withStateFile(async (_file, store) => {
+    const record = cardRecord()
+    await store.run((state) => {
+      recordNotificationCardActions(state, [record])
+      state.cardActions[record.actionId].consumed = {
+        eventId: 'evt-1',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: true,
+      }
+    })
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [cardRecord({ title: 'a re-rendered title' })]), 0)
+      assert.equal(state.cardActions[record.actionId].consumed?.eventId, 'evt-1')
+      assert.equal(state.cardActions[record.actionId].title, record.title)
+    })
+  })
+})
+
+test('the "see details" payload of a decision card round-trips and survives a re-send', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-aaa',
+      itemLabel: 'Choose the write scope',
+      title: 'Choose the write scope',
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-aaa',
+        version: 1,
+        task: 'demo/03-decide',
+        title: 'Choose the write scope',
+        whyNow: 'The write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        sends: [{ eventId: 'evt-detail-1', at: NOW, sent: true }],
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+    const detail = reloaded.cardActions[record.actionId].detail
+    assert.equal(detail?.task, 'demo/03-decide')
+    assert.equal(detail?.version, 1)
+    assert.equal(detail?.sends?.[0].sent, true)
+
+    // A detail send is durable: re-recording the same button must not erase it.
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [cardRecord({
+        itemKind: 'human-decision',
+        itemKey: 'decision:hd-aaa',
+        detail: { ...record.detail!, sends: [] },
+      })]), 0)
+      assert.equal(state.cardActions[record.actionId].detail?.sends?.length, 1)
+    })
+  })
+})
+
+test('a ticket-less conversation detail payload round-trips without inventing a ticket', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-conv',
+      itemLabel: 'Open a separate repair ticket?',
+      title: 'Open a separate repair ticket?',
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-conv',
+        version: 1,
+        title: 'Open a separate repair ticket?',
+        whyNow: 'The repair would touch the integration script.',
+        recommendation: 'Open one repair ticket.',
+        howToReply: 'Reply 1 to open it / 2 to skip it.',
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.cardActions[record.actionId], record)
+    assert.equal(reloaded.cardActions[record.actionId].detail?.task, undefined)
+
+    // A ticket number that is present must still be a non-empty string.
+    await assert.rejects(async () => {
+      await store.run((state) => {
+        recordNotificationCardActions(state, [{
+          ...record,
+          actionId: 'nh_ticketless_bad_task',
+          detail: { ...record.detail!, task: '' },
+        }])
+      })
+      await new NotificationStore(file).read()
+    }, (error: unknown) => error instanceof NotificationError
+      && error.code === 'notify-state-invalid'
+      && /detail\.task/u.test(error.message))
+  })
+})
+
+test('a malformed detail payload is a readable state error, not a silent drop', async () => {
+  await withStateFile(async (file, store) => {
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      detail: { label: 'See details', requestId: 'hd-aaa' } as unknown as NotificationCardActionRecord['detail'],
+    })
+    await store.run((state) => {
+      recordNotificationCardActions(state, [record])
+    })
+    await assert.rejects(async () => await new NotificationStore(file).read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /cardActions.*detail/u)
+      return true
+    })
+
+    const badVersion = cardRecord({
+      itemKind: 'human-decision',
+      detail: {
+        label: 'See details',
+        requestId: 'hd-aaa',
+        task: 'demo/03-decide',
+        title: 'Choose the write scope',
+        whyNow: 'why',
+        recommendation: 'recommendation',
+        howToReply: 'how',
+        version: 0,
+      },
+    })
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+      cardActions: { [badVersion.actionId]: badVersion },
+    }), 'utf8')
+    await assert.rejects(async () => await new NotificationStore(file).read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /detail\.version/u)
+      return true
+    })
+  })
+})
+
+test('a malformed cardActions section is a readable state error, not a silent reset', async () => {
+  await withStateFile(async (file, store) => {
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+      cardActions: { nh_bad: { actionId: 'nh_other' } },
+    }), 'utf8')
+    await assert.rejects(async () => await store.read(), (error: unknown) => {
+      assert.equal((error as NotificationError).code, 'notify-state-invalid')
+      assert.match((error as Error).message, /cardActions/u)
+      return true
+    })
+  })
+})
+
+test('an optional itemKey splits one event kind into per-item dedupe slots', async () => {
+  const plain = key({ eventKind: 'run.needs-human' })
+  const first = key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' })
+  const second = key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-bbb' })
+  assert.notEqual(dedupeKey(first), dedupeKey(plain),
+    'a per-item slot never collides with the kind-wide slot')
+  assert.notEqual(dedupeKey(first), dedupeKey(second))
+  assert.deepEqual(parseDedupeKey(dedupeKey(first)), {
+    chatId: CHAT,
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.needs-human',
+    itemKey: 'decision:hd-aaa',
+  })
+  const decoded = parseDedupeKey(dedupeKey(plain))
+  assert.equal(decoded?.itemKey, undefined, 'a four-tuple key keeps its old meaning')
+  assert.equal(dedupeKey(first), JSON.stringify([
+    CHAT, WORKSPACE, 'demo', 'run.needs-human', 'decision:hd-aaa',
+  ]))
+
+  await withStateFile(async (_file, store) => {
+    await store.run((state) => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+    })
+    await store.run(state => notificationMarkSent(state, first, 'needs-human:hd-aaa@v1'))
+    const state = await store.read()
+    assert.equal(notificationNeedsSend(state, first, 'needs-human:hd-aaa@v1'), false)
+    assert.equal(notificationNeedsSend(state, second, 'needs-human:hd-bbb@v1'), true,
+      'another request still needs its own send')
+    await store.run(state => notificationMarkSent(state, second, 'needs-human:hd-bbb@v1'))
+    const both = await store.read()
+    assert.equal(notificationNeedsSend(both, first, 'needs-human:hd-aaa@v1'), false,
+      'the second request did not overwrite the first slot')
+    assert.equal(notificationNeedsSend(both, legacyKeyForSameChat(), 'needs-human:any'), true,
+      'the kind-wide slot stays independent and unused')
+  })
+})
+
+/** The kind-wide needs-human slot, which a per-item write must not touch. */
+function legacyKeyForSameChat(): NotificationKey {
+  return key({ eventKind: 'run.needs-human' })
+}
+
+test('a pending major repair request keeps its written text and its own dedupe slot across a restart', async () => {
+  await withStateFile(async (file, store) => {
+    const event = {
+      kind: 'run.needs-human' as const,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      stateVersion: 'needs-human:repair:rr-aaa@v1',
+      itemKey: 'repair:rr-aaa',
+      tickets: [],
+      majorRepair: {
+        id: 'rr-aaa',
+        version: 1,
+        task: 'demo/06',
+        title: 'Allow the extra write scope',
+        decide: 'May this repair touch code outside the ticket write scope?',
+        whyNow: 'Without it the rerun is refused again.',
+        recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      },
+    }
+    await store.run((state) => {
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      state.pending.push(pending('demo', {
+        eventKind: 'run.needs-human',
+        stateVersion: event.stateVersion,
+        reason: 'quiet-hours',
+        dueAt: '2026-12-22T00:00:00.000Z',
+        event,
+      }))
+    })
+
+    // A fresh store is a simulated Host restart: the captured event survives
+    // with the written block, so the morning digest still renders it.
+    const restarted = new NotificationStore(file)
+    const reread = await restarted.read()
+    assert.equal(reread.pending.length, 1)
+    assert.deepEqual(reread.pending[0].event?.majorRepair, event.majorRepair)
+    assert.equal(reread.pending[0].reason, 'quiet-hours')
+
+    const repairKey = key({ eventKind: 'run.needs-human', itemKey: 'repair:rr-aaa' })
+    assert.equal(notificationNeedsSend(reread, repairKey, event.stateVersion), true)
+    assert.equal(
+      notificationNeedsSend(reread, key({ eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }), event.stateVersion),
+      true,
+      'the repair slot and a decision slot are separate dedupe keys',
+    )
+    await restarted.run((state) => {
+      notificationMarkSent(state, repairKey, event.stateVersion)
+    })
+    const after = await restarted.read()
+    assert.equal(notificationNeedsSend(after, repairKey, event.stateVersion), false)
+    assert.equal(notificationNeedsSend(after, key({ eventKind: 'run.needs-human' }), event.stateVersion), true,
+      'a key without the item slot is untouched')
+    assert.deepEqual(parseDedupeKey(dedupeKey(repairKey))?.itemKey, 'repair:rr-aaa')
+  })
+})
+
+test('an authorization request gets its own dedupe slot and keeps no ticket id', async () => {
+  await withStateFile(async (file, store) => {
+    const key: NotificationKey = { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', eventKind: 'run.needs-human' }
+    const decisionKey = dedupeKey(key)
+    assert.equal(decisionKey, dedupeKey(key), 'the key is the four-tuple plus the event kind')
+    // The item key (one slot per request) is applied by the sender; the store's
+    // dedupe value is the state version, so two requests cannot collide when
+    // they have different versions.
+    await store.run(state => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true, chatId: CHAT })
+      assert.equal(notificationNeedsSend(state, key, 'needs-human:hd-auth@v1'), true)
+      notificationMarkSent(state, key, 'needs-human:hd-auth@v1')
+    })
+    const reopened = await new NotificationStore(file).read()
+    assert.equal(notificationNeedsSend(reopened, key, 'needs-human:hd-auth@v1'), false,
+      'the same request and version is suppressed across a restart')
+    assert.equal(notificationNeedsSend(reopened, key, 'needs-human:hd-auth@v2'), true,
+      'a rewritten request is a new version and is sent once')
+
+    // The card's "see details" payload of an authorization request names the
+    // synthetic task id and the feature scope, never a fabricated ticket.
+    const record = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-auth',
+      itemLabel: 'Run authorization needed',
+      title: 'Run authorization needed',
+      stateVersion: 'needs-human:hd-auth@v1',
+      choiceLabels: { act: 'Act on the suggestion', decline: 'I have another idea', hold: 'Leave it for now' },
+      detail: {
+        label: 'See details',
+        requestId: 'hd-auth',
+        version: 1,
+        task: 'demo',
+        title: 'Run authorization needed',
+        whyNow: 'The work is ready, but no run authorization covers it.',
+        recommendation: 'Authorize one run so the ready work can start.',
+        howToReply: 'Tap "Act on the suggestion" to agree.',
+        sends: [],
+      },
+    })
+    delete record.ticketId
+    await store.run((state) => {
+      assert.equal(recordNotificationCardActions(state, [record]), 1)
+    })
+    const withCard = await new NotificationStore(file).read()
+    assert.equal(withCard.cardActions[record.actionId].detail?.requestId, 'hd-auth')
+    assert.equal(withCard.cardActions[record.actionId].detail?.task, 'demo',
+      'an authorization detail names the feature scope, not a fake ticket number')
+  })
+})
+
+test('a pending run.lifecycle milestone with its captured event survives a store restart', async () => {
+  await withStateFile(async (file, store) => {
+    const event = {
+      kind: 'run.lifecycle' as const,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      stateVersion: 'run-lifecycle:grant:grant-run-1:started',
+      itemKey: 'run-lifecycle:grant:grant-run-1:started',
+      tickets: [],
+      lifecycle: { phase: 'started' as const },
+    }
+    await store.run((state) => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+      state.pending.push(pending('demo', {
+        eventKind: 'run.lifecycle',
+        stateVersion: event.stateVersion,
+        reason: 'coalesce-window',
+        event,
+      }))
+    })
+    const restarted = await new NotificationStore(file).read()
+    assert.equal(restarted.pending.length, 1)
+    assert.equal(restarted.pending[0].eventKind, 'run.lifecycle')
+    assert.deepEqual(restarted.pending[0].event, event)
+
+    // The new kind is part of the dedupe closed set and keeps its own slot.
+    await store.run(state => notificationMarkSent(state, key({ eventKind: 'run.lifecycle', itemKey: event.itemKey }), event.stateVersion))
+    const after = await new NotificationStore(file).read()
+    assert.equal(Object.values(after.lastSent)[0], event.stateVersion)
+    assert.equal(notificationNeedsSend(after, key({ eventKind: 'run.lifecycle', itemKey: event.itemKey }), event.stateVersion), false)
   })
 })

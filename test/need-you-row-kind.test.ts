@@ -585,3 +585,45 @@ test('the controller aggregate carries the derived authorization row with its Wo
     await f.cleanup()
   }
 })
+
+test('the authorization row and the notification decision are the same gate (human-friendly-notifications/05)', async () => {
+  const f = await fixture('need-you-authorization-decision')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'demo')
+
+    // Row present <=> the observer's decision says the person must decide.
+    const row = (await f.operations.needYou({ agent: f.agent, workspace: f.root }))
+      .tasks.find(task => task.id === 'authorization:demo')
+    assert.ok(row)
+    assert.equal(row.owner, 'human')
+    const open = await f.operations.authorizationDecision({ workspace: f.root, feature: 'demo' })
+    assert.equal(open.needed, true)
+    assert.equal(open.request?.source.kind, 'authorization')
+    assert.equal(open.request?.details?.execution, row.execution,
+      'the synthetic request repeats the row state instead of inventing a ticket')
+
+    // An effective authorization removes the row and silences the source.
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      grantPortfolioRunAuthority(state, {
+        scope: { kind: 'selected', items: [{ workspace: f.root, feature: 'demo' }] },
+        grantedBy: 'human',
+      })
+    })
+    const after = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(after.tasks.some(task => task.id === 'authorization:demo'), false)
+    const covered = await f.operations.authorizationDecision({ workspace: f.root, feature: 'demo' })
+    assert.deepEqual([covered.needed, covered.reason], [false, 'covered'])
+
+    // A revoked authorization removes the row for good and never asks again.
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      revokePortfolioRunAuthority(state, { revokedBy: 'human' })
+    })
+    const revokedRows = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(revokedRows.tasks.some(task => task.id === 'authorization:demo'), false)
+    const revoked = await f.operations.authorizationDecision({ workspace: f.root, feature: 'demo' })
+    assert.deepEqual([revoked.needed, revoked.reason], [false, 'revoked'])
+  } finally {
+    await f.cleanup()
+  }
+})

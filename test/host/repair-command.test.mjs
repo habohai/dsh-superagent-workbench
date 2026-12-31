@@ -255,9 +255,149 @@ test('an empty ledger and an empty pending list still print all three blocks', a
   assert.deepEqual(await snapshotDirectory(workspace), workspaceBefore, 'the empty Workspace stays untouched')
 })
 
+test('the report skips open and recently settled requests of archived and deleted features', async () => {
+  const { workspace, agent } = await createBoundWorkspace('repair-report-scope')
+  // Active feature: live directory, no archive marker.
+  await writeTicket(workspace, 'live', '01', 'Build the live widget', 'blocked')
+  // Cold-stored archive: marker stays in the live directory while the content
+  // was moved to the reserved `.scratch/archive/<feature>/` cold storage.
+  await mkdir(join(workspace, '.scratch', 'cold'), { recursive: true })
+  await writeFile(
+    join(workspace, '.scratch', 'cold', '.archive.json'),
+    JSON.stringify({ archivedAt: '2026-12-30T00:00:00.000Z', feature: 'cold', workspace }),
+    'utf8',
+  )
+  await mkdir(join(workspace, '.scratch', 'archive', 'cold', 'issues'), { recursive: true })
+  // Legacy marker-only archive: the marker sits beside the still-live ticket.
+  await writeTicket(workspace, 'legacy', '01', 'Legacy archived ticket', 'blocked')
+  await writeFile(
+    join(workspace, '.scratch', 'legacy', '.archive.json'),
+    JSON.stringify({ feature: 'legacy', workspace }),
+    'utf8',
+  )
+  // Deleted feature `smoke` has no directory in the Workspace at all.
+  const ledgerFile = await writeRepairLedger({
+    'open-live': repairRequest({ id: 'open-live', workspace, feature: 'live', task: 'live/01' }),
+    'open-cold': repairRequest({ id: 'open-cold', workspace, feature: 'cold', task: 'cold/01' }),
+    'open-legacy': repairRequest({ id: 'open-legacy', workspace, feature: 'legacy', task: 'legacy/01' }),
+    'open-smoke': repairRequest({ id: 'open-smoke', workspace, feature: 'smoke', task: 'smoke/01' }),
+    'accepted-live': repairRequest({
+      id: 'accepted-live',
+      workspace,
+      feature: 'live',
+      task: 'live/02',
+      status: 'accepted',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active accepted example.',
+    }),
+    'accepted-smoke-newer': repairRequest({
+      id: 'accepted-smoke-newer',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/02',
+      status: 'accepted',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted accepted example.',
+    }),
+    'rejected-live': repairRequest({
+      id: 'rejected-live',
+      workspace,
+      feature: 'live',
+      task: 'live/03',
+      kind: 'config',
+      status: 'rejected',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active rejected example.',
+    }),
+    'rejected-legacy-newer': repairRequest({
+      id: 'rejected-legacy-newer',
+      workspace,
+      feature: 'legacy',
+      task: 'legacy/03',
+      kind: 'config',
+      status: 'rejected',
+      settledAt: '2026-12-28T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Legacy archived rejected example.',
+    }),
+    'stale-live': repairRequest({
+      id: 'stale-live',
+      workspace,
+      feature: 'live',
+      task: 'live/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active stale example.',
+    }),
+    'stale-cold-newer': repairRequest({
+      id: 'stale-cold-newer',
+      workspace,
+      feature: 'cold',
+      task: 'cold/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-28T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Cold archived stale example.',
+    }),
+    'stale-smoke-newest': repairRequest({
+      id: 'stale-smoke-newest',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted stale example.',
+    }),
+  })
+  const ledgerBefore = await readFile(ledgerFile, 'utf8')
+  const workspaceBefore = await snapshotDirectory(workspace)
+
+  const first = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(first.isError, false, first.text)
+  const text = first.text
+  assert.match(text, /## Open repair requests \(1\)/u)
+  assert.match(text, /live\/01 \| ticket \| routine \| opened 2026-12-18T08:00:00\.000Z/u)
+  assert.match(text, /## Pending list \(1\)/u)
+  assert.match(text, /- live\/01 \(live\) \| blocked \| waits for blocked/u)
+  assert.match(text, /accepted: .*live\/02 \| ticket \| routine \| settled 2026-12-20T00:00:00\.000Z \| Active accepted example\./u)
+  assert.match(text, /rejected: .*live\/03 \| config \| routine \| settled 2026-12-20T00:00:00\.000Z \| Active rejected example\./u)
+  assert.match(text, /stale: .*live\/04 \| branch \| routine \| settled 2026-12-20T00:00:00\.000Z \| Active stale example\./u)
+  for (const hidden of [
+    'cold/01', 'legacy/01', 'smoke/01',
+    'smoke/02', 'legacy/03', 'cold/04', 'smoke/04',
+  ]) {
+    assert.equal(text.includes(hidden), false, `${hidden} from an archived or deleted feature is not shown`)
+  }
+  assert.equal(text.includes('Deleted accepted example.'), false)
+  assert.equal(text.includes('Legacy archived rejected example.'), false)
+  assert.equal(text.includes('Cold archived stale example.'), false)
+
+  // Read-only: the report never settles, rewrites or drops ledger records and
+  // leaves the archived / deleted feature files exactly as they were.
+  const second = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.text, text, 'repeating the command prints the same report')
+  assert.equal(await readFile(ledgerFile, 'utf8'), ledgerBefore, 'the repair-request ledger is byte-identical')
+  assert.deepEqual(await snapshotDirectory(workspace), workspaceBefore, 'no marker, cold copy or ticket changed')
+  const ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  for (const id of ['open-cold', 'open-legacy', 'open-smoke']) {
+    assert.equal(ledger.requests[id].status, 'open', `${id} keeps its recorded status`)
+  }
+})
+
 test('the bound Domain Lead settles a request and reads it back; the controller settle is refused', async () => {
   const { workspace, agent } = await createBoundWorkspace('repair-settle')
   const other = await createBoundWorkspace('repair-settle-other')
+  // The settled request names the active feature `demo`; its live directory exists.
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
   const ledgerFile = await writeRepairLedger({
     'open-settle': repairRequest({ id: 'open-settle', workspace, task: 'demo/01' }),
     'open-other': repairRequest({ id: 'open-other', workspace: other.workspace, task: 'other/01' }),
@@ -344,6 +484,9 @@ test('the bound Domain Lead settles a request and reads it back; the controller 
 
 test('the panel approve / reject command settles a major request through the shared write and its need-you row disappears', async () => {
   const { workspace, agent } = await createBoundWorkspace('repair-panel')
+  // Only a request naming an existing, unarchived feature enters need-you:
+  // create the live `demo` directory without an archive marker.
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
   const ledgerFile = await writeRepairLedger({
     'panel-major-accept': repairRequest({
       id: 'panel-major-accept',

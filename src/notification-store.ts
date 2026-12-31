@@ -46,6 +46,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { ConversationRef } from './conversation-directory.js'
+import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
   QuietHoursSettingsError,
@@ -53,16 +54,29 @@ import {
 } from './notification-quiet-hours.js'
 import type { NotificationQuietHoursSettings } from './notification-quiet-hours.js'
 
-/** The five event kinds the notification feature may ever send. */
+/**
+ * The four event kinds the notification feature may ever send.
+ *
+ * `batch.advanced` and `run.failed` were retired by
+ * human-friendly-notifications/01: a batch advancing is progress the Domain
+ * Lead owns, and a verification-failure streak is retried or requeued by the
+ * Domain Lead, so neither is a human decision. Their vocabularies are gone
+ * rather than switched off, so no caller can re-enable them by configuration.
+ *
+ * `run.lifecycle` (feishu-human-loop/01) carries the key run milestones: the
+ * single start notice, the generic terminal notice, and the interrupt notices
+ * for a run that stopped / needs a decision. Its progress phases reuse the
+ * quiet-hours / coalescing-window / dedupe / rate-limit path, while its
+ * interrupt phases take the existing immediate path.
+ */
 export const NOTIFY_EVENT_KINDS = [
   'run.needs-human',
   'run.completed',
-  'batch.advanced',
-  'run.failed',
   'run.orchestrator-failed',
+  'run.lifecycle',
 ] as const
 
-/** One of the five sendable notification event kinds. */
+/** One of the four sendable notification event kinds. */
 export type NotifyEventKind = (typeof NOTIFY_EVENT_KINDS)[number]
 
 /**
@@ -135,7 +149,16 @@ export interface SubscriptionKey extends ConversationRef {
   feature: string
 }
 
-/** Identity of one dedupe slot: `(chatId, workspace, feature, eventKind)`. */
+/**
+ * Identity of one dedupe slot: `(chatId, workspace, feature, eventKind)` plus
+ * an optional `itemKey`.
+ *
+ * `itemKey` is the one extension (human-friendly-notifications/02): each
+ * escalated human decision request is its own message, so without it two
+ * requests of one feature would share a slot, overwrite each other's version
+ * and be re-sent in a loop. Every other event leaves it absent, which keeps the
+ * spec's four-tuple key unchanged.
+ */
 export interface NotificationKey {
   chatId: string
   /** Optional thread selector; it is not part of the dedupe identity. */
@@ -143,6 +166,8 @@ export interface NotificationKey {
   workspace: string
   feature: string
   eventKind: NotifyEventKind
+  /** Optional per-item slot (a human decision request id). */
+  itemKey?: string
 }
 
 /** Per-chat token bucket record (ticket 03 rate limiting). */
@@ -181,6 +206,123 @@ export interface PendingNotification extends ConversationRef {
   reason?: PendingNotificationReason
 }
 
+/** The three choices a needs-human card button can send back. */
+export type NotificationCardChoice = 'act' | 'decline' | 'hold'
+
+/** Every card choice, in the order the three buttons are rendered. */
+export const NOTIFICATION_CARD_CHOICES: readonly NotificationCardChoice[] = ['act', 'decline', 'hold']
+
+/**
+ * What one actionable needs-human card button row refers to.
+ *
+ * `human-decision` is the human-friendly-notifications/03 decision card: one
+ * row per escalated request, with three choice buttons and a detail button.
+ */
+export type NotificationCardItemKind = 'ticket' | 'review-findings' | 'dispatch-failed' | 'human-decision'
+
+/** One delivery attempt of the "see details" message of a decision card. */
+export interface NotificationCardDetailSend {
+  /** Callback event id that triggered the attempt; the other half of its dedupe. */
+  eventId: string
+  /** ISO time the attempt was claimed. */
+  at: string
+  /** True after the detail transport reported success. */
+  sent: boolean
+  /** Detail message id, when the transport reported one. */
+  messageId?: string
+}
+
+/**
+ * The "see details" button of one human decision card
+ * (human-friendly-notifications/03).
+ *
+ * The main card never renders these facts; they exist so a click can send the
+ * detailed version (ticket number, reason, handling record) in the same chat,
+ * and so a stale card can be refused once the request's text moved on.
+ */
+export interface NotificationCardDetailAction {
+  /** The visible button label. */
+  label: string
+  /** Stable id (`hd-…`) of the request the card was rendered from. */
+  requestId: string
+  /** The request version the card was rendered from; a newer one supersedes it. */
+  version: number
+  /**
+   * Feature-qualified ticket number, named only in the detail message. Absent
+   * for a conversation question, which belongs to no ticket.
+   */
+  task?: string
+  /** The written title, repeated in the detail heading. */
+  title: string
+  /** Line 2 of the request; the detail reason. */
+  whyNow: string
+  /** Line 3, the fallback when the ledger is unreadable at click time. */
+  recommendation: string
+  /** Line 4. */
+  howToReply: string
+  /** Detail-message attempts, oldest first; the handler bounds the list. */
+  sends?: NotificationCardDetailSend[]
+}
+
+/**
+ * The persisted facts of one consumed card button.
+ *
+ * `eventId` is the other half of the idempotency key: a repeated callback (same
+ * event id or the same actionId) is ignored without touching the session.
+ */
+export interface NotificationCardConsumption {
+  /** Globally unique callback event id. */
+  eventId: string
+  /** The choice the operator clicked. */
+  choice: NotificationCardChoice
+  /** Clicking user's open_id, kept for the audit line of the injected message. */
+  operatorId: string
+  /** ISO time the callback was claimed. */
+  at: string
+  /** Feishu message id of the card, when the callback carried one. */
+  messageId?: string
+  /** True after the choice semantics were accepted by sessionController.prompt. */
+  injected: boolean
+  /** True after the delayed card update call succeeded. */
+  cardUpdated: boolean
+}
+
+/**
+ * One button item of a sent needs-human card, keyed by its opaque actionId.
+ *
+ * It keeps everything a later callback needs: the feature, the event state
+ * version, the target chatId and the complete semantics of all three choices.
+ * The entry is written only after the card transport reported success.
+ */
+export interface NotificationCardActionRecord {
+  actionId: string
+  workspace: string
+  feature: string
+  eventKind: NotifyEventKind
+  stateVersion: string
+  chatId: string
+  threadId?: string
+  /** Stable per-event key: `ticket:<id>`, `review:findings`, `run:dispatch-failed`. */
+  itemKey: string
+  itemKind: NotificationCardItemKind
+  ticketId?: string
+  /** Short label used to tell items apart in a multi-item card. */
+  itemLabel: string
+  /** The 04 heading, shown again on the selected card. */
+  title: string
+  /** Host language the card was rendered in (selected card copy). */
+  language: HostLanguage
+  /** The actual button labels of this item (they may carry the ticket id). */
+  choiceLabels: Record<NotificationCardChoice, string>
+  /** The complete sentence each choice means; injected as a user message. */
+  choiceSemantics: Record<NotificationCardChoice, string>
+  /** Present on a human decision card: the "see details" button of this request. */
+  detail?: NotificationCardDetailAction
+  createdAt: string
+  expiresAt: string
+  consumed?: NotificationCardConsumption
+}
+
 /** The whole notification state file. */
 export interface NotificationState {
   version: 1
@@ -196,6 +338,44 @@ export interface NotificationState {
   bucket: Record<string, NotificationBucket>
   /** Buffered events waiting for a coalescing window, rate-limit digest or quiet hours. */
   pending: PendingNotification[]
+  /** Sent needs-human card buttons, keyed by opaque actionId. */
+  cardActions: Record<string, NotificationCardActionRecord>
+}
+
+/**
+ * Record the button mappings of one just-delivered needs-human card.
+ *
+ * A re-send of the same mapping (same opaque actionId) is idempotent. An
+ * already-consumed mapping is never overwritten: the durable click and its
+ * audit facts are the source of truth for duplicate suppression.
+ * @param state - loaded state, mutated in place.
+ * @param records - one record per actionable item of the delivered card.
+ * @returns how many new / refreshed records were written.
+ */
+export function recordNotificationCardActions(
+  state: NotificationState,
+  records: readonly NotificationCardActionRecord[],
+): number {
+  let written = 0
+  for (const record of records) {
+    const existing = state.cardActions[record.actionId]
+    // A click and a detail send are both durable facts: a later re-send of the
+    // same mapping must never erase them (that would allow a second injection
+    // or a second detail message for the same card).
+    if (existing?.consumed !== undefined) continue
+    if ((existing?.detail?.sends?.length ?? 0) > 0) continue
+    state.cardActions[record.actionId] = record
+    written += 1
+  }
+  return written
+}
+
+/** Find one recorded card button action by its opaque actionId. */
+export function findNotificationCardAction(
+  state: NotificationState,
+  actionId: string,
+): NotificationCardActionRecord | undefined {
+  return state.cardActions[actionId]
 }
 
 /** Stable machine codes for notification data-layer refusals. */
@@ -237,6 +417,7 @@ export function emptyNotificationState(): NotificationState {
     lastSent: {},
     bucket: {},
     pending: [],
+    cardActions: {},
   }
 }
 
@@ -331,17 +512,22 @@ export class NotificationQuietHoursStore {
  * The thread id is deliberately absent: the spec's key is
  * `(chatId, workspace, feature, eventKind)`, so one event is suppressed for a
  * whole chat even when several of its threads subscribed. That is the
- * anti-noise choice: two threads in one chat are still one person.
+ * anti-noise choice: two threads in one chat are still one person. The optional
+ * `itemKey` only subdivides one kind into per-item slots (each human decision
+ * request); without it the key is the spec's four-tuple.
  * @param key - the event identity.
  * @returns the stable `lastSent` map key.
  */
 export function dedupeKey(key: NotificationKey): string {
-  return JSON.stringify([
+  const parts: string[] = [
     requireText(key.chatId, 'chatId'),
     requireText(key.workspace, 'workspace'),
     requireText(key.feature, 'feature'),
     requireEventKind(key.eventKind),
-  ])
+  ]
+  const itemKey = optionalText(key.itemKey, 'itemKey')
+  if (itemKey !== undefined) parts.push(itemKey)
+  return JSON.stringify(parts)
 }
 
 /** One decoded `lastSent` entry, as `status` reports it. */
@@ -350,6 +536,8 @@ export interface DecodedDedupeKey {
   workspace: string
   feature: string
   eventKind: NotifyEventKind
+  /** Present for a per-item slot such as one human decision request. */
+  itemKey?: string
 }
 
 /**
@@ -364,13 +552,20 @@ export function parseDedupeKey(key: string): DecodedDedupeKey | undefined {
   } catch {
     return undefined
   }
-  if (!Array.isArray(parsed) || parsed.length !== 4) return undefined
-  const [chatId, workspace, feature, eventKind] = parsed
+  if (!Array.isArray(parsed) || (parsed.length !== 4 && parsed.length !== 5)) return undefined
+  const [chatId, workspace, feature, eventKind, itemKey] = parsed
   if (typeof chatId !== 'string' || chatId.trim() === '') return undefined
   if (typeof workspace !== 'string' || workspace.trim() === '') return undefined
   if (typeof feature !== 'string' || feature.trim() === '') return undefined
   if (!(NOTIFY_EVENT_KINDS as readonly string[]).includes(eventKind as string)) return undefined
-  return { chatId, workspace, feature, eventKind: eventKind as NotifyEventKind }
+  if (itemKey !== undefined && (typeof itemKey !== 'string' || itemKey.trim() === '')) return undefined
+  return {
+    chatId,
+    workspace,
+    feature,
+    eventKind: eventKind as NotifyEventKind,
+    ...(itemKey === undefined ? {} : { itemKey }),
+  }
 }
 
 /** Find the stored workspace master switch for one Workspace root. */
@@ -877,7 +1072,8 @@ function parseState(parsed: unknown, file: string): NotificationState {
   const lastSent = parseLastSent(record.lastSent, file)
   const bucket = parseBucket(record.bucket, file)
   const pending = parsePending(record.pending, file)
-  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending }
+  const cardActions = parseCardActions(record.cardActions, file)
+  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending, cardActions }
 }
 
 function parseWorkspaceSwitches(value: unknown, file: string): NotificationWorkspaceSwitch[] {
@@ -979,7 +1175,133 @@ function parseBucket(value: unknown, file: string): Record<string, NotificationB
 function parsePending(value: unknown, file: string): PendingNotification[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw invalidState(file, 'pending must be an array')
-  return value as PendingNotification[]
+  // A snapshot of a retired kind (`batch.advanced` / `run.failed`) may still
+  // sit in an older Host's buffer. Drop it on read: those kinds no longer have
+  // a template, and keeping it would make the tick render an empty message.
+  return (value as PendingNotification[]).filter(entry => entry !== null
+    && typeof entry === 'object'
+    && (NOTIFY_EVENT_KINDS as readonly string[]).includes(entry.eventKind as string))
+}
+
+/**
+ * Parse the durable card-action map. Older state files have no `cardActions`
+ * key and simply read as empty; a malformed record is a readable error rather
+ * than a silent reset (which would drop click idempotency).
+ */
+function parseCardActions(value: unknown, file: string): Record<string, NotificationCardActionRecord> {
+  if (value === undefined) return {}
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidState(file, 'cardActions must be an object keyed by actionId')
+  }
+  const records: Record<string, NotificationCardActionRecord> = {}
+  for (const [actionId, entry] of Object.entries(value)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}] must be an object`)
+    }
+    const record = entry as Record<string, unknown>
+    if (actionId.trim() === '') throw invalidState(file, 'cardActions keys must be non-empty actionIds')
+    if (record.actionId !== actionId) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].actionId must match its key`)
+    }
+    for (const field of ['workspace', 'feature', 'stateVersion', 'chatId', 'itemKey', 'itemLabel', 'title', 'createdAt', 'expiresAt'] as const) {
+      if (typeof record[field] !== 'string' || (record[field] as string).trim() === '') {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].${field} must be a non-empty string`)
+      }
+    }
+    if (record.eventKind !== 'run.needs-human') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].eventKind must be "run.needs-human"`)
+    }
+    if (record.itemKind !== 'ticket'
+      && record.itemKind !== 'review-findings'
+      && record.itemKind !== 'dispatch-failed'
+      && record.itemKind !== 'human-decision') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].itemKind is not a card item kind`)
+    }
+    if (record.language !== 'zh' && record.language !== 'en') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].language must be "zh" or "en"`)
+    }
+    if (!isChoiceMap(record.choiceLabels) || !isChoiceMap(record.choiceSemantics)) {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}] must keep labels and semantics for all three choices`)
+    }
+    if (record.ticketId !== undefined && typeof record.ticketId !== 'string') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].ticketId must be a string when present`)
+    }
+    if (record.threadId !== undefined && typeof record.threadId !== 'string') {
+      throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].threadId must be a string when present`)
+    }
+    if (record.detail !== undefined) {
+      parseCardDetail(record.detail, file, actionId)
+    }
+    if (record.consumed !== undefined) {
+      if (record.consumed === null || typeof record.consumed !== 'object' || Array.isArray(record.consumed)) {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].consumed must be an object when present`)
+      }
+      const consumed = record.consumed as Record<string, unknown>
+      if (typeof consumed.eventId !== 'string' || consumed.eventId.trim() === ''
+        || typeof consumed.operatorId !== 'string' || consumed.operatorId.trim() === ''
+        || typeof consumed.at !== 'string' || consumed.at.trim() === ''
+        || !NOTIFICATION_CARD_CHOICES.includes(consumed.choice as NotificationCardChoice)
+        || typeof consumed.injected !== 'boolean'
+        || typeof consumed.cardUpdated !== 'boolean') {
+        throw invalidState(file, `cardActions[${JSON.stringify(actionId)}].consumed has an unsupported shape`)
+      }
+    }
+    records[actionId] = record as unknown as NotificationCardActionRecord
+  }
+  return records
+}
+
+/**
+ * Validate the optional "see details" payload of one card action record.
+ *
+ * A malformed payload is a readable state error (it would otherwise make a
+ * detail click render an empty message), never a silent drop.
+ */
+function parseCardDetail(value: unknown, file: string, actionId: string): void {
+  const label = `cardActions[${JSON.stringify(actionId)}].detail`
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidState(file, `${label} must be an object when present`)
+  }
+  const detail = value as Record<string, unknown>
+  for (const field of ['label', 'requestId', 'title', 'whyNow', 'recommendation', 'howToReply'] as const) {
+    if (typeof detail[field] !== 'string' || (detail[field] as string).trim() === '') {
+      throw invalidState(file, `${label}.${field} must be a non-empty string`)
+    }
+  }
+  // A ticket number is kept only for an escalated needs-decision request; a
+  // conversation question has none and must not fabricate one.
+  if (detail.task !== undefined && (typeof detail.task !== 'string' || detail.task.trim() === '')) {
+    throw invalidState(file, `${label}.task must be a non-empty string when present`)
+  }
+  if (typeof detail.version !== 'number' || !Number.isInteger(detail.version) || detail.version < 1) {
+    throw invalidState(file, `${label}.version must be a positive integer`)
+  }
+  if (detail.sends === undefined) return
+  if (!Array.isArray(detail.sends)) throw invalidState(file, `${label}.sends must be an array when present`)
+  for (const [index, entry] of detail.sends.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `${label}.sends[${index}] must be an object`)
+    }
+    const send = entry as Record<string, unknown>
+    if (typeof send.eventId !== 'string' || send.eventId.trim() === '') {
+      throw invalidState(file, `${label}.sends[${index}].eventId must be a non-empty string`)
+    }
+    if (typeof send.at !== 'string' || send.at.trim() === '') {
+      throw invalidState(file, `${label}.sends[${index}].at must be a non-empty string`)
+    }
+    if (typeof send.sent !== 'boolean') {
+      throw invalidState(file, `${label}.sends[${index}].sent must be a boolean`)
+    }
+    if (send.messageId !== undefined && typeof send.messageId !== 'string') {
+      throw invalidState(file, `${label}.sends[${index}].messageId must be a string when present`)
+    }
+  }
+}
+
+function isChoiceMap(value: unknown): value is Record<NotificationCardChoice, string> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const map = value as Record<string, unknown>
+  return NOTIFICATION_CARD_CHOICES.every(choice => typeof map[choice] === 'string' && (map[choice] as string).trim() !== '')
 }
 
 function invalidState(file: string, reason: string): NotificationError {

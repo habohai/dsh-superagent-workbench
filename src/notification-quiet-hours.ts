@@ -34,17 +34,26 @@ import type {
 } from './config.js'
 import type { NotifyEventKind } from './notification-store.js'
 
-/** Short labels accepted in `allow`, mapped to the real event kinds. */
+/**
+ * Short labels accepted in `allow`, mapped to the real event kinds.
+ *
+ * The `batch-advanced` / `failed` spellings are no longer mapped: their event
+ * kinds were retired by human-friendly-notifications/01, so an allow entry
+ * naming them lets nothing through (while `Config` still accepts the spelling
+ * so an older Config keeps validating).
+ */
 const QUIET_HOURS_EVENT_ALIASES: Readonly<Record<string, NotifyEventKind>> = {
   'needs-human': 'run.needs-human',
   'run.needs-human': 'run.needs-human',
   completed: 'run.completed',
   'run.completed': 'run.completed',
-  'batch-advanced': 'batch.advanced',
-  'batch.advanced': 'batch.advanced',
-  'batch_advanced': 'batch.advanced',
-  failed: 'run.failed',
-  'run.failed': 'run.failed',
+  // feishu-human-loop/01: run start / end / stop milestones. The kind is the
+  // same for the pure-progress and interrupt phases; a chat that explicitly
+  // allows `lifecycle` lets interrupt notices through at night and keeps the
+  // progress phases on the coalescing-window path. The default allow stays
+  // empty, so nothing bypasses quiet hours by default.
+  lifecycle: 'run.lifecycle',
+  'run.lifecycle': 'run.lifecycle',
 }
 
 /** Effective quiet-hours settings after the per-chat override is applied. */

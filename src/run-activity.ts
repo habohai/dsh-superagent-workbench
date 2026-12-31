@@ -98,6 +98,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       const archivedFeatures = new Set(workspaceState.archived.map(feature => feature.feature))
       const queueRequests = indexQueueRequests(queueState)
       const queuePositionById = indexQueuePositions(queueState)
+      const latestVerifications = indexLatestVerifications(queueState)
 
       // The run list stays newest-updated first; the feature name only breaks
       // a timestamp tie so the order is total and deterministic.
@@ -112,6 +113,12 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         const projection = projectionByFeature.get(run.feature)
         const tickets = await readTickets(sources.tasks, input, run)
         const waiting = waitingOf(run, queueRequests, queuePositionById)
+        const latestVerification = latestVerifications.get(`${root}\u0000${run.feature}`)
+        // Only a verify request submitted by this run belongs to its wait UI: a
+        // previous run's settled verification must not bleed into a fresh run.
+        const verification = latestVerification !== undefined && latestVerification.createdAt >= run.startedAt
+          ? latestVerification
+          : undefined
         const activity = progressActivityOf(run)
         items.push({
           id: `run:${run.feature}`,
@@ -132,6 +139,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
           ...(run.stopMessage === undefined ? {} : { stopMessage: run.stopMessage }),
           ...(waiting === undefined ? {} : { waiting }),
           ...(activity.length === 0 ? {} : { activity }),
+          ...(verification === undefined ? {} : { verification: verificationActivityOf(verification) }),
           tickets,
         })
       }
@@ -300,15 +308,118 @@ function waitingOf(
       requestId: entry.requestId,
       kind: record?.kind ?? entry.purpose,
       task: record?.task ?? entry.taskId,
-      ...(record?.status === undefined ? {} : { status: record.status }),
-      ...(record?.startedAt === undefined ? {} : { startedAt: record.startedAt }),
-      ...(record?.phase === undefined ? {} : { phase: record.phase }),
-      ...(record?.detail === undefined ? {} : { detail: record.detail }),
-      ...(record?.heartbeatAt === undefined ? {} : { heartbeatAt: record.heartbeatAt }),
+      ...(record === undefined ? {} : queueRecordFieldsOf(record)),
       ...(queuePositions.get(entry.requestId) === undefined
         ? {}
         : { position: queuePositions.get(entry.requestId)! }),
     }
   })
   return { reason: 'waiting-integration', requests }
+}
+
+/**
+ * Optional live fields a queue request contributes to a wait row: stage,
+ * command detail, the bounded verification output tail and, once terminal,
+ * the result summary, duration and full log path.
+ * @param request - the persisted queue request.
+ * @returns only the fields that are present (never undefined values).
+ */
+function queueRecordFieldsOf(request: IntegrationQueueRequest): Partial<RunActivityWaitingRequest> {
+  return {
+    ...(request.status === undefined ? {} : { status: request.status }),
+    ...(request.startedAt === undefined ? {} : { startedAt: request.startedAt }),
+    ...(request.phase === undefined ? {} : { phase: request.phase }),
+    ...(request.detail === undefined ? {} : { detail: request.detail }),
+    ...(request.heartbeatAt === undefined ? {} : { heartbeatAt: request.heartbeatAt }),
+    ...(request.outputTail === undefined ? {} : { outputTail: request.outputTail }),
+    ...(request.finishedAt === undefined ? {} : { finishedAt: request.finishedAt }),
+    ...verificationResultFieldsOf(request),
+  }
+}
+
+/** Bound on the projected result summary; the whole gate message is too long for a wait row. */
+const ACTIVITY_RESULT_SUMMARY_LIMIT = 500
+
+/**
+ * Project the terminal result of one queue request without copying its whole
+ * payload: outcome, one bounded summary, the summed command duration and the
+ * persisted verification log path(s). Older records without a payload degrade
+ * to whatever fields are present.
+ * @param request - the persisted queue request.
+ * @returns the result fields to merge into a wait row.
+ */
+function verificationResultFieldsOf(request: IntegrationQueueRequest): Partial<RunActivityWaitingRequest> {
+  const result = request.result
+  if (result === null || result === undefined) return {}
+  const fields: Partial<RunActivityWaitingRequest> = {}
+  if (typeof result.outcome === 'string' && result.outcome !== '') fields.outcome = result.outcome
+  if (typeof result.message === 'string' && result.message !== '') {
+    fields.summary = result.message.length <= ACTIVITY_RESULT_SUMMARY_LIMIT
+      ? result.message
+      : `${result.message.slice(0, ACTIVITY_RESULT_SUMMARY_LIMIT - 1)}…`
+  }
+  const payload = result.payload
+  const repos = payload !== null && typeof payload === 'object'
+    && Array.isArray((payload as { repos?: unknown }).repos)
+    ? (payload as { repos: unknown[] }).repos
+    : []
+  let durationMs = 0
+  let hasDuration = false
+  const logPaths = new Set<string>()
+  for (const repo of repos) {
+    if (repo === null || typeof repo !== 'object') continue
+    const record = repo as { durationMs?: unknown; logPath?: unknown }
+    if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
+      durationMs += record.durationMs
+      hasDuration = true
+    }
+    if (typeof record.logPath === 'string' && record.logPath !== '') logPaths.add(record.logPath)
+  }
+  if (hasDuration) fields.durationMs = durationMs
+  if (logPaths.size > 0) {
+    fields.logPath = [...logPaths][0]
+    fields.logPaths = [...logPaths]
+  }
+  return fields
+}
+
+/**
+ * Index the newest verify request of every Workspace feature so the wait view
+ * can keep showing a verification's outcome after the wait itself ended.
+ * @param queueState - the persisted integration queue state.
+ * @returns `${workspace}\u0000${feature}` to its newest verify request.
+ */
+function indexLatestVerifications(
+  queueState: IntegrationQueueState,
+): ReadonlyMap<string, IntegrationQueueRequest> {
+  const latest = new Map<string, IntegrationQueueRequest>()
+  for (const [workspace, state] of Object.entries(queueState.workspaces)) {
+    for (const request of state.requests ?? []) {
+      if (request.kind !== 'verify') continue
+      const key = `${workspace}\u0000${request.feature}`
+      const current = latest.get(key)
+      if (current === undefined || requestRecency(request) >= requestRecency(current)) latest.set(key, request)
+    }
+  }
+  return latest
+}
+
+/** Comparable recency stamp of one queue request (ISO strings sort chronologically). */
+function requestRecency(request: IntegrationQueueRequest): string {
+  return request.finishedAt ?? request.updatedAt ?? request.startedAt ?? request.createdAt ?? ''
+}
+
+/**
+ * Project one persisted verify request with the same fields the wait rows
+ * carry, so the Client can render live tail, elapsed time and terminal result.
+ * @param request - the newest verify request of a feature.
+ * @returns the projected verification row.
+ */
+function verificationActivityOf(request: IntegrationQueueRequest): RunActivityWaitingRequest {
+  return {
+    requestId: request.id,
+    kind: request.kind,
+    task: request.task,
+    ...queueRecordFieldsOf(request),
+  }
 }

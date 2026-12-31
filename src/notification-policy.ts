@@ -5,16 +5,25 @@
  * Sending every detected event would be noise, so this layer owns the two
  * anti-noise rules from the spec:
  *
- * 1. **Coalescing window** — `run.completed` and `batch.advanced` events for
- *    one feature enter `pending` with `dueAt = now + windowMs` (ten minutes by
- *    default). When the window expires, or the buffer reaches its safety cap,
- *    the events are rendered as one message that still names every event.
- *    `run.needs-human`, `run.failed` and `run.orchestrator-failed` bypass the
- *    window and are sent immediately: a person is waiting on them. A
- *    `run.needs-human` event marked `deferred` is the exception: overall review
- *    findings and draft tickets awaiting finalisation still need a person, but
- *    they take the same coalescing window / quiet-hours pending path as the
- *    other non-urgent kinds.
+ * 1. **Coalescing window** — deferred human-waiting events for one feature enter
+ *    `pending` with `dueAt = now + windowMs` (ten minutes by default). When the
+ *    window expires, or the buffer reaches its safety cap, the events are
+ *    rendered as one message that still names every event. `run.needs-human`,
+ *    `run.orchestrator-failed` and `run.completed` bypass the window and are
+ *    sent immediately: a person is waiting on the first two, and a delivery
+ *    result is always one three-line message of its own
+ *    (human-friendly-notifications/04). A `run.lifecycle` interrupt
+ *    (`stopped` / `needs-decision`) also bypasses the window; its pure-progress
+ *    phases (`started` / `completed`) stay on the coalescing-window /
+ *    quiet-hours pending path (feishu-human-loop/01). A `run.needs-human`
+ *    event marked
+ *    `deferred` would still take the coalescing-window / quiet-hours pending
+ *    path; no observation sets that flag since human-friendly-notifications/01
+ *    retired the deferred triggers (drafts and overall-review findings).
+ *
+ *    A delivery entry is never folded into a grouped message: at the morning
+ *    digest it leaves as its own three-line message, while the other kinds keep
+ *    the one-digest shape.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -25,11 +34,16 @@
  * `tick(now?)` and never starts a timer. `src/index.ts` hands that tick to the
  * Portfolio scheduler's already-running interval, so `dueAt` and token refill
  * are evaluated on the Host's existing cadence. Quiet hours (ticket 05) add a
- * third reason to the same `pending` buffer.
+ * third reason to the same `pending` buffer: every kind, including a night
+ * decision and a delivery result, waits for `digestAt` unless a chat's `allow`
+ * list explicitly names its kind.
  *
  * Delivery still goes through the ticket-02 sender. `sendMany` checks every
  * contained state version and records every version after one successful
  * transport call, so coalescing never weakens "same state is not re-sent".
+ * Rendering is unchanged here: when a grouped message contains a
+ * `run.needs-human` event its template is Feishu Markdown with event-specific
+ * reply options (see `notification-render.ts`); the policy only owns timing.
  */
 
 import {
@@ -163,17 +177,24 @@ export interface NotificationPolicy {
   /** Submit several events in order; each gets the same window / bucket rules. */
   submitAll(events: readonly NotifyEvent[]): Promise<NotificationPolicySubmitResult[]>
   /**
-   * Drop buffered `deferred` needs-human snapshots of one feature whose state
-   * version is no longer current. Called by the observer after a fresh
-   * observation: finalising the last draft (or changing its state) must stop
-   * the waiting event from being sent from an already-buffered snapshot.
-   * @param input - the feature and the deferred needs-human versions still current.
+   * Drop buffered snapshots of one feature that a fresh observation no longer
+   * produces: the `deferred` needs-human entries whose state version is not in
+   * `keep`, and the `run.lifecycle` `findings` interrupt snapshots (buffered by
+   * quiet hours or by an empty token bucket) whose state version is not in
+   * `keepFindings`. Every other pending kind keeps its existing semantics.
+   * Called by the observer after a fresh observation: finalising the last
+   * draft, recording a pass / `run.completed`, or a newer findings cycle must
+   * stop the waiting snapshot from being sent later.
+   * @param input - the feature, the deferred needs-human versions still current,
+   *   and the findings-interrupt versions the current observation still produces.
    * @returns how many pending entries were removed.
    */
   retractDeferred(input: {
     workspace: string
     feature: string
     keep: readonly string[]
+    /** `run.lifecycle` `findings` state versions still current; omitted means none. */
+    keepFindings?: readonly string[]
   }): Promise<number>
   /**
    * Evaluate due windows and refill buckets. It never starts a timer; the Host
@@ -205,23 +226,49 @@ export interface NotificationPolicyDeps {
   warn?: NotificationWarn
 }
 
-/** Event kinds that skip the coalescing window because a person is waiting. */
+/**
+ * Event kinds that skip the coalescing window.
+ *
+ * `run.needs-human` / `run.orchestrator-failed` are sent immediately because a
+ * person is waiting; `run.completed` because a delivery result is always one
+ * three-line message of its own and must never be merged into a summary
+ * (human-friendly-notifications/04). `run.lifecycle` is handled by phase
+ * below: only its interrupt phases skip the window.
+ */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
   'run.needs-human',
-  'run.failed',
   'run.orchestrator-failed',
+  'run.completed',
 ]
 
 /**
- * Whether an event kind is in the immediate set.
+ * Whether a `run.lifecycle` phase is pure progress.
  *
- * A `run.needs-human` event marked `deferred` covers the human-waiting states
- * that are not blockers (overall review findings, draft tickets awaiting
- * finalisation): it stays on the coalescing-window / quiet-hours pending path
- * instead of bypassing the window.
+ * `started` and `completed` reuse the coalescing-window / quiet-hours /
+ * rate-limit path. Every other lifecycle phase is an interrupt and takes the
+ * existing immediate path (still subject to quiet-hours `allow`); keeping this
+ * allow-list of progress phases means a future interrupt phase cannot silently
+ * fall into the coalescing window.
  */
-function kindIsImmediate(kind: NotifyEventKind, deferred: boolean | undefined): boolean {
-  return deferred !== true && IMMEDIATE_KINDS.includes(kind)
+export function isProgressRunLifecyclePhase(phase: string | undefined): boolean {
+  return phase === 'started' || phase === 'completed'
+}
+
+/**
+ * Whether one event skips the coalescing window.
+ *
+ * A `run.needs-human` event marked `deferred` stays on the coalescing-window /
+ * quiet-hours pending path instead of bypassing the window. The flag is part of
+ * the event shape but no observation sets it any more (the deferred states —
+ * drafts and overall-review findings — were retired by
+ * human-friendly-notifications/01).
+ */
+function eventIsImmediate(event: NotifyEvent): boolean {
+  if (event.deferred === true) return false
+  if (event.kind === 'run.lifecycle') {
+    return !isProgressRunLifecyclePhase(event.lifecycle?.phase)
+  }
+  return IMMEDIATE_KINDS.includes(event.kind)
 }
 
 /** Whether the chat's quiet-hours `allow` list lets this event through now. */
@@ -229,8 +276,14 @@ function quietHoursLetsEventThrough(
   allow: readonly string[],
   kind: NotifyEventKind,
   deferred: boolean | undefined,
+  lifecyclePhase?: string,
 ): boolean {
-  return deferred !== true && quietHoursAllowsKind(allow, kind)
+  if (deferred === true) return false
+  // An explicit `lifecycle` allow lets the interrupt phases through at night;
+  // the pure-progress phases (`started` / `completed`) always stay inside quiet
+  // hours and wait for the morning digest (feishu-human-loop/01).
+  if (kind === 'run.lifecycle' && isProgressRunLifecyclePhase(lifecyclePhase)) return false
+  return quietHoursAllowsKind(allow, kind)
 }
 
 /**
@@ -360,9 +413,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * Submit one event, splitting its target chats by their effective quiet
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
-   * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
-   * window otherwise). A `deferred` `run.needs-human` event is windowed even
-   * though its kind is normally immediate.
+   * `run.needs-human` / `run.orchestrator-failed` / a `run.lifecycle`
+   * interrupt, a coalescing window otherwise). A `deferred` `run.needs-human`
+   * event is windowed even though its kind is normally immediate.
    */
   async function submitOne(
     event: NotifyEvent,
@@ -385,10 +438,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     for (const target of needed) {
       const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
       if (assessment.quiet
-        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred)) {
+        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred, event.lifecycle?.phase)) {
         quietTargets.push(target)
         quietDueAt.set(target.chatId, assessment.digestAtMs)
-      } else if (kindIsImmediate(event.kind, event.deferred)) {
+      } else if (eventIsImmediate(event)) {
         immediateTargets.push(target)
       } else {
         windowTargets.push(target)
@@ -444,9 +497,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   }
 
   /**
-   * Send a needs-human / failed / orchestrator-failed event immediately, subject
-   * to the same per-chat bucket. An empty bucket does not drop the event: it
-   * folds into the next digest so the person still learns about it.
+   * Send an immediate event (needs-human / orchestrator-failed / a
+   * run.lifecycle interrupt) at once, subject to the same per-chat bucket. An
+   * empty bucket does not drop the event: it folds into the next digest so the
+   * person still learns about it.
    */
   async function deliverImmediate(
     event: NotifyEvent,
@@ -615,27 +669,63 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       // digest a chat may receive this tick. If the chat is quiet again (a
       // missed digest after a long Host stop), the quiet entries wait for the
       // next digest instead of leaking out at night.
-      const rateLimitEntries = entries.filter(entry => entry.reason === 'rate-limit')
+      // A delivery result is never folded into a digest: it leaves as its own
+      // three-line message, so it is handled separately from every other kind.
+      const deliveryEntries = entries.filter(entry => entry.eventKind === 'run.completed')
+      const otherEntries = entries.filter(entry => entry.eventKind !== 'run.completed')
+      for (const entry of deliveryEntries) {
+        const event = eventOf(entry)
+        if (event === undefined) {
+          removals.add(pendingKey(entry))
+          continue
+        }
+        if (quietNow) {
+          reschedules.set(pendingKey(entry), {
+            dueAt: assessment.digestAtMs,
+            reason: 'quiet-hours',
+          })
+          continue
+        }
+        if (bucket.tokens < 1) {
+          reschedules.set(pendingKey(entry), {
+            dueAt: nowMs + config.coalesce.windowMs,
+            reason: 'rate-limit',
+          })
+          continue
+        }
+        const result = await deps.sender.sendMany([event], targetOf(entry), { mode: 'coalesced' })
+        if (result.outcome === 'sent') {
+          bucket.tokens -= 1
+          removals.add(pendingKey(entry))
+          sent.push(result)
+        } else if (result.outcome === 'suppressed') {
+          // Unsubscribed or already sent: keeping it would retry forever.
+          removals.add(pendingKey(entry))
+        } else {
+          reschedules.set(pendingKey(entry), { dueAt: nowMs + config.coalesce.windowMs })
+        }
+      }
+      const rateLimitEntries = otherEntries.filter(entry => entry.reason === 'rate-limit')
       const allowedRateLimit = quietNow
         ? rateLimitEntries.filter(entry => quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : rateLimitEntries
       const deferredRateLimit = quietNow
         ? rateLimitEntries.filter(entry => !quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : []
-      const digestEntries = entries.filter(entry => allowedRateLimit.includes(entry)
+      const digestEntries = otherEntries.filter(entry => allowedRateLimit.includes(entry)
         || (entry.reason === 'quiet-hours' && !quietNow))
-      const deferredQuiet = entries.filter(entry => entry.reason === 'quiet-hours' && quietNow)
-      const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit'
+      const deferredQuiet = otherEntries.filter(entry => entry.reason === 'quiet-hours' && quietNow)
+      const windowEntries = otherEntries.filter(entry => entry.reason !== 'rate-limit'
         && entry.reason !== 'quiet-hours')
       const quietWindows = quietNow
         ? windowEntries.filter(entry => !quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : []
       const sendableWindows = quietNow
         ? windowEntries.filter(entry => quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : windowEntries
       for (const entry of deferredQuiet) {
         reschedules.set(pendingKey(entry), {
@@ -761,15 +851,17 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   const retractDeferred: NotificationPolicy['retractDeferred'] = async (input) => {
     return await exclusive(async () => {
       const keep = new Set(input.keep)
+      const keepFindings = new Set(input.keepFindings ?? [])
       return await deps.store.run((state) => {
         const before = state.pending.length
-        state.pending = state.pending.filter(entry => !(
-          entry.workspace === input.workspace
-          && entry.feature === input.feature
-          && entry.eventKind === 'run.needs-human'
-          && entry.event?.deferred === true
-          && !keep.has(entry.stateVersion)
-        ))
+        state.pending = state.pending.filter((entry) => {
+          if (entry.workspace !== input.workspace || entry.feature !== input.feature) return true
+          if (entry.eventKind === 'run.needs-human'
+            && entry.event?.deferred === true
+            && !keep.has(entry.stateVersion)) return false
+          if (isFindingsLifecycleEntry(entry) && !keepFindings.has(entry.stateVersion)) return false
+          return true
+        })
         return before - state.pending.length
       })
     })
@@ -942,6 +1034,21 @@ function pendingKey(entry: PendingNotification): string {
   ].join('\u0000')
 }
 
+/**
+ * Whether one pending entry is an overall-review findings interrupt snapshot.
+ *
+ * Only `run.lifecycle` in its `findings` phase is retractable this way; the
+ * pure-progress milestones, generic stop / needs-decision interrupts and every
+ * other event kind keep their existing pending semantics. The phase on the
+ * captured event is authoritative; the stable version prefix is a fallback for
+ * an older snapshot whose event payload is incomplete.
+ */
+function isFindingsLifecycleEntry(entry: PendingNotification): boolean {
+  if (entry.eventKind !== 'run.lifecycle') return false
+  return entry.event?.lifecycle?.phase === 'findings'
+    || entry.stateVersion.startsWith('run-lifecycle:review:findings')
+}
+
 /** The captured event of one pending entry, when it is complete enough to render. */
 function eventOf(entry: PendingNotification): NotifyEvent | undefined {
   const event = entry.event
@@ -1024,6 +1131,12 @@ function assertEvent(event: NotifyEvent): void {
   }
   if (!Array.isArray(event.tickets)) {
     throw new TypeError('superagent-workbench: a notification event must carry a tickets array.')
+  }
+  if (event.kind === 'run.lifecycle') {
+    const phase = event.lifecycle?.phase
+    if (typeof phase !== 'string' || phase.trim() === '') {
+      throw new TypeError('superagent-workbench: a run.lifecycle event requires a non-empty lifecycle phase.')
+    }
   }
 }
 

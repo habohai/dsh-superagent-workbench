@@ -9,7 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import { isIntegrationQueueTerminal } from '../integration-queue.js'
@@ -21,23 +21,36 @@ import { workspaceRunStateKey } from '../workspace-run.js'
 import type { WorkspaceRunRecord } from '../workspace-run.js'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  agentPresetSelection,
   assistantOutputText,
-  createOrchestratorReportMessage,
   ensureFixedOrchestratorSession,
+  fixedOrchestratorRecordedPreset,
   markFixedOrchestratorSpawned,
+  orchestratorIntegrationWakeNotification,
+  orchestratorNotificationVersion,
+  orchestratorNotifications,
   orchestratorPrompt,
+  orchestratorReportNotification,
   orchestratorScopes,
   orchestratorSessionName,
+  orchestratorStartNotification,
   orchestratorWorkingDirectory,
   parseOrchestratorReport,
   pinFixedOrchestratorName,
   readOrchestratorFailures,
   recordOrchestratorFailure,
-  renderOrchestratorReport,
+  rotateFixedOrchestratorPresetSession,
+  workbenchSubagentAgentPreset,
 } from '../orchestrator.js'
-import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
+import type {
+  FixedOrchestratorRecord,
+  OrchestratorReport,
+  OrchestratorReportState,
+  OrchestratorScope,
+} from '../orchestrator.js'
 import { agentModelOptions, sameModelSelection } from '../agent-model.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
+import type { SessionNotificationInput } from '../session-notifications.js'
 import { isPortfolioControllerSession } from '../portfolio-controller.js'
 import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
 import { readFeatureSchedulability } from '../feature-schedulability-read.js'
@@ -132,7 +145,7 @@ export function createOrchestratorOperations(
     record: WorkspaceRunRecord,
     grant: RunGrantRecord,
     requestIds: string[],
-    text: string,
+    notification: SessionNotificationInput,
   ): Promise<boolean> {
     if (record.owner === undefined) return false
     const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
@@ -156,12 +169,16 @@ export function createOrchestratorOperations(
     if (!claimed) return false
     ensureSuspendedOrchestratorScope(record, grant)
     try {
-      await ctx.subagents.sendMessage(
-        mainAgent,
-        SessionId(record.owner),
-        [{ type: 'text', text }],
-        { signal: new AbortController().signal },
-      )
+      const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+        sender: mainAgent,
+        sessionId: record.owner,
+        notification,
+        signal: new AbortController().signal,
+      })
+      if (!delivery.delivered) {
+        throw new Error(delivery.error
+          ?? `the Host notification was not delivered (${delivery.reason ?? 'unknown'})`)
+      }
       return true
     } catch (error) {
       try {
@@ -213,14 +230,27 @@ export function createOrchestratorOperations(
       // request must not send a second message.
       if ((progress.wokenRequestIds ?? []).length > 0) return
       const outcome = request.result?.message ?? request.result?.outcome ?? request.status
-      const text = [
-        `The integration queue request ${request.id} for Task ${request.task} (${request.kind}) finished with status ${request.status}.`,
-        `Result: ${outcome}`,
-        `The Superagent run for feature ${record.feature} is still suspended in waiting-integration under the same run grant ${record.grantId}.`,
-        `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(record.grantId)}} to continue under that same grant. Do not issue a new grant.`,
-        'The queue result has already been applied to the Ticket; do not repeat the integration or dispatch a Worker again.',
-      ].join('\n')
-      await deliverSuspendedWake(key, record, grant, [request.id], text)
+      const notification = orchestratorIntegrationWakeNotification({
+        workspace: request.workspace,
+        feature: record.feature,
+        grantId: record.grantId,
+        reason: 'terminal',
+        request: {
+          id: request.id,
+          task: request.task,
+          kind: request.kind,
+          status: request.status,
+          ...(outcome === undefined ? {} : { outcome }),
+        },
+        version: orchestratorNotificationVersion([
+          'integration-wake',
+          request.id,
+          request.status,
+          outcome ?? '',
+          record.updatedAt,
+        ]),
+      })
+      await deliverSuspendedWake(key, record, grant, [request.id], notification)
     } catch (error) {
       ctx.logger.warn('superagent: waking the suspended run orchestrator failed: %o', error)
       try {
@@ -259,15 +289,15 @@ export function createOrchestratorOperations(
       || current.grantId !== record.grantId || current.owner !== record.owner) return
     if (rt.blockedIntegrationWaits.has(key)) return
     const requestIds = (current.progress?.pending ?? []).map(op => op.requestId)
-    const text = [
-      `The Host restarted while the Superagent run for feature ${current.feature} was waiting-integration under the same run grant ${current.grantId}.`,
-      requestIds.length === 0
-        ? 'No integration queue request is pending for it any more.'
-        : `The integration queue request(s) it was waiting for are no longer pending: ${requestIds.join(', ')}.`,
-      `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(current.grantId)}} to continue under that same grant. Do not issue a new grant.`,
-      'Do not repeat the integration or dispatch a Worker again.',
-    ].join('\n')
-    await deliverSuspendedWake(key, current, grant, requestIds, text)
+    const notification = orchestratorIntegrationWakeNotification({
+      workspace: current.workspace,
+      feature: current.feature,
+      grantId: current.grantId,
+      reason: 'restart',
+      requestIds,
+      version: orchestratorNotificationVersion(['integration-restart', current.updatedAt, ...requestIds]),
+    })
+    await deliverSuspendedWake(key, current, grant, requestIds, notification)
   }
 
   /**
@@ -301,9 +331,20 @@ export function createOrchestratorOperations(
       try {
         for (const op of pending) {
           const request = await integration.queueRequest(op.requestId)
-          if (request !== undefined && !isIntegrationQueueTerminal(request.status)) {
-            stillPending = true
-            break
+          if (request === undefined || isIntegrationQueueTerminal(request.status)) continue
+          stillPending = true
+          // This scan runs without an in-process blocked waiter (Host restart /
+          // Session re-creation), so it is a self-heal path of its own: re-arm
+          // the request's lane consumer instead of relying on a wait-loop tick
+          // that is no longer running. Idempotent when the pump is alive.
+          try {
+            await integration.ensureQueueScheduled(op.requestId)
+          } catch (error) {
+            ctx.logger.warn(
+              'superagent: re-arming the integration queue consumer for request %s during the waiting-integration scan failed: %o',
+              op.requestId,
+              error,
+            )
           }
         }
       } catch (error) {
@@ -535,7 +576,7 @@ export function createOrchestratorOperations(
     }
     const scope = orchestratorScopes.get(sessionId)
     const root = scope === undefined
-      ? await boundRoot(agent, input.signal)
+      ? await boundRoot(agent, input.signal, input.workspace)
       : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
     const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
     let control: ActiveRunControl | undefined
@@ -800,13 +841,18 @@ export function createOrchestratorOperations(
 
   /**
    * Deliver one Host-parsed orchestrator report to the Session recorded as the
-   * grant's authorizer. The Host queues a normal user message with the plugin
-   * report source, which wakes that Session without the orchestrator holding
-   * any messaging tool.
+   * grant's authorizer.
+   *
+   * The report travels as one compact Host notification card on the shared
+   * per-feature lane: the card keeps the parsed state, the grant and a bounded
+   * preview of the orchestrator's closing text, while the authoritative run
+   * state stays behind the `superagent_run` `status` read pointer. Delivery
+   * goes through the ordinary Agent inbox of the authorizing Session, so queue
+   * semantics are unchanged: the current turn is never steered, and a busy
+   * controller receives the card on its next turn.
    */
-  function deliverOrchestratorReport(scope: OrchestratorScope, report: OrchestratorReport): void {
-    const authorizer = ctx.agents.get(SessionId(scope.authorizedBy))
-    if (authorizer === undefined) {
+  async function deliverOrchestratorReport(scope: OrchestratorScope, report: OrchestratorReport): Promise<void> {
+    if (ctx.agents.get(SessionId(scope.authorizedBy)) === undefined) {
       ctx.logger.warn(
         'superagent: cannot deliver the report of orchestrator %s: the authorizing Session %s is not live',
         scope.sessionId,
@@ -815,14 +861,22 @@ export function createOrchestratorOperations(
       return
     }
     try {
-      authorizer.followup(createOrchestratorReportMessage(
-        renderOrchestratorReport(report, {
+      const delivery = await orchestratorNotifications(ctx).toAuthorizer({
+        sessionId: scope.authorizedBy,
+        notification: orchestratorReportNotification({
           workspace: scope.workspace,
           feature: scope.feature,
           grantId: scope.grantId,
+          report,
         }),
-        { state: report.state, grantId: scope.grantId },
-      ))
+      })
+      if (!delivery.delivered) {
+        ctx.logger.warn(
+          'superagent: delivering the report of orchestrator %s failed: %s',
+          scope.sessionId,
+          delivery.error ?? String(delivery.reason ?? 'unknown'),
+        )
+      }
     } catch (error) {
       ctx.logger.warn('superagent: delivering the orchestrator report failed: %o', error)
     }
@@ -868,7 +922,7 @@ export function createOrchestratorOperations(
     const report = parseOrchestratorReport(text)
     if (report !== undefined) {
       await recordBatchReport(scope, report.state)
-      deliverOrchestratorReport(scope, report)
+      await deliverOrchestratorReport(scope, report)
       return
     }
     if (info.stopReason !== 'completed') return
@@ -893,6 +947,63 @@ export function createOrchestratorOperations(
     void handleOrchestratorEnd(info).catch((error: unknown) => {
       ctx.logger.warn('superagent: handling the orchestrator terminal report failed: %o', error)
     })
+  }, { global: true })
+
+  // DSH cold-resumes a continuable child with `delivery: 'parent'`: after the
+  // first finalisation spawned the fixed orchestrator with `delivery: 'caller'`,
+  // every later `sendMessage` restoration makes the subagent runtime queue its
+  // own `subagent-settled` notice (summary + the whole closing text) to the
+  // Portfolio Controller just before it emits `subagent/end`. The Host then
+  // follows up with the same answer as `superagent-orchestrator-report`, so
+  // the controller would see the report twice. Mark such a notice when it is
+  // inserted (the orchestrator scope still proves the sender and the closing
+  // text parses as a report, so the Host will deliver that report), then drop
+  // only the marked notice at the step boundary before it becomes a
+  // `user/message`. A report-less closing answer keeps its DSH notice.
+  const duplicatedOrchestratorNotices = new WeakSet<UserMessage>()
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (message.source.kind !== 'subagent-settled') return
+    const scope = orchestratorScopes.get(String(message.source.senderSessionId))
+    if (scope === undefined || scope.grantId === '') return
+    // The notice is a list of text blocks: the summary, the closing-message
+    // heading, then the closing text. A newline join restores the line the
+    // report parser looks for (assistantOutputText joins blocks without one).
+    const closingText = message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+      .join('\n')
+    if (parseOrchestratorReport(closingText) === undefined) return
+    duplicatedOrchestratorNotices.add(message)
+    // When the controller is busy the runtime steers the notice into
+    // next-step. Drop that copy at insertion; waiting for `agent/pre-step`
+    // leaves a window where the in-flight turn consumes the raw report before
+    // the structured Host card arrives. A next-turn notice keeps the existing
+    // pre-step filter, which also covers removal losing to a claim.
+    if (agent.inbox.nextStep.some(candidate => candidate.id === message.id)) {
+      agent.inbox.remove(message.id)
+    }
+  }, { global: true, prepend: true })
+
+  ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const kept = decision.messages.filter(message => !duplicatedOrchestratorNotices.has(message as UserMessage))
+    if (kept.length === decision.messages.length) return decision
+    // Only when the settlement notice was the whole claimed batch is there no
+    // real input to feed a step. Injected context that `next()` added to the
+    // same decision (runtime-context, skill catalog, …) is not a user message,
+    // so the empty decision closes the turn without a model call.
+    const noticeOnly = messages.every(message => duplicatedOrchestratorNotices.has(message as UserMessage))
+    for (const message of messages) duplicatedOrchestratorNotices.delete(message as UserMessage)
+    if (noticeOnly) {
+      // An empty decision returns before the driver's own pending-inbox check,
+      // so a Host report that arrives while this step is being assembled would
+      // stay parked. Wake again once this turn has reached idle.
+      void agent.whenIdle().then(() => {
+        if (agent.status === 'idle' && (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)) agent.wake()
+      })
+      return { ...decision, messages: [] }
+    }
+    return { ...decision, messages: kept }
   }, { global: true })
 
   /**
@@ -1012,6 +1123,83 @@ export function createOrchestratorOperations(
     )
   }
 
+  /** Whether an agent-preset selection failed because the Session already started a turn. */
+  function presetSelectionLocked(error: unknown): boolean {
+    return error !== null && typeof error === 'object' && 'code' in error
+      && (error as { code?: unknown }).code === 'agent-preset/locked'
+  }
+
+  /**
+   * Move an existing fixed orchestrator onto the workbench child preset when
+   * it was recorded under the parent's preset (for example `standard`).
+   *
+   * DSH can re-compose a live Session only while no turn is running and none
+   * has started under its recorded preset. When that is still possible the
+   * live Agent is selected in place (its history is kept). A Session that
+   * already started a turn is locked, and a cold Session would first have to
+   * be resumed just to be re-selected, so the workbench rotates the fixed
+   * record to a fresh Session id instead; the old Session stays in the store
+   * and remains readable. A live Agent whose turn is still open is left alone
+   * for this delegate so an in-flight grant keeps its Session; the next
+   * delegate after it settles migrates.
+   * @param input - current fixed record and feature identity.
+   * @returns the record to reuse, possibly rotated to a fresh Session id.
+   */
+  async function syncFixedOrchestratorPreset(input: {
+    record: FixedOrchestratorRecord
+    workspace: string
+    feature: string
+  }): Promise<FixedOrchestratorRecord> {
+    const preset = workbenchSubagentAgentPreset(ctx)
+    if (preset === undefined) return input.record
+    const sessionId = input.record.sessionId
+    const recorded = await fixedOrchestratorRecordedPreset(ctx, sessionId)
+    if (recorded === preset) return input.record
+    const live = ctx.agents.get(SessionId(sessionId))
+    if (live !== undefined) {
+      const boundary = ctx.agents.turnBoundaryOf(live.session)
+      if (boundary.openTurnStartSeq !== null) {
+        ctx.logger.warn(
+          'superagent: fixed orchestrator %s is still running a turn under preset %s; deferring the move to %s',
+          sessionId,
+          String(recorded ?? '(none)'),
+          preset,
+        )
+        return input.record
+      }
+      try {
+        await agentPresetSelection(ctx)?.select(live, preset)
+        ctx.logger.info('superagent: selected preset %s on fixed orchestrator %s in place', preset, sessionId)
+        return input.record
+      } catch (error) {
+        if (!presetSelectionLocked(error)) {
+          ctx.logger.warn(
+            'superagent: selecting preset %s on fixed orchestrator %s failed; rotating instead: %o',
+            preset,
+            sessionId,
+            error,
+          )
+        }
+      }
+    }
+    const rotated = await rotateFixedOrchestratorPresetSession({
+      workspace: input.workspace,
+      feature: input.feature,
+      fromSessionId: sessionId,
+    })
+    if (rotated === undefined || rotated.sessionId === sessionId) {
+      ctx.logger.warn('superagent: rotating fixed orchestrator %s for preset %s changed nothing', sessionId, preset)
+      return input.record
+    }
+    ctx.logger.info(
+      'superagent: rotated fixed orchestrator %s to %s to adopt preset %s (old Session stays readable)',
+      sessionId,
+      rotated.sessionId,
+      preset,
+    )
+    return rotated
+  }
+
   async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
     input.signal?.throwIfAborted()
     const agent = input.agent
@@ -1091,7 +1279,15 @@ export function createOrchestratorOperations(
       feature,
       sessionId: String(SessionId(randomUUID())),
     })
-    const orchestratorId = fixed.record.sessionId
+    // Re-compose an existing fixed Session onto the workbench child preset
+    // (or rotate it to a fresh Session when DSH reports the old one locked).
+    let fixedRecord = fixed.record
+    try {
+      fixedRecord = await syncFixedOrchestratorPreset({ record: fixedRecord, workspace: root, feature })
+    } catch (error) {
+      ctx.logger.warn('superagent: aligning the fixed orchestrator preset for %s failed: %o', feature, error)
+    }
+    const orchestratorId = fixedRecord.sessionId
     const controllerModel = agent.model.current()
     const controllerModelOptions = agentModelOptions(agent)
     const issued = await issueControllerGrant(agent, root, feature, orchestratorId)
@@ -1099,7 +1295,7 @@ export function createOrchestratorOperations(
       workspace: root,
       feature,
       sessionId: orchestratorId,
-      name: fixed.record.name ?? orchestratorSessionName(feature, orchestratorId),
+      name: fixedRecord.name ?? orchestratorSessionName(feature, orchestratorId),
     })
     // The fixed Session is created at first finalisation in the normal flow.
     // A record without spawnedAt is the legacy on-demand fallback. Guard that
@@ -1107,7 +1303,7 @@ export function createOrchestratorOperations(
     // spawn whose bookkeeping write failed, or a legacy record raced by the
     // finalisation hook): reuse its catalog entry instead of spawning a
     // duplicate child with the same childId.
-    let materialised = fixed.record.spawnedAt !== undefined
+    let materialised = fixedRecord.spawnedAt !== undefined
     if (!materialised) {
       try {
         const rows = await ctx.subagents.listDescendants(agent.id)
@@ -1139,6 +1335,12 @@ export function createOrchestratorOperations(
       startedAt: new Date().toISOString(),
       started: false,
     }
+    // This prompt is this Session's FIRST activation when the on-demand
+    // fallback materialises it below, so it carries the whole role and report
+    // contract once, followed by this run's grant facts and the one loop action
+    // (`orchestratorPrompt`). A reused Session never receives it again: the
+    // delegate wakes it with the compact start card instead, so the contract is
+    // delivered exactly once on every first-start path.
     const prompt = [{
       type: 'text',
       text: orchestratorPrompt({
@@ -1204,6 +1406,7 @@ export function createOrchestratorOperations(
       // First materialisation of this feature's fixed orchestrator (the
       // on-demand fallback: no first-finalisation hook ran for this feature):
       // spawn the Session with the reserved id, as the controller's child.
+      const agentPreset = workbenchSubagentAgentPreset(ctx)
       let activation
       try {
         activation = await ctx.subagents.startActivation({
@@ -1220,6 +1423,7 @@ export function createOrchestratorOperations(
           cwd: orchestratorWorkingDirectory(root, feature),
           prompt,
           delivery: 'caller',
+          ...(agentPreset === undefined ? {} : { agentPreset }),
           ...(controllerModelOptions === undefined ? {} : { agentOptions: controllerModelOptions }),
           ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
         })
@@ -1250,14 +1454,28 @@ export function createOrchestratorOperations(
         })
       })
     } else {
-      // The fixed Session already exists: continue it with the new grant's
-      // prompt instead of spawning a second orchestrator. `sendMessage`
-      // reaches it through the Portfolio Controller's subagent tree and
-      // cold-resumes a settled Session under the same identity.
+      // The fixed Session already exists: wake it with the new grant instead
+      // of spawning a second orchestrator, and do not repeat the role
+      // contract it received from its first activation. The start card
+      // reaches it through the authorizing Controller's subagent tree and
+      // cold-resumes a settled Session under the same identity; `sendMessage`
+      // is non-steering for a busy Session.
       try {
-        await ctx.subagents.sendMessage(agent, SessionId(orchestratorId), prompt, {
+        const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+          sender: agent,
+          sessionId: orchestratorId,
+          notification: orchestratorStartNotification({
+            workspace: root,
+            feature,
+            grantId: issued.grantId,
+            taskCount: planEntries.size,
+          }),
           signal: new AbortController().signal,
         })
+        if (!delivery.delivered) {
+          throw new Error(delivery.error
+            ?? `the Host notification carrying the run grant was not delivered (${delivery.reason ?? 'unknown'})`)
+        }
       } catch (error) {
         return await failOrchestratorLaunch(error)
       }

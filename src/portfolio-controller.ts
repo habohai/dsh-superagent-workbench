@@ -71,7 +71,8 @@ import {
   repairRequestStatePath,
   requestRepair as recordRepairRequest,
 } from './repair-requests.js'
-import type { RepairRequest } from './repair-requests.js'
+import type { RepairRequest, RepairRequestHumanTextInput } from './repair-requests.js'
+import { notifyFeatureChanged } from './notification-observer.js'
 import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
@@ -86,6 +87,13 @@ import type {
   WorkspaceRunTaskPlan,
 } from './workspace-run-operations.js'
 import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
+import { wakeupStateVersion } from './wakeup-state-version.js'
+import {
+  SESSION_NOTIFICATION_SOURCE_KIND,
+  SessionNotificationQueue,
+  createAgentSessionNotificationDeliverer,
+} from './session-notifications.js'
+import type { SessionNotificationInput } from './session-notifications.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStage, FeatureStateOperations } from './feature-state.js'
 
@@ -97,6 +105,18 @@ export const PORTFOLIO_CONTROLLER_PROMPT_MARKER = 'Superagent Portfolio Controll
 
 /** Deterministic Session name of the one Portfolio Controller. */
 export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
+
+/**
+ * DSH agent preset the Portfolio Controller runs under when it is created.
+ * Keep equal to `config.id` of `preset-superagent-portfolio-controller` in
+ * `cordis.patch.yml`: its native root `allow` list is the exact
+ * {@link PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST}, so the model request of a newly
+ * minted controller Session never carries `cua_run_code` or any other tool
+ * outside the whitelist. A controller Session persisted before this preset
+ * existed keeps the preset it recorded (`standard`); DSH locks a started
+ * Session's preset and this plugin never rewrites that record or session log.
+ */
+export const PORTFOLIO_CONTROLLER_AGENT_PRESET = 'superagent-portfolio-controller'
 
 /**
  * Fixed DSH Workspace title of the Portfolio Controller group.
@@ -153,7 +173,7 @@ export function portfolioControllerPrompt(): string {
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
     '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
-    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace Domain Lead may settle accepted / rejected / stale.',
+    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. For a major request also write the human-facing text with humanTitle, humanDecide, humanWhyNow, humanRecommendation and humanHowToReply: one plain-language title plus the four lines (what you need to decide / why this needs you now / my recommendation / how you can reply), never a directory, ticket id, Worker, UUID, raw error or tool name. That written text is the whole body of the one human notification an open major request produces; without it the request still records but nobody is notified, and a routine request never notifies. Settling or closing the request stops the notification. You may create open only; you may not approve or settle it, and a card click is only a conversation reply for you to act on.',
     '- action "batch_authorize": after the human explicitly invokes `/workspace-dispatch` in this Session, authorize the (workspace, feature) pairs they chose (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
@@ -853,6 +873,37 @@ export interface PlanningRequirementRunResult {
   message: string
 }
 
+/**
+ * Identity of one human click on an authorization card's "follow the
+ * recommendation" action. Every click is its own Host evidence: the decision
+ * request id, the request version the card was rendered from and the Feishu
+ * callback event id all take part in the handoff version and queue key.
+ */
+export interface AuthorizationCardHandoffClick {
+  /** Stable human decision request id (`HumanDecisionRequest.id`). */
+  decisionId: string
+  /** Human decision request version the clicked card was rendered from. */
+  version: number
+  /** Feishu callback event id of this one click. */
+  eventId: string
+}
+
+/** Result of relaying one authorization-card click to the Portfolio Controller. */
+export interface AuthorizationCardHandoffResult {
+  /** `handed-to-controller` only when the shared handoff queue delivered the Host card. */
+  status: 'handed-to-controller' | 'not-delivered'
+  /** True only when the Host notification card reached the controller Session. */
+  delivered: boolean
+  /** The requested Workspace root (the canonical root when known). */
+  workspace: string
+  /** Canonical Workspace title when the Workspace is known. */
+  workspaceTitle?: string
+  feature: string
+  controllerSessionId: string
+  /** Readable outcome; starts with "Not delivered:" when nothing was delivered. */
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
@@ -892,6 +943,25 @@ export interface PortfolioControllerOperations {
     signal?: AbortSignal
   }): Promise<PlanningRequirementRunResult>
   /**
+   * Relay one confirmed human click on an authorization card's "follow the
+   * recommendation" action for exactly one requirement to the already-existing
+   * Portfolio Controller Session as a Host `requirement-handoff` notification.
+   * It needs no Agent, never ensures or creates the controller Session and
+   * writes no run authority, batch, grant, ticket or run record: it only puts
+   * this click's card on the shared handoff queue. An unknown Workspace, a
+   * refused queue slot or a failed delivery returns a readable
+   * `not-delivered` result instead of claiming the card was delivered.
+   */
+  handoffAuthorizationCardClick(input: {
+    workspace: string
+    feature: string
+    controllerSessionId: string
+    decisionId: string
+    version: number
+    eventId: string
+    signal?: AbortSignal
+  }): Promise<AuthorizationCardHandoffResult>
+  /**
    * Aggregate person-stage tickets across Workspaces (read-only). The optional
    * `owner` filter narrows the aggregate to `human` or `domain-lead` rows;
    * without it every row is returned exactly as before.
@@ -912,7 +982,9 @@ export interface PortfolioControllerOperations {
   /**
    * Leave one structured repair request for the owning Workspace planning
    * Session. Only the controller may create open; a major request also derives
-   * a need_you row marked as needing approval and never enters a queue.
+   * a need_you row marked as needing approval and never enters a queue, and a
+   * major request that carries the written human title + four lines also
+   * produces one human notification (human-friendly-notifications/06).
    */
   requestRepair(input: {
     agent: Agent
@@ -926,6 +998,12 @@ export interface PortfolioControllerOperations {
     suggestion?: string
     cause?: string
     files?: string[]
+    /**
+     * Optional written title + four lines for the human notification. The five
+     * values are validated together and persisted on the ledger row; omitting
+     * the block is legal, and only an open major request that has it notifies.
+     */
+    human?: RepairRequestHumanTextInput
     signal?: AbortSignal
   }): Promise<PortfolioControllerRequestRepairResult>
   /** Read the durable run authority this controller starts runs from (read-only). */
@@ -1018,6 +1096,42 @@ function isNotFound(error: unknown): boolean {
     && (error as { code?: unknown }).code === 'ENOENT'
 }
 
+/**
+ * Whether one feature is active for the default full reads: its directory
+ * under `.scratch/` still exists and carries no archive marker.
+ *
+ * `.archive.json` is the single archive fact. A modern compacted archive moved
+ * its spec and tickets into `.scratch/archive/<feature>/`, while a legacy
+ * archive keeps the live spec and tickets next to the marker; both are
+ * archived. A ledger record whose feature directory was removed names no
+ * existing feature either. Archive and repair data are never modified by this
+ * read.
+ * @param workspaceRoot - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when the feature directory exists and is not archived.
+ */
+export async function isActiveFeatureDirectory(
+  workspaceRoot: string,
+  feature: string,
+): Promise<boolean> {
+  const name = typeof feature === 'string' ? feature.trim() : ''
+  if (name === ''
+    || name === '.'
+    || name === '..'
+    || name.startsWith('.')
+    || name.includes('/')
+    || name.includes('\\')
+    || name.includes('\0')) return false
+  try {
+    const info = await stat(join(workspaceRoot, '.scratch', name))
+    if (!info.isDirectory()) return false
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
+  }
+  return !(await isFeatureArchived(workspaceRoot, name))
+}
+
 async function listFeatureDirectories(root: string): Promise<string[]> {
   let entries
   try {
@@ -1031,6 +1145,10 @@ async function listFeatureDirectories(root: string): Promise<string[]> {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
     // `.scratch/archive/` holds cold copies, not dispatchable features.
     if (isFeatureArchiveDirectoryName(entry.name)) continue
+    // Default full reads skip an archived feature before touching its tickets:
+    // the marker is the one archive fact, so a legacy marker-only archive with
+    // live spec / tickets is skipped exactly like a compacted cold archive.
+    if (await isFeatureArchived(root, entry.name)) continue
     try {
       const info = await stat(join(root, '.scratch', entry.name, 'issues'))
       if (info.isDirectory()) features.push(entry.name)
@@ -1051,33 +1169,193 @@ function messageContentText(content: readonly unknown[]): string {
   return lines.join('')
 }
 
+/** Short notification kind of the Domain Lead requirement handoff card. */
+export const PORTFOLIO_HANDOFF_NOTIFICATION_KIND = 'requirement-handoff'
+
+/** Action the controller must take after the handoff card (part of the coalescing key). */
+export const PORTFOLIO_HANDOFF_ACTION = 'authorize'
+
+/** Prefix of the per-controller handoff lane the shared notification queue merges on. */
+export const PORTFOLIO_HANDOFF_LANE_PREFIX = 'controller-handoff:'
+
 /**
- * Sequence of the latest explicit human `/workspace-dispatch` invocation in one
- * Session. The command is the authorization evidence:
- * the Host accepts it either as a real skill invocation or as a user message
- * whose first line names the skill.
+ * Validate and trim one authorization-card click identity. The three parts
+ * are required: they distinguish this click from every other one.
+ * @param click - the human decision id, request version and callback event id.
+ * @returns the trimmed identity.
+ */
+function authorizationCardClickIdentity(click: AuthorizationCardHandoffClick): AuthorizationCardHandoffClick {
+  const decisionId = typeof click.decisionId === 'string' ? click.decisionId.trim() : ''
+  if (decisionId === '') {
+    throw new Error('superagent-workbench: an authorization-card handoff click requires a non-empty decisionId')
+  }
+  const eventId = typeof click.eventId === 'string' ? click.eventId.trim() : ''
+  if (eventId === '') {
+    throw new Error('superagent-workbench: an authorization-card handoff click requires a non-empty eventId')
+  }
+  if (typeof click.version !== 'number' || !Number.isSafeInteger(click.version) || click.version < 1) {
+    throw new Error('superagent-workbench: an authorization-card handoff click requires a positive integer version')
+  }
+  return { decisionId, version: click.version, eventId }
+}
+
+/**
+ * Build the actionable Host notification card for one requirement handoff.
+ *
+ * The Domain Lead panel click (or the Domain Lead's own
+ * `/workspace-dispatch <feature>`) reaches the Host as the `superagent_workspace`
+ * `run-requirement` action; the Host then hands exactly that one requirement to
+ * the Portfolio Controller as a non-user Host notification card instead of a
+ * plain user message with the old `SUPERAGENT_PANEL_RUN_REQUIREMENT` payload.
+ * The card keeps only what `batch_authorize` needs (`ws` / `wt` / `f`), states
+ * the next step and points at `superagent_portfolio` `status` for the current
+ * `planRequired` frontier and run triggers. The long prose (why the Domain Lead
+ * may not grant, the batch flow rules) stays in the controller prime and the
+ * `workspace-dispatch` skill instead of the context.
+ * @param input - the handed-over requirement, its Workspace and the receiving
+ *   controller Session, plus the optional time those values were read.
+ * @returns the notification facts for the shared Host notification card layer.
+ */
+export function buildPortfolioHandoffNotification(input: {
+  /** Canonical Workspace root the requirement lives in. */
+  workspace: string
+  /** Workspace title the Domain Lead and the panel use. */
+  workspaceTitle: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Portfolio Controller Session that receives the card. */
+  controllerSessionId: string
+  capturedAt?: string
+  /**
+   * The human click on an authorization card's "follow the recommendation"
+   * button. When present, the card is the separate `human-authorization-card`
+   * source and its version and queue key carry this click identity. When
+   * omitted, the Domain Lead handoff card (copy, version and queue key) is
+   * exactly the original one.
+   */
+  click?: AuthorizationCardHandoffClick
+}): SessionNotificationInput {
+  const item = JSON.stringify([{ workspace: input.workspace, feature: input.feature }])
+  if (input.click !== undefined) {
+    const click = authorizationCardClickIdentity(input.click)
+    return {
+      kind: PORTFOLIO_HANDOFF_NOTIFICATION_KIND,
+      lane: `${PORTFOLIO_HANDOFF_LANE_PREFIX}${input.controllerSessionId}`,
+      feature: input.feature,
+      action: PORTFOLIO_HANDOFF_ACTION,
+      decision: JSON.stringify([
+        'human-authorization-card',
+        input.workspace,
+        input.feature,
+        input.controllerSessionId,
+        click.decisionId,
+        click.version,
+        click.eventId,
+      ]),
+      disposition: 'actionable',
+      version: wakeupStateVersion([
+        'handoff',
+        'human-authorization-card',
+        input.workspace,
+        input.feature,
+        input.controllerSessionId,
+        click.decisionId,
+        click.version,
+        click.eventId,
+      ]),
+      preview: 'Human click on the authorization card: equivalent to the human /workspace-dispatch for this exact pair — '
+        + `${input.workspaceTitle}.${input.feature} of Workspace ${input.workspace}. No grant issued.`,
+      next: 'This is a human click on the authorization card for exactly this pair, equivalent to the human sending '
+        + '/workspace-dispatch in the Portfolio Controller Session. '
+        + `Authorize only this pair now: superagent_portfolio {"action":"batch_authorize","items":${item}}, `
+        + 'then read superagent_portfolio status for the current planRequired list and open the batch with batch_open and the '
+        + 'Task Packet plan built from that list. Authorize no other pair, never invent repositories, acceptance criteria, '
+        + 'permissions or write boundaries, and never issue a grant outside the ordinary batch flow.',
+      actions: { ws: input.workspace, wt: input.workspaceTitle, f: input.feature, by: 'human-authorization-card' },
+      read: { t: 'superagent_portfolio', a: 'status', w: input.workspace, f: input.feature },
+      ...(input.capturedAt === undefined ? {} : { at: input.capturedAt }),
+    }
+  }
+  return {
+    kind: PORTFOLIO_HANDOFF_NOTIFICATION_KIND,
+    lane: `${PORTFOLIO_HANDOFF_LANE_PREFIX}${input.controllerSessionId}`,
+    feature: input.feature,
+    action: PORTFOLIO_HANDOFF_ACTION,
+    decision: input.workspace,
+    disposition: 'actionable',
+    version: wakeupStateVersion(['handoff', input.workspace, input.feature, input.controllerSessionId]),
+    preview: `Requirement handoff: ${input.workspaceTitle}.${input.feature} of Workspace ${input.workspace} — `
+      + 'the Domain Lead handed this one requirement to the Portfolio Controller and issued no grant.',
+    next: `Authorize exactly this pair now: superagent_portfolio {"action":"batch_authorize","items":${item}}, `
+      + 'then read its status row for the current planRequired list and open the batch with batch_open and the '
+      + 'Task Packet plan built from that list. This card is the relayed human /workspace-dispatch invocation for '
+      + 'this pair: authorize no other pair, never invent repositories, acceptance criteria, permissions or write '
+      + 'boundaries, and never issue a grant outside the ordinary batch flow.',
+    actions: { ws: input.workspace, wt: input.workspaceTitle, f: input.feature, by: 'domain-lead' },
+    read: { t: 'superagent_portfolio', a: 'status', w: input.workspace, f: input.feature },
+    ...(input.capturedAt === undefined ? {} : { at: input.capturedAt }),
+  }
+}
+
+/** The recorded `user/message` fields batch authorization reads. */
+export interface BatchInvocationMessage {
+  source?: { kind?: unknown; name?: unknown; notification?: unknown }
+  content?: readonly unknown[]
+}
+
+/**
+ * Whether one recorded message is `/workspace-dispatch` authorization
+ * evidence.
+ *
+ * Three forms count, and nothing else does:
+ * - DSH's own `skill-invocation` injection for the `workspace-dispatch` skill;
+ * - a human message whose first line names the skill (`/workspace-dispatch ...`);
+ * - the Host-authored requirement handoff card the Domain Lead panel produces
+ *   (`superagent-session-notification` with the handoff notification kind).
+ *
+ * Every other Host notification (the auto-schedule wake, a repair request) and
+ * every other message never authorizes a batch.
+ * @param message - the recorded `user/message` source and content.
+ * @returns true when this message is authorization evidence.
+ */
+export function isBatchInvocationEvidence(message: BatchInvocationMessage): boolean {
+  const source = message.source
+  if (source === undefined || source === null || typeof source !== 'object') return false
+  if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
+    return source.name === WORKSPACE_DISPATCH_SKILL_NAME
+  }
+  if (source.kind === SESSION_NOTIFICATION_SOURCE_KIND) {
+    // The Domain Lead panel handover: the Host relayed the human click as the
+    // requirement handoff card, so that card is this pair's authorization
+    // evidence. A different Host notification is never authorization.
+    return source.notification === PORTFOLIO_HANDOFF_NOTIFICATION_KIND
+  }
+  if (source.kind !== 'user') return false
+  const text = messageContentText(message.content ?? []).trim()
+  const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
+  return firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
+    || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
+}
+
+/**
+ * Sequence of the latest `/workspace-dispatch` authorization evidence in one
+ * Session.
+ *
+ * The command is the authorization evidence. The Host accepts it as a real
+ * skill invocation, as a user message whose first line names the skill (a human
+ * command), or as the Host-authored requirement handoff card the Domain Lead
+ * panel produced. Only that one notification kind counts: every other Host
+ * notification (the auto-schedule wake, a repair request) authorizes nothing.
+ * @param ctx - real DSH Host context.
+ * @param sessionId - the Portfolio Controller Session to read.
+ * @returns the sequence of the latest authorization evidence, when there is one.
  */
 async function latestBatchInvocationSeq(ctx: Context, sessionId: string): Promise<number | undefined> {
   const snapshot = await ctx.sessionQuery.readSession(SessionId(sessionId))
   let latest: number | undefined
   for (const event of snapshot.events) {
     if (event.type !== 'user/message') continue
-    const message = event.data as {
-      source?: { kind?: unknown; name?: unknown }
-      content?: readonly unknown[]
-    }
-    const source = message.source
-    if (source === undefined || source === null || typeof source !== 'object') continue
-    let matches = false
-    if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
-      matches = source.name === WORKSPACE_DISPATCH_SKILL_NAME
-    } else if (source.kind === 'user') {
-      const text = messageContentText(message.content ?? []).trim()
-      const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
-        || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
-    }
-    if (!matches) continue
+    if (!isBatchInvocationEvidence(event.data as BatchInvocationMessage)) continue
     const seq = Number(event.seq)
     if (!Number.isFinite(seq)) continue
     latest = latest === undefined ? seq : Math.max(latest, seq)
@@ -1175,6 +1453,15 @@ export function createPortfolioControllerOperations(
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
   let planningFeatureStates: FeatureStateOperations | undefined
+  // One coalescing queue for the requirement handoffs: the card is delivered
+  // through the ordinary Agent inbox (queue semantics, a live turn is never
+  // steered, a cold controller is resolved and resumed) and a newer handoff of
+  // the same workspace / feature replaces a still-queued older one.
+  const handoffNotifications = new SessionNotificationQueue(
+    createAgentSessionNotificationDeliverer({
+      resolveAgent: sessionId => ctx.sessionController.resolveAgent(sessionId),
+    }),
+  )
 
   function planningFeatureStateOperations(): FeatureStateOperations {
     if (planningFeatureStates === undefined) {
@@ -1871,9 +2158,15 @@ export function createPortfolioControllerOperations(
         await mkdir(portfolioControllerWorkingDirectory(), { recursive: true })
         let created
         try {
+          // Only a newly minted controller Session gets the dedicated preset.
+          // An already recorded controller is returned above and is never
+          // recreated or rotated here: DSH locks the preset of a started
+          // Session, and its durable identity/history stay untouched until a
+          // human confirms a migration.
           created = await ctx.sessionController.create({
             sessionId: SessionId(sessionId),
             cwd: portfolioControllerWorkingDirectory(),
+            agentPreset: PORTFOLIO_CONTROLLER_AGENT_PRESET,
           })
         } catch (error) {
           portfolioControllerScopes.clear()
@@ -2094,36 +2387,38 @@ export function createPortfolioControllerOperations(
           `Could not prepare the Portfolio Controller Session to hand over requirement ${JSON.stringify(feature)}: ${errorText(error)}`,
         )
       }
-      // The first line is the human /workspace-dispatch command the Host is
-      // relaying on the human's click. The controller Session reads it as user
-      // input (and DSH injects the workspace-dispatch skill for it), consumes
-      // its sequence when authorizing the batch, and alone issues the grant.
-      const text = [
-        `/workspace-dispatch ${bound.title}.${feature}`,
-        '',
-        `SUPERAGENT_PANEL_RUN_REQUIREMENT ${JSON.stringify({
-          workspace: bound.root,
-          workspaceTitle: bound.title,
-          feature,
-        })}`,
-        '',
-        'The human handed this one requirement to the Portfolio Controller from the Domain Lead Session '
-          + '(the Domain Lead panel, or /workspace-dispatch with this requirement). '
-          + 'The Host relayed it as their human /workspace-dispatch instruction. '
-          + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
-          + 'the Domain Lead itself issued no grant.',
-      ].join('\n')
-      try {
-        await ctx.sessionController.prompt({
-          requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
-          sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
-          mode: 'queue',
-          content: [{ type: 'text', text }],
-        }, input.signal ?? new AbortController().signal)
-      } catch (error) {
+      // The handoff is one non-user Host notification card: the compact card
+      // names the pair and the next step, and its own event is the
+      // authorization evidence `batch_authorize` consumes (see
+      // `latestBatchInvocationSeq`). The controller alone issues the grant.
+      const notification = buildPortfolioHandoffNotification({
+        workspace: bound.root,
+        workspaceTitle: bound.title,
+        feature,
+        controllerSessionId: controller.sessionId,
+        capturedAt: new Date().toISOString(),
+      })
+      const enqueued = handoffNotifications.enqueue({
+        target: { sessionId: controller.sessionId, kind: 'agent' },
+        notification,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const flushed = enqueued.queued
+        ? await handoffNotifications.flush()
+        : { delivered: [], skipped: [] }
+      const delivered = flushed.delivered.find(entry => (
+        entry.target.sessionId === controller.sessionId && entry.card.ver === notification.version
+      ))
+      if (delivered === undefined) {
+        const failure = enqueued.queued
+          ? flushed.skipped.find(entry => entry.key === enqueued.key)
+          : undefined
+        const reason = failure?.reason ?? enqueued.reason ?? 'not-delivered'
         throw new WorkspaceOperationError(
           'requirement-handoff-failed',
-          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: ${errorText(error)}`,
+          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: `
+            + `the Host notification card was not delivered (${reason})`
+            + `${failure?.error === undefined ? '' : `: ${failure.error}`}.`,
         )
       }
       return {
@@ -2134,6 +2429,102 @@ export function createPortfolioControllerOperations(
         controllerSessionId: controller.sessionId,
         message: `Handed requirement ${JSON.stringify(feature)} of Workspace ${JSON.stringify(bound.title)} to the Portfolio Controller Session ${controller.sessionId}. `
           + 'The Domain Lead issued no run grant; the controller authorizes and opens the requirement from its own Session.',
+      }
+    },
+
+    async handoffAuthorizationCardClick(input) {
+      input.signal?.throwIfAborted()
+      const requestedRoot = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      const feature = typeof input.feature === 'string' ? input.feature.trim() : ''
+      const controllerSessionId = typeof input.controllerSessionId === 'string' ? input.controllerSessionId.trim() : ''
+      const notDelivered = (workspaceRoot: string, message: string): AuthorizationCardHandoffResult => ({
+        status: 'not-delivered',
+        delivered: false,
+        workspace: workspaceRoot,
+        feature,
+        controllerSessionId,
+        message,
+      })
+      if (requestedRoot === '') {
+        return notDelivered('', 'Not delivered: an authorization-card handoff requires the Workspace root.')
+      }
+      if (feature === '') {
+        return notDelivered(requestedRoot, 'Not delivered: an authorization-card handoff requires the feature directory name.')
+      }
+      if (controllerSessionId === '') {
+        return notDelivered(
+          requestedRoot,
+          'Not delivered: an authorization-card handoff requires an existing Portfolio Controller Session id.',
+        )
+      }
+      try {
+        const listing = await workspace.list()
+        let canonical = requestedRoot
+        try {
+          canonical = await realpath(requestedRoot)
+        } catch {
+          // Fall through to the exact stored-root comparison below.
+        }
+        const record = listing.workspaces.find(candidate => (
+          candidate.root === requestedRoot || candidate.root === canonical
+        ))
+        if (record === undefined) {
+          return notDelivered(
+            requestedRoot,
+            `Not delivered: workspace-not-found: ${requestedRoot} is not a Superagent Workspace known to this plugin.`,
+          )
+        }
+        // The click's one card goes through the same handoff queue as the
+        // Domain Lead handover. It is addressed to the already-recorded
+        // controller Session; this entry never ensures or creates one, and
+        // writes no authority / batch / grant / ticket / run record.
+        const notification = buildPortfolioHandoffNotification({
+          workspace: record.root,
+          workspaceTitle: record.title,
+          feature,
+          controllerSessionId,
+          click: { decisionId: input.decisionId, version: input.version, eventId: input.eventId },
+          capturedAt: new Date().toISOString(),
+        })
+        const enqueued = handoffNotifications.enqueue({
+          target: { sessionId: controllerSessionId, kind: 'agent' },
+          notification,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const flushed = enqueued.queued
+          ? await handoffNotifications.flush()
+          : { delivered: [], skipped: [] }
+        const delivered = flushed.delivered.find(entry => (
+          entry.target.sessionId === controllerSessionId && entry.card.ver === notification.version
+        ))
+        if (delivered === undefined) {
+          const failure = enqueued.queued
+            ? flushed.skipped.find(entry => entry.key === enqueued.key)
+            : undefined
+          const reason = failure?.reason ?? enqueued.reason ?? 'not-delivered'
+          return notDelivered(
+            requestedRoot,
+            `Not delivered: the authorization-card requirement handoff for ${JSON.stringify(feature)} of Workspace `
+              + `${JSON.stringify(record.title)} was not delivered to the Portfolio Controller Session ${controllerSessionId} `
+              + `(${reason})${failure?.error === undefined ? '' : `: ${failure.error}`}.`,
+          )
+        }
+        return {
+          status: 'handed-to-controller',
+          delivered: true,
+          workspace: record.root,
+          workspaceTitle: record.title,
+          feature,
+          controllerSessionId,
+          message: `Delivered the human authorization-card handoff for requirement ${JSON.stringify(feature)} of Workspace `
+            + `${JSON.stringify(record.title)} to the Portfolio Controller Session ${controllerSessionId}. `
+            + 'The Host issued no run grant; the controller authorizes and opens the requirement from its own Session.',
+        }
+      } catch (error) {
+        return notDelivered(
+          requestedRoot,
+          `Not delivered: the authorization-card requirement handoff failed: ${errorText(error)}`,
+        )
       }
     },
 
@@ -2178,6 +2569,10 @@ export function createPortfolioControllerOperations(
         for (const target of listing) {
           input.signal?.throwIfAborted()
           for (const request of openMajorRepairRequests(ledger, target.root)) {
+            input.signal?.throwIfAborted()
+            // Only an existing, unarchived feature surfaces an approval row;
+            // the ledger record itself is kept as durable history.
+            if (!(await isActiveFeatureDirectory(request.workspace, request.feature))) continue
             const row = repairRequestNeedYouRow(request, language)
             if (input.owner !== undefined && row.owner !== input.owner) continue
             rows.push(row)
@@ -2268,8 +2663,13 @@ export function createPortfolioControllerOperations(
         ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
         ...(input.cause === undefined ? {} : { cause: input.cause }),
         ...(input.files === undefined ? {} : { files: input.files }),
+        ...(input.human === undefined ? {} : { human: input.human }),
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
+      // The ledger was written. Tell the installed notification observer so an
+      // open major request with written text is notified once; it is
+      // fire-and-forget and must never turn a recorded request into a failure.
+      notifyFeatureChanged(workspaceRoot, feature)
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
       const needYou = approvalRequired
         ? repairRequestNeedYouRow(outcome.request, hostLanguage(ctx))
@@ -2284,6 +2684,17 @@ export function createPortfolioControllerOperations(
         lines.push(
           'This is a major request: it also appears as a need_you row marked needs-approval and stays out of '
             + 'every execution queue until a human explicitly approves it.',
+        )
+      }
+      if (approvalRequired && outcome.request.human !== undefined) {
+        lines.push(
+          `The person is notified once with the written title and four lines (version ${outcome.request.human.version}); `
+            + 'a card click is only a conversation reply and never approves or settles the request.',
+        )
+      } else if (approvalRequired) {
+        lines.push(
+          'No human notification was produced because the request carries no written title and four lines; '
+            + 'rewrite it with humanTitle, humanDecide, humanWhyNow, humanRecommendation and humanHowToReply.',
         )
       }
       return {

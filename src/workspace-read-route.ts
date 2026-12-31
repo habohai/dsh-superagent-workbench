@@ -4,9 +4,9 @@
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
  * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`,
- * `state`, `authority`, `controller-session`, `notify-status` and
- * `notify-quiet-hours` reads, resolves the live Agent from the request's
- * current Session id, and calls the
+ * `state`, `authority`, `controller-session`, `notify-status`,
+ * `notify-quiet-hours` and `controller-feishu-binding-status` reads, resolves
+ * the live Agent from the request's current Session id, and calls the
  * same Workspace/Init/Task/notification operations the panel session command
  * uses. `notify-status` carries the same explicit Workspace, optional feature
  * and optional conversation fields as the command and the same role
@@ -32,9 +32,18 @@
  * WebServer is absent the plugin still loads and the Client keeps its
  * session-command fallback (the `repositories`, `activity` and `authority`
  * reads have no command fallback).
+ *
+ * `controller-feishu-binding-status` is the controller Feishu channel's
+ * binding read: it calls the same binding-management `status` operation the
+ * `superagent-workspace` command calls, so it returns the identical payload
+ * and keeps that command's admission. Only the current Portfolio Controller's
+ * live Session may read; a subagent origin is refused before any discovery or
+ * write and no Agent is created. The bind / rebind / unbind writes stay on
+ * the command bridge, and this route accepts none of them.
  */
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createGitRunner } from './git-runner.js'
@@ -61,10 +70,19 @@ import type {
 } from './portfolio-run-authority-operations.js'
 import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
 import type { PortfolioControllerNeedYouRow } from './portfolio-controller.js'
+import {
+  ControllerFeishuBindingError,
+  ControllerFeishuBindingStore,
+  controllerFeishuBindingHostSettings,
+  createControllerFeishuBindingManagement,
+} from './controller-feishu-binding.js'
+import type { ControllerFeishuBindingStatusResult } from './controller-feishu-binding.js'
 import { resolveWorkspacePanelSessionRole, resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
 import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
+import { isFeatureArchived } from './feature-archive.js'
 import { openMajorRepairRequests } from './repair-requests.js'
 import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
@@ -218,6 +236,16 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
     if (path !== null) throw invalidRequest('path is not supported for notify-quiet-hours.')
     if (workspace !== null || feature !== null || chatId !== null || threadId !== null) {
       throw invalidRequest('notify-quiet-hours accepts no request fields.')
+    }
+    return { sessionId, action }
+  }
+  if (action === 'controller-feishu-binding-status') {
+    // The binding read is global to the controller role rather than tied to a
+    // Workspace, and its command action takes no field either: the acting
+    // Session comes from sessionId alone. A `chatId` belongs to the bind write.
+    if (path !== null) throw invalidRequest('The controller-feishu-binding-status read accepts no path.')
+    if (workspace !== null || feature !== null || chatId !== null || threadId !== null) {
+      throw invalidRequest('controller-feishu-binding-status accepts no request fields.')
     }
     return { sessionId, action }
   }
@@ -376,6 +404,36 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): PanelNeedYouR
 }
 
 /**
+ * Whether one feature is a live, unarchived feature the panel may show a todo
+ * for.
+ *
+ * The repair-request ledger is durable history: a record stays after its
+ * feature is archived or deleted. The panel's need-you view only surfaces a
+ * major request while `.scratch/<feature>` still exists as a directory and
+ * carries no archive marker (`.scratch/<feature>/.archive.json`, both the
+ * modern cold-storage archive and the legacy marker-only archive). The
+ * feature name comes from the ledger, so path separators are rejected before
+ * any filesystem read.
+ * @param workspace - canonical Workspace root of the request.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when the feature directory exists and is not archived.
+ */
+async function isLiveUnarchivedFeature(workspace: string, feature: string): Promise<boolean> {
+  const name = typeof feature === 'string' ? feature.trim() : ''
+  if (name === '' || name === '.' || name === '..' || name.startsWith('.')
+    || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+    return false
+  }
+  try {
+    if (!(await stat(join(workspace, '.scratch', name))).isDirectory()) return false
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && (error as { code?: unknown }).code === 'ENOENT') return false
+    throw error
+  }
+  return !(await isFeatureArchived(workspace, name))
+}
+
+/**
  * Project one open major repair request into the panel's need-you row. The
  * row is derived, never a ticket, and carries the same approval metadata the
  * controller aggregate returns so both panel roles render the same control.
@@ -435,7 +493,24 @@ export async function readPanelNeedYou(
   const { role } = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
   if (role === 'controller') {
     const result = await controller.needYou({ agent, signal })
-    return { workspace: '', tasks: result.tasks.map(controllerNeedYouRow) }
+    const tasks: PanelNeedYouRow[] = []
+    for (const row of result.tasks) {
+      // The controller aggregate adds a derived approval row for every open
+      // major request in the ledger. Keep that row only while its feature is
+      // still live and unarchived; ticket rows were already filtered by the
+      // Task need-you scan.
+      if (row.source === 'repair-request') {
+        let live = false
+        try {
+          live = await isLiveUnarchivedFeature(row.workspace, row.feature)
+        } catch (error) {
+          ctx.logger.warn('superagent: checking the feature of a repair-request need-you row failed: %o', error)
+        }
+        if (!live) continue
+      }
+      tasks.push(controllerNeedYouRow(row))
+    }
+    return { workspace: '', tasks }
   }
   if (role === 'domain-lead') {
     const result = await taskOperations.needYou({ agent, signal })
@@ -447,8 +522,18 @@ export async function readPanelNeedYou(
     try {
       const state = await repairRequests.read()
       const hint = needYouRowHint('repair-request', hostLanguage(ctx))
-      repairs = openMajorRepairRequests(state, result.workspace)
-        .map(request => majorRepairRequestNeedYouRow(request, hint))
+      for (const request of openMajorRepairRequests(state, result.workspace)) {
+        // A durable request outlives its feature: only a major request of a
+        // feature that still exists and is not archived becomes a human todo.
+        let live = false
+        try {
+          live = await isLiveUnarchivedFeature(request.workspace, request.feature)
+        } catch (error) {
+          ctx.logger.warn('superagent: checking the feature of a repair-request need-you row failed: %o', error)
+        }
+        if (!live) continue
+        repairs.push(majorRepairRequestNeedYouRow(request, hint))
+      }
     } catch (error) {
       ctx.logger.warn('superagent: reading the repair-request ledger for need-you failed: %o', error)
     }
@@ -615,6 +700,49 @@ export async function readPanelQuietHours(
   }
 }
 
+/**
+ * Read the controller Feishu binding status through the read route.
+ *
+ * This is the command's own read: it builds the same
+ * `createControllerFeishuBindingManagement` the `superagent-workspace`
+ * `controller-feishu-binding-status` action builds (the Workbench-owned
+ * binding store, the configured dedicated-bot profile / lark-cli command, the
+ * Host subprocess and the current Portfolio Controller read fresh from
+ * `portfolio-controller.json`) and calls its `status` with the same
+ * Host-observed caller. The payload is therefore byte-for-byte what the
+ * command returns: `bound` / `state` / `binding` / `unboundReason` /
+ * `profile` / `botOpenId` / `candidates` / `candidatesError` / `message`.
+ *
+ * Admission is the command's as well: a subagent-origin Session and any
+ * Session that is not the current Portfolio Controller are refused before any
+ * discovery or write, with the command's `not-human-source` /
+ * `not-main-session` reason. The read never writes the binding, a
+ * notification, an authorization, a ticket or a run, and the route resolved
+ * the Agent from the existing registry (it never creates one).
+ * @param ctx - Host context carrying the plugin settings and subprocess.
+ * @param agent - the live Agent of the requesting Session.
+ * @returns the binding-status payload the command returns.
+ */
+export async function readPanelControllerFeishuBindingStatus(
+  ctx: Context,
+  agent: Agent,
+): Promise<ControllerFeishuBindingStatusResult> {
+  const settings = controllerFeishuBindingHostSettings(ctx)
+  const subprocess = ctx.get('subprocess')
+  const management = createControllerFeishuBindingManagement({
+    store: new ControllerFeishuBindingStore(),
+    profile: settings.profile,
+    ...(settings.command === undefined ? {} : { command: settings.command }),
+    ...(subprocess === undefined ? {} : { subprocess }),
+    controllerSessionId: async () => (await new PortfolioControllerStore().read()).controller?.sessionId,
+  })
+  const caller = {
+    sessionId: String(agent.id),
+    ...(agent.session.header.origin === undefined ? {} : { callerOrigin: agent.session.header.origin }),
+  }
+  return await management.status(caller)
+}
+
 async function executeRead(
   ctx: Context,
   operations: WorkspaceOperations,
@@ -704,6 +832,13 @@ async function executeRead(
     // payload and durable-role admission as the command.
     return await readPanelQuietHours(operations, agent)
   }
+  if (query.action === 'controller-feishu-binding-status') {
+    // The controller Feishu channel's binding read: the very operation the
+    // `superagent-workspace` command action calls, with its admission, so the
+    // panel reads the binding without a command record. Write actions (bind /
+    // rebind / unbind) are not read actions and never reach here.
+    return await readPanelControllerFeishuBindingStatus(ctx, agent)
+  }
   return await initOperations.status({
     agent,
     signal,
@@ -782,6 +917,13 @@ export async function handleWorkspaceReadRequest(
     }
     if (error instanceof NotifyOperationError) {
       return errorResponse(400, error.code, error.message)
+    }
+    if (error instanceof ControllerFeishuBindingError) {
+      // The binding read keeps the command's refusals: only the current
+      // Portfolio Controller may read, and a subagent origin is not a human
+      // command source. Any other binding failure is an internal read failure.
+      const refused = error.code === 'not-main-session' || error.code === 'not-human-source'
+      return errorResponse(refused ? 403 : 500, error.code, error.message)
     }
     return errorResponse(
       500,

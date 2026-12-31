@@ -188,6 +188,9 @@ test('the activity read projects this Session\'s runs with the shared state proj
 
   const now = new Date().toISOString()
   const queueStartedAt = new Date(Date.now() - 7_000).toISOString()
+  const verifyStartedAt = new Date(Date.now() - 4_000).toISOString()
+  const verifyTail = '✓ 400 tests passed\n✓ 512 tests passed, 0 failed'
+  const verifyLogPath = '.scratch/demo/verifications/01-2026-12-28T09-00-00-000Z.log'
   const progressActivity = [
     {
       at: queueStartedAt,
@@ -240,6 +243,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
       tasks: {},
       progress: progress([
         { requestId: 'request-integrate', purpose: 'integrate', taskId: '01' },
+        { requestId: 'request-verify', purpose: 'closeout', taskId: '01', repos: ['repo-a'], closeout: true },
         { requestId: 'request-queue-missing', purpose: 'verify', taskId: '02' },
         { requestId: 'request-queued', purpose: 'integrate', taskId: '02' },
       ], progressActivity),
@@ -312,6 +316,26 @@ test('the activity read projects this Session\'s runs with the shared state proj
           phaseAt: now,
           detail: 'pnpm check',
           heartbeatAt: now,
+          outputTail: '✓ 100 tests passed\n✓ 512 tests passed, 0 failed',
+        }, {
+          id: 'request-verify',
+          kind: 'verify',
+          workspace: canonical,
+          feature: 'demo',
+          task: '01',
+          submitter: agent.id,
+          status: 'running',
+          attempts: 1,
+          result: null,
+          closeout: true,
+          createdAt: verifyStartedAt,
+          updatedAt: now,
+          startedAt: verifyStartedAt,
+          phase: 'verifying',
+          phaseAt: now,
+          detail: 'pnpm check',
+          heartbeatAt: now,
+          outputTail: verifyTail,
         }, {
           id: 'request-queued',
           kind: 'integrate',
@@ -373,6 +397,20 @@ test('the activity read projects this Session\'s runs with the shared state proj
         phase: 'verifying',
         detail: 'pnpm check',
         heartbeatAt: now,
+        outputTail: '✓ 100 tests passed\n✓ 512 tests passed, 0 failed',
+      },
+      // A verify request carries its own start time and bounded live output
+      // tail (the queue bounds it to the trailing outputTailLines lines).
+      {
+        requestId: 'request-verify',
+        kind: 'verify',
+        task: '01',
+        status: 'running',
+        startedAt: verifyStartedAt,
+        phase: 'verifying',
+        detail: 'pnpm check',
+        heartbeatAt: now,
+        outputTail: verifyTail,
       },
       // The queue record no longer exists: the pending entry is still the
       // real wait object, with its own purpose and taskId and no invented time.
@@ -392,6 +430,12 @@ test('the activity read projects this Session\'s runs with the shared state proj
       },
     ],
   })
+
+  assert.equal(demo.verification?.requestId, 'request-verify',
+    'the run carries the newest verify request so its progress survives the wait ending')
+  assert.equal(demo.verification.startedAt, verifyStartedAt)
+  assert.equal(demo.verification.outputTail, verifyTail, 'the verify projection carries the bounded live tail')
+  assert.equal(demo.verification.status, 'running')
 
   assert.deepEqual(
     demo.activity,
@@ -462,6 +506,88 @@ test('the activity read projects this Session\'s runs with the shared state proj
     'the activity read never logs a panel command',
   )
 
+  // A settled verify request keeps its outcome, duration and full log path on
+  // the waiting projection, and the newest-verification pointer on the run.
+  await writeJsonState('integration-queue.json', {
+    version: 1,
+    workspaces: {
+      [canonical]: {
+        requests: [{
+          id: 'request-integrate',
+          kind: 'integrate',
+          workspace: canonical,
+          feature: 'demo',
+          task: '01',
+          submitter: agent.id,
+          status: 'running',
+          attempts: 1,
+          result: null,
+          createdAt: queueStartedAt,
+          updatedAt: now,
+          startedAt: queueStartedAt,
+          phase: 'verifying',
+          phaseAt: now,
+          detail: 'pnpm check',
+          heartbeatAt: now,
+        }, {
+          id: 'request-verify',
+          kind: 'verify',
+          workspace: canonical,
+          feature: 'demo',
+          task: '01',
+          submitter: agent.id,
+          status: 'done',
+          attempts: 1,
+          closeout: true,
+          result: {
+            outcome: 'passed',
+            message: 'Post-integration verification passed for demo/01.',
+            payload: {
+              outcome: 'passed',
+              message: 'Post-integration verification passed for demo/01.',
+              verification: [],
+              unresolved: [],
+              repos: [{
+                repo: 'repo-a',
+                requirementPath: canonical,
+                status: 'passed',
+                command: 'pnpm check',
+                durationMs: 83_000,
+                exitCode: 0,
+                summary: 'all checks passed',
+                logPath: verifyLogPath,
+              }],
+            },
+          },
+          createdAt: verifyStartedAt,
+          updatedAt: now,
+          startedAt: verifyStartedAt,
+          finishedAt: now,
+          phase: 'done',
+          heartbeatAt: now,
+          outputTail: verifyTail,
+        }],
+      },
+    },
+  })
+  const settled = await readRoute({ sessionId: agent.id, action: 'activity' })
+  assert.equal(settled.status, 200, settled.text)
+  const settledDemo = settled.value.runs.find(run => run.feature === 'demo')
+  assert.ok(settledDemo)
+  const settledVerify = settledDemo.waiting.requests.find(request => request.requestId === 'request-verify')
+  assert.ok(settledVerify)
+  assert.equal(settledVerify.status, 'done')
+  assert.equal(settledVerify.outcome, 'passed', 'the terminal outcome reaches the waiting projection')
+  assert.equal(settledVerify.durationMs, 83_000, 'the command duration reaches the waiting projection')
+  assert.equal(settledVerify.logPath, verifyLogPath, 'the complete log path reaches the waiting projection')
+  assert.deepEqual(settledVerify.logPaths, [verifyLogPath])
+  assert.match(settledVerify.summary, /Post-integration verification passed for demo\/01\./)
+  assert.equal(settledVerify.outputTail, verifyTail)
+  assert.equal(settledDemo.verification.requestId, 'request-verify')
+  assert.equal(settledDemo.verification.outcome, 'passed')
+  assert.equal(settledDemo.verification.durationMs, 83_000)
+  assert.equal(settledDemo.verification.logPath, verifyLogPath)
+
   // A damaged queue file degrades: the run row and its ticket rows survive,
   // the wait keeps the pending ids, and the read does not throw.
   await writeFile(join(host.home, 'data', STATE_DIR, 'integration-queue.json'), '{not json', 'utf8')
@@ -472,9 +598,11 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.equal(degradedDemo.runStatus, 'waiting-integration')
   assert.deepEqual(degradedDemo.waiting.requests, [
     { requestId: 'request-integrate', kind: 'integrate', task: '01' },
+    { requestId: 'request-verify', kind: 'closeout', task: '01' },
     { requestId: 'request-queue-missing', kind: 'verify', task: '02' },
     { requestId: 'request-queued', kind: 'integrate', task: '02' },
   ], 'the pending entries still name the wait, without invented queue facts')
+  assert.equal(degradedDemo.verification, undefined, 'no queue record means no invented verification result')
 })
 
 test('the activity read keeps the read-route admission and rejects malformed queries and non-Domain Leads', async () => {

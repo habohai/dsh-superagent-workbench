@@ -6,6 +6,8 @@ import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -388,7 +390,8 @@ test('a fixed orchestrator whose in-memory scope was dropped syncs the controlle
       const prompts = (options.messages ?? []).filter(message => message.role === 'user'
         && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
       const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      const grantId = latestNotificationGrantId(options)
+        ?? /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
       if (grantId === undefined) {
         await standbyGate.promise
         yield* emitText('standing by for a run grant')

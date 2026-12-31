@@ -47,7 +47,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(workspace.parameters.properties.action.enum, [
       'list', 'inspect', 'detect', 'create', 'import', 'enter', 'release', 'add-repositories',
       'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement',
-      'get-verify-config', 'set-verify-config',
+      'get-verify-config', 'set-verify-config', 'set-delivery-summary',
     ], 'the action enum lists every Host operation')
     assert.deepEqual(
       workspace.parameters.properties.timing.enum,
@@ -56,6 +56,12 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     )
     assert.match(workspace.parameters.properties.reason.description, CJK, 'the verify-config reason description is Chinese')
     assert.match(workspace.parameters.properties.repos.description, CJK, 'the verify-config repos description is Chinese')
+    assert.match(workspace.parameters.properties.summary.description, CJK,
+      'the delivery-summary summary description is Chinese')
+    assert.match(workspace.parameters.properties.summary.description, /交付/u,
+      'the delivery-summary summary description names the delivery')
+    assert.match(workspace.description, /set-delivery-summary/u,
+      'the Chinese tool description documents the delivery-summary entry')
     assert.deepEqual(
       workspace.parameters.properties.binding.enum,
       ['reuse', 'new'],
@@ -119,6 +125,25 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.match(task.parameters.properties.evidence.description, /验证分层/, 'the Chinese evidence description carries the verification layers')
     assert.match(task.parameters.properties.evidence.description, /不要重复跑该仓库的全量验证/)
     assert.match(task.parameters.properties.evidence.description, /verify\.timing 为 closeout 时/)
+    assert.ok(task.parameters.properties.action.enum.includes('request_human_decision'),
+      'the Chinese task action enum exposes the DL human escalation')
+    for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply']) {
+      assert.match(task.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(task.parameters.properties.decide.description, /要你决定什么/)
+    assert.match(task.parameters.properties.howToReply.description, /你可以怎么回/)
+    assert.match(task.description, /request_human_decision/, 'the Chinese task description names the escalation')
+    assert.match(task.description, /不改变票的执行状态/, 'the Chinese description promises no execution-state change')
+    assert.match(task.description, /Worker 报 needs-decision/, 'the Chinese description says a Worker report alone does not notify')
+    for (const field of ['topic', 'detail']) {
+      assert.match(task.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(task.parameters.properties.topic.description, /会话提问/)
+    assert.match(task.description, /会话里拍板/, 'the Chinese description covers conversation decisions')
+    assert.match(task.description, /只在对话里说一遍不会发飞书/,
+      'the Chinese description says prose alone never reaches Feishu')
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
@@ -139,6 +164,16 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     )
     assert.match(portfolio.parameters.properties.owner.description, CJK, 'the owner filter description is Chinese')
     assert.match(portfolio.description, /owner/, 'the Chinese tool description names the owner filter')
+    for (const field of ['humanTitle', 'humanDecide', 'humanWhyNow', 'humanRecommendation', 'humanHowToReply']) {
+      assert.match(portfolio.parameters.properties[field].description, CJK,
+        `the Chinese ${field} description is Chinese`)
+    }
+    assert.match(portfolio.parameters.properties.humanTitle.description, /标题/, 'the title parameter is described as a heading')
+    assert.match(portfolio.parameters.properties.humanHowToReply.description, /你可以怎么回/,
+      'the fourth line is described in the same words as the message')
+    for (const text of ['humanTitle', '四行', 'routine 请求永远不通知', '绝不等于批准']) {
+      assert.ok(portfolio.description.includes(text), `the Chinese tool description carries ${text}`)
+    }
 
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
     assert.equal(skills.length, 8)
@@ -162,6 +197,9 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.match(command.description, CJK)
     assert.match(command.description, /通知订阅/u, 'the command description names the notify actions')
     assert.match(command.description, /勿扰时段/u, 'the command description names the global quiet-hours setting')
+    assert.match(command.description, /绑定/u, 'the command description names the controller Feishu binding actions')
+    assert.match(command.description, /解绑/u, 'the command description names unbinding the controller Feishu chat')
+    assert.match(command.description, /总控/u, 'the command description names the controller role')
 
     const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
     assert.ok(authorityCommand, 'the human-only authority command is registered')
@@ -217,6 +255,21 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(task.parameters.properties.evidence.description, /Verification layers/, 'the English evidence description carries the verification layers')
     assert.match(task.parameters.properties.evidence.description, /do not repeat that repository's full verification/)
     assert.match(task.parameters.properties.evidence.description, /closeout/)
+    assert.ok(task.parameters.properties.action.enum.includes('request_human_decision'),
+      'the English task action enum exposes the DL human escalation')
+    for (const field of ['decide', 'whyNow', 'recommendation', 'howToReply']) {
+      assert.equal(CJK.test(task.parameters.properties[field].description), false,
+        `the English ${field} description stays English`)
+    }
+    assert.match(task.description, /request_human_decision/)
+    assert.match(task.description, /exactly four lines/)
+    assert.match(task.description, /not a Worker reporting needs-decision/u)
+    assert.equal(CJK.test(task.parameters.properties.topic.description), false)
+    assert.equal(CJK.test(task.parameters.properties.detail.description), false)
+    assert.match(task.description, /question that needs a person.s call in the session/u,
+      'the English description covers conversation decisions')
+    assert.match(task.description, /prose alone only reaches the session and never Feishu/,
+      'the English description says prose alone never reaches Feishu')
     const notify = host.ctx.tools.get('superagent_notify')
     assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
     assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)
@@ -230,11 +283,22 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(portfolio.parameters.properties.owner.description, /domain-lead/i)
     assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
     assert.match(portfolio.description, /owner/i)
+    for (const field of ['humanTitle', 'humanDecide', 'humanWhyNow', 'humanRecommendation', 'humanHowToReply']) {
+      assert.equal(CJK.test(portfolio.parameters.properties[field].description), false,
+        `the English ${field} description stays English`)
+    }
+    assert.match(portfolio.parameters.properties.humanDecide.description, /what the person must decide/i)
+    for (const text of ['humanTitle', 'four lines', 'routine request never notifies', 'never an approval']) {
+      assert.ok(portfolio.description.includes(text), `the English tool description carries ${text}`)
+    }
 
     const workspaceCommand = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(workspaceCommand)
     assert.match(workspaceCommand.description, /notification/i, 'the command description names the notify actions')
     assert.match(workspaceCommand.description, /quiet-hours/i, 'the command description names the global quiet-hours setting')
+    assert.match(workspaceCommand.description, /bind/i, 'the command description names the controller Feishu binding actions')
+    assert.match(workspaceCommand.description, /unbind/i, 'the command description names unbinding the controller Feishu chat')
+    assert.match(workspaceCommand.description, /Controller/i, 'the command description names the controller role')
     const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
     assert.ok(authorityCommand, 'the human-only authority command is registered')
     assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')

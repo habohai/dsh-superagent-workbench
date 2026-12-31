@@ -10,6 +10,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -120,6 +121,12 @@ import { RunGrantStore, activeRunGrant } from './run-grant.js'
 import type { RunGrantState } from './run-grant.js'
 import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-authority.js'
 import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
+import {
+  HumanDecisionStore,
+  upsertAuthorizationDecision,
+  upsertHumanDecision,
+} from './human-decisions.js'
+import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -252,6 +259,90 @@ export interface TaskView {
  */
 export function isDraftTask(task: Pick<TaskView, 'execution'>): boolean {
   return task.execution === 'draft'
+}
+
+/**
+ * One live, unfinalised (`draft`) ticket found by {@link scanDraftTickets}.
+ *
+ * This is a read-only observation of the real ticket file, never a ticket
+ * view or a stored record: the Domain Lead reminder derives its todo list
+ * from these snapshots on every check.
+ */
+export interface DraftTicketSnapshot {
+  /** Workspace root the ticket belongs to, as passed to the scan. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Feature-qualified Task id (`<feature>/<NN>`). */
+  task: string
+  /** SHA-256 hex digest of the real ticket file content. */
+  contentVersion: string
+}
+
+/**
+ * Content version of one draft ticket: a deterministic fingerprint of the
+ * exact ticket file bytes read from disk.
+ *
+ * Any content change (title, body, checklist, execution fields, reports)
+ * yields a different version, so the Domain Lead reminder can treat a changed
+ * ticket as a new todo while the same content stays deduplicated.
+ * @param content - the ticket file content as read from disk.
+ * @returns a SHA-256 hex digest of the content.
+ */
+export function draftTicketContentVersion(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex')
+}
+
+/**
+ * Read-only scan of every `draft` ticket in the active, unarchived features of
+ * one Workspace.
+ *
+ * It reads the real ticket files under `.scratch/<feature>/issues/*.md` and
+ * uses the same draft rule as every Task view (`**Execution:** draft` or the
+ * absent field, which defaults to `draft`). Features are limited to the live
+ * directories returned by `featureDirectories`, so `.scratch/archive/` is
+ * never entered; a feature carrying an `.archive.json` marker (cold-stored or
+ * legacy marker-only) is excluded as archived and a deleted feature has no
+ * live directory to scan. It never opens the cold store, never creates a
+ * missing `.scratch`, never writes or repairs any file, and never changes
+ * `needYou` rows, owners or hints.
+ * @param workspaceRoot - canonical Workspace root.
+ * @returns the current draft snapshots sorted by Task id, or an empty list
+ *   when the Workspace has no `.scratch` directory.
+ */
+export async function scanDraftTickets(workspaceRoot: string): Promise<DraftTicketSnapshot[]> {
+  const workspace = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : ''
+  if (workspace === '') return []
+  const drafts: DraftTicketSnapshot[] = []
+  for (const name of await featureDirectories(workspace)) {
+    let feature: string
+    try {
+      feature = normalizeFeature(name)
+    } catch {
+      continue
+    }
+    if (await isFeatureArchived(workspace, feature)) continue
+    let tickets: LoadedTicket[]
+    try {
+      tickets = await loadTickets(workspace, feature)
+    } catch (error) {
+      // A feature directory without an issues directory is not an error for a
+      // read-only draft scan: it simply has no draft tickets.
+      if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
+      throw error
+    }
+    for (const ticket of tickets) {
+      const execution = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+      if (!isDraftTask({ execution })) continue
+      drafts.push({
+        workspace,
+        feature,
+        task: `${feature}/${ticket.number}`,
+        contentVersion: draftTicketContentVersion(ticket.content),
+      })
+    }
+  }
+  return drafts.sort((left, right) => left.task.localeCompare(right.task))
 }
 
 /**
@@ -590,6 +681,43 @@ export function featureNeedsRun(readiness: Pick<TaskReadinessResult, 'ready' | '
   return featureRunIntent(readiness).needsRun
 }
 
+/**
+ * Why the derived `authorization` decision gate answered as it did
+ * (human-friendly-notifications/05).
+ *
+ * `needs-authorization` is the only reason that produces a human request; the
+ * others are the documented "no new notification" outcomes, and
+ * `state-unreadable` is the fail-closed answer when the three authorization
+ * records cannot be read.
+ */
+export type TaskAuthorizationDecisionReason =
+  | 'needs-authorization'
+  | 'covered'
+  | 'revoked'
+  | 'no-run-needed'
+  | 'no-spec'
+  | 'state-unreadable'
+
+/**
+ * The human decision request of a feature's derived `authorization` need-you
+ * row, as the notification observer reads it.
+ *
+ * `needed` mirrors the row: true exactly when the feature needs a run, carries
+ * a `spec.md`, no effective authorization (run authority, pending / started
+ * batch item or issued / started run grant) covers it, and the person did not
+ * already revoke it. The request is present only when `needed`: the system
+ * wrote it into the human-decision ledger from the authorization scope, and
+ * writing it grants nothing.
+ */
+export interface TaskAuthorizationDecision {
+  workspace: string
+  feature: string
+  needed: boolean
+  reason: TaskAuthorizationDecisionReason
+  /** The system-written request; present only when `needed`. */
+  request?: HumanDecisionRequest
+}
+
 /** Result of the workspace-wide person-stage query. */
 export interface TaskNeedYouResult {
   workspace: string
@@ -631,6 +759,60 @@ export interface TaskAnswerInput extends TaskQueryInput {
   task: string
   answer: string
   reference?: string
+}
+
+/**
+ * Input for the Domain Lead's explicit human decision request
+ * (human-friendly-notifications/02 and /07).
+ *
+ * There are exactly two forms:
+ *
+ * - with `task`: an escalation of a `needs-decision` Ticket;
+ * - with `topic` (and no `task`): a question the Domain Lead asks a person
+ *   directly in the session, such as whether to open a repair ticket or change
+ *   the scope. It belongs to no ticket and changes no ticket, run or grant;
+ *   `topic` is the stable handle that makes a later call update the same
+ *   request instead of creating a second one.
+ *
+ * The title and the four lines are mandatory in both forms: the notification
+ * shows exactly what was written and nothing else. `detail` is an optional
+ * one-line note for the "see details" view only.
+ */
+export interface TaskHumanDecisionInput extends TaskQueryInput {
+  /** Feature-qualified `needs-decision` Ticket id; omitted for a conversation question. */
+  task?: string
+  /** Stable conversation handle; required when `task` is omitted. */
+  topic?: string
+  /** Human-readable title; the message heading. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the Domain Lead's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply (at most three options). */
+  howToReply: string
+  /** Optional one-line supplementary note, shown only in the details view. */
+  detail?: string
+}
+
+/** Result of writing one human decision request. */
+export interface TaskHumanDecisionResult {
+  workspace: string
+  feature: string
+  /** The unchanged Task view; absent for a conversation question. */
+  task?: TaskView
+  /** The source the request was written from. */
+  sourceKind: HumanDecisionSourceKind
+  /** The durable request that was created or updated. */
+  decision: HumanDecisionRequest
+  /** True only for the first write of this ticket's request. */
+  created: boolean
+  /** True when the human-facing text changed and `version` moved. */
+  versionChanged: boolean
+  /** True when anything was written (a brand-new request or an update). */
+  changed: boolean
 }
 
 /**
@@ -1032,11 +1214,37 @@ export interface TaskOperations {
    * inventory exactly as before.
    */
   needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string; owner?: NeedYouOwner }): Promise<TaskNeedYouResult>
+  /**
+   * Resolve the derived `authorization` human decision of one feature for the
+   * notification observer (human-friendly-notifications/05).
+   *
+   * It applies the same predicates as the `need_you` row (`featureNeedsRun`, the
+   * `spec.md` check, the three coverage records and the explicit revoke), so the
+   * row and the notification can never disagree. When the feature needs the
+   * authorization it writes the system-authored title + four lines into the
+   * human-decision ledger and returns it; the title and lines are generated
+   * from the feature and each ready ticket's title, while `details.scope`
+   * records only the ticket ids for the complete list in "see details". It
+   * never grants, revokes, starts a run or touches a ticket. It takes an
+   * explicit Workspace root because the observer has no calling Session to bind
+   * to.
+   */
+  authorizationDecision(input: {
+    workspace: string
+    feature: string
+    signal?: AbortSignal
+  }): Promise<TaskAuthorizationDecision>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   /** Record the human answer and reopen a needs-decision Task to pending. */
   answer(input: TaskAnswerInput): Promise<TaskMutationResult>
+  /**
+   * Escalate one `needs-decision` Task to a person as a durable, four-line
+   * human decision request. Never changes the Task's execution state; only a
+   * bound Domain Lead may call it and only for a `needs-decision` Task.
+   */
+  requestHumanDecision(input: TaskHumanDecisionInput): Promise<TaskHumanDecisionResult>
   /** Record the human resolution of a blocked Task and move it to the disposition. */
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
@@ -1968,6 +2176,8 @@ export interface TaskExperienceDeps {
   timeoutMs?: number
   /** Readable warning sink for a failed lookup; defaults to the Host logger. */
   warn?: (message: string, detail?: unknown) => void
+  /** Durable human decision ledger; defaults to the plugin data file. */
+  decisions?: HumanDecisionStore
 }
 
 /** Resolve injection B's cause and files for one blocked ticket. */
@@ -2064,6 +2274,7 @@ export function createTaskOperations(
   const queues = new Map<string, Promise<void>>()
   const language = hostLanguage(ctx)
   const repairs = experience.repairs ?? new RepairRequestStore()
+  const decisions = experience.decisions ?? new HumanDecisionStore()
   const experienceTimeoutMs = experience.timeoutMs ?? EXPERIENCE_TIMEOUT_MS
   const warnExperience = experience.warn ?? ((message: string, detail?: unknown) => {
     ctx.logger.warn(message, detail)
@@ -2262,6 +2473,103 @@ export function createTaskOperations(
         workspace,
         feature,
         tasks: await viewsFor(workspace, feature, tickets, experienceLoader(workspace)),
+      }
+    },
+
+    async authorizationDecision(input) {
+      input.signal?.throwIfAborted()
+      const feature = normalizeFeature(input.feature)
+      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (workspace === '' || workspace.includes('\0')) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'authorizationDecision requires an explicit Workspace root.',
+        )
+      }
+      /**
+       * Fail closed: when one of the three coverage records cannot be read, the
+       * gate cannot answer. No row and no notification is the safe answer, and
+       * a readable warning tells the Host why.
+       */
+      const unreadable = (detail: string): TaskAuthorizationDecision => {
+        ctx.logger.warn(
+          'superagent: reading the authorization state of feature %s failed: %s',
+          feature,
+          detail,
+        )
+        return { workspace, feature, needed: false, reason: 'state-unreadable' }
+      }
+      // Archived features are cold storage: the row producer skips them, so the
+      // notification must too (a legacy marker-only archive still has live files).
+      if (await isFeatureArchived(workspace, feature)) {
+        return { workspace, feature, needed: false, reason: 'no-run-needed' }
+      }
+      let tickets: LoadedTicket[]
+      try {
+        tickets = await loadTickets(workspace, feature)
+      } catch (error) {
+        if (error instanceof TaskOperationError && error.code === 'feature-not-found') {
+          return { workspace, feature, needed: false, reason: 'no-run-needed' }
+        }
+        throw error
+      }
+      input.signal?.throwIfAborted()
+      const views = await viewsFor(workspace, feature, tickets)
+      const readyViews = views.filter(view => view.ready)
+      // The row and the notification share the one run-need predicate: a feature
+      // with no ready / review / verification-failed ticket needs no run, so it
+      // never asks a person for an authorization.
+      if (!featureNeedsRun({ ready: readyViews.map(view => view.id), tasks: views })) {
+        return { workspace, feature, needed: false, reason: 'no-run-needed' }
+      }
+      if (!(await featureHasSpecFile(workspace, feature))) {
+        return { workspace, feature, needed: false, reason: 'no-spec' }
+      }
+      let authorityRecord: PortfolioRunAuthorityRecord | undefined
+      let batches: BatchRecord[]
+      let grants: RunGrantState
+      try {
+        authorityRecord = (await new PortfolioRunAuthorityStore().read()).authority
+      } catch (error) {
+        return unreadable(`the run authority is unreadable: ${String(error)}`)
+      }
+      try {
+        batches = Object.values((await new BatchStore().read()).batches)
+      } catch (error) {
+        return unreadable(`the batch authorizations are unreadable: ${String(error)}`)
+      }
+      try {
+        grants = await new RunGrantStore().read()
+      } catch (error) {
+        return unreadable(`the run grants are unreadable: ${String(error)}`)
+      }
+      const facts = { authority: authorityRecord, batches, workspace, feature }
+      // The person's explicit no wins over everything: a revoked authority or a
+      // revoked batch item never asks again.
+      if (authorizationWasRevoked(facts)) {
+        return { workspace, feature, needed: false, reason: 'revoked' }
+      }
+      // An effective authorization (the same union the controller's delegate
+      // reads) means there is nothing to ask: no new notification.
+      if (authorizationCoversPair({ ...facts, grants })) {
+        return { workspace, feature, needed: false, reason: 'covered' }
+      }
+      // The card names each ready ticket by its title; `details.scope` keeps
+      // only the ids, so the full list stays in "see details".
+      const ready = readyViews.map(view => ({ id: view.id, title: view.title }))
+      const outcome = await decisions.run(state => upsertAuthorizationDecision(state, {
+        workspace,
+        feature,
+        language,
+        ...(ready.length === 0 ? {} : { ready }),
+        at: new Date().toISOString(),
+      }))
+      return {
+        workspace,
+        feature,
+        needed: true,
+        reason: 'needs-authorization',
+        request: outcome.request,
       }
     },
 
@@ -2802,6 +3110,142 @@ export function createTaskOperations(
           task: buildTaskView(updated, refreshed, feature),
           changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async requestHumanDecision(input) {
+      const feature = normalizeFeature(input.feature)
+      const task = typeof input.task === 'string' && input.task.trim() !== ''
+        ? input.task.trim()
+        : undefined
+      const topic = typeof input.topic === 'string' && input.topic.trim() !== ''
+        ? input.topic.trim()
+        : undefined
+      if (task !== undefined && topic !== undefined) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'request_human_decision takes either a needs-decision Task id or a conversation topic, '
+            + 'not both: a conversation question belongs to no ticket.',
+        )
+      }
+      if (task === undefined && topic === undefined) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A Task id (for a needs-decision ticket) or a conversation topic (for a question you ask a '
+            + 'person directly in the session) is required for request_human_decision.',
+        )
+      }
+      const text = {
+        title: typeof input.title === 'string' ? input.title.trim() : '',
+        decide: typeof input.decide === 'string' ? input.decide.trim() : '',
+        whyNow: typeof input.whyNow === 'string' ? input.whyNow.trim() : '',
+        recommendation: typeof input.recommendation === 'string'
+          ? input.recommendation.trim()
+          : '',
+        howToReply: typeof input.howToReply === 'string' ? input.howToReply.trim() : '',
+      }
+      for (const [field, value] of Object.entries(text)) {
+        if (value !== '') continue
+        throw new TaskOperationError(
+          'invalid-request',
+          `A non-empty ${field} is required: the human notification is the written title plus `
+            + 'exactly four lines (what to decide / why now / my recommendation / how to reply).',
+          { field },
+        )
+      }
+      const detail = typeof input.detail === 'string' ? input.detail.trim() : ''
+      return await locked(input, async (root) => {
+        if (task === undefined) {
+          const conversationTopic = topic
+          if (conversationTopic === undefined) {
+            throw new TaskOperationError(
+              'invalid-request',
+              'A conversation topic is required when no needs-decision Task id is given.',
+            )
+          }
+          // A conversation question belongs to no ticket, so nothing about a
+          // ticket, run or grant is read or written. The feature must still
+          // exist: the observer only walks real features, so a request under a
+          // missing feature could never reach the person's Feishu.
+          await loadTickets(root, feature)
+          const outcome = await decisions.run(state => upsertHumanDecision(state, {
+            workspace: root,
+            feature,
+            topic: conversationTopic,
+            ...text,
+            source: { kind: 'conversation', topic: conversationTopic },
+            ...(detail === '' ? {} : { details: { note: detail } }),
+            at: new Date().toISOString(),
+          }))
+          notifyFeatureChanged(root, feature)
+          return {
+            workspace: root,
+            feature,
+            sourceKind: 'conversation' as const,
+            decision: outcome.request,
+            created: outcome.created,
+            versionChanged: outcome.versionChanged,
+            changed: outcome.changed,
+          }
+        }
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, task)
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; `
+              + 'fix the ticket before escalating it to a person.',
+          )
+        }
+        if (current !== 'needs-decision') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not needs-decision; a Worker report or a `
+              + 'Domain Lead state write is not a human decision, so only a needs-decision Task can be escalated.',
+            { from: current },
+          )
+        }
+        const view = buildTaskView(ticket, tickets, feature)
+        const latest = latestExecutionEntry(view.executionEntries)
+        const unresolved = latest?.unresolved?.map(item => item.trim()).filter(item => item !== '')
+        const needs = latest?.needs?.map(need => need.trim()).filter(need => need !== '')
+        // Writing the request never rewrites the ticket: `**Execution:**` stays
+        // needs-decision, the Worker stays whatever it was, and only the plugin
+        // data ledger changes.
+        const outcome = await decisions.run(state => upsertHumanDecision(state, {
+          workspace: root,
+          feature,
+          task: view.id,
+          ...text,
+          source: { kind: 'needs-decision', task: view.id, title: view.title },
+          details: {
+            execution: current,
+            ...(detail === '' ? {} : { note: detail }),
+            ...(latest === undefined ? {} : { lastExecution: latest.execution }),
+            ...(latest?.status === undefined ? {} : { lastExecutionStatus: latest.status }),
+            ...(latest?.summary === undefined ? {} : { summary: latest.summary }),
+            ...(latest?.continuation === undefined ? {} : { continuation: latest.continuation }),
+            ...(unresolved === undefined || unresolved.length === 0 ? {} : { unresolved }),
+            ...(needs === undefined || needs.length === 0 ? {} : { needs }),
+            ...(view.file === undefined ? {} : { file: view.file }),
+          },
+          at: new Date().toISOString(),
+        }))
+        // The escalation is the notification trigger: the observer re-reads the
+        // ticket and the new request. A failed observation must never fail the
+        // successful write (the helper is fire-and-forget).
+        notifyFeatureChanged(root, feature)
+        return {
+          workspace: root,
+          feature,
+          task: view,
+          sourceKind: 'needs-decision' as const,
+          decision: outcome.request,
+          created: outcome.created,
+          versionChanged: outcome.versionChanged,
+          changed: outcome.changed,
         }
       })
     },

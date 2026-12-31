@@ -32,6 +32,7 @@ import type { WorkerReport } from './worker-report.js'
 import { executionStateForReportStatus } from './task-stage.js'
 export { executionStateForReportStatus } from './task-stage.js'
 import { workerActivationLabel, workerSessionName } from './subagent-labels.js'
+import { workbenchSubagentAgentPreset } from './orchestrator.js'
 import { DEFAULT_WORKER_TIMEOUT_MS } from './config.js'
 
 /** Outcome of one Worker dispatch attempt. */
@@ -462,6 +463,7 @@ export function createWorkerOperations(
           }
         }
         let activation
+        const agentPreset = workbenchSubagentAgentPreset(ctx)
         try {
           activation = await ctx.subagents.startActivation({
             provider: 'spawn',
@@ -473,6 +475,7 @@ export function createWorkerOperations(
             cwd: packet.cwd,
             prompt: [{ type: 'text', text: packet.markdown }] as ContentBlock[],
             delivery: 'caller',
+            ...(agentPreset === undefined ? {} : { agentPreset }),
             ...(packet.packet.permissions.modelRoute === undefined
               ? {}
               : { agentOptions: modelOptions(packet.packet.permissions.modelRoute) }),

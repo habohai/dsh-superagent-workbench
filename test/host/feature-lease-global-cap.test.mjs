@@ -18,6 +18,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -95,14 +97,12 @@ function allText(options) {
 }
 
 function wakeMessages(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText(message).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function sessionKeyOf(options) {
   if (options.sessionId !== undefined && String(options.sessionId) !== '') return String(options.sessionId)
-  const matches = [...allText(options).matchAll(/"grantId": "([^"]+)"/gu)]
-  return matches.at(-1)?.[1] ?? 'orchestrator'
+  return latestNotificationGrantId(options) ?? 'orchestrator'
 }
 
 /**
@@ -121,9 +121,7 @@ function scriptedOrchestrator() {
     }
     // The Host refuses to complete a delegated run until the overall review is
     // recorded; answer its prompt with one pass review.
-    const reviewPrompts = (options.messages ?? []).filter(message => message.role === 'user'
-      && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))
-    if (reviewPrompts.length > 0) {
+    if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
       if (!state.reviewRecorded) {
         state.reviewRecorded = true
         yield* emitToolCall(REVIEW_TOOL, {
@@ -141,14 +139,14 @@ function scriptedOrchestrator() {
     const wakes = wakeMessages(options)
     if (wakes.length > state.wakes) {
       state.wakes = wakes.length
-      const grantId = /"grantId": "([^"]+)"/u.exec(messageText(wakes.at(-1)))?.[1]
+      const grantId = integrationWakeGrantId(wakes.at(-1))
       assert.ok(grantId, 'the Host wake message names the same run grant')
       yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
       return
     }
     if (!state.started) {
       state.started = true
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+      const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
       assert.ok(grantId, 'the orchestrator prompt names its grant')
       yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
       return

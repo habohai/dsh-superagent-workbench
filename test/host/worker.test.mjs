@@ -501,11 +501,11 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(runningTask.worker, child.id, 'the ticket points at the active Worker while running')
 
     const visible = ctx.tools.getAll(childAgent).map(entry => entry.name)
-    for (const allowed of ['read', 'write', 'bash', 'skill']) {
+    for (const allowed of ['read', 'write', 'bash', 'edit', 'skill']) {
       assert.ok(visible.includes(allowed), `Worker tool list includes ${allowed}: ${visible.join(', ')}`)
     }
     for (const denied of [
-      'edit', 'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
+      'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
       'superagent_run', 'superagent_review',
@@ -583,10 +583,10 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   const workerCall = calls.find(call => String(call.sessionId) === child.id)
   assert.ok(workerCall, 'the Worker made a model request')
   const requestTools = workerCall.tools.map(tool => tool.name)
-  for (const allowed of ['read', 'write', 'bash', 'skill']) {
+  for (const allowed of ['read', 'write', 'bash', 'edit', 'skill']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
-  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
+  for (const denied of ['apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
     assert.equal(requestTools.includes(denied), false, `Worker model request excludes ${denied}`)
   }
   const messageText = workerCall.messages.flatMap(message => (
@@ -653,6 +653,62 @@ test('invalid business Reports do not fake success and preserve the task worktre
     assert.equal(task.execution, 'failed')
     assert.equal(task.worker, 'none')
   }
+})
+
+test('a Worker Report preceded by natural-language prose is accepted and validated (07 regression)', async () => {
+  for (const [label, prefix] of [
+    ['checks', 'All checks passed and the change is ready for integration.\n\n'],
+    ['accept', 'All acceptance criteria are satisfied.\n\n'],
+  ]) {
+    const provider = `harness-prose-${label}`
+    const value = report()
+    const prepared = await prepareTask(
+      `worker-prose-${label}`,
+      provider,
+      async function* (options) {
+        if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+          yield* emitText(prefix + JSON.stringify(value))
+          return
+        }
+        yield* emitText('final answer')
+      },
+    )
+    const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+    assert.equal(result.isError, false, result.text)
+    const outcome = result.result.value
+    assert.equal(outcome.outcome, 'done')
+    assert.equal(outcome.execution, 'review')
+    assert.deepEqual(outcome.report, value, 'prose is ignored once the Report object is extracted')
+    const ticket = await readFile(prepared.ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* review$/m)
+    assert.match(ticket, /^\*\*Reports:\*\* 1:done$/m)
+    assert.match(ticket, /^- \*\*Status:\*\* done$/m)
+  }
+})
+
+test('a prose-wrapped Report still goes through the strict schema validation in the real Host', async () => {
+  const provider = 'harness-prose-invalid-schema'
+  const prepared = await prepareTask(
+    'worker-prose-invalid-schema',
+    provider,
+    async function* (options) {
+      if (isWorkerRequest(options) && options.messages.at(-1)?.role !== 'tool') {
+        yield* emitText('All checks passed.\n\n' + JSON.stringify(report({ status: 'finished' })))
+        return
+      }
+      yield* emitText('final answer')
+    },
+  )
+  const result = await callTool(ctx, prepared.agent, WORKER_TOOL, packetArgs())
+  assert.equal(result.isError, false, result.text)
+  const outcome = result.result.value
+  assert.equal(outcome.outcome, 'invalid-report')
+  assert.equal(outcome.report, undefined)
+  assert.equal(outcome.execution, 'failed')
+  assert.match(outcome.message, /status must be one of/u)
+  const ticket = await readFile(prepared.ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* failed$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:failed$/m)
 })
 
 test('all-skipped verification is not a verification pass for a done Report', async () => {

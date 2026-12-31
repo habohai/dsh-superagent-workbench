@@ -1,15 +1,18 @@
 /**
- * Real Host acceptance for planning-repair-channel/02: a Task turning blocked
- * wakes the Workspace Domain Lead exactly once with a message naming that
- * ticket.
+ * Real Host acceptance for session-host-notifications/01: a Task turning
+ * blocked delivers one compact Host notification card to the Workspace Domain
+ * Lead through the non-user source and the ordinary Agent inbox.
  *
- * The wake goes through the real `sessionController.prompt` path (the same one
- * the Portfolio Controller auto-scheduler uses), through the real ticket write
- * and the real computed `need_you` scan. There is no fake Host and no fake
- * scheduler.
+ * The wake goes through the real `sessionController.resolveAgent` +
+ * `Agent.followup` path, the real ticket write and the real computed
+ * `need_you` scan. There is no fake Host and no fake scheduler. The source is
+ * not `user`, so DSH renders the existing turn-trigger Host notification card
+ * instead of a plain user bubble; the model-facing text is one compact JSON
+ * card whose long detail stays behind `superagent_repair` `read`.
  */
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -20,9 +23,9 @@ import { emitText, ticketBody } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
-const WAKE_MARKER = 'SUPERAGENT_REPAIR'
-const WAKE_ITEMS_PREFIX = 'SUPERAGENT_REPAIR_ITEMS '
-const WAKE_STATE_PREFIX = 'SUPERAGENT_REPAIR_STATE '
+const REPAIR_TOOL = 'superagent_repair'
+const NOTIFICATION_SOURCE_KIND = 'superagent-session-notification'
+const NOTIFICATION_KIND = 'repair-wake'
 
 let host
 let ctx
@@ -40,6 +43,13 @@ function messageText(options) {
       .map(block => block.text)
       .join('')
   }).join('\n')
+}
+
+function eventText(event) {
+  const content = event.data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(block => block?.type === 'text').map(block => block.text).join('')
 }
 
 async function newAgent(sessionId, cwd) {
@@ -83,14 +93,24 @@ async function createBoundWorkspace(label) {
   return { base, workspace: await realpath(workspace), agent }
 }
 
-function wakeItems(text) {
-  const line = text.split('\n').find(row => row.startsWith(WAKE_ITEMS_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(WAKE_ITEMS_PREFIX.length))
+/** Host notification card messages in one Session's durable log. */
+async function notificationCards(sessionId) {
+  const snapshot = await ctx.sessionQuery.readSession(sessionId)
+  return snapshot.events
+    .filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === NOTIFICATION_SOURCE_KIND)
+    .map(event => ({
+      source: event.data.source,
+      text: eventText(event),
+      card: JSON.parse(eventText(event)),
+    }))
 }
 
-function wakeState(text) {
-  const line = text.split('\n').find(row => row.startsWith(WAKE_STATE_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(WAKE_STATE_PREFIX.length))
+function wakeCard(text) {
+  const card = JSON.parse(text)
+  assert.equal(card.v, 1)
+  assert.equal(card.k, NOTIFICATION_KIND)
+  return card
 }
 
 before(async () => {
@@ -114,7 +134,7 @@ before(async () => {
       for (const message of options.messages ?? []) {
         if (message.role !== 'user') continue
         const text = messageText({ messages: [message] })
-        if (!text.includes(WAKE_MARKER) || seenWakes.has(text)) continue
+        if (!text.includes('"k":"repair-wake"') || seenWakes.has(text)) continue
         seenWakes.add(text)
         wakes.push(text)
       }
@@ -136,7 +156,7 @@ after(async () => {
   await host?.close()
 })
 
-test('a Task turning blocked wakes the Domain Lead once with that ticket', async () => {
+test('a Task turning blocked delivers one compact Host notification card with a working read pointer', async () => {
   const { workspace, agent } = await createBoundWorkspace('wake')
   const feature = 'demo'
   const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
@@ -144,7 +164,7 @@ test('a Task turning blocked wakes the Domain Lead once with that ticket', async
   await writeFile(ticketPath, ticketBody('01', 'Build the widget'), 'utf8')
 
   // The real Workbench state: the Workspace record's planningSessionId is this
-  // Session, so it is the Domain Lead the Host must wake.
+  // Session, so it is the Domain Lead the Host must notify.
   const state = JSON.parse(
     await readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json'), 'utf8'),
   )
@@ -169,27 +189,56 @@ test('a Task turning blocked wakes the Domain Lead once with that ticket', async
   })
   assert.equal(blocked.isError, false, blocked.text)
 
-  await waitFor(() => wakes.length > 0, 'the Domain Lead wake')
+  await waitFor(() => wakes.length > 0, 'the Domain Lead notification')
   // Give the debounce window and any duplicate delivery a chance to show up.
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
 
-  assert.equal(wakes.length, 1, 'exactly one wake for one blocked Task')
-  const text = wakes[0]
-  assert.equal(text.split('\n')[0], WAKE_MARKER, 'the marker is the first line')
-  const items = wakeItems(text)
-  assert.ok(items, 'the machine-readable item line is present')
-  assert.deepEqual(items.map(item => item.task), ['demo/01'])
-  assert.deepEqual(items.map(item => item.kind), ['ticket'])
-  assert.deepEqual(items.map(item => item.execution), ['blocked'])
-  assert.match(text, /1 need_you ticket\(s\)/u)
-  assert.match(text, /demo\/01 \(blocked, waiting for blocked\)/u)
+  assert.equal(wakes.length, 1, 'exactly one notification for one blocked Task')
+  assert.equal(wakes[0].startsWith('{'), true, 'the model-facing text is one compact JSON object')
+  assert.equal(wakes[0].includes('SUPERAGENT_REPAIR'), false, 'the old multi-line protocol payload is gone')
 
-  // The ticket really is blocked on disk; the wake named the persisted state.
+  const card = wakeCard(wakes[0])
+  assert.equal(card.l, `dl-repair:${workspace}`)
+  assert.equal(card.f, '*')
+  assert.equal(card.a.ws, workspace)
+  assert.deepEqual(card.a.tx, [{ i: 'demo/01', f: 'demo', e: 'blocked', w: 'blocked' }])
+  assert.deepEqual(card.a.rq, [])
+  assert.equal(card.r.t, REPAIR_TOOL)
+  assert.equal(card.r.a, 'read')
+  assert.equal(card.r.w, workspace)
+  assert.match(card.n, /superagent_repair/u)
+  assert.match(card.p, /demo\/01 \(blocked, waiting for blocked\)/u)
+  assert.ok(card.p.length <= 160)
+  assert.ok(card.c >= card.p.length)
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.ok(Number.isFinite(Date.parse(card.at)))
+
+  // The durable Session event carries the non-user source: this is what makes
+  // the existing DSH turn-trigger render a Host notification card.
+  const notifications = await notificationCards(agent.id)
+  assert.equal(notifications.length, 1, 'one Host notification card event in the Session log')
+  assert.equal(notifications[0].source.kind, NOTIFICATION_SOURCE_KIND)
+  assert.notEqual(notifications[0].source.kind, 'user')
+  assert.equal(notifications[0].source.form, 'notice')
+  assert.equal(notifications[0].source.notification, NOTIFICATION_KIND)
+  assert.equal(notifications[0].source.lane, card.l)
+  assert.equal(notifications[0].source.version, card.ver)
+  assert.equal(typeof notifications[0].source.summary, 'string')
+  assert.deepEqual(notifications[0].card, card)
+
+  // The read pointer is an existing tool, not a new one: superagent_repair
+  // read returns the live Host state behind the card.
+  const read = await callTool(ctx, agent, REPAIR_TOOL, { action: 'read' })
+  assert.equal(read.isError, false, read.text)
+  assert.match(read.text, /demo\/01/u)
+  assert.match(read.text, /blocked/u)
+
+  // The ticket really is blocked on disk; the notification named the persisted state.
   assert.match(await readFile(ticketPath, 'utf8'), /\*\*Execution:\*\* blocked/u)
 })
 
-test('a wake carries the state read when the message is generated, with a comparable version', async () => {
+test('a card carries the state read when it is generated, with a recomputable version', async () => {
   const { workspace, agent } = await createBoundWorkspace('wake-fresh')
   const feature = 'demo'
   const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
@@ -214,10 +263,9 @@ test('a wake carries the state read when the message is generated, with a compar
   })
   assert.equal(blocked.isError, false, blocked.text)
   // Change the ticket again inside the 250ms debounce window, before the flush
-  // reads the projection to build the message. This write fires no event at
-  // all: the only wake comes from the earlier blocked signal. The delivered
-  // message must carry the live "needs-decision" value, not the event's
-  // "blocked".
+  // reads the projection to build the card. This write fires no event at all:
+  // the only wake comes from the earlier blocked signal. The delivered card
+  // must carry the live "needs-decision" value, not the event's "blocked".
   const blockedTicket = await readFile(ticketPath, 'utf8')
   assert.match(blockedTicket, /\*\*Execution:\*\* blocked/u)
   await writeFile(
@@ -226,29 +274,36 @@ test('a wake carries the state read when the message is generated, with a compar
     'utf8',
   )
 
-  await waitFor(() => wakes.length > before, 'the Domain Lead wake')
+  await waitFor(() => wakes.length > before, 'the Domain Lead notification')
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
 
   const delivered = wakes.slice(before)
-  assert.equal(delivered.length, 1, 'exactly one wake for the changed state')
-  const text = delivered[0]
-  const items = wakeItems(text)
-  assert.ok(items, 'the machine-readable item line is present')
-  assert.deepEqual(items.map(item => item.task), ['demo/01'])
-  assert.deepEqual(items.map(item => item.execution), ['needs-decision'])
-  assert.deepEqual(items.map(item => item.waitsFor), ['answer'])
-  assert.match(text, /demo\/01 \(needs-decision, waiting for answer\)/u)
+  assert.equal(delivered.length, 1, 'exactly one notification for the changed state')
+  const card = wakeCard(delivered[0])
+  assert.deepEqual(card.a.tx, [{ i: 'demo/01', f: 'demo', e: 'needs-decision', w: 'answer' }])
+  assert.deepEqual(card.a.rq, [])
+  assert.match(card.p, /demo\/01 \(needs-decision, waiting for answer\)/u)
 
-  const state = wakeState(text)
-  assert.ok(state, 'the machine-readable state line is present')
   const { planningWakeupStateVersion } = await import(
     pathToFileURL(join(host.workspace, 'lib', 'planning-wakeup.js')).href
   )
-  assert.equal(state.version, planningWakeupStateVersion(items))
-  assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+  assert.equal(card.ver, planningWakeupStateVersion([{
+    kind: 'ticket',
+    workspace,
+    feature,
+    task: 'demo/01',
+    execution: 'needs-decision',
+    waitsFor: 'answer',
+  }]))
+  assert.ok(Number.isFinite(Date.parse(card.at)), 'the card names when the values were read')
 
-  // Re-reading the ticket confirms the message named the persisted, live state.
+  const notifications = await notificationCards(agent.id)
+  assert.equal(notifications.length, 1)
+  assert.equal(notifications[0].source.kind, NOTIFICATION_SOURCE_KIND)
+  assert.equal(notifications[0].source.form, 'notice')
+
+  // Re-reading the ticket confirms the notification named the persisted, live state.
   assert.match(await readFile(ticketPath, 'utf8'), /\*\*Execution:\*\* needs-decision/u)
 })
 
@@ -274,13 +329,13 @@ test('the same wake inventory is not delivered twice after the state returns to 
     state: 'blocked',
   })
   assert.equal(blocked.isError, false, blocked.text)
-  await waitFor(() => wakes.length > before, 'the Domain Lead wake')
+  await waitFor(() => wakes.length > before, 'the Domain Lead notification')
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
   assert.equal(wakes.length - before, 1)
 
   // Move away and back to the exact same inventory: the second blocked signal
-  // is real, but the inventory did not change, so the same wake is not
+  // is real, but the inventory did not change, so the same card is not
   // delivered again.
   const running = await callTool(ctx, agent, TASK_TOOL, {
     action: 'set_execution',
@@ -300,4 +355,80 @@ test('the same wake inventory is not delivered twice after the state returns to 
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
   assert.equal(wakes.length - before, 1, 'the same unchanged wake is delivered exactly once')
+})
+
+test('a directly written draft ticket is reminded once to the Domain Lead within the default bounded interval', async () => {
+  const { workspace, agent } = await createBoundWorkspace('draft-wake')
+  const feature = 'demo'
+  const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
+  await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
+  const ticket = ticketBody('01', 'Build the widget').replace('**Execution:** pending', '**Execution:** draft')
+  await writeFile(ticketPath, ticket, 'utf8')
+  const contentVersion = createHash('sha256').update(ticket, 'utf8').digest('hex')
+
+  // No superagent_task call and no signal: only the real file on disk exists.
+  // The Host-side periodic draft check uses its default bounded interval.
+  const before = wakes.length
+  await waitFor(() => wakes.length > before, 'the draft finalisation reminder', 15000)
+  await new Promise(resolve => setTimeout(resolve, 700))
+  await waitIdle(agent)
+
+  assert.equal(wakes.length - before, 1, 'the directly written draft produces exactly one reminder')
+  const card = wakeCard(wakes[before])
+  assert.equal(card.l, `dl-repair:${workspace}`)
+  assert.equal(card.f, '*')
+  assert.equal(card.a.ws, workspace)
+  assert.deepEqual(card.a.tx, [], 'a draft is not a need_you ticket item')
+  assert.deepEqual(card.a.rq, [])
+  assert.deepEqual(card.a.dr, [{ i: 'demo/01', f: 'demo', v: contentVersion }])
+  assert.match(card.n, /\[DL-DECISION\]/u)
+  assert.match(card.n, /ask_user_question/u)
+  assert.match(card.n, /finalisation question/u)
+  assert.match(card.p, /demo\/01/u)
+  assert.ok(card.p.length <= 160)
+  assert.ok(card.c >= card.p.length)
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.ok(Number.isFinite(Date.parse(card.at)))
+  assert.equal(card.r.t, REPAIR_TOOL)
+  assert.equal(card.r.a, 'read')
+  assert.equal(card.r.w, workspace)
+
+  // Only the Workspace's planningSessionId receives it, through the existing
+  // non-user Host notification card path.
+  const notifications = await notificationCards(agent.id)
+  assert.equal(notifications.length, 1, 'one Host notification card event in the Domain Lead Session log')
+  assert.equal(notifications[0].source.kind, NOTIFICATION_SOURCE_KIND)
+  assert.notEqual(notifications[0].source.kind, 'user')
+  assert.equal(notifications[0].source.form, 'notice')
+  assert.equal(notifications[0].source.notification, NOTIFICATION_KIND)
+  assert.equal(notifications[0].source.lane, card.l)
+  assert.equal(notifications[0].source.version, card.ver)
+  assert.deepEqual(notifications[0].card, card)
+
+  // The reminder changes nothing: the draft stays draft, is not a need_you
+  // row, and no run or user / controller needs-human notification is created.
+  assert.equal(await readFile(ticketPath, 'utf8'), ticket)
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.doesNotMatch(needYou.text, /demo\/01/u, 'the draft never becomes a need_you row')
+
+  // The durable dedupe record lives in the plugin data directory.
+  const reminderPath = join(host.home, 'data', 'dsh-superagent-workbench', 'draft-finalisation-reminders.json')
+  const journal = JSON.parse(await readFile(reminderPath, 'utf8'))
+  assert.equal(journal.version, 1)
+  const records = Object.values(journal.reminders)
+  assert.equal(records.length, 1)
+  assert.equal(records[0].workspace, workspace)
+  assert.equal(records[0].feature, feature)
+  assert.equal(records[0].task, 'demo/01')
+  assert.equal(records[0].version, contentVersion)
+  assert.ok(Number.isFinite(Date.parse(records[0].remindedAt)))
+
+  // The periodic check itself never sends another reminder for the same
+  // version: wait past one more default interval and count durable events.
+  await new Promise(resolve => setTimeout(resolve, 5600))
+  await waitIdle(agent)
+  assert.equal(wakes.length - before, 1, 'repeated periodic checks do not wake again')
+  assert.equal((await notificationCards(agent.id)).length, 1, 'no second Host notification card was delivered')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'the reminder never edits the ticket')
 })

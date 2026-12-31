@@ -4,17 +4,33 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  ORCHESTRATOR_INTEGRATION_WAKE_NOTIFICATION_KIND,
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_REPORT_NOTIFICATION_KIND,
+  ORCHESTRATOR_REPORT_SOURCE_KIND,
   ORCHESTRATOR_REPORT_STATES,
+  ORCHESTRATOR_REVIEW_NOTIFICATION_KIND,
+  ORCHESTRATOR_STANDBY_NOTIFICATION_KIND,
+  ORCHESTRATOR_START_NOTIFICATION_KIND,
   ORCHESTRATOR_TOOL_ALLOWLIST,
   assistantOutputText,
+  createOrchestratorReportMessage,
+  fixedOrchestratorActivationPrompt,
   fixedOrchestratorKey,
+  fixedOrchestratorStandbyPrompt,
   mutateFixedOrchestratorState,
   orchestratorPrompt,
+  orchestratorRoleContract,
   orchestratorScopeFromGrant,
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorToolDenial,
+  orchestratorIntegrationWakeNotification,
+  orchestratorNotificationLane,
+  orchestratorReportNotification,
+  orchestratorReviewNotification,
+  orchestratorStartNotification,
+  orchestratorStandbyNotification,
   orchestratorWorkingDirectory,
   parseOrchestratorReport,
   readFixedOrchestrator,
@@ -22,6 +38,11 @@ import {
   sameTaskPlan,
   withOrchestratorWorkspaceBinding,
 } from '../src/orchestrator.js'
+import {
+  buildSessionNotificationCard,
+  sessionNotificationKey,
+  sessionNotificationText,
+} from '../src/session-notifications.js'
 import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
 import { portfolioControllerPrompt } from '../src/portfolio-controller.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -108,6 +129,13 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
     taskCount: 2,
   })
   assert.match(prompt, /Superagent Run Orchestrator/u)
+  // The fallback materialisation path delivers the SAME role contract as the
+  // first-finalisation path, exactly once, ahead of this run's grant facts.
+  const contract = orchestratorRoleContract({ feature: 'demo', workspace: '/workspace' })
+  assert.equal(prompt.split(contract).length - 1, 1, 'the contract is delivered exactly once')
+  assert.equal(prompt.startsWith(contract), true, 'the activation opens with the contract')
+  assert.match(prompt.slice(contract.length), /authorized one run under run grant grant-1/u,
+    'the grant facts follow the contract')
   assert.match(prompt, /grant-1/u)
   assert.match(prompt, /"action": "start"/u)
   assert.match(prompt, /Do not call action "issue"/u)
@@ -204,6 +232,273 @@ test('the Host renders the parsed report with authoritative facts and reads term
   assert.equal(assistantOutputText(undefined), '')
 })
 
+test('the orchestrator chain turns each message into one compact Host notification card', () => {
+  const at = new Date('2026-12-29T12:00:00.000Z')
+  const standby = orchestratorStandbyNotification({ workspace: '/ws', feature: 'demo' })
+  const standbyCard = buildSessionNotificationCard(standby, at)
+  // The card is the whole model-facing text: one JSON object, no prose block.
+  const standbyText = sessionNotificationText(standbyCard)
+  assert.equal(standbyText.startsWith('{'), true)
+  assert.equal(standbyText.includes('\n'), false)
+  assert.deepEqual(JSON.parse(standbyText), standbyCard)
+  assert.equal(standbyCard.v, 1)
+  assert.equal(standbyCard.k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+  assert.equal(standbyCard.l, orchestratorNotificationLane('/ws', 'demo'))
+  assert.equal(standbyCard.f, 'demo')
+  assert.deepEqual(standbyCard.a, { ws: '/ws', f: 'demo' })
+  assert.deepEqual(standbyCard.r, { t: 'superagent_run', a: 'status', w: '/ws', f: 'demo' })
+  assert.match(standbyCard.p, /Superagent Run Orchestrator/u)
+  assert.match(standbyCard.n, /Do not call any tool/u)
+  assert.ok(standbyCard.p.length <= 160)
+  assert.ok(standbyCard.c >= standbyCard.p.length)
+  assert.match(standbyCard.ver, /^[0-9a-f]{64}$/u)
+  assert.equal(standbyCard.at, at.toISOString())
+  // The standby card itself stays one compact JSON object: the role contract
+  // never moves into it.
+  const standbyPrompt = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
+  assert.equal(standbyPrompt.startsWith('{'), true, 'the standby prompt starts with the card')
+  assert.equal(standbyPrompt.includes('\n'), false, 'the standby prompt is one compact JSON line')
+  assert.equal(JSON.parse(standbyPrompt).k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+  assert.equal(JSON.parse(standbyPrompt).p, standbyCard.p)
+  assert.equal(JSON.parse(standbyPrompt).n, standbyCard.n)
+  assert.equal(standbyPrompt.includes('SUPERAGENT_REPORT'), false, 'the card carries no report contract')
+  assert.equal(standbyPrompt.includes('You are the run orchestrator'), false, 'the card carries no role contract')
+  assert.equal(standby.disposition, 'actionable')
+})
+
+test('the first-finalisation activation delivers the role and report contract once, then the compact standby card', () => {
+  const contract = orchestratorRoleContract({ workspace: '/ws', feature: 'demo' })
+  // The contract is grant-independent: the Session has no grant at first
+  // finalisation, yet it must already know its tools, review entry and report.
+  assert.equal(contract.includes('grant-1'), false)
+  assert.match(contract, /Superagent Run Orchestrator/u)
+  assert.match(contract, /You are the run orchestrator for Superagent feature "demo" in the Workspace at \/ws\./u)
+  assert.match(contract, /Session working directory is the feature directory "\/ws\/\.scratch\/demo"/u)
+  assert.match(contract, /You may call superagent_run, superagent_task,/u)
+  assert.match(contract, /superagent_task_packet, superagent_worker, superagent_review and read-only tools/u)
+  assert.match(contract, /You cannot create tickets, change acceptance criteria/u)
+  assert.match(contract, /own this feature's overall review/u)
+  assert.match(contract, /Scheduling belongs to the Portfolio Controller/u)
+  assert.match(contract, /call superagent_review action "status"/u)
+  assert.match(contract, /findingTasks/u)
+  assert.match(contract, /close_issues/u)
+  assert.equal(contract.includes('send_message'), false)
+  for (const state of ORCHESTRATOR_REPORT_STATES) {
+    assert.ok(contract.includes(`SUPERAGENT_REPORT ${state}`), `the contract offers the ${state} report state`)
+  }
+  assert.match(contract, /recorded as a missing/u)
+  assert.match(contract, /surfaced to a person as need-you/u)
+  assert.match(contract, /After the report, stop and wait/u)
+
+  const card = fixedOrchestratorStandbyPrompt({ workspace: '/ws', feature: 'demo' })
+  const activation = fixedOrchestratorActivationPrompt({ workspace: '/ws', feature: 'demo' })
+  // Each builder stamps the card with the current time, so compare the JSON
+  // without `at`; the two calls may land in different milliseconds under the
+  // full test suite.
+  assert.equal(activation.startsWith(`${contract}\n\n`), true, 'the contract opens the activation')
+  assert.equal(activation.split(contract).length - 1, 1, 'the contract is delivered exactly once')
+  const activationCard = JSON.parse(activation.slice(activation.indexOf('{"v":1')))
+  const standaloneCard = JSON.parse(card)
+  const { at: activationAt, ...activationCardRest } = activationCard
+  const { at: standaloneAt, ...standaloneCardRest } = standaloneCard
+  assert.ok(activationAt.length > 0)
+  assert.ok(standaloneAt.length > 0)
+  assert.deepEqual(activationCardRest, standaloneCardRest,
+    'the compact standby card closes the activation with the same fields')
+  assert.equal(activationCard.k, ORCHESTRATOR_STANDBY_NOTIFICATION_KIND)
+})
+
+test('no later orchestrator wake card repeats the role and report contract', () => {
+  const contract = orchestratorRoleContract({ workspace: '/ws', feature: 'demo' })
+  const cards = [
+    orchestratorStandbyNotification({ workspace: '/ws', feature: 'demo' }),
+    orchestratorStartNotification({ workspace: '/ws', feature: 'demo', grantId: 'grant-1', taskCount: 2 }),
+    orchestratorIntegrationWakeNotification({
+      workspace: '/ws',
+      feature: 'demo',
+      grantId: 'grant-1',
+      reason: 'terminal',
+      request: { id: 'req-1', task: 'demo/01', kind: 'task', status: 'done', outcome: 'integrated' },
+      version: 'v1',
+    }),
+    orchestratorReviewNotification({ workspace: '/ws', feature: 'demo', grantId: 'grant-1', taskIds: ['demo/01'] }),
+  ].map(facts => sessionNotificationText(buildSessionNotificationCard(facts, new Date('2026-12-29T12:00:00.000Z'))))
+  for (const cardText of cards) {
+    assert.equal(cardText.includes('\n'), false, 'a wake card stays one compact JSON line')
+    assert.equal(cardText.includes(contract), false, 'a wake card never carries the role contract')
+    assert.equal(cardText.includes('You are the run orchestrator'), false)
+    assert.equal(cardText.includes('You may call superagent_run'), false)
+    assert.ok(cardText.length <= 900, `a wake card stays compact (${cardText.length} chars)`)
+  }
+})
+
+test('the delegate start card carries only the grant facts and names the one loop action', () => {
+  const start = orchestratorStartNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    taskCount: 3,
+  })
+  const card = buildSessionNotificationCard(start, new Date('2026-12-29T12:00:00.000Z'))
+  assert.equal(card.k, ORCHESTRATOR_START_NOTIFICATION_KIND)
+  assert.equal(card.a.g, 'grant-1')
+  assert.equal(card.a.tc, 3)
+  assert.match(card.n, /superagent_run/u)
+  assert.match(card.n, /"grantId":"grant-1"/u)
+  assert.match(card.p, /Run grant grant-1/u)
+  // The role contract stays in the first activation; the wake does not repeat it.
+  assert.equal(JSON.stringify(card).includes('SUPERAGENT_REPORT completed'), false)
+  assert.equal(start.decision, 'grant-1')
+  // A different grant is a different decision: the two never coalesce.
+  const other = orchestratorStartNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-2',
+    taskCount: 3,
+  })
+  assert.notEqual(sessionNotificationKey(start), sessionNotificationKey(other))
+  // A newer version of the SAME grant replaces the queued older one.
+  const newer = orchestratorStartNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    taskCount: 4,
+  })
+  assert.equal(sessionNotificationKey(start), sessionNotificationKey(newer))
+  assert.notEqual(
+    buildSessionNotificationCard(newer).ver,
+    buildSessionNotificationCard(start).ver,
+  )
+})
+
+test('the waiting-integration wake names the finished request or the restart scan under the same grant', () => {
+  const terminal = orchestratorIntegrationWakeNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    reason: 'terminal',
+    request: { id: 'req-1', task: 'demo/01', kind: 'task', status: 'done', outcome: 'integrated' },
+    version: 'v1',
+  })
+  const card = buildSessionNotificationCard(terminal)
+  assert.equal(card.k, ORCHESTRATOR_INTEGRATION_WAKE_NOTIFICATION_KIND)
+  assert.equal(card.a.g, 'grant-1')
+  assert.equal(card.a.rq, 'req-1')
+  assert.equal(card.a.st, 'done')
+  assert.match(card.p, /The integration queue request req-1/u)
+  assert.match(card.p, /is still suspended in waiting-integration/u)
+  assert.equal(card.a.o, 'integrated')
+  assert.match(card.n, /same grant/u)
+  assert.match(card.n, /Do not issue a new grant/u)
+
+  const restart = orchestratorIntegrationWakeNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    reason: 'restart',
+    requestIds: ['req-1', 'req-2'],
+    version: 'v2',
+  })
+  const restartCard = buildSessionNotificationCard(restart)
+  assert.deepEqual(restartCard.a.rq, ['req-1', 'req-2'])
+  assert.match(restartCard.p, /The Host restarted/u)
+  assert.match(restartCard.p, /no longer pending/u)
+  assert.match(restartCard.p, /waiting-integration/u)
+  // Both wakes are one decision (continue under the same grant): they share a
+  // queue key, so only the newest version is delivered.
+  assert.equal(sessionNotificationKey(terminal), sessionNotificationKey(restart))
+  assert.notEqual(terminal.version, restart.version)
+})
+
+test('the waiting-review card carries the finalised Task set and the review read pointer', () => {
+  const review = orchestratorReviewNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    taskIds: ['demo/02', 'demo/01'],
+  })
+  const card = buildSessionNotificationCard(review)
+  assert.equal(card.k, ORCHESTRATOR_REVIEW_NOTIFICATION_KIND)
+  assert.equal(card.a.g, 'grant-1')
+  assert.deepEqual(card.a.tx, ['demo/02', 'demo/01'])
+  assert.deepEqual(card.r, { t: 'superagent_review', a: 'status', w: '/ws', f: 'demo' })
+  assert.match(card.n, /in this same turn/u)
+  assert.match(card.p, /no current pass overall review/u)
+  // The post-turn fallback asks for the same review: same decision, same key,
+  // and its version ignores the task-id order.
+  const afterTurn = orchestratorReviewNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    taskIds: ['demo/01', 'demo/02'],
+    afterTurn: true,
+  })
+  assert.equal(sessionNotificationKey(review), sessionNotificationKey(afterTurn))
+  assert.equal(buildSessionNotificationCard(afterTurn).ver, card.ver)
+  assert.match(buildSessionNotificationCard(afterTurn).n, /before anything else/u)
+  assert.equal(buildSessionNotificationCard(afterTurn).n.includes('in this same turn'), false)
+  // A different grant is a different decision and is never merged.
+  const otherGrant = orchestratorReviewNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-2',
+    taskIds: ['demo/01', 'demo/02'],
+  })
+  assert.notEqual(sessionNotificationKey(review), sessionNotificationKey(otherGrant))
+})
+
+test('the orchestrator report card keeps the state, the grant and a bounded preview behind the run read pointer', () => {
+  const report = parseOrchestratorReport(
+    'SUPERAGENT_REPORT waiting\nwaiting on no-progressable-work for feature verify-config',
+  )
+  assert.ok(report)
+  const notification = orchestratorReportNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    report,
+  })
+  const card = buildSessionNotificationCard(notification)
+  assert.equal(card.k, ORCHESTRATOR_REPORT_NOTIFICATION_KIND)
+  assert.equal(card.a.st, 'waiting')
+  assert.equal(card.a.g, 'grant-1')
+  assert.match(card.p, /^SUPERAGENT_REPORT waiting/u)
+  assert.match(card.p, /no-progressable-work/u)
+  assert.deepEqual(card.r, { t: 'superagent_run', a: 'status', w: '/ws', f: 'demo' })
+  assert.match(card.n, /self-healing wait/u)
+
+  // The Host report message keeps its plugin source, now declared as a notice
+  // card, and its content is that compact card.
+  const message = createOrchestratorReportMessage(sessionNotificationText(card), {
+    state: report.state,
+    grantId: 'grant-1',
+  })
+  assert.equal(message.source.kind, ORCHESTRATOR_REPORT_SOURCE_KIND)
+  assert.notEqual(String(message.source.kind), 'user')
+  assert.equal(message.source.form, 'notice')
+  assert.equal(message.source.state, 'waiting')
+  assert.equal(message.source.grantId, 'grant-1')
+  assert.equal(typeof message.source.summary, 'string')
+  assert.equal(message.source.summary.length > 0, true)
+  const block = message.content[0]
+  assert.equal(block?.type, 'text')
+  assert.deepEqual(JSON.parse(block.text), card)
+
+  // Every state is actionable; the state and the detail both version the card.
+  assert.equal(notification.disposition, 'actionable')
+  const failed = parseOrchestratorReport('SUPERAGENT_REPORT failed\nverification failed')
+  assert.ok(failed)
+  const failedCard = buildSessionNotificationCard(orchestratorReportNotification({
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+    report: failed,
+  }))
+  assert.equal(failedCard.a.st, 'failed')
+  assert.notEqual(failedCard.ver, card.ver)
+  assert.match(failedCard.n, /re-authorize or retry/u)
+})
+
 test('the orchestrator tool whitelist is read-only tools plus the scheduling and review families', () => {
   assert.deepEqual(
     [...ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
@@ -240,7 +535,12 @@ test('a registered orchestrator may dispatch, integrate and review but has no de
       'the report path never depends on a messaging tool being granted',
     )
 
-    assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    const writeDenial = orchestratorToolDenial(sessionId, 'write', {})
+    assert.equal(writeDenial?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.match(writeDenial?.reason ?? '', /read, glob and grep/u,
+      'the refusal points at the allowed read-only tools')
+    assert.match(writeDenial?.reason ?? '', /need-human/u,
+      'the refusal also points at reporting need-human instead of escalating')
     assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_context', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_workspace', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')

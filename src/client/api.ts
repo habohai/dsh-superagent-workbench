@@ -6,7 +6,9 @@
  * the official Client `remote.commands` service and parse the command's JSON
  * text result; read-only overview/init-status/need-you requests, including
  * the notification reads notify-status and notify-quiet-hours, may instead use
- * the Host's read-only HTTP route and fall back to that same command.
+ * the Host's read-only HTTP route and fall back to that same command. The
+ * controller Feishu binding management actions (controller-feishu-binding-*)
+ * only ever use that session command: they have no read-only route.
  */
 
 import type { FeatureSchedulability } from '../feature-schedulability.js'
@@ -50,6 +52,11 @@ export interface WorkspaceRunStopRequest {
   action: 'stop'
   mode?: 'soft' | 'hard'
   feature?: string
+  /**
+   * Explicit Workspace root. The Portfolio Controller is not bound to a
+   * Workspace, so a client acting for it must name the run's Workspace.
+   */
+  workspace?: string
 }
 
 /**
@@ -748,6 +755,165 @@ export interface NotifyStatusResult {
   message?: string
 }
 
+/* ------------------------------------------------------------------ */
+/* Controller Feishu binding management (controller-feishu-channel/04) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One dedicated-bot owner p2p chat the controller Feishu binding can select,
+ * as the 03 binding-management actions return it.
+ */
+export interface ControllerFeishuBindingCandidateView {
+  /** Feishu p2p chat id (`oc_…`). */
+  chatId: string
+  /** Chat display name as reported by lark-cli, when present. */
+  name?: string
+}
+
+/** The persisted controller Feishu binding as the management actions expose it. */
+export interface ControllerFeishuBindingView {
+  chatId: string
+  profile: string
+  botOpenId?: string
+  source: 'initial' | 'manual'
+  boundAt: string
+}
+
+/**
+ * Result of `controller-feishu-binding-status`: the persisted binding state,
+ * the usable binding (when any) and the dedicated bot's owner p2p candidates.
+ * A candidate discovery failure is a readable `candidatesError` on the
+ * successful result, never a thrown response.
+ */
+export interface ControllerFeishuBindingStatusResult {
+  action: 'controller-feishu-binding-status'
+  /** True when a dedicated-bot p2p chat is usable for the configured profile. */
+  bound: boolean
+  /** The persisted state on disk: bound, explicitly unbound, or never decided. */
+  state: 'bound' | 'unbound' | 'unset'
+  /** Present when `bound` is true: the chat the binding points at. */
+  binding?: ControllerFeishuBindingView
+  /** Present when `bound` is false: readable reason from the Host. */
+  unboundReason?: string
+  /** The configured dedicated-bot profile when non-empty. */
+  profile?: string
+  /** The dedicated bot's open id, when discovery succeeded. */
+  botOpenId?: string
+  /** Owner p2p chats of the dedicated bot, sorted by chat id; empty on failure. */
+  candidates: ControllerFeishuBindingCandidateView[]
+  /** Readable reason when the candidate list could not be discovered. */
+  candidatesError?: { code: string; message: string }
+  message: string
+}
+
+/** Result of `controller-feishu-binding-bind` (a bind or rebind). */
+export interface ControllerFeishuBindingBindResult {
+  action: 'controller-feishu-binding-bind'
+  bound: true
+  state: 'bound'
+  binding: ControllerFeishuBindingView
+  /** The verified candidate list the chosen chatId was checked against. */
+  candidates: ControllerFeishuBindingCandidateView[]
+  botOpenId: string
+  message: string
+}
+
+/** Result of `controller-feishu-binding-unbind` (an explicit unbound marker). */
+export interface ControllerFeishuBindingUnbindResult {
+  action: 'controller-feishu-binding-unbind'
+  bound: false
+  state: 'unbound'
+  unboundAt: string
+  message: string
+}
+
+function isControllerFeishuBindingCandidateView(value: unknown): value is ControllerFeishuBindingCandidateView {
+  return isJsonRecord(value)
+    && typeof value.chatId === 'string' && value.chatId !== ''
+    && (value.name === undefined || typeof value.name === 'string')
+}
+
+function isControllerFeishuBindingView(value: unknown): value is ControllerFeishuBindingView {
+  return isJsonRecord(value)
+    && typeof value.chatId === 'string' && value.chatId !== ''
+    && typeof value.profile === 'string' && value.profile !== ''
+    && (value.botOpenId === undefined || typeof value.botOpenId === 'string')
+    && (value.source === 'initial' || value.source === 'manual')
+    && typeof value.boundAt === 'string' && value.boundAt !== ''
+}
+
+/**
+ * Read the controller Feishu binding status shape from one command result.
+ * @param value - parsed command result.
+ * @returns the persisted state, the usable binding and the p2p candidates.
+ */
+export function readControllerFeishuBindingStatus(value: unknown): ControllerFeishuBindingStatusResult {
+  if (isJsonRecord(value)
+    && value.action === 'controller-feishu-binding-status'
+    && typeof value.bound === 'boolean'
+    && (value.state === 'bound' || value.state === 'unbound' || value.state === 'unset')
+    && (value.bound ? isControllerFeishuBindingView(value.binding)
+      : value.binding === undefined || isControllerFeishuBindingView(value.binding))
+    && (value.unboundReason === undefined || typeof value.unboundReason === 'string')
+    && (value.profile === undefined || typeof value.profile === 'string')
+    && (value.botOpenId === undefined || typeof value.botOpenId === 'string')
+    && Array.isArray(value.candidates) && value.candidates.every(isControllerFeishuBindingCandidateView)
+    && (value.candidatesError === undefined
+      || (isJsonRecord(value.candidatesError)
+        && typeof value.candidatesError.code === 'string'
+        && typeof value.candidatesError.message === 'string' && value.candidatesError.message !== ''))
+    && typeof value.message === 'string') {
+    return value as unknown as ControllerFeishuBindingStatusResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the controller Feishu binding status operation.',
+    'unexpectedControllerFeishuBindingStatus',
+  )
+}
+
+/**
+ * Read the controller Feishu binding bind / rebind result shape.
+ * @param value - parsed command result.
+ * @returns the persisted binding and the verified candidate list.
+ */
+export function readControllerFeishuBindingBind(value: unknown): ControllerFeishuBindingBindResult {
+  if (isJsonRecord(value)
+    && value.action === 'controller-feishu-binding-bind'
+    && value.bound === true
+    && value.state === 'bound'
+    && isControllerFeishuBindingView(value.binding)
+    && Array.isArray(value.candidates) && value.candidates.every(isControllerFeishuBindingCandidateView)
+    && typeof value.botOpenId === 'string' && value.botOpenId !== ''
+    && typeof value.message === 'string') {
+    return value as unknown as ControllerFeishuBindingBindResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the controller Feishu binding operation.',
+    'unexpectedControllerFeishuBindingBind',
+  )
+}
+
+/**
+ * Read the controller Feishu binding unbind result shape: the explicit
+ * unbound marker the Host persisted.
+ * @param value - parsed command result.
+ * @returns the persisted unbound state and its time.
+ */
+export function readControllerFeishuBindingUnbind(value: unknown): ControllerFeishuBindingUnbindResult {
+  if (isJsonRecord(value)
+    && value.action === 'controller-feishu-binding-unbind'
+    && value.bound === false
+    && value.state === 'unbound'
+    && typeof value.unboundAt === 'string' && value.unboundAt !== ''
+    && typeof value.message === 'string') {
+    return value as unknown as ControllerFeishuBindingUnbindResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the controller Feishu binding unbind operation.',
+    'unexpectedControllerFeishuBindingUnbind',
+  )
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -779,6 +945,9 @@ export interface WorkspaceRequest {
     | 'notify-workspace'
     | 'notify-quiet-hours'
     | 'notify-quiet-hours-set'
+    | 'controller-feishu-binding-status'
+    | 'controller-feishu-binding-bind'
+    | 'controller-feishu-binding-unbind'
   path?: string
   title?: string
   takeover?: boolean
@@ -819,7 +988,11 @@ export interface WorkspaceRequest {
   status?: 'accepted' | 'rejected'
   /** Non-empty resolution note recorded with the settlement. */
   resolution?: string
-  /** Explicit conversation for notify-on / notify-off when the controller has several p2p bindings. */
+  /**
+   * Explicit conversation for notify-on / notify-off when the controller has
+   * several p2p bindings, or the chosen dedicated-bot p2p chat for
+   * controller-feishu-binding-bind.
+   */
   chatId?: string
   /** Optional thread/topic inside chatId for the notify actions. */
   threadId?: string
@@ -875,6 +1048,9 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedDetect'
   | 'unexpectedMigrate'
   | 'unexpectedMigrateApply'
+  | 'unexpectedControllerFeishuBindingStatus'
+  | 'unexpectedControllerFeishuBindingBind'
+  | 'unexpectedControllerFeishuBindingUnbind'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -987,14 +1163,23 @@ export async function runPortfolioAuthorityCommand(
 
 /**
  * Run one panel request. Read-only `overview`, `init-status`, `need-you`,
- * `notify-status` and `notify-quiet-hours` requests first use the Host's read
- * route when the Client has a transport; every write and `init-claim` never
- * goes through that route. `controller-session` is also read first so opening
- * an existing controller Session leaves no command record: the read route
- * returns its payload, or `null` when no controller exists yet. Only that
- * `null` (or a missing route / unreachable transport) falls back to the same
- * session command, whose `ensure` creates the controller when needed. A real
- * route error is surfaced.
+ * `notify-status`, `notify-quiet-hours` and `controller-feishu-binding-status`
+ * requests first use the Host's read route when the Client has a transport;
+ * every write and `init-claim` never goes through that route.
+ * `controller-session` is also read first so opening an existing controller
+ * Session leaves no command record: the read route returns its payload, or
+ * `null` when no controller exists yet. Only that `null` (or a missing route /
+ * unreachable transport) falls back to the same session command, whose
+ * `ensure` creates the controller when needed. A real route error is surfaced.
+ *
+ * `controller-feishu-binding-status` (controller-feishu-channel/16) takes no
+ * request field, so the controller panel's automatic binding read - on mount,
+ * the manual reload and the post-write refresh - goes through the route and
+ * leaves no `Superagent 工作台` command record. A missing route (404/405/503) or
+ * an unreachable transport falls back to the same `superagent-workspace`
+ * command, while a real route error (a non-controller Session, a Session that
+ * is not live on the Host) is thrown for the panel to display, never silently
+ * retried as a command. The bind / rebind / unbind writes stay on that command.
  * @param commands - Client `remote.commands` face.
  * @param sessionId - Session the panel belongs to.
  * @param request - explicit operation and its user-provided fields.
@@ -1035,6 +1220,17 @@ export async function runWorkspaceRequest(
       ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
       ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
     })
+    if (outcome.kind === 'value') return outcome.value
+    if (outcome.kind === 'error') {
+      throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+    }
+  }
+  if (readTransport !== undefined && request.action === 'controller-feishu-binding-status') {
+    // This route action takes no request field (the Host rejects a `path` or
+    // any other field), so only the action is sent even though `chatId` is part
+    // of the same action family. The payload still goes to the caller's
+    // existing `readControllerFeishuBindingStatus` validation.
+    const outcome = await readWorkspacePanel(readTransport, sessionId, { action: request.action })
     if (outcome.kind === 'value') return outcome.value
     if (outcome.kind === 'error') {
       throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)

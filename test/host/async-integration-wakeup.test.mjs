@@ -21,7 +21,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  emitText,
+  latestNotificationGrantId,
+emitText,
   emitToolCall,
   runPlan,
   scriptedWorker,
@@ -165,8 +166,35 @@ function userWakes(options) {
     && messageText(message).includes('integration queue request'))
 }
 
+/** The compact Host notification card one model-facing message carries, if any. */
+function notificationCard(message) {
+  const text = messageText(message)
+  const start = text.lastIndexOf('{"v":1')
+  if (start < 0) return undefined
+  try {
+    return JSON.parse(text.slice(start).trim())
+  } catch {
+    return undefined
+  }
+}
+
+/** Every compact Host notification card sent to one Session, oldest first. */
+function cardsOf(options) {
+  return (options.messages ?? [])
+    .filter(message => message.role === 'user')
+    .map(notificationCard)
+    .filter(card => card !== undefined)
+}
+
+/** Grant id of the newest waiting-integration wake card. */
 function grantIdOf(options) {
-  return /"grantId": "([^"]+)"/u.exec(allText(options))?.[1]
+  const wake = cardsOf(options).filter(card => card.k === 'orchestrator-integration-wake').at(-1)
+  return wake?.a?.g ?? /"grantId": "([^"]+)"/u.exec(allText(options))?.[1]
+}
+
+/** Whether the Host asked for the overall review (same-turn prompt or wake card). */
+function reviewPrompted(options) {
+  return cardsOf(options).some(card => card.k === 'orchestrator-review')
 }
 
 async function waitUntil(predicate, label, timeoutMs = 25000) {
@@ -259,8 +287,7 @@ test('a delegated run keeps its turn open in waiting-integration and resumes in 
       // grant id named by that message.
       // The Host refuses to complete a delegated run until the feature's
       // overall review is recorded, and prompts the orchestrator to do it.
-      if ((options.messages ?? []).some(message => message.role === 'user'
-        && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      if (reviewPrompted(options)) {
         if (!reviewRecorded) {
           reviewRecorded = true
           yield* emitToolCall(REVIEW_TOOL, {
@@ -279,14 +306,21 @@ test('a delegated run keeps its turn open in waiting-integration and resumes in 
       const wakes = userWakes(options)
       if (wakes.length > handledWakes) {
         handledWakes = wakes.length
+        const card = notificationCard(wakes.at(-1))
+        assert.ok(card, 'the Host wake is one compact Host notification card')
+        assert.equal(card.v, 1)
+        assert.equal(card.k, 'orchestrator-integration-wake')
+        assert.equal(card.a.f, 'demo')
+        assert.ok(card.n.includes('Do not issue a new grant'), 'the card names the next step')
         const grantId = grantIdOf(options)
-        assert.ok(grantId, 'the Host wake message carries the same grant id')
+        assert.ok(grantId, 'the Host wake card carries the same grant id')
+        assert.equal(card.a.g, grantId)
         orchestratorStarts.push(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (orchestratorStarts.length === 0) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         orchestratorStarts.push(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })

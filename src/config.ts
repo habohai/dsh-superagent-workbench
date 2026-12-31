@@ -67,12 +67,50 @@ export const DEFAULT_NOTIFY_QUIET_HOURS_DIGEST_AT = '08:00'
 /** Default IANA time zone quiet hours are judged in. */
 export const DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE = 'Asia/Shanghai'
 
-/** Accepted spellings of `notify.quietHours.allow`: short labels and event kinds. */
+/** Accepted notification transport choices; `lark-cli` is the default. */
+export const NOTIFY_LARK_CLI_TRANSPORTS = ['lark-cli', 'tool'] as const
+
+/** One accepted notification transport choice. */
+export type NotifyLarkCliTransport = (typeof NOTIFY_LARK_CLI_TRANSPORTS)[number]
+
+/** Default notification transport: the official lark-cli over ctx.subprocess. */
+export const DEFAULT_NOTIFY_LARK_CLI_TRANSPORT: NotifyLarkCliTransport = 'lark-cli'
+
+/** Default lark-cli executable; a Dock-launched Host may need an absolute path. */
+export const DEFAULT_NOTIFY_LARK_CLI_COMMAND = 'lark-cli'
+
+/** Default lark-cli profile: empty adds no `--profile` flag. */
+export const DEFAULT_NOTIFY_LARK_CLI_PROFILE = ''
+
+/**
+ * Default interactive-card callback switch (needs-human-notifications/06).
+ *
+ * Off by default: the persistent `lark-cli event consume card.action.trigger`
+ * consumer only runs when the sending Feishu app has subscribed and published
+ * the callback. While off, every needs-human notification keeps the 04
+ * Markdown text with its 1/2/3 reply options.
+ */
+export const DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS = false
+
+/**
+ * Accepted spellings of `notify.quietHours.allow`: short labels and event kinds.
+ *
+ * `batch-advanced` / `batch.advanced` / `failed` / `run.failed` stay accepted so
+ * an existing Config still validates after human-friendly-notifications/01
+ * retired those event kinds. They name no sendable event any more, so they can
+ * never let a message through: the retired kinds are gone, not switched off.
+ *
+ * The key and its values are unchanged by human-friendly-notifications/04: a
+ * human can still opt one event kind back into night delivery, but the default
+ * is an empty list so no kind — including needs-human — bypasses quiet hours.
+ */
 export const QUIET_HOURS_ALLOW_VALUES = [
   'needs-human',
   'run.needs-human',
   'completed',
   'run.completed',
+  'lifecycle',
+  'run.lifecycle',
   'batch-advanced',
   'batch.advanced',
   'failed',
@@ -82,8 +120,15 @@ export const QUIET_HOURS_ALLOW_VALUES = [
 /** One accepted `quietHours.allow` value. */
 export type QuietHoursAllowValue = (typeof QUIET_HOURS_ALLOW_VALUES)[number]
 
-/** Default events still delivered immediately inside quiet hours: a person is waiting. */
-export const DEFAULT_NOTIFY_QUIET_HOURS_ALLOW: readonly QuietHoursAllowValue[] = ['needs-human']
+/**
+ * Default events still delivered immediately inside quiet hours: none.
+ *
+ * human-friendly-notifications/04 removed the old `needs-human` exception: a
+ * night decision is not more urgent than being left alone until the morning
+ * digest, and the spec says every notification kind obeys quiet hours. The
+ * `allow` key stays available for a chat that explicitly wants an exception.
+ */
+export const DEFAULT_NOTIFY_QUIET_HOURS_ALLOW: readonly QuietHoursAllowValue[] = []
 
 /** Coalescing-window settings (progress-notify/03). */
 export interface NotificationCoalesceConfig {
@@ -134,7 +179,7 @@ export interface NotificationQuietHoursConfig {
   start: string
   /** Local end time (`HH:MM`), exclusive. */
   end: string
-  /** Event kinds still delivered immediately inside the window. */
+  /** Event kinds still delivered immediately inside the window; empty by default. */
   allow: QuietHoursAllowValue[]
   /**
    * Local time the overnight digest is sent. Omitted means `end`: the policy
@@ -148,11 +193,43 @@ export interface NotificationQuietHoursConfig {
 }
 
 /**
+ * Outbound notification transport settings (needs-human-notifications/05).
+ *
+ * `lark-cli` is the default and required path: the official CLI is called
+ * through the Host's `ctx.subprocess` as an already logged-in bot, without
+ * `habo-assistant`, a gateway tool or a Session binding. `tool` keeps the old
+ * `feishu_send_to_chat` gateway transport as an explicit opt-in fallback.
+ *
+ * `chatAllowlist` is fail closed: an empty list, or a chat id that is not in
+ * it, never invokes `lark-cli` and therefore sends nothing.
+ */
+export interface NotificationLarkCliConfig {
+  /** `lark-cli` (default) or the explicit-opt-in `tool` fallback. */
+  transport: NotifyLarkCliTransport
+  /** Executable name or absolute path of lark-cli. */
+  command: string
+  /** Optional lark-cli profile; empty means no `--profile` flag. */
+  profile: string
+  /** Chat ids the bot may post to; empty means fail closed. */
+  chatAllowlist: string[]
+  /**
+   * Run the persistent `lark-cli event consume card.action.trigger --as bot`
+   * consumer and send `run.needs-human` as an interactive card with buttons.
+   * Default false: the 04 Markdown text with 1/2/3 options is sent instead.
+   * Requires the Feishu app to have subscribed and published
+   * `card.action.trigger`; without that the consumer reports its error and the
+   * sender automatically falls back to Markdown.
+   */
+  cardCallbacks: boolean
+}
+
+/**
  * Progress-notification policy settings.
  *
  * Ticket 03 owns the coalescing window and the token bucket; ticket 05 extends
- * the same section with `quietHours`. Every value is Config-overridable so the
- * defaults below can be tuned without changing code.
+ * the same section with `quietHours`. needs-human-notifications/05 adds the
+ * `larkCli` transport block. Every value is Config-overridable so the defaults
+ * below can be tuned without changing code.
  */
 export interface NotifyConfig {
   coalesce: NotificationCoalesceConfig
@@ -160,7 +237,21 @@ export interface NotifyConfig {
   quietHours: NotificationQuietHoursConfig
 }
 
-/** Spec defaults for the notification policy. */
+/** The plugin's validated `Config.notify`: the schema always fills `larkCli`. */
+export interface ConfiguredNotifyConfig extends NotifyConfig {
+  larkCli: NotificationLarkCliConfig
+}
+
+/** Spec defaults for the lark-cli transport block. */
+export const DEFAULT_NOTIFY_LARK_CLI_CONFIG: NotificationLarkCliConfig = {
+  transport: DEFAULT_NOTIFY_LARK_CLI_TRANSPORT,
+  command: DEFAULT_NOTIFY_LARK_CLI_COMMAND,
+  profile: DEFAULT_NOTIFY_LARK_CLI_PROFILE,
+  chatAllowlist: [],
+  cardCallbacks: DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS,
+}
+
+/** Spec defaults for the notification policy (coalescing, bucket, quiet hours). */
 export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   coalesce: {
     windowMs: DEFAULT_NOTIFY_COALESCE_WINDOW_MS,
@@ -179,6 +270,12 @@ export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
     timeZone: DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE,
     perChat: {},
   },
+}
+
+/** Defaults for the plugin's full `Config.notify`: the policy plus the lark-cli transport. */
+export const DEFAULT_NOTIFY_SETTINGS: ConfiguredNotifyConfig = {
+  ...DEFAULT_NOTIFY_CONFIG,
+  larkCli: DEFAULT_NOTIFY_LARK_CLI_CONFIG,
 }
 
 /**
@@ -240,8 +337,8 @@ export interface Config {
   }
   /** Post-integration full verification from plugin Config, per repository slot. */
   verify: VerificationConfig
-  /** Progress-notification coalescing, rate limiting and quiet hours (tickets 03/05). */
-  notify: NotifyConfig
+  /** Progress-notification coalescing, rate limiting, quiet hours and transport (tickets 03/05). */
+  notify: ConfiguredNotifyConfig
   /** rtk rewrite hook installed through the Host process's BASH_ENV. */
   rtk: RtkConfig
 }
@@ -282,6 +379,19 @@ const quietHoursSchema = z.object({
   timeZone: timeZoneSchema.default(DEFAULT_NOTIFY_QUIET_HOURS_TIME_ZONE),
   perChat: z.dict(quietHoursChatSchema).default({}),
 }).default(DEFAULT_NOTIFY_CONFIG.quietHours)
+
+/**
+ * Outbound transport block: lark-cli by default, with an explicit `tool`
+ * opt-in fallback. `chatAllowlist` defaults to an empty list and is fail
+ * closed; a blank `command` falls back to the default executable name.
+ */
+const larkCliSchema = z.object({
+  transport: z.union([...NOTIFY_LARK_CLI_TRANSPORTS]).default(DEFAULT_NOTIFY_LARK_CLI_TRANSPORT),
+  command: z.string().default(DEFAULT_NOTIFY_LARK_CLI_COMMAND),
+  profile: z.string().default(DEFAULT_NOTIFY_LARK_CLI_PROFILE),
+  chatAllowlist: z.array(z.string()).default([]),
+  cardCallbacks: z.boolean().default(DEFAULT_NOTIFY_LARK_CLI_CARD_CALLBACKS),
+}).default(DEFAULT_NOTIFY_LARK_CLI_CONFIG)
 
 /**
  * Official schema for the plugin's configuration row.
@@ -335,7 +445,8 @@ export const Config: z<Config> = z.object({
       refillMs: DEFAULT_NOTIFY_BUCKET_REFILL_MS,
     }),
     quietHours: quietHoursSchema,
-  }).default(DEFAULT_NOTIFY_CONFIG),
+    larkCli: larkCliSchema,
+  }).default(DEFAULT_NOTIFY_SETTINGS),
   rtk: z.object({
     enabled: z.boolean().default(true),
   }).default({ enabled: true }),

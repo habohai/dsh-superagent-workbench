@@ -18,6 +18,15 @@
  * A `major` request never enters an execution queue. It additionally surfaces
  * as a need_you row marked as needing approval; only a human approval lets the
  * Domain Lead settle it and act on it.
+ *
+ * A major request may also carry the controller's written human-facing text
+ * (human-friendly-notifications/06): one plain-language title plus exactly four
+ * lines (what you need to decide / why this needs you now / my recommendation /
+ * how you can reply). That is the only thing the human notification of an open
+ * major request renders; `phenomenon` / `evidence` are never used as a
+ * substitute, so a request without a complete block produces no message at all.
+ * The block is optional for every request (a routine request never notifies),
+ * and `human.version` bumps only when one of the five written values changes.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -95,6 +104,37 @@ export interface RepairRequestActor {
   sessionId: string
 }
 
+/** Longest plain-language title accepted for one repair request's human text. */
+export const REPAIR_REQUEST_HUMAN_TITLE_LIMIT = 120
+
+/** Longest single line accepted for each of the four written lines. */
+export const REPAIR_REQUEST_HUMAN_LINE_LIMIT = 600
+
+/**
+ * The human-facing text a repair request may carry
+ * (human-friendly-notifications/06).
+ *
+ * It is written by the Portfolio Controller, never derived from `phenomenon` or
+ * `evidence`: one plain-language title plus exactly four lines. The title and
+ * lines are the entire body of the human notification of an open `major`
+ * request, so no internal directory, ticket id, Worker id, UUID, raw error or
+ * tool name has to be hidden from them.
+ */
+export interface RepairRequestHumanText {
+  /** Human-readable title; the notification heading. */
+  title: string
+  /** Line 1: what the person must decide. */
+  decide: string
+  /** Line 2: why this needs the person now. */
+  whyNow: string
+  /** Line 3: the controller's recommendation. */
+  recommendation: string
+  /** Line 4: how the person can reply (at most three options). */
+  howToReply: string
+  /** Starts at 1; increments only when one of the five written values changes. */
+  version: number
+}
+
 /** One structured repair request. */
 export interface RepairRequest {
   /** Stable id, also the key in `requests`. */
@@ -136,6 +176,12 @@ export interface RepairRequest {
    * write scope. Absent means unknown and is read as an empty list.
    */
   files?: string[]
+  /**
+   * The controller's written human-facing title and four lines. Absent means
+   * the request carries no human text, so an open `major` request produces no
+   * human notification (a routine request never does, with or without it).
+   */
+  human?: RepairRequestHumanText
   /**
    * Ticket id or check name this class of problem was converted into, filled by
    * the Domain Lead when settling. Absent means "not yet governed": any
@@ -311,8 +357,26 @@ export interface CreateRepairRequestInput {
   cause?: string
   /** Files or modules involved; an explicit empty list is legal. */
   files?: string[]
+  /**
+   * Optional human-facing title + four lines
+   * (human-friendly-notifications/06). The five values are required together
+   * and are never inferred from `phenomenon` / `evidence`. Omitting the whole
+   * block is legal for every risk tier; only an open `major` request that has
+   * it produces a human notification, and a routine request never notifies.
+   */
+  human?: RepairRequestHumanTextInput
   actor: RepairRequestActor
   now?: number
+}
+
+/** Raw written values supplied by the controller for one repair request. */
+export interface RepairRequestHumanTextInput {
+  /** The five values are all-or-nothing; a missing one is refused readably. */
+  title: string | undefined
+  decide: string | undefined
+  whyNow: string | undefined
+  recommendation: string | undefined
+  howToReply: string | undefined
 }
 
 /** Result of creating or refreshing one repair request. */
@@ -331,6 +395,127 @@ function assertOpenWriter(actor: RepairRequestActor): void {
     )
   }
   requireText(actor.sessionId, 'requestedBy')
+}
+
+/**
+ * Validate one written value of a repair request's human notification.
+ * @param value - raw value supplied by the caller.
+ * @param field - readable field name used in the refusal.
+ * @param limit - maximum number of characters.
+ * @returns the trimmed single line.
+ */
+function requireHumanLine(value: unknown, field: string, limit: number): string {
+  if (typeof value !== 'string') {
+    throw new RepairRequestError(
+      'invalid-request',
+      `A repair request's human notification requires ${field}: write humanTitle, humanDecide, humanWhyNow, `
+        + 'humanRecommendation and humanHowToReply together.',
+    )
+  }
+  const text = value.trim()
+  if (text === '') {
+    throw new RepairRequestError(
+      'invalid-request',
+      `A repair request's human notification requires a non-empty ${field}.`,
+    )
+  }
+  if (/[\r\n]/u.test(text)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `The ${field} of a repair request's human notification must be one line; the message is a title plus `
+        + 'four lines.',
+    )
+  }
+  if (Array.from(text).length > limit) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `The ${field} of a repair request's human notification is longer than ${limit} characters.`,
+      { field, limit },
+    )
+  }
+  return text
+}
+
+/**
+ * Normalize the written title and four lines of one repair request.
+ *
+ * The version starts at 1 and increments only when one of the five values
+ * changes, so re-writing the same text never re-notifies while a real update
+ * notifies exactly once more.
+ * @param input - the five written values.
+ * @param existing - the block already stored on an open request, when there is one.
+ * @returns the validated block with its version.
+ */
+export function normalizeRepairRequestHuman(
+  input: RepairRequestHumanTextInput,
+  existing?: RepairRequestHumanText,
+): RepairRequestHumanText {
+  const title = requireHumanLine(input.title, 'humanTitle', REPAIR_REQUEST_HUMAN_TITLE_LIMIT)
+  const decide = requireHumanLine(input.decide, 'humanDecide', REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const whyNow = requireHumanLine(input.whyNow, 'humanWhyNow', REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const recommendation = requireHumanLine(
+    input.recommendation,
+    'humanRecommendation',
+    REPAIR_REQUEST_HUMAN_LINE_LIMIT,
+  )
+  const howToReply = requireHumanLine(input.howToReply, 'humanHowToReply', REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const text = { title, decide, whyNow, recommendation, howToReply }
+  if (existing === undefined) return { ...text, version: 1 }
+  const changed = existing.title !== title
+    || existing.decide !== decide
+    || existing.whyNow !== whyNow
+    || existing.recommendation !== recommendation
+    || existing.howToReply !== howToReply
+  return { ...text, version: changed ? existing.version + 1 : existing.version }
+}
+
+/**
+ * Read one stored human block without ever throwing.
+ *
+ * A missing or incomplete block means "no human text": the observation then
+ * produces no message at all. A hand-edited short line is therefore dropped
+ * instead of being reported with a partial, possibly technical excerpt.
+ * @param value - stored value.
+ * @returns the complete block, or undefined.
+ */
+function readStoredHumanText(value: unknown): RepairRequestHumanText | undefined {
+  if (!isRecord(value)) return undefined
+  const title = storedHumanLine(value.title, REPAIR_REQUEST_HUMAN_TITLE_LIMIT)
+  const decide = storedHumanLine(value.decide, REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const whyNow = storedHumanLine(value.whyNow, REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const recommendation = storedHumanLine(value.recommendation, REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const howToReply = storedHumanLine(value.howToReply, REPAIR_REQUEST_HUMAN_LINE_LIMIT)
+  const version = value.version
+  if (title === undefined
+    || decide === undefined
+    || whyNow === undefined
+    || recommendation === undefined
+    || howToReply === undefined
+    || typeof version !== 'number'
+    || !Number.isInteger(version)
+    || version < 1) {
+    return undefined
+  }
+  return { title, decide, whyNow, recommendation, howToReply, version }
+}
+
+function storedHumanLine(value: unknown, limit: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.replace(/\s+/gu, ' ').trim()
+  return text === '' || Array.from(text).length > limit ? undefined : text
+}
+
+/**
+ * The complete human-facing text of one repair request, when it has one.
+ *
+ * This is the read side the notification observer uses: it never falls back to
+ * `phenomenon`, `evidence` or any other technical field, so a `major` request
+ * without a written block can never produce a notification with a raw excerpt.
+ * @param request - a stored repair request.
+ * @returns the written block, or undefined when the request has none.
+ */
+export function readRepairRequestHuman(request: RepairRequest): RepairRequestHumanText | undefined {
+  return readStoredHumanText(request.human)
 }
 
 /**
@@ -376,11 +561,18 @@ export function requestRepair(
     // request never silently erases a classification a person supplied.
     if (input.cause !== undefined) existing.cause = cause
     if (input.files !== undefined) existing.files = files
+    // Human text follows the same rule: an omitted block keeps the stored one
+    // (so a routine refresh never erases the title a person is reading), while
+    // a supplied block is validated and versioned against what is stored.
+    if (input.human !== undefined) {
+      existing.human = normalizeRepairRequestHuman(input.human, existing.human)
+    }
     // Risk is not part of the dedupe key. Never let a major request be hidden
     // behind an earlier routine row: escalation is safe, downgrade is not.
     if (risk === 'major' && existing.risk === 'routine') existing.risk = 'major'
     return { request: existing, created: false }
   }
+  const human = input.human === undefined ? undefined : normalizeRepairRequestHuman(input.human)
   const request: RepairRequest = {
     id: randomUUID(),
     workspace,
@@ -396,6 +588,7 @@ export function requestRepair(
     requestedBy: input.actor.sessionId,
     cause,
     files,
+    ...(human === undefined ? {} : { human }),
   }
   state.requests[request.id] = request
   return { request, created: true }
@@ -848,6 +1041,12 @@ export class RepairRequestStore {
       const convertedTo = readConvertedTo(stored.convertedTo)
       if (convertedTo === undefined) delete request.convertedTo
       else request.convertedTo = convertedTo
+      // The written human block is optional and read forgivingly: an
+      // incomplete hand-edited block means "no human text" (so no message is
+      // produced) instead of making the whole ledger unreadable.
+      const human = readStoredHumanText(stored.human)
+      if (human === undefined) delete request.human
+      else request.human = human
       requests[id] = request
     }
     return { version: 1, requests }

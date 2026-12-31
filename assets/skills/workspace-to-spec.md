@@ -81,38 +81,34 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
      ## 关键路径
 
      - spec: [spec.md](spec.md)
-     - issues: [issues/](issues/)
-     - context: [context/](context/)
 
      ## 当前状态
 
-     - <spec 的 Status 与票的 Status / Execution>
+     - spec: Status <spec 的 Status>；票与执行状态以 Host 投影为准。
 
      ## 验证要求
 
-     - <spec Testing Decisions 与票的 **Verify:** 行>
-
-     ## 详情
-
-     - [spec.md](spec.md) · [issues/](issues/) · [context/](context/)
+     - <spec 的 Testing Decisions；有票的 **Verify:** 补充要求时一并列出>
      ```
 
+   - Add `- issues: [issues/](issues/)` and `- context: [context/](context/)` to 关键路径 only when those directories already exist when the draft is written. Never write `待补` or any placeholder path into AGENTS.md.
    - With a spec, take the one-line goal from its `Problem Statement` /
      `Solution`; take the confirmed decisions and non-goals from
-     `## 决策 / 非目标` and `## Out of Scope`; take the current state from the
-     spec's `Status` line and the tickets; take the verification requirement
-     from `Testing Decisions` and each ticket's `**Verify:**` line.
+     `## 决策 / 非目标` and `## Out of Scope`; take the status from the spec's
+     `Status` line; do not copy ticket `Status` / `Execution` or run state into
+     this file; take the verification requirement from `Testing Decisions` and
+     include any existing ticket `**Verify:**` lines that add requirements.
    - When the feature has no usable spec (no `.scratch/<feature>/spec.md`, or
      only a `待补` skeleton — for example only `.scratch/<feature>/issues/`
      tickets exist), do not skip the file and do not write a placeholder-only
      file: summarize the existing tickets — their titles,
      `**What to build:**`, `Status`, `Blocked by`, and `Execution` — into the
      draft instead.
-   - Anything the spec and tickets do not support is written as `待补`.
-     Never turn an open question, a recommendation, or your own guess into a
-     confirmed decision. List the three key paths as relative links; when one
-     does not exist yet, write `待补` for it. Trim bullet lists, not facts, to
-     stay within the budget, and point to `spec.md` for the detail.
+   - The spec's `待补` convention applies only to the spec. In this AGENTS.md
+     draft, omit any point the spec and tickets cannot support instead of
+     writing `待补`. Never turn an open question, a recommendation, or your own
+     guess into a confirmed decision. Trim bullet lists, not facts, to stay
+     within the budget, and point to `spec.md` for the detail.
 6. Stop after the spec and its AGENTS.md draft. Do not create tickets, dispatch
    Workers, start a run, or record Context decisions here. Report the spec
    path, the AGENTS.md draft path (or that the existing file was kept), and

@@ -21,6 +21,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   emitText,
   emitToolCall,
   runPlan,
@@ -161,12 +163,12 @@ function allText(options) {
 }
 
 function userWakes(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText(message).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function grantIdOf(options) {
-  return /"grantId": "([^"]+)"/u.exec(allText(options))?.[1]
+  const wake = integrationWakeMessagesOf(options).at(-1)
+  return wake === undefined ? undefined : integrationWakeGrantId(wake)
 }
 
 function lastToolMessageText(options) {
@@ -254,8 +256,7 @@ function resumableDirector(state, worker) {
     },
     orchestrator: async function* (options) {
       const messages = options.messages ?? []
-      if (messages.some(message => message.role === 'user'
-        && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
         if (!state.reviewRecorded) {
           state.reviewRecorded = true
           yield* emitToolCall(REVIEW_TOOL, {
@@ -281,7 +282,7 @@ function resumableDirector(state, worker) {
         return
       }
       if (state.starts.length === 0) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         state.starts.push(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
@@ -476,7 +477,7 @@ process.exit(0)
         if (allText(options).includes('Superagent Run Orchestrator')) {
           if (!firstStarted) {
             firstStarted = true
-            const grant = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+            const grant = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
             assert.ok(grant, 'the orchestrator prompt names its grant')
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: grant })
             return
@@ -574,8 +575,7 @@ process.exit(0)
         }
         if (allText(options).includes('Superagent Run Orchestrator')) {
           const messages = options.messages ?? []
-          if (messages.some(message => message.role === 'user'
-            && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+          if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
             if (!reviewRecorded) {
               reviewRecorded = true
               yield* emitToolCall(REVIEW_TOOL, {
@@ -601,7 +601,7 @@ process.exit(0)
           }
           if (startCalls === 0 && !allText(options).includes('"action": "start"')) {
             startCalls += 1
-            const grant = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+            const grant = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: grant })
             return
           }
@@ -723,7 +723,7 @@ process.exit(0)
         if (allText(options).includes('Superagent Run Orchestrator')) {
           if (!firstStarted) {
             firstStarted = true
-            const grant = /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
+            const grant = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(allText(options))?.[1]
             assert.ok(grant, 'the orchestrator prompt names its grant')
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: grant })
             return
@@ -828,8 +828,10 @@ process.exit(0)
         }
         if (allText(options).includes('Superagent Run Orchestrator')) {
           const messages = options.messages ?? []
-          const restartWake = messages.filter(message => message.role === 'user'
-            && messageText(message).includes('Host restarted while the Superagent run'))
+          const restartWake = messages.filter(message => {
+            const card = notificationCardOf(message)
+            return card?.k === 'orchestrator-integration-wake' && Array.isArray(card.a?.rq)
+          })
           if (!wakeHandled && restartWake.length > 0) {
             wakeHandled = true
             seen.push(...restartWake.map(message => messageText(message)))
@@ -855,13 +857,17 @@ process.exit(0)
       agentOptions: { provider, model: 'fake-model' },
     })
     try {
-      await waitUntil(() => seen.some(text => text.includes('Host restarted while the Superagent run')),
+      await waitUntil(() => seen.some(text => text.includes('The Host restarted while feature')),
         'the startup scan to re-send the wake after the restart')
-      const wake = seen.find(text => text.includes('Host restarted while the Superagent run'))
-      assert.match(wake, /waiting-integration/u)
-      assert.ok(wake.includes(grantId), 'the re-sent wake names the same run grant')
-      assert.match(wake, /Call superagent_run with \{"action": "start", "grantId"/u)
-      assert.match(wake, /no longer pending|No integration queue request is pending/u)
+      const wake = seen.find(text => text.includes('The Host restarted while feature'))
+      const wakeCard = JSON.parse(wake.slice(wake.lastIndexOf('{"v":1')).trim())
+      assert.equal(wakeCard.k, 'orchestrator-integration-wake')
+      assert.equal(wakeCard.a.g, grantId, 'the re-sent wake names the same run grant')
+      assert.match(wakeCard.p, /waiting-integration/u)
+      assert.match(wakeCard.n, /superagent_run/u)
+      assert.match(wakeCard.n, /same grant/u)
+      assert.match(wakeCard.p, /no longer pending/u, 'the wake names the request(s) that are no longer pending')
+      assert.deepEqual(wakeCard.a.rq, [target.id], 'the wake names the terminal request it was waiting for')
       // The woken orchestrator calls start under the same grant; the terminal
       // (blocked) integration result then ends the resumed run as stopped.
       await waitUntil(async () => (await new secondRun.WorkspaceRunStore().read()).runs[runKey]?.status === 'stopped',
@@ -1093,6 +1099,87 @@ test('the waiting-integration tick self-heals a queued integrate request whose p
   assert.equal(settled.status, 'done')
   assert.equal(settled.attempts, 1, 'the self-healed request was claimed exactly once')
   realQueue.stop()
+})
+
+test('the waiting-integration recovery scan re-arms a queued request without an active waiter or pump', async () => {
+  const workspace = join(host.home, `recovery-scan-self-heal-${Date.now()}`)
+  const feature = 'demo'
+  const runKey = runModule.workspaceRunStateKey(workspace, feature)
+  const requestId = `req-recovery-scan-${Date.now()}`
+  const at = new Date().toISOString()
+  await new queueModule.IntegrationQueueStore().run((state) => {
+    state.workspaces[workspace] = {
+      requests: [{
+        id: requestId,
+        kind: 'verify',
+        workspace,
+        feature,
+        task: 'demo/01',
+        submitter: 's-recovery-seed',
+        status: 'queued',
+        attempts: 0,
+        result: null,
+        createdAt: at,
+        updatedAt: at,
+      }],
+    }
+  })
+  await new runModule.WorkspaceRunStore().run((state) => {
+    state.runs[runKey] = {
+      workspace,
+      feature,
+      planningSessionId: 'recovery-scan-planner',
+      owner: 'recovery-scan-orchestrator',
+      grantId: 'grant-recovery-scan',
+      status: 'waiting-integration',
+      startedAt: at,
+      updatedAt: at,
+      heartbeatAt: at,
+      heartbeatCount: 0,
+      maxConcurrent: 1,
+      tasks: {},
+      plan: [],
+      progress: {
+        dispatchedTaskIds: [],
+        completedTaskIds: [],
+        stoppedTaskIds: [],
+        contextRecordIds: [],
+        warnings: [],
+        tasks: {},
+        attempts: {},
+        launched: [],
+        closeoutRepos: [],
+        pending: [{ requestId, purpose: 'verify', taskId: 'demo/01' }],
+        verificationTaskIds: [],
+        closeoutVerifiedRepos: [],
+        wokenRequestIds: [],
+      },
+    }
+  })
+  let dummy
+  try {
+    // The persisted request has no in-memory pump and no blocked waiter owns
+    // the run (as after a Host restart): creating any Session fires the
+    // global agent/created recovery scan.
+    dummy = await ctx.agents.create({
+      sessionId: `recovery-scan-dummy-${Date.now()}`,
+      meta: { cwd: host.home },
+      agentOptions: { provider: 'recovery-scan-unused', model: 'fake-model' },
+    })
+    await waitUntil(async () => {
+      const request = ((await new queueModule.IntegrationQueueStore().read())
+        .workspaces[workspace]?.requests ?? []).find(candidate => candidate.id === requestId)
+      return request !== undefined && ['done', 'blocked', 'failed'].includes(request.status)
+    }, 'the recovery scan to re-arm the queued request consumer')
+    const settled = ((await new queueModule.IntegrationQueueStore().read())
+      .workspaces[workspace]?.requests ?? []).find(candidate => candidate.id === requestId)
+    assert.equal(settled?.attempts, 1, 'the scan re-armed the lane consumer and the request was claimed exactly once')
+  } finally {
+    await dummy?.dispose()
+    await new runModule.WorkspaceRunStore().run((state) => {
+      delete state.runs[runKey]
+    })
+  }
 })
 
 test('a failed integrate stops the run after one request and does not requeue the review ticket', async () => {

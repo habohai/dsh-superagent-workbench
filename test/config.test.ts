@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { Config, DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
+import { Config, DEFAULT_NOTIFY_CONFIG, DEFAULT_NOTIFY_SETTINGS } from '../src/config.js'
 import type { QuietHoursAllowValue } from '../src/config.js'
 import { normalizeQuietHoursConfig } from '../src/notification-quiet-hours.js'
 
@@ -21,6 +21,7 @@ const validate = Config as unknown as (value: unknown) => {
       timeZone: string
       perChat: Record<string, { enabled?: boolean; start?: string; end?: string; allow?: QuietHoursAllowValue[] }>
     }
+    larkCli: { transport: string; command: string; profile: string; chatAllowlist: string[]; cardCallbacks: boolean }
   }
   rtk: { enabled: boolean }
 }
@@ -32,7 +33,7 @@ describe('Config', () => {
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
-      notify: DEFAULT_NOTIFY_CONFIG,
+      notify: DEFAULT_NOTIFY_SETTINGS,
       rtk: { enabled: true },
     })
   })
@@ -63,7 +64,7 @@ describe('Config', () => {
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
-      notify: DEFAULT_NOTIFY_CONFIG,
+      notify: DEFAULT_NOTIFY_SETTINGS,
       rtk: { enabled: true },
     })
   })
@@ -182,24 +183,24 @@ describe('Config', () => {
 
   test('defaults the coalescing window to ten minutes and the bucket to six per hour', () => {
     const notify = validate({}).notify
-    assert.deepEqual(notify, DEFAULT_NOTIFY_CONFIG)
+    assert.deepEqual(notify, DEFAULT_NOTIFY_SETTINGS)
     assert.equal(notify.coalesce.windowMs, 600_000)
     assert.equal(notify.coalesce.maxEvents, 10)
     assert.equal(notify.bucket.capacity, 6)
     assert.equal(notify.bucket.refillMs, 600_000)
   })
 
-  test('defaults quiet hours to 22:00-08:00 Asia/Shanghai with only needs-human allowed', () => {
+  test('defaults quiet hours to 22:00-08:00 Asia/Shanghai with nothing allowed through', () => {
     const quietHours = validate({}).notify.quietHours
     assert.deepEqual(quietHours, {
       enabled: true,
       start: '22:00',
       end: '08:00',
-      allow: ['needs-human'],
+      allow: [],
       digestAt: '08:00',
       timeZone: 'Asia/Shanghai',
       perChat: {},
-    })
+    }, 'no notification kind bypasses quiet hours by default')
   })
 
   test('accepts notification policy overrides and fills omitted values', () => {
@@ -213,6 +214,7 @@ describe('Config', () => {
       coalesce: { windowMs: 60_000, maxEvents: 10 },
       bucket: { capacity: 3, refillMs: 600_000 },
       quietHours: DEFAULT_NOTIFY_CONFIG.quietHours,
+      larkCli: DEFAULT_NOTIFY_SETTINGS.larkCli,
     })
   })
 
@@ -252,11 +254,11 @@ describe('Config', () => {
     assert.equal(normalizeQuietHoursConfig(quietHours).digestAt, '07:15')
   })
 
-  test('accepts full event-kind spellings in the quiet-hours allow list', () => {
+  test('accepts full event-kind spellings in the quiet-hours allow list, including lifecycle', () => {
     const quietHours = validate({
-      notify: { quietHours: { allow: ['run.needs-human', 'batch.advanced'] } },
+      notify: { quietHours: { allow: ['run.needs-human', 'batch.advanced', 'lifecycle', 'run.lifecycle'] } },
     }).notify.quietHours
-    assert.deepEqual(quietHours.allow, ['run.needs-human', 'batch.advanced'])
+    assert.deepEqual(quietHours.allow, ['run.needs-human', 'batch.advanced', 'lifecycle', 'run.lifecycle'])
   })
 
   test('rejects an invalid notification window, buffer cap or bucket capacity', () => {
@@ -264,6 +266,70 @@ describe('Config', () => {
     assert.throws(() => validate({ notify: { coalesce: { maxEvents: 0 } } }), /notify\.coalesce\.maxEvents/u)
     assert.throws(() => validate({ notify: { bucket: { capacity: 0 } } }), /notify\.bucket\.capacity/u)
     assert.throws(() => validate({ notify: { bucket: { refillMs: 10 } } }), /notify\.bucket\.refillMs/u)
+  })
+
+  test('defaults notifications to the lark-cli transport with a fail-closed allowlist', () => {
+    const larkCli = validate({}).notify.larkCli
+    assert.deepEqual(larkCli, {
+      transport: 'lark-cli',
+      command: 'lark-cli',
+      profile: '',
+      chatAllowlist: [],
+      cardCallbacks: false,
+    })
+    assert.deepEqual(DEFAULT_NOTIFY_SETTINGS.larkCli, larkCli)
+  })
+
+  test('accepts the explicit tool transport, an absolute command, a profile and an allowlist', () => {
+    const larkCli = validate({
+      notify: {
+        larkCli: {
+          transport: 'tool',
+          command: '/opt/homebrew/bin/lark-cli',
+          profile: 'superagent',
+          chatAllowlist: ['oc_f6adabfa6ceb99aaffb23e6c8f4fd8b3', 'oc_second'],
+          cardCallbacks: true,
+        },
+      },
+    }).notify.larkCli
+    assert.deepEqual(larkCli, {
+      transport: 'tool',
+      command: '/opt/homebrew/bin/lark-cli',
+      profile: 'superagent',
+      chatAllowlist: ['oc_f6adabfa6ceb99aaffb23e6c8f4fd8b3', 'oc_second'],
+      cardCallbacks: true,
+    })
+  })
+
+  test('fills omitted lark-cli values from their defaults', () => {
+    assert.deepEqual(validate({ notify: { larkCli: { transport: 'tool' } } }).notify.larkCli, {
+      transport: 'tool',
+      command: 'lark-cli',
+      profile: '',
+      chatAllowlist: [],
+      cardCallbacks: false,
+    })
+    assert.equal(validate({ notify: { larkCli: { command: '/usr/local/bin/lark-cli' } } }).notify.larkCli.transport, 'lark-cli')
+  })
+
+  test('rejects an unknown transport or a non-string allowlist entry', () => {
+    assert.throws(
+      () => validate({ notify: { larkCli: { transport: 'webhook' } } }),
+      /notify\.larkCli\.transport/u,
+    )
+    assert.throws(
+      () => validate({ notify: { larkCli: { chatAllowlist: [42] } } }),
+      /notify\.larkCli\.chatAllowlist/u,
+    )
+  })
+
+  test('cardCallbacks is an explicit boolean, default off', () => {
+    assert.equal(validate({}).notify.larkCli.cardCallbacks, false)
+    assert.equal(validate({ notify: { larkCli: { cardCallbacks: true } } }).notify.larkCli.cardCallbacks, true)
+    assert.throws(
+      () => validate({ notify: { larkCli: { cardCallbacks: 'yes' } } }),
+      /notify\.larkCli\.cardCallbacks/u,
+    )
   })
 
   test('rejects an invalid quiet-hours clock, allow value or time zone', () => {

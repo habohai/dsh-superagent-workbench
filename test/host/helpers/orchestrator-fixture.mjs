@@ -13,7 +13,15 @@ import { pathToFileURL } from 'node:url'
 import { after, before } from 'node:test'
 import { openRealHost } from './host.mjs'
 import { callTool, createWorkbenchWorkspace } from './workspace-fixture.mjs'
-import { emitText, emitToolCall, isWorkerRequest, scriptedWorker, ticketBody } from './workspace-run-script.mjs'
+import {
+  emitText,
+  emitToolCall,
+  integrationWakeGrantId,
+  integrationWakeMessagesOf,
+  isWorkerRequest,
+  scriptedWorker,
+  ticketBody,
+} from './workspace-run-script.mjs'
 
 export const WORKSPACE_TOOL = 'superagent_workspace'
 export const TASK_TOOL = 'superagent_task'
@@ -141,8 +149,7 @@ export function messageText(options) {
 }
 
 export function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 export function lastMessageText(options) {
@@ -254,11 +261,10 @@ export function sameActivationRunDirector(finishGate) {
     },
     orchestrator: async function* (options) {
       const messages = options.messages ?? []
-      const wakeMessages = messages.filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      const wakeMessages = integrationWakeMessagesOf(options)
       if (wakeMessages.length > handledWakes) {
         handledWakes = wakeMessages.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakeMessages.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakeMessages.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return

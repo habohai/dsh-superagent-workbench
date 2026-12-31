@@ -24,12 +24,27 @@ import type {
   TaskView,
 } from '../src/task-operations.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
+import { REVIEWER_READ_ONLY_TOOLS } from '../src/worker-policy.js'
 import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
+import { WORKBENCH_SUBAGENT_AGENT_PRESET } from '../src/orchestrator.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '../src/workspace-run.js'
 import { workspaceRunStateKey } from '../src/workspace-run.js'
 import type { RetroLedger } from '../src/retro-ledger.js'
 import { noReadyTasksStopMessage } from '../src/workspace-run/plan.js'
+import {
+  DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX,
+  DELIVERY_SUMMARY_WAKE_MARKER,
+  DELIVERY_SUMMARY_WAKE_SOURCE_KIND,
+  DeliverySummaryWakeStore,
+  buildDeliverySummaryWakePrompt,
+  createDeliverySummaryWake,
+} from '../src/planning-wakeup.js'
+import type { DeliverySummaryWakeTarget } from '../src/planning-wakeup.js'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { emptyDeliverySummaryState, upsertDeliverySummary } from '../src/delivery-notes.js'
+import type { DeliverySummaryState, DeliverySummaryStore } from '../src/delivery-notes.js'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 
 const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
 
@@ -93,6 +108,57 @@ function draftTask(number: string): TaskView {
     ready: false,
     reasons: ['execution is draft'],
   })
+}
+
+/** The retired generic finalisation wording that the closeout must not use. */
+const OLD_FINALISATION_WORDING = /OK to finalise|explicit yes|after human approval|explicitly approves|explicitly says they are OK/i
+
+/**
+ * Assert one closeout `nextActions` entry states the marked explicit decision
+ * question for finalising drafts: the tickets it lists, the two options, the
+ * non-consent cases, the draft-only transition's separation from run
+ * authorization, and the persistent-decision entry that stays separate.
+ */
+function assertMarkedFinalisationGuidance(action: string, ticketIds: readonly string[], label: string): void {
+  assert.ok(action.includes('ask_user_question'), `${label}: names the native ask_user_question`)
+  assert.ok(action.includes('[DL-DECISION]'), `${label}: names the canonical [DL-DECISION] marker`)
+  assert.match(action, /accepted localized marker at the start of the header/, `${label}: accepts a localized marker`)
+  for (const id of ticketIds) {
+    assert.ok(action.includes(id), `${label}: lists the ticket ${id} to finalise`)
+  }
+  assert.ok(action.includes('「定稿」'), `${label}: offers the explicit 「定稿」 choice`)
+  assert.ok(action.includes('「先放着」'), `${label}: offers the 「先放着」 choice`)
+  assert.match(action, /Only after the human explicitly selects or answers 「定稿」/, `${label}: requires an explicit 「定稿」`)
+  assert.match(action, /superagent_task action set_execution/, `${label}: names the set_execution transition`)
+  assert.match(action, /state pending/, `${label}: moves the listed tickets to pending`)
+  assert.match(
+    action,
+    /choosing 「先放着」, silence, a skip, an unanswered or timed-out question, or time passing is not consent/,
+    `${label}: every non-consent case (leave-for-now, silence, skip, timeout, time passing) is named`,
+  )
+  assert.match(action, /stay draft/, `${label}: the tickets stay draft without an explicit 「定稿」`)
+  assert.match(
+    action,
+    /Finalising only moves draft to pending and is separate from run authorization/,
+    `${label}: finalising is only draft -> pending and separate from run authorization`,
+  )
+  assert.match(
+    action,
+    /never includes \/workspace-dispatch, a dispatch choice, or an authorization question/,
+    `${label}: the finalisation question excludes dispatch and authorization`,
+  )
+  assert.match(
+    action,
+    /request_human_decision/,
+    `${label}: persistent human decisions still use request_human_decision`,
+  )
+  assert.match(
+    action,
+    /existing Feishu authorization\/decision cards/,
+    `${label}: persistent human decisions still use the existing cards`,
+  )
+  assert.match(action, /never through the finalisation question/, `${label}: persistent decisions stay out of the finalisation question`)
+  assert.doesNotMatch(action, OLD_FINALISATION_WORDING, `${label}: the retired generic wording is gone`)
 }
 
 function cloneTask(entry: TaskView): TaskView {
@@ -170,6 +236,10 @@ interface Harness {
   runState: WorkspaceRunState
   reviewState: FinalReviewState
   grantState: RunGrantState
+  /** Every delivery-summary wake prompt the review write path delivered. */
+  wakes: SessionPromptRequest[]
+  /** The delivery-summary state the wake reads (a test may seed a record). */
+  summaryState: DeliverySummaryState
 }
 
 async function harness(options: {
@@ -180,6 +250,14 @@ async function harness(options: {
   retroLedger?: RetroLedger
   /** Create `.scratch/demo/spec.md` so the shared Workspace projection sees demo. */
   scratch?: boolean
+  /** Seed the Domain Lead's written delivery summary before the review runs. */
+  deliverySummary?: boolean
+  /** Fake DSH `agentPresets` service; omit it for a preset-less Host. */
+  agentPresets?: unknown
+  /** Fake subagent runtime observing the auxiliary reviewer spawn spec. */
+  subagents?: unknown
+  /** Receives every read-only reviewer policy registration. */
+  reviewerRegistrations?: Array<{ reviewerId: string; allowedTools: readonly string[] }>
 }): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'superagent-final-review-'))
   if (options.scratch === true) {
@@ -243,8 +321,23 @@ async function harness(options: {
       return await mutate(grantState)
     },
   } as unknown as RunGrantStore
+  const wakes: SessionPromptRequest[] = []
+  const summaryState = emptyDeliverySummaryState()
+  if (options.deliverySummary === true) {
+    upsertDeliverySummary(summaryState, {
+      workspace: root,
+      feature: 'demo',
+      title: 'The demo feature is delivered',
+      summary: 'The demo feature now works end to end.',
+      by: 'main',
+    })
+  }
   const operations = createFinalReviewOperations(
-    { get: () => undefined, logger: { warn() {} } } as unknown as Context,
+    {
+      get: (name: string) => (name === 'agentPresets' ? options.agentPresets : undefined),
+      logger: { warn() {} },
+      ...(options.subagents === undefined ? {} : { subagents: options.subagents }),
+    } as unknown as Context,
     {
       workspace: {
         async requireBoundMain() {
@@ -253,7 +346,12 @@ async function harness(options: {
       } as unknown as WorkspaceOperations,
       tasks: tasks.operations as unknown as TaskOperations,
       git: { async run() { return { stdout: '', stderr: '' } } } as unknown as GitRunner,
-      policies: {} as WorkerPolicyRegistry,
+      policies: {
+        registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]) {
+          options.reviewerRegistrations?.push({ reviewerId, allowedTools })
+        },
+        discardReadOnlyReviewer() {},
+      } as unknown as WorkerPolicyRegistry,
       store,
       runStore,
       grants,
@@ -267,9 +365,35 @@ async function harness(options: {
           throw new Error('the review settlement tests never close external issues')
         },
       } as unknown as Pick<ExternalIssueCloseOperations, 'close'>,
+      // The real delivery-summary wake over a temporary journal and a fake
+      // prompt seam: a unit test can assert the exact message and its at-most-
+      // once behaviour without touching the plugin data directory.
+      deliveryWake: createDeliverySummaryWake({
+        workspaces: {
+          async list() {
+            return { workspaces: [{ root, planningSessionId: 'main' }] }
+          },
+        },
+        summaries: {
+          async read() {
+            return summaryState
+          },
+        },
+        runtime: {
+          // The unit harness models a cold Domain Lead: the wake falls back to
+          // the ordinary queued prompt, whose request this test records.
+          followup: () => false,
+          async prompt(request) {
+            wakes.push(request)
+            return {}
+          },
+          warn() {},
+        },
+        store: new DeliverySummaryWakeStore(join(root, 'delivery-summary-wakes.json')),
+      }),
     },
   )
-  return { operations, tasks, root, runState, reviewState, grantState }
+  return { operations, tasks, root, runState, reviewState, grantState, wakes, summaryState }
 }
 
 function agent(): Agent {
@@ -786,10 +910,67 @@ test('a pass review covers the finalised Task set and lists the excluded draft w
       /demo\/06 \(06\) — Task 06: draft; did not take part in this review\./,
       'the closeout names the draft number and says it took no part',
     )
-    assert.ok(
-      result.closeout.nextActions.some(action => /Finalise the draft Tasks \(demo\/06\)/.test(action)),
-      'the closeout keeps the draft as an explicit next action',
+    const draftGuidance = result.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/06)'))
+    assert.ok(draftGuidance, 'the closeout keeps the draft as an explicit next action')
+    assertMarkedFinalisationGuidance(draftGuidance, ['demo/06'], 'leftover draft beside a recorded pass')
+    for (const action of result.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+    }
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a pending draft beside an unfinished finalised Task gets the marked explicit decision guidance', async () => {
+  const h = await harness({
+    tasks: [
+      task({ number: '01', execution: 'pending', eligibility: 'ready', ready: true }),
+      draftTask('02'),
+    ],
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, false)
+    assert.equal(status.reviewable, false)
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/02'])
+    const draftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/02)'))
+    assert.ok(draftGuidance, 'the pending draft is an explicit next action even while other work is unfinished')
+    assertMarkedFinalisationGuidance(draftGuidance, ['demo/02'], 'pending draft beside unfinished work')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no closeout next action uses the retired generic finalisation wording')
+    }
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('review-generated finding Tasks that are still draft get the marked explicit decision guidance', async () => {
+  const h = await harness({
+    tasks: [doneTask('01'), draftTask('02'), draftTask('03')],
+    review: earlierFindingsReview(['01'], ['02', '03']),
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.review?.verdict, 'findings')
+    assert.equal(status.reviewStale, false)
+    assert.equal(status.allDone, true, 'the finalised Task set is still done and integrated')
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/02', 'demo/03'])
+
+    const findingGuidance = status.closeout.nextActions.find(action => action.includes('The new finding Tasks (demo/02, demo/03)'))
+    assert.ok(findingGuidance, 'the findings closeout keeps the finding Tasks as an explicit finalisation action')
+    assertMarkedFinalisationGuidance(findingGuidance, ['demo/02', 'demo/03'], 'finding Tasks still draft')
+    assert.match(
+      findingGuidance,
+      /start as drafts and stay draft until the human explicitly selects or answers 「定稿」/,
+      'the finding Tasks stay draft until an explicit 「定稿」',
     )
+    assert.match(findingGuidance, /record the next overall review cycle before the final PR\/merge/)
+    const findingDraftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise the draft Tasks (demo/02, demo/03)'))
+    assert.ok(findingDraftGuidance, 'the same drafts are listed by the general draft next action')
+    assertMarkedFinalisationGuidance(findingDraftGuidance, ['demo/02', 'demo/03'], 'draft finding Tasks listed as drafts')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no findings closeout next action uses the retired generic wording')
+    }
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
@@ -806,6 +987,12 @@ test('an all-draft feature is refused with no finalised Task tickets, not unfini
     assert.match(status.message, /no finalised Task tickets/)
     assert.doesNotMatch(status.message, /Not done:/, 'nothing is reported as an unfinished Task')
     assert.match(status.message, /Excluded draft Tasks \(2;/)
+    const allDraftGuidance = status.closeout.nextActions.find(action => action.includes('Finalise at least one draft'))
+    assert.ok(allDraftGuidance, 'the all-draft closeout tells the Domain Lead how to finalise at least one draft')
+    assertMarkedFinalisationGuidance(allDraftGuidance, ['demo/01', 'demo/02'], 'all-draft closeout')
+    for (const action of status.closeout.nextActions) {
+      assert.doesNotMatch(action, OLD_FINALISATION_WORDING, 'no all-draft closeout next action uses the retired generic wording')
+    }
 
     await assert.rejects(
       h.operations.record({
@@ -821,6 +1008,7 @@ test('an all-draft feature is refused with no finalised Task tickets, not unfini
         assert.equal(error.code, 'no-finalised-tasks')
         assert.match(error.message, /no finalised Task tickets/)
         assert.doesNotMatch(error.message, /Not done:/, 'the reason is unfinalised, not unfinished')
+        assertMarkedFinalisationGuidance(error.message, ['demo/01', 'demo/02'], 'no-finalised-tasks review refusal')
         assert.deepEqual(error.details.draftTaskIds, ['demo/01', 'demo/02'])
         return true
       },
@@ -1287,4 +1475,382 @@ test('the read-only auxiliary review prompt does not accept all-skipped verifica
   assert.match(prompt, /verdict "findings"/)
   assert.match(prompt, /missing environment or condition/)
   assert.match(prompt, /demo\/01/, 'the prompt still lists the Tasks under review')
+})
+
+function wakeText(request: SessionPromptRequest): string {
+  const block = request.content[0]
+  return block !== undefined && block.type === 'text' ? block.text : ''
+}
+
+test('a pass review asks the bound Domain Lead once for the missing delivery summary', async () => {
+  const h = await harness({ tasks: [doneTask('01'), doneTask('02')] })
+  try {
+    const first = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(first.alreadyRecorded, false)
+    assert.equal(first.review?.verdict, 'pass')
+    assert.equal(h.wakes.length, 1, 'the recorded pass asks the Domain Lead for the delivery text')
+
+    const request = h.wakes[0]!
+    assert.equal(request.sessionId, 'main', 'only the Workspace-bound Domain Lead is prompted')
+    assert.equal(request.mode, 'queue')
+    const text = wakeText(request)
+    assert.equal(text.split('\n')[0], DELIVERY_SUMMARY_WAKE_MARKER)
+    assert.match(text, /superagent_workspace action set-delivery-summary/u)
+    assert.match(text, /feature demo/u)
+    const featureLine = text.split('\n')[1] ?? ''
+    assert.ok(featureLine.startsWith(DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX))
+    assert.deepEqual(JSON.parse(featureLine.slice(DELIVERY_SUMMARY_WAKE_FEATURE_PREFIX.length)), {
+      workspace: h.root,
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    })
+
+    // A repeated review record reaches the wake again, but its durable journal
+    // keeps the same feature / review cycle silent: never a second message.
+    const retry = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(retry.alreadyRecorded, true)
+    assert.equal(h.wakes.length, 1, 'a repeated review record does not wake the Domain Lead again')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('findings, an unfinished Task and an existing delivery summary never ask for delivery text', async () => {
+  const findings = await harness({ tasks: [doneTask('01')] })
+  try {
+    const result = await findings.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'The overall review recorded one gap.',
+      findings: ['The header validation is missing.'],
+    })
+    assert.equal(result.review?.verdict, 'findings')
+    assert.deepEqual(findings.wakes, [], 'a findings verdict is not a delivery completion')
+  } finally {
+    await rm(findings.root, { recursive: true, force: true })
+  }
+
+  const summarised = await harness({ tasks: [doneTask('01')], deliverySummary: true })
+  try {
+    const result = await summarised.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+    assert.deepEqual(summarised.wakes, [], 'a feature that already has a delivery summary is not asked again')
+  } finally {
+    await rm(summarised.root, { recursive: true, force: true })
+  }
+
+  const unfinished = await harness({
+    tasks: [doneTask('01'), task({ number: '02', execution: 'review' })],
+  })
+  try {
+    await assert.rejects(
+      unfinished.operations.record({
+        agent: agent(),
+        feature: 'demo',
+        reviewer: 'code-review',
+        verdict: 'pass',
+        summary: PASS_SUMMARY,
+        findings: [],
+      }),
+      (error: unknown) => error instanceof FinalReviewError && error.code === 'tasks-not-done',
+    )
+    assert.deepEqual(unfinished.wakes, [], 'a review that cannot be recorded asks for nothing')
+  } finally {
+    await rm(unfinished.root, { recursive: true, force: true })
+  }
+})
+
+test('the delivery-summary wake prompts only the Workspace-bound Domain Lead and never repeats after a restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-'))
+  try {
+    const journal = join(root, 'delivery-summary-wakes.json')
+    const summaries = emptyDeliverySummaryState()
+    const prompts: SessionPromptRequest[] = []
+    const workspaces = {
+      async list() {
+        return {
+          workspaces: [
+            { root: '/work/a', planningSessionId: 'dl-a' },
+            { root: '/work/b', planningSessionId: 'dl-b' },
+            { root: '/work/unbound' },
+          ],
+        }
+      },
+    }
+    const build = () => createDeliverySummaryWake({
+      workspaces,
+      summaries: { async read() { return summaries } },
+      runtime: {
+        followup: () => false,
+        async prompt(request: SessionPromptRequest) {
+          prompts.push(request)
+          return {}
+        },
+        warn() {},
+      },
+      store: new DeliverySummaryWakeStore(journal),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+
+    assert.deepEqual(await build().notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0]?.sessionId, 'dl-a', 'the other Workspace Domain Lead is never prompted')
+    assert.equal(wakeText(prompts[0]!), buildDeliverySummaryWakePrompt(target))
+
+    assert.deepEqual(await build().notice(target), { kind: 'duplicate' })
+    // A fresh service instance on the same journal is a Host restart: the same
+    // feature / review cycle is never woken twice, even across processes.
+    assert.deepEqual(await build().notice(target), { kind: 'duplicate' })
+    assert.equal(prompts.length, 1)
+
+    assert.deepEqual(
+      await build().notice({ ...target, cycle: 2 }),
+      { kind: 'delivered', planningSessionId: 'dl-a' },
+    )
+    assert.equal(prompts.length, 2, 'a new review cycle may wake once more')
+
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/b' }),
+      { kind: 'delivered', planningSessionId: 'dl-b' },
+    )
+    assert.equal(prompts.length, 3)
+    assert.equal(prompts[2]?.sessionId, 'dl-b', 'each Workspace wakes its own Domain Lead')
+
+    upsertDeliverySummary(summaries, {
+      workspace: '/work/b',
+      feature: 'demo',
+      title: 'The other feature is delivered',
+      summary: 'The other feature is done.',
+      by: 'dl-b',
+    })
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/b', cycle: 2 }),
+      { kind: 'summary-recorded' },
+    )
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/unbound', cycle: 1 }),
+      { kind: 'skipped', reason: 'no-planning-session' },
+    )
+    assert.deepEqual(
+      await build().notice({ ...target, workspace: '/work/missing', cycle: 1 }),
+      { kind: 'skipped', reason: 'workspace-not-found' },
+    )
+    assert.equal(prompts.length, 3, 'a recorded summary and an unbound Workspace add no message')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed delivery-summary wake is logged and retried instead of being recorded as delivered', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-fail-'))
+  try {
+    const journal = join(root, 'delivery-summary-wakes.json')
+    const prompts: SessionPromptRequest[] = []
+    const warnings: string[] = []
+    let fail = true
+    const wake = createDeliverySummaryWake({
+      workspaces: {
+        async list() {
+          return { workspaces: [{ root: '/work/a', planningSessionId: 'dl-a' }] }
+        },
+      },
+      summaries: { async read() { return emptyDeliverySummaryState() } },
+      runtime: {
+        followup: () => false,
+        async prompt(request: SessionPromptRequest) {
+          if (fail) throw new Error('the Domain Lead Session could not be resumed')
+          prompts.push(request)
+          return {}
+        },
+        warn(message: string) {
+          warnings.push(message)
+        },
+      },
+      store: new DeliverySummaryWakeStore(journal),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+    assert.deepEqual(await wake.notice(target), { kind: 'skipped', reason: 'prompt-failed' })
+    assert.equal(prompts.length, 0)
+    assert.equal(warnings.length, 1, 'the failure is readable, never silent')
+
+    fail = false
+    assert.deepEqual(await wake.notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 1, 'the undelivered wake is retried by the next attempt')
+    assert.deepEqual(await wake.notice(target), { kind: 'duplicate' })
+    assert.equal(prompts.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+function hostMessageText(message: UserMessage): string {
+  return message.content
+    .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+    .map(block => block.text)
+    .join('')
+}
+
+test('a live Domain Lead receives the wake as a Host-authored follow-up turn, not a human prompt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-summary-wake-live-'))
+  try {
+    const messages: Array<{ sessionId: string; message: UserMessage }> = []
+    const prompts: SessionPromptRequest[] = []
+    const wake = createDeliverySummaryWake({
+      workspaces: {
+        async list() {
+          return { workspaces: [{ root: '/work/a', planningSessionId: 'dl-a' }] }
+        },
+      },
+      summaries: { async read() { return emptyDeliverySummaryState() } },
+      runtime: {
+        followup(sessionId: string, message: UserMessage) {
+          messages.push({ sessionId, message })
+          return true
+        },
+        async prompt(request: SessionPromptRequest) {
+          prompts.push(request)
+          return {}
+        },
+        warn() {},
+      },
+      store: new DeliverySummaryWakeStore(join(root, 'delivery-summary-wakes.json')),
+    })
+    const target: DeliverySummaryWakeTarget = {
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+      reviewFile: '.scratch/demo/reviews/code-review.md',
+    }
+    assert.deepEqual(await wake.notice(target), { kind: 'delivered', planningSessionId: 'dl-a' })
+    assert.equal(prompts.length, 0, 'a live Domain Lead needs no cold-resume prompt')
+    assert.equal(messages.length, 1)
+    assert.equal(messages[0]?.sessionId, 'dl-a')
+    assert.equal(messages[0]?.message.role, 'user')
+    assert.deepEqual(messages[0]?.message.source, {
+      kind: DELIVERY_SUMMARY_WAKE_SOURCE_KIND,
+      workspace: '/work/a',
+      feature: 'demo',
+      cycle: 1,
+    }, 'the wake is the plugin source, never a human-issued message')
+    assert.equal(hostMessageText(messages[0]!.message), buildDeliverySummaryWakePrompt(target))
+
+    assert.deepEqual(await wake.notice(target), { kind: 'duplicate' })
+    assert.equal(messages.length, 1, 'a live delivery is journaled exactly once too')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+
+test('the read-only auxiliary reviewer spawns under the workbench preset and keeps its read-only policy', async () => {
+  const activations: Array<Record<string, unknown>> = []
+  const registrations: Array<{ reviewerId: string; allowedTools: readonly string[] }> = []
+  const h = await harness({
+    tasks: [doneTask('01')],
+    agentPresets: { select: async () => 'selected' },
+    reviewerRegistrations: registrations,
+    subagents: {
+      async startActivation(spec: Record<string, unknown>) {
+        activations.push(spec)
+        return {
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{
+              type: 'text',
+              text: JSON.stringify({ verdict: 'pass', summary: PASS_SUMMARY, findings: [] }),
+            }],
+          }),
+          dispose: async () => {},
+        }
+      },
+    },
+  })
+  try {
+    const result = await h.operations.auxiliary({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'aux-review',
+    })
+
+    assert.equal(activations.length, 1, 'exactly one auxiliary reviewer was spawned')
+    const spec = activations[0]!
+    assert.equal(spec.provider, 'spawn', 'the reviewer still uses the official spawn provider')
+    assert.equal(spec.agentPreset, WORKBENCH_SUBAGENT_AGENT_PRESET,
+      'the auxiliary reviewer spawn explicitly selects the CUA-free workbench preset')
+    assert.equal(spec.cwd, h.root, 'the reviewer cwd is still the Workspace root')
+    assert.equal(spec.delivery, 'caller', 'the reviewer result still returns to the caller')
+    assert.deepEqual(registrations, [{
+      reviewerId: String(spec.childId),
+      allowedTools: REVIEWER_READ_ONLY_TOOLS,
+    }], 'the reviewer policy is still restricted to the read-only tools')
+    assert.equal(result.outcome, 'recorded')
+    assert.equal(result.review?.reviewerKind, 'auxiliary-read-only')
+    assert.equal(result.review?.verdict, 'pass')
+    assert.equal(result.review?.reviewer, 'aux-review')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a preset-less Host keeps the inherited auxiliary reviewer composition', async () => {
+  const activations: Array<Record<string, unknown>> = []
+  const h = await harness({
+    tasks: [doneTask('01')],
+    subagents: {
+      async startActivation(spec: Record<string, unknown>) {
+        activations.push(spec)
+        return {
+          result: Promise.resolve({ stopReason: 'completed', output: [] }),
+          dispose: async () => {},
+        }
+      },
+    },
+  })
+  try {
+    const result = await h.operations.auxiliary({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'aux-review',
+    })
+    assert.equal(activations.length, 1)
+    assert.equal('agentPreset' in activations[0]!, false,
+      'without an agentPresets service the auxiliary spawn spec carries no agentPreset field')
+    assert.equal(result.outcome, 'invalid-report')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
 })

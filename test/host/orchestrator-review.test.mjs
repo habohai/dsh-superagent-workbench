@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { before, test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  deferred,
+  latestNotificationGrantId,
+deferred,
   emitReport,
   emitText,
   emitToolCall,
   report,
+  integrationWakeGrantId,
+  integrationWakeMessagesOf,
+  notificationCardOf,
+  notificationCardsOf,
   runPlan,
   scriptedWorker,
   ticketBody,
@@ -37,6 +43,68 @@ import {
 } from './helpers/orchestrator-fixture.mjs'
 
 
+/**
+ * The shared fixture mounts the plugin module directly instead of loading the
+ * package bundle, so its `cordis.patch.yml` rows are not applied. Install the
+ * real preset registry and the real preset declaration from that patch here,
+ * exactly as the profile loader would: every Worker and auxiliary reviewer
+ * spawn in this file then selects the workbench preset.
+ */
+before(async () => {
+  // node:test runs sibling top-level before hooks concurrently, so wait for
+  // the shared fixture hook to finish loading the Host and mounting plugin.
+  while (host === undefined || ctx === undefined || orchestratorModule === undefined) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const yaml = await import(pathToFileURL(join(host.install, '..', '..', 'js-yaml', 'dist', 'js-yaml.mjs')).href)
+  // The profile loader evaluates `!!js` tags; this test only needs the raw
+  // expressions for static assertions and evaluates the platform conditionals
+  // before mounting the declaration below.
+  const jsTag = new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: data => data })
+  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'), {
+    schema: yaml.DEFAULT_SCHEMA.extend([jsTag]),
+  })
+  const row = patch
+    .flatMap(entry => Array.isArray(entry.insert) ? entry.insert : [])
+    .find(entry => entry.id === 'preset-superagent-workbench-subagent')
+  assert.ok(row, 'the bundle patch declares the workbench child preset')
+  // Web/Desktop disable the host-plane coding tool rows and mount them per
+  // preset. Each listed plugin owns both the tools and the prompt section that
+  // teaches the model to call them; without these rows a Worker sees only the
+  // Host's superagent_* tools and answers with raw DSML text instead of calls.
+  const providerNames = new Set(row.config.plugins.map(entry => entry.name))
+  for (const name of [
+    '@deepseek-ai/dsh-tool-bash',
+    '@deepseek-ai/dsh-tool-pwsh',
+    '@deepseek-ai/dsh-tool-fs',
+    '@deepseek-ai/dsh-tool-fs-search',
+    '@deepseek-ai/dsh-skill-filesystem',
+    '@deepseek-ai/dsh-tool-skill',
+  ]) {
+    assert.ok(providerNames.has(name), `the workbench preset mounts ${name} for its coding tools and prompt section`)
+  }
+  row.config.plugins = row.config.plugins.map(entry => {
+    const plugin = { ...entry }
+    if (typeof plugin.disabled === 'string') {
+      plugin.disabled = Boolean(new Function('process', `return (${plugin.disabled})`)(process))
+    }
+    if (plugin.name === '@deepseek-ai/dsh-skill-filesystem') {
+      const { customSkillDirs: _customSkillDirs, ...config } = plugin.config ?? {}
+      plugin.config = config
+    }
+    return plugin
+  })
+  const { default: Registry } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset-registry', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(Registry, {})
+  const { default: AgentPreset } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(AgentPreset, row.config)
+  assert.equal(ctx.get('agentPresets') !== undefined, true, 'the real preset registry serves the Host')
+})
+
 /** Host-delivered orchestrator report messages in one Session log. */
 function hostOrchestratorReports(agent) {
   return agent.session.snapshotEvents()
@@ -57,8 +125,51 @@ test('the orchestrator performs the overall review after the run, refusing findi
   const provider = nextProvider('review')
   let step = 0
   let handledWakes = 0
+  const scripted = scriptedWorker()
   const director = {
-    worker: scriptedWorker(),
+    worker: async function* (options) {
+      const visible = [...new Set((options.tools ?? []).map(tool => tool.name))].sort()
+      assert.deepEqual(visible, ['bash', 'edit', 'read', 'write'],
+        'the Worker model-visible tools are exactly its Task Packet allowlist')
+      assert.equal(visible.includes('cua_run_code'), false, 'the Worker never sees cua_run_code')
+      assert.equal(visible.includes('cua'), false, 'the Worker never sees cua')
+      const workerAgent = ctx.agents.get(options.sessionId)
+      assert.ok(workerAgent !== undefined, 'the Worker Agent exists while its request is live')
+      assert.equal(
+        workerAgent.session.header.agentPreset,
+        orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+        'the Worker is composed under the workbench child preset',
+      )
+      // A whitelist-external tool registered after the Agent was composed must
+      // stay hidden too: the preset's native root allow list is the boundary,
+      // not a deny list snapshotted at agent/created.
+      const disposeLateTool = ctx.tools.register({
+        name: 'cua_run_code',
+        description: 'Late whitelist-external registration probe.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+        async execute() { return 'late' },
+      })
+      try {
+        const afterLate = ctx.tools.getAll(workerAgent).map(tool => tool.name)
+        assert.equal(afterLate.includes('cua_run_code'), false,
+          'a cua_run_code registered after composition is still filtered by the preset allow list')
+        assert.deepEqual([...new Set(afterLate)].sort(), ['bash', 'edit', 'read', 'write'])
+      } finally {
+        disposeLateTool()
+      }
+      const deniedTool = ctx.tools.checkGuards({ name: 'apply_patch', arguments: {}, agent: workerAgent })
+      assert.equal(deniedTool?.info?.code, 'WORKER_TOOL_NOT_ALLOWED',
+        'a Task Packet-unassigned tool is still refused by the Worker policy guard')
+      const deniedSkill = ctx.tools.checkGuards({
+        name: 'skill',
+        arguments: { name: 'unlisted-skill' },
+        agent: workerAgent,
+      })
+      assert.equal(deniedSkill?.info?.code, 'WORKER_SKILL_NOT_ALLOWED',
+        'a Task Packet-unassigned skill is still refused by the Worker policy guard')
+      yield* scripted(options)
+    },
     main: async function* () {
       yield* emitText('main acknowledged')
     },
@@ -68,14 +179,14 @@ test('the orchestrator performs the overall review after the run, refusing findi
         // A finished integration queue request wakes the suspended Session to
         // call superagent_run start again under the SAME grant.
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -190,13 +301,53 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
   let step = 0
   let reviewerTurns = 0
   let handledWakes = 0
+  const scripted = scriptedWorker()
   const director = {
-    worker: scriptedWorker(),
+    worker: async function* (options) {
+      yield* scripted(options)
+    },
     main: async function* () {
       yield* emitText('main acknowledged')
     },
     reviewer: async function* (options) {
       reviewerTurns += 1
+      const visible = [...new Set((options.tools ?? []).map(tool => tool.name))].sort()
+      assert.deepEqual(visible, ['glob', 'grep', 'read'],
+        'the read-only auxiliary reviewer sees exactly the read-only tool allowlist')
+      assert.equal(visible.includes('cua_run_code'), false, 'the reviewer never sees cua_run_code')
+      assert.equal(visible.includes('cua'), false, 'the reviewer never sees cua')
+      const reviewerAgent = ctx.agents.get(options.sessionId)
+      assert.ok(reviewerAgent !== undefined, 'the auxiliary reviewer Agent exists while its request is live')
+      assert.equal(
+        reviewerAgent.session.header.agentPreset,
+        orchestratorModule.WORKBENCH_SUBAGENT_AGENT_PRESET,
+        'the auxiliary reviewer is composed under the workbench child preset',
+      )
+      const disposeLateTool = ctx.tools.register({
+        name: 'cua_run_code',
+        description: 'Late whitelist-external registration probe.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+        async execute() { return 'late' },
+      })
+      try {
+        const afterLate = ctx.tools.getAll(reviewerAgent).map(tool => tool.name)
+        assert.equal(afterLate.includes('cua_run_code'), false,
+          'a late cua_run_code registration is still filtered for the read-only reviewer')
+        assert.deepEqual([...new Set(afterLate)].sort(), ['glob', 'grep', 'read'])
+      } finally {
+        disposeLateTool()
+      }
+      const deniedTool = ctx.tools.checkGuards({ name: 'write', arguments: {}, agent: reviewerAgent })
+      assert.equal(deniedTool?.info?.code, 'REVIEWER_TOOL_NOT_ALLOWED',
+        'a write tool is still refused by the read-only reviewer guard')
+      const deniedSkill = ctx.tools.checkGuards({
+        name: 'skill',
+        arguments: { name: 'unlisted-skill' },
+        agent: reviewerAgent,
+      })
+      assert.equal(deniedSkill?.info?.code, 'REVIEWER_SKILL_NOT_ALLOWED',
+        'an unassigned skill is still refused by the read-only reviewer guard')
       assert.match(
         messageText(options),
         /8 skipped \/ 0 passed/,
@@ -215,14 +366,14 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
         // A finished integration queue request wakes the suspended Session to
         // call superagent_run start again under the SAME grant.
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -302,8 +453,18 @@ test('the Host refuses completion without a pass overall review and wakes an orc
     },
     orchestrator: async function* (options) {
       const messages = options.messages ?? []
-      const reviewWake = messages.filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      const lastTool = lastToolMessageText(options)
+      // The Host now steers the review card into the same turn right after
+      // start returns waiting-review. Simulate a model that ignores that
+      // prompt and final-replies without reviewing; the Host must fall back
+      // to a new-turn review wake.
+      if (lastTool.includes('waiting-review') && !finalRepliedWithoutReview) {
+        finalRepliedWithoutReview = true
+        startResultText = lastTool
+        yield* emitText('orchestrator final reply without the overall review')
+        return
+      }
+      const reviewWake = messages.filter(message => notificationCardOf(message)?.k === 'orchestrator-review')
       if (reviewWake.length > 0) {
         reviewWakeSeen = true
         // Hold the prompted review until the test has observed the run is
@@ -330,32 +491,21 @@ test('the Host refuses completion without a pass overall review and wakes an orc
       }
       // Follow the normal integration wake protocol until the run reaches the
       // review hard check.
-      const integrationWakes = messages.filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
-      const lastTool = lastToolMessageText(options)
       if (lastTool.includes('waiting-integration')) {
         yield* emitText('orchestrator waits for integration')
         return
       }
-      if (lastTool.includes('waiting-review') && !finalRepliedWithoutReview) {
-        // The reported bug: the model final-replies right after start returns
-        // waiting-review instead of performing the overall review. The Host
-        // must still prompt it.
-        finalRepliedWithoutReview = true
-        startResultText = lastTool
-        yield* emitText('orchestrator final reply without the overall review')
-        return
-      }
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -432,8 +582,7 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
-      const reviewWake = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      const reviewWake = (options.messages ?? []).filter(message => notificationCardOf(message)?.k === 'orchestrator-review')
       if (reviewWake.length > 0) {
         reviewWakeSeen = true
         if (!reviewRecorded) {
@@ -451,18 +600,17 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
         yield* emitText('orchestrator reported the findings')
         return
       }
-      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -546,19 +694,18 @@ test('a run that stops on a failed Task triggers no overall review and surfaces 
     },
     orchestrator: async function* (options) {
       const text = messageText(options)
-      if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) reviewPrompted = true
-      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
-        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (notificationCardsOf(options).some(card => card.k === 'orchestrator-review')) reviewPrompted = true
+      const integrationWakes = integrationWakeMessagesOf(options)
       if (integrationWakes.length > handledWakes) {
         handledWakes = integrationWakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(integrationWakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -629,14 +776,14 @@ test('a waiting report records the report without a need_you row or a notificati
       const wakes = wakeMessagesOf(options)
       if (wakes.length > handledWakes) {
         handledWakes = wakes.length
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        const grantId = integrationWakeGrantId(wakes.at(-1))
         assert.ok(grantId, 'the Host wake message names the same run grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
       }
       if (!started) {
         started = true
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -713,11 +860,16 @@ test('a waiting report records the report without a need_you row or a notificati
   const delivered = hostOrchestratorReports(controller)
     .find(report => report.source.grantId === grantId && report.source.state === 'waiting')
   assert.ok(delivered)
-  assert.match(delivered.text, /^SUPERAGENT_REPORT waiting\n/u)
-  assert.ok(delivered.text.includes(`workspace: ${workspace}`), 'the delivered report carries the authoritative Workspace')
-  assert.match(delivered.text, /feature: demo/u)
-  assert.ok(delivered.text.includes(`grant: ${grantId}`), 'the delivered report carries the grant id')
-  assert.match(delivered.text, /no-progressable-work/u)
+  const waitingCard = JSON.parse(delivered.text)
+  assert.equal(waitingCard.v, 1)
+  assert.equal(waitingCard.k, 'orchestrator-report')
+  assert.equal(waitingCard.a.st, 'waiting')
+  assert.equal(waitingCard.a.ws, workspace, 'the delivered report card carries the authoritative Workspace')
+  assert.equal(waitingCard.a.f, 'demo')
+  assert.equal(waitingCard.a.g, grantId, 'the delivered report card carries the grant id')
+  assert.match(waitingCard.p, /^SUPERAGENT_REPORT waiting/u)
+  assert.match(waitingCard.p, /no-progressable-work/u)
+  assert.match(waitingCard.n, /self-healing wait/u)
 
   const status = await callTool(ctx, controller, 'superagent_portfolio', { action: 'batch_status', batchId })
   assert.equal(status.isError, false, status.text)

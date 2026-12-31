@@ -37,7 +37,7 @@ export const FEATURE_STATE_TOOL_NAME = 'superagent_status'
 export const HYGIENE_TOOL_NAME = 'superagent_hygiene'
 
 /** Chinese text for the `superagent_status` tool description. */
-export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, archived, sessions, verify, hygiene, retro }`（已归档的 feature 从 `features` 与 `sessions` 跳过，只列在只读的 `archived` 段；`hygiene.count` 是顺带算出的卫生异常计数，不推送任何消息；`retro` 是 Workspace 的 retro 读模型 `{ lastRetroAt, doneSince, hint? }`：`lastRetroAt` 是台账游标（尚未 retro 时为 null），`doneSince` 是游标之后 stage 变 done 的 feature 数（游标为空时按全部已 done 计），`hint` 只在 `doneSince > 0` 时给出那句下一步提示「自上次 retro 后 N 个 feature done，可 /workspace-retro」；`verify` 说出本 Workspace 是否已配置验证，未配置时 `verify.status` 是 `unconfigured` 并带提醒领域主责探测候选 + 经人确认的 `reminder`，它不阻断 run）。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的领域主责可以调用本工具；Worker/subagent Session 永远不会获得它。"
+export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, sessions, verify, hygiene, retro }`（不带归档段：已归档的 feature 在读取票与 spec 之前就被跳过，不进入 `features` 与 `sessions`；显式用 `feature` 点名归档 feature 仍可读取；`hygiene.count` 是顺带算出的卫生异常计数，不推送任何消息；`retro` 是 Workspace 的 retro 读模型 `{ lastRetroAt, doneSince, hint? }`：`lastRetroAt` 是台账游标（尚未 retro 时为 null），`doneSince` 是游标之后 stage 变 done 的 feature 数（游标为空时按全部已 done 计），`hint` 只在 `doneSince > 0` 时给出那句下一步提示「自上次 retro 后 N 个 feature done，可 /workspace-retro」；`verify` 说出本 Workspace 是否已配置验证，未配置时 `verify.status` 是 `unconfigured` 并带提醒领域主责探测候选 + 经人确认的 `reminder`，它不阻断 run）。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的领域主责可以调用本工具；Worker/subagent Session 永远不会获得它。"
 
 const FEATURE_SESSION_SCHEMA = {
   type: 'object',
@@ -150,12 +150,6 @@ const WORKSPACE_FEATURE_STATE_SCHEMA = {
   properties: {
     workspace: { type: 'string', required: true },
     features: { type: 'array', required: true, items: FEATURE_STATE_SCHEMA },
-    archived: {
-      type: 'array',
-      required: true,
-      items: FEATURE_STATE_SCHEMA,
-      description: 'The read-only archived list: archived feature projections, each with the archived flag set (stage stays done).',
-    },
     sessions: {
       type: 'object',
       additionalProperties: true,
@@ -459,7 +453,7 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
     name: FEATURE_STATE_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, archived, sessions, verify, hygiene, retro } (archived features are skipped from features and sessions and listed only in the read-only archived section; hygiene.count is the hygiene anomaly count computed on the same read, with no message pushed; retro is the Workspace retro read model { lastRetroAt, doneSince, hint? } — lastRetroAt is the ledger cursor (null before the first retro), doneSince counts the features whose stage turned done after it (all done features when null), and hint is the one localized next-step sentence present only when doneSince > 0; verify says whether this Workspace has any verification configured — when it is unconfigured its status is unconfigured and it carries a Domain Lead reminder to probe candidates and have the human confirm, and it never blocks a run). workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound Domain Lead may call this tool; Worker/subagent Sessions never receive it.',
+      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, sessions, verify, hygiene, retro } (archived features are skipped before any ticket or spec is read and stay out of features and sessions, with no separate archived list in this output; naming an archived feature with feature still reads it explicitly; hygiene.count is the hygiene anomaly count computed on the same read, with no message pushed; retro is the Workspace retro read model { lastRetroAt, doneSince, hint? } — lastRetroAt is the ledger cursor (null before the first retro), doneSince counts the features whose stage turned done after it (all done features when null), and hint is the one localized next-step sentence present only when doneSince > 0; verify says whether this Workspace has any verification configured — when it is unconfigured its status is unconfigured and it carries a Domain Lead reminder to probe candidates and have the human confirm, and it never blocks a run). workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound Domain Lead may call this tool; Worker/subagent Sessions never receive it.',
       FEATURE_STATE_TOOL_DESCRIPTION_ZH,
     ),
     isConcurrencySafe: () => true,
@@ -497,6 +491,14 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
         ...(args.feature === undefined ? {} : { feature: args.feature }),
         signal: exec.signal,
       })
+      if (args.feature === undefined) {
+        // The shared Workspace projection keeps only the names of archived
+        // features so run activity can exclude archived runs. That list is not
+        // part of the model-facing status output: the Workspace read carries
+        // no archived section at all.
+        const { archived: _archived, ...workspace } = value as WorkspaceFeatureState
+        return workspace as never
+      }
       // The output schema deliberately keeps every object open
       // (`additionalProperties: true`) so fields may only grow. TypeScript
       // then infers a `Record<string, JsonValue>` intersection that these

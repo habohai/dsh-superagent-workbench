@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  consecutiveVerificationFailures,
   detectNotificationEvents,
+  notificationRepairRequestState,
   notificationTicketState,
-  verificationOutcomeOfEntry,
+  writtenHumanRequest,
 } from '../src/notification-events.js'
 import type {
-  NotificationExecutionEntryLike,
+  NotificationHumanDecisionState,
   NotificationObservation,
   NotificationTicketState,
   NotificationTicketViewLike,
 } from '../src/notification-events.js'
+import type { RepairRequest } from '../src/repair-requests.js'
+import { renderNotification } from '../src/notification-render.js'
+import { NOTIFY_EVENT_KINDS } from '../src/notification-store.js'
 
 const WORKSPACE = '/workspace/progress-notify'
 const FEATURE = 'demo'
@@ -33,32 +36,286 @@ function observation(overrides: Partial<NotificationObservation> = {}): Notifica
   }
 }
 
-test('a ticket that turned blocked is one run.needs-human event', () => {
+/** One escalated human decision request, the only production needs-human source. */
+function decision(overrides: Partial<NotificationHumanDecisionState> = {}): NotificationHumanDecisionState {
+  return {
+    id: 'hd-aaa',
+    version: 1,
+    source: 'needs-decision',
+    sourceKind: 'needs-decision',
+    task: '03-decide',
+    title: 'Choose the write scope',
+    decide: '是否允许改动 src/outside-scope.ts',
+    whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    recommendation: '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+    howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    ...overrides,
+  }
+}
+
+test('the sendable vocabulary is needs-human, completed, orchestrator-failed and run.lifecycle', () => {
+  assert.deepEqual([...NOTIFY_EVENT_KINDS], [
+    'run.needs-human',
+    'run.completed',
+    'run.orchestrator-failed',
+    'run.lifecycle',
+  ], 'batch.advanced and run.failed are retired, not switched off; run.lifecycle is the key run milestone kind')
+})
+
+test('a needs-decision ticket on its own is not a human notification', () => {
   const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '02-event-detection', title: '检测事件', execution: 'blocked', lastExecution: 4 })],
+    tickets: [ticket({
+      id: '03-decide',
+      title: 'Choose the write scope',
+      execution: 'needs-decision',
+      lastExecution: 2,
+      lastExecutionStatus: 'needs-decision',
+      lastExecutionSummary: 'the change needs src/outside-scope.ts',
+      lastExecutionContinuation: 'widen the write scope and rerun',
+      lastExecutionNeeds: ['answer'],
+    })],
+    run: { status: 'needs-decision', stopReason: 'ticket-needs-decision' },
+  }))
+  assert.deepEqual(events, [],
+    'a Worker report or a Domain Lead state write is answered by the Domain Lead, not escalated to a person')
+})
+
+test('an escalated decision request is one run.needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision()],
   }))
   assert.equal(events.length, 1)
   const [event] = events
   assert.equal(event.kind, 'run.needs-human')
   assert.equal(event.workspace, WORKSPACE)
   assert.equal(event.feature, FEATURE)
-  assert.equal(event.tickets.length, 1)
-  assert.equal(event.tickets[0].id, '02-event-detection')
-  assert.equal(event.tickets[0].execution, 'blocked')
-  assert.match(event.stateVersion, /02-event-detection@blocked#4/u)
-  assert.equal(event.run, undefined)
+  assert.equal(event.deferred, undefined, 'an escalated request takes the immediate needs-human path')
+  assert.equal(event.itemKey, 'decision:hd-aaa', 'each request owns its dedupe slot')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.deepEqual(event.humanDecision, {
+    id: 'hd-aaa',
+    version: 1,
+    source: 'needs-decision',
+    sourceKind: 'needs-decision',
+    task: '03-decide',
+    title: 'Choose the write scope',
+    decide: '是否允许改动 src/outside-scope.ts',
+    whyNow: '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+    recommendation: '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+    howToReply: '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+  })
+  assert.equal(event.stateVersion, 'needs-human:hd-aaa@v1')
+  assert.equal(event.run, undefined, 'no run fact is attached to a decision event')
 })
 
-test('a ticket that turned needs-decision is one run.needs-human event', () => {
-  const events = detectNotificationEvents(observation({
+test('the decision version is stable on replay and changes for a new record or version', () => {
+  const needsDecision = {
     tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision()],
+  }
+  const first = detectNotificationEvents(observation(needsDecision))
+  const replay = detectNotificationEvents(observation(needsDecision))
+  assert.equal(first[0].stateVersion, replay[0].stateVersion,
+    'the same request and version replay the same state version')
+
+  const nextVersion = detectNotificationEvents(observation({
+    ...needsDecision,
+    humanDecisions: [decision({ version: 2 })],
   }))
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-  assert.equal(events[0].tickets[0].execution, 'needs-decision')
+  assert.equal(nextVersion[0].stateVersion, 'needs-human:hd-aaa@v2',
+    'a text update is a new version and notifies once more')
+
+  const another = detectNotificationEvents(observation({
+    humanDecisions: [decision({ id: 'hd-bbb', task: '04-second' })],
+    tickets: [ticket({ id: '04-second', execution: 'needs-decision' })],
+  }))
+  assert.equal(another[0].stateVersion, 'needs-human:hd-bbb@v1',
+    'a new record is a new state version')
 })
 
-test('a dispatch-failed run is one run.needs-human event carrying the stop message', () => {
+test('several open requests produce one event each and are never merged', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 }),
+      ticket({ id: '04-second', execution: 'needs-decision', lastExecution: 5 }),
+    ],
+    humanDecisions: [
+      decision(),
+      decision({
+        id: 'hd-bbb',
+        task: '04-second',
+        title: 'Pick the release branch',
+        decide: '这次修复进 dev 还是 hotfix 分支？',
+        whyNow: '两条分支都需要这个修复，但验证只能跑一条。',
+        recommendation: '先进 hotfix，再由 dev 合并。',
+        howToReply: '回复 1 hotfix / 2 dev / 3 挂起',
+      }),
+    ],
+  }))
+  assert.deepEqual(events.map(event => event.itemKey), ['decision:hd-aaa', 'decision:hd-bbb'])
+  assert.deepEqual(events.map(event => event.stateVersion), ['needs-human:hd-aaa@v1', 'needs-human:hd-bbb@v1'])
+  assert.deepEqual(events.map(event => event.humanDecision?.title), [
+    'Choose the write scope',
+    'Pick the release branch',
+  ], 'each request keeps its own written text; no progress summary is produced')
+})
+
+test('a request whose ticket left needs-decision is silent', () => {
+  for (const execution of ['pending', 'running', 'blocked', 'done', 'dropped']) {
+    const events = detectNotificationEvents(observation({
+      tickets: [ticket({ id: '03-decide', execution })],
+      humanDecisions: [decision()],
+    }))
+    assert.deepEqual(events, [], `a ${execution} ticket is not waiting for the escalated decision`)
+  }
+})
+
+test('a request for another ticket or feature is not attached to this ticket', () => {
+  const mismatch = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision({ task: '04-other' })],
+  }))
+  assert.deepEqual(mismatch, [], 'the request must name the ticket it was escalated for')
+})
+
+test('a conversation question notifies without any needs-decision ticket', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    humanDecisions: [decision({
+      id: 'hd-conv',
+      sourceKind: 'conversation',
+      task: undefined,
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    })],
+  }))
+  assert.equal(events.length, 1, 'the explicit conversation request is the whole event')
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.itemKey, 'decision:hd-conv')
+  assert.equal(event.stateVersion, 'needs-human:hd-conv@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with a conversation question')
+  assert.equal(event.humanDecision?.sourceKind, 'conversation')
+  assert.equal(event.humanDecision?.task, undefined)
+  assert.equal(event.humanDecision?.topic, 'open-repair-ticket')
+})
+
+test('a conversation question stays open after the tickets move on, and each version is its own event', () => {
+  const conversation = decision({
+    id: 'hd-conv',
+    sourceKind: 'conversation',
+    task: undefined,
+    topic: 'open-repair-ticket',
+  })
+  const done = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [conversation],
+  }))
+  assert.equal(done.length, 1, 'a conversation question has no ticket state to leave')
+
+  const replay = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [conversation],
+  }))
+  assert.equal(replay[0].stateVersion, done[0].stateVersion, 'the same request and version replay the same event')
+
+  const updated = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'done' })],
+    humanDecisions: [{ ...conversation, version: 2 }],
+  }))
+  assert.equal(updated[0].stateVersion, 'needs-human:hd-conv@v2', 'a new written version notifies once more')
+})
+
+test('plain conversation with no written request produces no event at all', () => {
+  // Nothing in ticket state, run state or review state is read as a question:
+  // only a request written through the DL entry can notify.
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'pending' }),
+    ],
+    run: { status: 'stopped', stopReason: 'no-ready-tasks', stopMessage: 'nothing left to do' },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('the 44-blocked / 51-failed fixture produces no human notification at all', () => {
+  const events = detectNotificationEvents(observation({
+    feature: 'model-distillation-v2',
+    tickets: [
+      ticket({
+        id: 'model-distillation-v2/44',
+        title: 'Blocked worker report',
+        execution: 'blocked',
+        blockedCause: 'integration-conflict',
+        lastExecution: 1,
+        lastExecutionStatus: 'blocked',
+        lastExecutionSummary: 'the merge of task/44 conflicted in src/a.ts',
+      }),
+      ticket({
+        id: 'model-distillation-v2/51',
+        title: 'Distil the loop',
+        execution: 'failed',
+        lastExecution: 4,
+        lastExecutionStatus: 'failed',
+        lastExecutionSummary: 'Invalid structured Report: Worker stopped with reason aborted.',
+      }),
+    ],
+    run: {
+      status: 'stopped',
+      stopReason: 'no-progressable-work',
+      stopMessage: '44 blocked and 51 failed both need a person',
+      updatedAt: '2026-12-21T12:00:00.000Z',
+    },
+  }))
+  assert.deepEqual(events, [], 'the Domain Lead owns both tickets: no message, no run.failed')
+})
+
+test('a blocked ticket never notifies, whatever its cause', () => {
+  for (const blockedCause of [undefined, 'integration-conflict', 'verification-failed', 'prerequisite-dropped']) {
+    const events = detectNotificationEvents(observation({
+      tickets: [ticket({
+        id: '44-blocked',
+        execution: 'blocked',
+        lastExecution: 1,
+        ...(blockedCause === undefined ? {} : { blockedCause }),
+      })],
+    }))
+    assert.deepEqual(events, [], `a blocked ticket (${blockedCause ?? 'no cause'}) is Domain-Lead-owned`)
+  }
+})
+
+test('a failed Worker report never notifies', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '51-failed',
+      title: 'Distil the loop',
+      execution: 'failed',
+      lastExecution: 4,
+      lastExecutionStatus: 'failed',
+      lastExecutionSummary: 'Invalid structured Report: Worker stopped with reason aborted.',
+    })],
+  }))
+  assert.deepEqual(events, [], 'a failed Worker report is the Domain Lead retry decision')
+})
+
+test('unfinalised draft tickets never notify', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done', lastExecution: 4 }),
+      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
+      ticket({ id: 'demo/07-second-finding', title: 'Second finding', execution: 'draft' }),
+    ],
+  }))
+  assert.deepEqual(events, [], 'a draft is finalised or cancelled by the Domain Lead, not a human message')
+})
+
+test('a dispatch-failed run never notifies', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'review' })],
     run: {
@@ -68,437 +325,214 @@ test('a dispatch-failed run is one run.needs-human event carrying the stop messa
       updatedAt: '2026-12-21T10:00:00.000Z',
     },
   }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'run.needs-human')
-  assert.equal(event.tickets.length, 0)
-  assert.equal(event.run?.stopReason, 'dispatch-failed')
-  assert.match(event.run?.detail ?? '', /uncommitted changes/u)
-  assert.match(event.stateVersion, /dispatch-failed@2026-12-21T10:00:00\.000Z/u)
+  assert.deepEqual(events, [], 'a dispatch failure is repaired and retried by the Domain Lead')
 })
 
-test('a blocked ticket and a dispatch-failed run share one needs-human event', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 1 })],
-    run: { status: 'stopped', stopReason: 'dispatch-failed', updatedAt: '2026-12-21T10:00:00.000Z' },
-  }))
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-  assert.equal(events[0].tickets.length, 1)
-  assert.equal(events[0].run?.stopReason, 'dispatch-failed')
-  assert.match(events[0].stateVersion, /dispatch-failed/u)
-  assert.match(events[0].stateVersion, /01-first@blocked#1/u)
-})
-
-test('all tickets done plus a current pass review is run.completed', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
-      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
-    ],
-    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['02-second', '01-first'] },
-    run: { status: 'completed', updatedAt: '2026-12-21T11:00:00.000Z' },
-  }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'run.completed')
-  assert.equal(event.review?.verdict, 'pass')
-  assert.equal(event.review?.cycle, 3)
-  assert.equal(event.stateVersion, 'completed:review-3')
-  assert.equal(event.tickets.length, 2)
-})
-
-test('a pass review that misses a ticket is not a completion', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done' }),
-      ticket({ id: '02-second', execution: 'done' }),
-    ],
-    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first'] },
-  }))
-  assert.deepEqual(events, [])
-})
-
-test('a pass review covering an extra ticket is not a completion', () => {
+test('a new overall-review findings conclusion is one immediate run.lifecycle interrupt keyed by cycle', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first', '02-removed'] },
+    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
+    run: { status: 'needs-decision', grantId: 'grant-run-1', stopReason: 'review-findings' },
   }))
-  assert.deepEqual(events, [])
+  assert.equal(events.length, 1, 'the findings notice and the generic run stop are one message, not two')
+  const event = events[0]!
+  assert.equal(event.kind, 'run.lifecycle')
+  assert.equal(event.lifecycle?.phase, 'findings')
+  assert.equal(event.lifecycle?.cycle, 3)
+  assert.equal(event.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+  assert.equal(event.itemKey, 'run-lifecycle:review:findings:cycle-3')
+  assert.deepEqual(event.tickets, [], 'a findings interrupt never carries ticket rows')
+  assert.equal(event.deferred, undefined, 'it is an interrupt on the immediate path, not deferred work')
+  assert.equal(event.lifecycle?.stopReason, undefined, 'the same-fact stop is not repeated on the findings notice')
+  assert.equal(event.lifecycle?.detail, undefined)
+
+  const text = renderNotification(event, 'en')
+  assert.match(text, /overall review findings/u)
+  assert.match(text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+  assert.match(text, /Domain Lead is handling it/u)
+  assert.match(text, /separate decision card with the context will follow/u)
+  assert.equal(text.includes('"tag"'), false)
 })
 
-test('a pass review of a feature with no tickets is not a completion', () => {
+test('findings notify without any run record, and the same cycle always derives the same version', () => {
+  const base = {
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'findings' as const, cycle: 4, reviewedTaskIds: ['01-first'] },
+  }
+  const first = detectNotificationEvents(observation(base))
+  assert.equal(first.length, 1)
+  assert.equal(first[0]!.lifecycle?.phase, 'findings')
+  assert.equal(first[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-4')
+  const repeated = detectNotificationEvents(observation(base))
+  assert.equal(repeated[0]!.stateVersion, first[0]!.stateVersion,
+    'repeat observations, recovery and restarts re-derive one stable version')
+
+  const next = detectNotificationEvents(observation({
+    ...base,
+    review: { verdict: 'findings', cycle: 5, reviewedTaskIds: ['01-first'] },
+  }))
+  assert.equal(next.length, 1)
+  assert.equal(next[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-5')
+  assert.notEqual(next[0]!.itemKey, first[0]!.itemKey, 'a new findings cycle gets its own dedupe slot')
+
+  const missingCycle = detectNotificationEvents(observation({
+    ...base,
+    review: { verdict: 'findings', reviewedTaskIds: ['01-first'] },
+  }))
+  assert.equal(missingCycle.length, 1)
+  assert.equal(missingCycle[0]!.stateVersion, 'run-lifecycle:review:findings')
+})
+
+test('pass, old findings superseded by a pass, and a delivery never produce a findings interrupt', () => {
+  const findingsReview = { verdict: 'findings' as const, cycle: 3, reviewedTaskIds: ['01-first'] }
+  const passReview = { verdict: 'pass' as const, cycle: 4, reviewedTaskIds: ['01-first'] }
+  // A stale findings record is not the latest review any more: the pass is.
+  const passOnly = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: passReview,
+  }))
+  assert.deepEqual(passOnly, [], 'a pass without delivery text emits no findings event')
+
+  // Even when the old findings stop fields linger on the run record, a pass
+  // record is not a findings conclusion and no findings event is synthesized.
+  const staleRun = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: passReview,
+    run: { status: 'needs-decision', grantId: 'grant-run-1', stopReason: 'review-findings' },
+  }))
+  assert.equal(staleRun.length, 1)
+  assert.equal(staleRun[0]!.lifecycle?.phase, 'needs-decision', 'only the generic run stop remains for an uncovered pass')
+  assert.notEqual(staleRun[0]!.lifecycle?.phase, 'findings')
+
+  const delivered = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: passReview,
+    run: { status: 'completed', grantId: 'grant-run-1' },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  }))
+  assert.deepEqual(delivered.map(event => event.kind), ['run.completed'],
+    'the delivered pass is only the three-line delivery message')
+  assert.equal(delivered[0]!.stateVersion, 'completed:review-4')
+
+  const findingsEvents = detectNotificationEvents(observation({ review: findingsReview }))
+  assert.equal(findingsEvents.every(event => event.lifecycle?.phase === 'findings'), true)
+})
+
+test('an existing run.orchestrator-failed alert stays the only interrupt even when findings are recorded', () => {
   const events = detectNotificationEvents(observation({
-    tickets: [],
-    review: { verdict: 'pass', cycle: 1 },
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
+    run: { status: 'stopped', grantId: 'grant-run-1', stopReason: 'orchestrator-failed' },
+    orchestratorFailure: {
+      kind: 'model-error',
+      message: 'the orchestrator crashed',
+      at: '2026-12-21T11:40:00.000Z',
+      grantId: 'grant-run-1',
+    },
   }))
-  assert.deepEqual(events, [])
+  assert.deepEqual(events.map(event => event.kind), ['run.orchestrator-failed'],
+    'one observation produces one interrupt; the short failure alert already expresses it')
 })
 
-test('done tickets plus a dropped ticket and a pass review covering the done tickets is run.completed', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
-      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
-      ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
-    ],
-    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['02-second', '01-first'] },
-    run: { status: 'completed' },
-  }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'run.completed')
-  assert.equal(event.review?.verdict, 'pass')
-  assert.equal(event.review?.cycle, 7)
-  assert.equal(event.stateVersion, 'completed:review-7')
-  assert.deepEqual(event.tickets.map(candidate => candidate.id), ['01-first', '02-second'],
-    'the cancelled ticket is not reported as a done ticket')
-})
-
-test('a dropped ticket does not let another non-done ticket count as complete', () => {
-  for (const execution of ['pending', 'blocked', 'needs-decision', 'failed', 'draft', 'review', 'running']) {
+test('findings and another run stop in one observation are one interrupt that names both facts', () => {
+  for (const status of ['stopped', 'needs-decision'] as const) {
     const events = detectNotificationEvents(observation({
-      tickets: [
-        ticket({ id: '01-first', execution: 'done' }),
-        ticket({ id: '02-second', execution, lastExecution: 2 }),
-        ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
-      ],
-      review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
+      tickets: [ticket({ id: '01-first', execution: 'done' })],
+      review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
+      run: {
+        status,
+        grantId: 'grant-run-1',
+        stopReason: 'no-progressable-work',
+        stopMessage: 'the last ticket needs the Domain Lead',
+      },
     }))
-    assert.equal(
-      events.filter(event => event.kind === 'run.completed').length,
-      0,
-      `${execution} still blocks run.completed`,
-    )
+    assert.equal(events.length, 1, `${status}: never two interrupt messages for one observation`)
+    const event = events[0]!
+    assert.equal(event.kind, 'run.lifecycle')
+    assert.equal(event.lifecycle?.phase, 'findings')
+    assert.equal(event.lifecycle?.cycle, 3)
+    assert.equal(event.lifecycle?.stopReason, 'no-progressable-work')
+    assert.equal(event.lifecycle?.detail, 'the last ticket needs the Domain Lead')
+    assert.equal(event.stateVersion,
+      `run-lifecycle:review:findings:cycle-3:stop:grant:grant-run-1:${status}`,
+      'the version also anchors the run stop so another stop is never deduped away by the findings cycle')
+    const text = renderNotification(event, 'en')
+    assert.match(text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+    assert.match(text, /run also stopped for another reason \(reason: `no-progressable-work`\)/u)
+    const zh = renderNotification(event, 'zh')
+    assert.match(zh, /结论为 findings/u)
+    assert.match(zh, /run 也已经停住（原因：`no-progressable-work`）/u)
   }
 })
 
-test('a pending ticket plus a dropped ticket produces nothing at all', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done' }),
-      ticket({ id: '02-second', execution: 'pending' }),
-      ticket({ id: '06-dropped', execution: 'dropped' }),
-    ],
-    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
-  }))
-  assert.deepEqual(events, [])
-})
-
-test('an all-dropped feature never produces run.completed', () => {
-  const tickets = [
-    ticket({ id: '01-first', execution: 'dropped' }),
-    ticket({ id: '02-second', execution: 'dropped' }),
-  ]
-  assert.deepEqual(detectNotificationEvents(observation({
-    tickets,
-    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: [] },
-  })), [], 'a pass reviewing nothing completes nothing')
-  assert.deepEqual(detectNotificationEvents(observation({
-    tickets,
-    review: { verdict: 'pass', cycle: 7 },
-  })), [], 'a pass without reviewedTaskIds completes nothing either')
-})
-
-test('the pass review must cover exactly the non-dropped tickets', () => {
-  assert.deepEqual(detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done' }),
-      ticket({ id: '06-dropped', execution: 'dropped' }),
-    ],
-    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '06-dropped'] },
-  })), [], 'a review that still counts the cancelled ticket is stale')
-  assert.deepEqual(detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done' }),
-      ticket({ id: '02-second', execution: 'done' }),
-      ticket({ id: '06-dropped', execution: 'dropped' }),
-    ],
-    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first'] },
-  })), [], 'ignoring dropped tickets does not ignore a missing done ticket')
-})
-
-test('a findings review with a needs-decision run is a deferred run.needs-human event, not run.completed', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'findings', cycle: 1, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  }))
-  assert.deepEqual(events.map(event => event.kind), ['run.needs-human'])
-  assert.equal(events[0].deferred, true, 'review findings wait for the coalescing window / quiet-hours digest')
-  assert.equal(events[0].review?.verdict, 'findings')
-  assert.equal(events[0].review?.cycle, 1)
-  assert.equal(events[0].run?.status, 'needs-decision')
-  assert.equal(events[0].run?.stopReason, 'review-findings')
-  assert.deepEqual(events[0].tickets, [])
-})
-
-test('a findings review on a run that is not needs-decision waits for no human notification yet', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'findings', cycle: 1, reviewedTaskIds: ['01-first'] },
-    run: { status: 'waiting-review' },
-  }))
-  assert.deepEqual(events, [])
-})
-
-test('the review-findings version names the cycle and findings marker; a new cycle notifies again', () => {
-  const base = observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  })
-  const first = detectNotificationEvents(base)
-  const again = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  }))
-  assert.equal(first.length, 1)
-  assert.equal(first[0].kind, 'run.needs-human')
-  assert.equal(first[0].stateVersion, 'needs-human:review@findings@cycle-3')
-  assert.match(first[0].stateVersion, /findings/u)
-  assert.match(first[0].stateVersion, /cycle-3/u)
-  assert.equal(first[0].stateVersion, again[0].stateVersion)
-
-  const nextCycle = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    review: { verdict: 'findings', cycle: 4, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  }))
-  assert.notEqual(first[0].stateVersion, nextCycle[0].stateVersion)
-})
-
-test('a pass review is still only run.completed; no needs-human findings event is added', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 4 })],
-    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
-    run: { status: 'completed' },
-  }))
-  assert.deepEqual(events.map(event => event.kind), ['run.completed'])
-  assert.equal(events[0].stateVersion, 'completed:review-3')
-  assert.equal(events[0].deferred, undefined)
-})
-
-test('draft tickets awaiting finalisation are one deferred run.needs-human event naming every draft', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done', lastExecution: 4 }),
-      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
-      ticket({ id: 'demo/07-second-finding', title: 'Second finding', execution: 'draft' }),
-    ],
-  }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'run.needs-human')
-  assert.equal(event.deferred, true, 'a draft waits for the coalescing window / quiet-hours digest')
-  assert.deepEqual(event.tickets.map(candidate => candidate.id), ['demo/06-finding', 'demo/07-second-finding'])
-  assert.ok(event.tickets.every(candidate => candidate.execution === 'draft'))
-  assert.match(event.stateVersion, /demo\/06-finding/u)
-  assert.match(event.stateVersion, /demo\/07-second-finding/u)
-  assert.match(event.stateVersion, /@draft#/u)
-})
-
-test('a new or changed draft changes the needs-human version; finalising it stops the event', () => {
-  const one = detectNotificationEvents(observation({
-    tickets: [ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' })],
-  }))
-  const same = detectNotificationEvents(observation({
-    tickets: [ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' })],
-  }))
-  assert.equal(one[0].stateVersion, same[0].stateVersion)
-
-  const newer = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
-      ticket({ id: 'demo/07-another', title: 'Another finding', execution: 'draft' }),
-    ],
-  }))
-  assert.notEqual(one[0].stateVersion, newer[0].stateVersion, 'a newly added draft notifies again')
-
-  const changed = detectNotificationEvents(observation({
-    tickets: [ticket({ id: 'demo/06-finding', title: 'Fix the finding (revised)', execution: 'draft' })],
-  }))
-  assert.notEqual(one[0].stateVersion, changed[0].stateVersion, 'a changed draft notifies again')
-
-  const finalised = detectNotificationEvents(observation({
-    tickets: [ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'pending' })],
-  }))
-  assert.deepEqual(finalised, [], 'a finalised draft is no longer a draft-pending trigger')
-})
-
-test('a blocked ticket and a draft share one urgent needs-human event and one dedupe slot', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
-      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
-    ],
-  }))
-  assert.equal(events.length, 1, 'the draft never opens a second needs-human event next to the blocked ticket')
-  assert.equal(events[0].kind, 'run.needs-human')
-  assert.equal(events[0].deferred, undefined, 'a blocked ticket keeps the immediate needs-human path')
-  assert.deepEqual(events[0].tickets.map(candidate => candidate.id), ['01-first', 'demo/06-finding'])
-  assert.match(events[0].stateVersion, /01-first@blocked#2/u)
-  assert.match(events[0].stateVersion, /demo\/06-finding@draft#0/u)
-})
-
-test('a findings review plus its generated draft is one deferred needs-human event carrying both facts', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [
-      ticket({ id: '01-first', execution: 'done', lastExecution: 4 }),
-      ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' }),
-    ],
-    review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
-    run: { status: 'needs-decision', stopReason: 'review-findings' },
-  }))
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-  assert.equal(events[0].deferred, true)
-  assert.equal(events[0].review?.verdict, 'findings')
-  assert.equal(events[0].review?.cycle, 3)
-  assert.deepEqual(events[0].tickets.map(candidate => candidate.id), ['demo/06-finding'])
-  assert.match(events[0].stateVersion, /review@findings@cycle-3/u)
-  assert.match(events[0].stateVersion, /demo\/06-finding@draft#0/u)
-})
-
-test('a draft-only state has a stable needs-human version across repeated observations', () => {
-  const state = observation({
-    tickets: [ticket({ id: 'demo/06-finding', title: 'Fix the finding', execution: 'draft' })],
-  })
-  const first = detectNotificationEvents(state)
-  const again = detectNotificationEvents(state)
-  assert.equal(first[0].stateVersion, again[0].stateVersion)
-})
-
-test('a batch_advance pass for this feature is batch.advanced', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    batchAdvance: {
-      batchId: 'batch-7',
-      newlyPassed: [
-        { workspace: WORKSPACE, feature: 'other', reviewPassedAt: '2026-12-21T09:00:00.000Z' },
-        { workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' },
-      ],
+test('other run stops keep their 01 coverage: a generic stop without findings still notifies, and a later stop is a new event', () => {
+  const generic = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'failed' })],
+    run: {
+      status: 'stopped',
+      grantId: 'grant-run-9',
+      stopReason: 'no-progressable-work',
+      stopMessage: 'ticket 01 failed',
     },
   }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'batch.advanced')
-  assert.equal(event.batch?.batchId, 'batch-7')
-  assert.equal(event.batch?.reviewPassedAt, '2026-12-21T10:00:00.000Z')
-  assert.equal(event.tickets.length, 0)
-  assert.equal(event.stateVersion, 'batch-advanced:batch-7:demo@2026-12-21T10:00:00.000Z')
-})
+  assert.equal(generic.length, 1)
+  assert.equal(generic[0]!.lifecycle?.phase, 'stopped')
+  assert.equal(generic[0]!.stateVersion, 'run-lifecycle:grant:grant-run-9:stopped')
+  assert.equal(generic[0]!.lifecycle?.stopReason, 'no-progressable-work')
 
-test('re-observing the same batch_advance facts keeps one state version; an empty newlyPassed emits nothing', () => {
-  const advance = {
-    batchId: 'batch-7',
-    newlyPassed: [{ workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
-  }
-  const first = detectNotificationEvents(observation({ tickets: [], batchAdvance: advance }))
-  const second = detectNotificationEvents(observation({ tickets: [], batchAdvance: advance }))
-  assert.equal(first.length, 1)
-  assert.equal(first[0].stateVersion, second[0].stateVersion)
-  assert.equal(first[0].stateVersion, 'batch-advanced:batch-7:demo@2026-12-21T10:00:00.000Z')
-  assert.deepEqual(detectNotificationEvents(observation({
-    tickets: [],
-    batchAdvance: { batchId: 'batch-7', newlyPassed: [] },
-  })), [])
-})
-
-test('a batch_advance pass for another feature does not emit', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'done' })],
-    batchAdvance: {
-      batchId: 'batch-7',
-      newlyPassed: [{ workspace: WORKSPACE, feature: 'other', reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
-    },
+  // Same findings cycle, but the run went on and later stopped for a new
+  // reason: the new interrupt version differs from both the earlier findings
+  // notice and the earlier stop, so 01's coverage of the other stop stays open.
+  const earlier = detectNotificationEvents(observation({
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'needs-decision', grantId: 'grant-run-1', stopReason: 'review-findings' },
   }))
-  assert.deepEqual(events, [])
+  const later = detectNotificationEvents(observation({
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'stopped', grantId: 'grant-run-2', stopReason: 'soft-stop' },
+  }))
+  assert.equal(earlier[0]!.stateVersion, earlier[0]!.itemKey)
+  assert.equal(later[0]!.stateVersion, later[0]!.itemKey)
+  assert.notEqual(later[0]!.itemKey, earlier[0]!.itemKey)
+  assert.equal(later[0]!.lifecycle?.stopReason, 'soft-stop')
+
+  // A recovered run still announces its own start while the already-sent
+  // findings cycle keeps its stable version (and is deduped by the sender).
+  const recovered = detectNotificationEvents(observation({
+    review: { verdict: 'findings', cycle: 3 },
+    run: { status: 'running', grantId: 'grant-run-2', startedAt: '2026-12-21T12:00:00.000Z' },
+  }))
+  assert.deepEqual(recovered.map(event => event.lifecycle?.phase), ['findings', 'started'])
+  assert.equal(recovered[0]!.stateVersion, earlier[0]!.stateVersion)
+  assert.equal(recovered[1]!.stateVersion, 'run-lifecycle:grant:grant-run-2:started')
 })
 
-test('two consecutive verification failures on one blocked ticket are run.failed', () => {
+test('a post-integration verification streak never notifies', () => {
   const events = detectNotificationEvents(observation({
     tickets: [ticket({
       id: '02-event-detection',
       title: '四类事件',
       execution: 'blocked',
-      verificationFailures: 2,
-      verificationFailureSince: 5,
+      blockedCause: 'verification-failed',
       lastExecution: 6,
+      lastExecutionStatus: 'blocked',
+      lastExecutionSummary: 'Post-integration verification failed again',
     })],
     run: { status: 'stopped', stopReason: 'verification-failed', updatedAt: '2026-12-21T11:00:00.000Z' },
   }))
-  assert.equal(events.length, 1)
-  const [event] = events
-  assert.equal(event.kind, 'run.failed')
-  assert.equal(event.verificationFailures, 2)
-  assert.equal(event.tickets[0].id, '02-event-detection')
-  assert.equal(event.stateVersion, 'failed:02-event-detection:5')
+  assert.deepEqual(events, [], 'the Domain Lead requeues verification; no run.failed exists any more')
 })
 
-test('one verification failure emits neither run.failed nor run.needs-human', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({
-      id: '02-event-detection',
-      execution: 'blocked',
-      blockedCause: 'verification-failed',
-      verificationFailures: 1,
-      lastExecution: 3,
-    })],
-    run: { status: 'stopped', stopReason: 'verification-failed' },
-  }))
-  assert.deepEqual(events, [])
-})
-
-test('a conflict-blocked ticket still needs a human', () => {
-  const events = detectNotificationEvents(observation({
-    tickets: [ticket({
-      id: '02-event-detection',
-      execution: 'blocked',
-      blockedCause: 'integration-conflict',
-      lastExecution: 4,
-    })],
-  }))
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.needs-human')
-})
-
-test('a growing streak keeps the first-failure version, so it sends once', () => {
-  const atTwo = detectNotificationEvents(observation({
-    tickets: [ticket({
-      id: '01-first',
-      execution: 'blocked',
-      verificationFailures: 2,
-      verificationFailureSince: 4,
-      lastExecution: 5,
-    })],
-  }))
-  const atThree = detectNotificationEvents(observation({
-    tickets: [ticket({
-      id: '01-first',
-      execution: 'blocked',
-      verificationFailures: 3,
-      verificationFailureSince: 4,
-      lastExecution: 7,
-    })],
-  }))
-  assert.equal(atTwo[0].stateVersion, atThree[0].stateVersion)
-})
-
-test('several failing tickets lead with the longest streak and list every one', () => {
+test('Domain-Lead-owned states beside a needs-decision ticket still never notify', () => {
   const events = detectNotificationEvents(observation({
     tickets: [
-      ticket({ id: '01-first', execution: 'blocked', verificationFailures: 2, verificationFailureSince: 3 }),
-      ticket({ id: '02-second', execution: 'blocked', verificationFailures: 4, verificationFailureSince: 2 }),
+      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 3 }),
+      ticket({ id: '03-third', execution: 'draft' }),
     ],
   }))
-  assert.equal(events.length, 1)
-  assert.equal(events[0].kind, 'run.failed')
-  assert.equal(events[0].tickets[0].id, '02-second')
-  assert.equal(events[0].tickets.length, 2)
-  assert.equal(events[0].verificationFailures, 4)
-  assert.equal(events[0].stateVersion, 'failed:02-second:2')
+  assert.deepEqual(events, [],
+    'a blocked or draft ticket is Domain-Lead-owned and the needs-decision ticket was not escalated')
 })
 
 test('process noise never produces an event', () => {
@@ -518,8 +552,8 @@ test('process noise never produces an event', () => {
       ],
       run: { status: 'waiting-review', updatedAt: '2026-12-21T10:10:00.000Z' },
     })],
-    ['a passing post-integration verification (done, streak reset)', observation({
-      tickets: [ticket({ id: '01-first', execution: 'done', verificationFailures: 0, lastExecution: 6 })],
+    ['a passing post-integration verification (done)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 6 })],
       run: { status: 'waiting-integration', updatedAt: '2026-12-21T10:15:00.000Z' },
     })],
     ['an orchestrator starting (run running)', observation({
@@ -533,13 +567,19 @@ test('process noise never produces an event', () => {
     ['a task-worktree creation (pending ticket, no run)', observation({
       tickets: [ticket({ id: '01-first', execution: 'pending' })],
     })],
-    ['a failed Worker report (execution failed, not a verification streak)', observation({
-      tickets: [ticket({ id: '01-first', execution: 'failed', lastExecution: 2 })],
-      run: { status: 'stopped', updatedAt: '2026-12-21T10:25:00.000Z' },
-    })],
     ['a run stopped for a soft stop', observation({
       tickets: [ticket({ id: '01-first', execution: 'review' })],
       run: { status: 'stopped', stopReason: 'soft-stop' },
+    })],
+    ['a blocked ticket waiting for the Domain Lead', observation({
+      tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+      run: { status: 'stopped', stopReason: 'no-progressable-work' },
+    })],
+    ['a failed Worker report', observation({
+      tickets: [ticket({ id: '01-first', execution: 'failed', lastExecution: 4 })],
+    })],
+    ['a draft awaiting finalisation', observation({
+      tickets: [ticket({ id: '01-first', execution: 'draft' })],
     })],
   ]
   for (const [label, value] of noise) {
@@ -547,121 +587,284 @@ test('process noise never produces an event', () => {
   }
 })
 
-test('the needs-human version is stable regardless of ticket order', () => {
-  const first = detectNotificationEvents(observation({
+test('all tickets done plus a current pass review is run.completed', () => {
+  const events = detectNotificationEvents(observation({
     tickets: [
-      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
-      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
+      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
+      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
     ],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['02-second', '01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+    run: { status: 'completed', updatedAt: '2026-12-21T11:00:00.000Z' },
   }))
-  const second = detectNotificationEvents(observation({
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.completed')
+  assert.equal(event.review?.verdict, 'pass')
+  assert.equal(event.review?.cycle, 3)
+  assert.equal(event.stateVersion, 'completed:review-3')
+  assert.deepEqual(event.tickets, [], 'the delivery message names no ticket')
+  assert.deepEqual(event.delivery, { title: 'Delivery title', summary: 'What was delivered.' })
+})
+
+test('a pass review without a written delivery summary produces no delivery event at all', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+  }))
+  assert.deepEqual(events, [],
+    'the Host never falls back to a feature name, a ticket id or an automatic summary')
+})
+
+test('the delivery event carries exactly the written title and summary', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'pass', cycle: 5, reviewedTaskIds: ['01-first'] },
+    deliverySummary: {
+      title: '  登录改造已完成  ',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0].delivery, {
+    title: '登录改造已完成',
+    summary: '新的登录流程已经上线，旧入口仍然可用。',
+  })
+  assert.deepEqual(events[0].tickets, [])
+})
+
+test('a pass review that misses a ticket is not a completion', () => {
+  const events = detectNotificationEvents(observation({
     tickets: [
-      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
-      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'done' }),
     ],
+    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   }))
-  assert.equal(first[0].stateVersion, second[0].stateVersion)
+  assert.deepEqual(events, [])
 })
 
-test('a newly blocked ticket changes the needs-human version', () => {
-  const before = detectNotificationEvents(observation({
-    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+test('a pass review covering an extra ticket is not a completion', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first', '02-removed'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
   }))
-  const after = detectNotificationEvents(observation({
+  assert.deepEqual(events, [])
+})
+
+test('a pass review of a feature with no tickets is not a completion', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [],
+    review: { verdict: 'pass', cycle: 1 },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('done tickets plus a dropped ticket and a pass review covering the done tickets is run.completed', () => {
+  const events = detectNotificationEvents(observation({
     tickets: [
-      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
-      ticket({ id: '02-second', execution: 'blocked', lastExecution: 3 }),
+      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
+      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
+      ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
     ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['02-second', '01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+    run: { status: 'completed' },
   }))
-  assert.notEqual(before[0].stateVersion, after[0].stateVersion)
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.completed')
+  assert.equal(event.stateVersion, 'completed:review-7')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with a delivery result')
 })
 
-test('consecutiveVerificationFailures counts the trailing streak', () => {
-  assert.equal(consecutiveVerificationFailures([]), 0)
-  assert.equal(consecutiveVerificationFailures(['failed']), 1)
-  assert.equal(consecutiveVerificationFailures(['failed', 'failed']), 2)
-  assert.equal(consecutiveVerificationFailures(['failed', 'passed']), 0)
-  assert.equal(consecutiveVerificationFailures(['passed', 'failed']), 1)
-  assert.equal(consecutiveVerificationFailures(['failed', 'superseded', 'failed']), 2)
-  assert.equal(consecutiveVerificationFailures(['superseded']), 0)
+test('a dropped ticket does not let another non-done ticket count as complete', () => {
+  for (const execution of ['pending', 'blocked', 'needs-decision', 'failed', 'draft', 'review', 'running']) {
+    const events = detectNotificationEvents(observation({
+      tickets: [
+        ticket({ id: '01-first', execution: 'done' }),
+        ticket({ id: '02-second', execution, lastExecution: 2 }),
+        ticket({ id: '06-dropped', execution: 'dropped', lastExecution: 3 }),
+      ],
+      review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '02-second'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+    }))
+    assert.equal(
+      events.filter(event => event.kind === 'run.completed').length,
+      0,
+      `${execution} still blocks run.completed`,
+    )
+  }
 })
 
-test('verificationOutcomeOfEntry maps only this ticket’s verification entries', () => {
-  assert.equal(verificationOutcomeOfEntry(entry({ status: 'done' }), '01-first'), 'passed')
-  assert.equal(verificationOutcomeOfEntry(entry({ status: 'blocked' }), '01-first'), 'failed')
-  assert.equal(
-    verificationOutcomeOfEntry(entry({ status: 'blocked', summary: 'Post-integration verification superseded for Task 01-first' }), '01-first'),
-    'superseded',
-  )
-  assert.equal(verificationOutcomeOfEntry(entry({ reference: 'integration:01-first', status: 'done' }), '01-first'), undefined)
-  assert.equal(verificationOutcomeOfEntry(entry({ reference: 'verification:02-second', status: 'blocked' }), '01-first'), undefined)
-  assert.equal(verificationOutcomeOfEntry(entry({ status: 'running' }), '01-first'), undefined)
+test('an all-dropped feature never produces run.completed', () => {
+  const tickets = [
+    ticket({ id: '01-first', execution: 'dropped' }),
+    ticket({ id: '02-second', execution: 'dropped' }),
+  ]
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets,
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: [] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  })), [], 'a pass reviewing nothing completes nothing')
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets,
+    review: { verdict: 'pass', cycle: 7 },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  })), [], 'a pass without reviewedTaskIds completes nothing either')
 })
 
-test('notificationTicketState derives the streak, ticket facts and last execution', () => {
+test('the pass review must cover exactly the non-dropped tickets', () => {
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '06-dropped', execution: 'dropped' }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first', '06-dropped'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  })), [], 'a review that still counts the cancelled ticket is stale')
+  assert.deepEqual(detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'done' }),
+      ticket({ id: '06-dropped', execution: 'dropped' }),
+    ],
+    review: { verdict: 'pass', cycle: 7, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+  })), [], 'ignoring dropped tickets does not ignore a missing done ticket')
+})
+
+test('a pass review is run.completed only; no needs-human findings event is added', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 4 })],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+    run: { status: 'completed' },
+  }))
+  assert.deepEqual(events.map(event => event.kind), ['run.completed'])
+  assert.equal(events[0].stateVersion, 'completed:review-3')
+  assert.equal(events[0].deferred, undefined)
+})
+
+test('a decision event carries no ticket facts at all', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '03-decide',
+      title: 'First ticket',
+      execution: 'needs-decision',
+      lastExecution: 4,
+      lastExecutionStatus: 'needs-decision',
+      lastExecutionSummary: 'the change needs src/outside-scope.ts',
+      lastExecutionUnresolved: ['src/outside-scope.ts is outside the write scope'],
+      lastExecutionContinuation: 'widen the write scope and rerun',
+      lastExecutionNeeds: ['answer'],
+    })],
+    humanDecisions: [decision({ task: '03-decide' })],
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0].tickets, [],
+    'the notification body may not name a ticket, a Worker, a stack trace or a tool')
+  assert.equal(events[0].humanDecision?.task, '03-decide',
+    'the source ticket stays in the stored record, not in the message facts')
+})
+
+test('the decision template is the written title plus the four lines and nothing else', () => {
+  const [event] = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision()],
+  }))
+  for (const language of ['zh', 'en'] as const) {
+    const message = renderNotification(event, language)
+    const lines = message.trimEnd().split('\n')
+    assert.equal(lines[0], '## Choose the write scope', `${language}: the written title is the heading`)
+    assert.equal(lines[1], '', `${language}: one blank line separates the heading`)
+    assert.deepEqual(lines.slice(2).map(line => line.replace(/^\*\*[^*]+\*\* /u, '')), [
+      '是否允许改动 src/outside-scope.ts',
+      '这张票已经因为写范围不足停下，再跑一次仍会被拒。',
+      '扩大写范围到 src/outside-scope.ts 后重跑这张票。',
+      '回复 1 同意扩大范围 / 2 保持原范围 / 3 先挂起',
+    ], `${language}: exactly the four written lines follow, verbatim`)
+  }
+  const english = renderNotification(event, 'en')
+  assert.match(english, /^\*\*What you need to decide:\*\* /mu)
+  assert.match(english, /^\*\*Why this needs you now:\*\* /mu)
+  assert.match(english, /^\*\*My recommendation:\*\* /mu)
+  assert.match(english, /^\*\*How you can reply:\*\* /mu)
+  const chinese = renderNotification(event, 'zh')
+  assert.match(chinese, /^\*\*要你决定什么：\*\* /mu)
+  assert.match(chinese, /^\*\*为什么现在需要你：\*\* /mu)
+  assert.match(chinese, /^\*\*我的建议：\*\* /mu)
+  assert.match(chinese, /^\*\*你可以怎么回：\*\* /mu)
+})
+
+test('the decision message never contains a ticket id, Worker, UUID, stack trace or tool name', () => {
+  const [event] = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision()],
+  }))
+  const message = renderNotification(event, 'en')
+  for (const technical of ['03-decide', 'demo/03', 'Worker', 'worker-1', 'uuid', 'superagent_task', 'at src/', 'stack']) {
+    assert.equal(message.includes(technical), false, `${technical} is not part of the human message`)
+  }
+})
+
+test('notificationTicketState carries the latest execution facts', () => {
   const state = notificationTicketState(view({
+    execution: 'needs-decision',
+    blockedCause: undefined,
     executionEntries: [
-      { execution: 1, status: 'done', reference: 'integration:01-first' },
-      { execution: 2, status: 'blocked', reference: 'verification:01-first', summary: 'Post-integration verification failed' },
+      { execution: 1, status: 'done', summary: 'first attempt' },
       {
-        execution: 3,
-        status: 'blocked',
-        reference: 'verification:01-first',
-        summary: 'Post-integration verification superseded',
-        verification: ['Post-integration verification for repository "repo" is superseded: HEAD moved'],
+        execution: 2,
+        status: 'needs-decision',
+        summary: 'the change needs src/outside-scope.ts',
+        unresolved: ['src/outside-scope.ts is outside the write scope'],
+        continuation: 'widen the write scope and rerun',
+        needs: ['answer'],
       },
-      { execution: 4, status: 'blocked', reference: 'verification:01-first', summary: 'Post-integration verification failed again' },
     ],
   }))
   assert.equal(state.id, '01-first')
   assert.equal(state.title, 'First ticket')
-  assert.equal(state.execution, 'blocked')
-  assert.equal(state.blockedCause, 'verification-failed')
-  assert.equal(state.file, '.scratch/demo/issues/01-first.md')
-  assert.equal(state.verificationFailures, 2)
-  assert.equal(state.verificationFailureSince, 2)
-  assert.equal(state.lastExecution, 4)
+  assert.equal(state.execution, 'needs-decision')
+  assert.equal(state.blockedCause, undefined)
+  assert.equal(state.lastExecution, 2)
+  assert.equal(state.lastExecutionStatus, 'needs-decision')
+  assert.equal(state.lastExecutionSummary, 'the change needs src/outside-scope.ts')
+  assert.deepEqual(state.lastExecutionUnresolved, ['src/outside-scope.ts is outside the write scope'])
+  assert.equal(state.lastExecutionContinuation, 'widen the write scope and rerun')
+  assert.deepEqual(state.lastExecutionNeeds, ['answer'])
 })
 
-test('a passing verification resets the derived streak', () => {
+test('notificationTicketState reads the newest execution entry whatever its status', () => {
   const state = notificationTicketState(view({
-    execution: 'done',
+    execution: 'blocked',
     executionEntries: [
-      { execution: 1, status: 'blocked', reference: 'verification:01-first', summary: 'failed' },
-      { execution: 2, status: 'blocked', reference: 'verification:01-first', summary: 'failed' },
-      { execution: 3, status: 'done', reference: 'verification:01-first', summary: 'passed' },
+      { execution: 1, status: 'blocked', summary: 'failed' },
+      { execution: 3, status: 'blocked', summary: 'failed again' },
+      { execution: 2, status: 'blocked', summary: 'failed twice' },
     ],
   }))
-  assert.equal(state.verificationFailures, undefined)
-  assert.equal(state.verificationFailureSince, undefined)
   assert.equal(state.lastExecution, 3)
+  assert.equal(state.lastExecutionSummary, 'failed again')
 })
 
-test('detection rejects a blank Workspace and a negative streak', () => {
+test('detection rejects a blank Workspace or ticket execution state', () => {
   assert.throws(() => detectNotificationEvents(observation({ workspace: ' ' })), /non-empty workspace/u)
   assert.throws(
-    () => detectNotificationEvents(observation({
-      tickets: [ticket({ id: '01-first', execution: 'blocked', verificationFailures: -1 })],
-    })),
-    /non-negative integer/u,
+    () => detectNotificationEvents(observation({ tickets: [ticket({ execution: ' ' })] })),
+    /non-empty execution state/u,
   )
 })
-
-function entry(overrides: Partial<NotificationExecutionEntryLike> = {}): NotificationExecutionEntryLike {
-  return {
-    execution: 1,
-    status: 'done',
-    reference: 'verification:01-first',
-    ...overrides,
-  }
-}
 
 function view(overrides: Partial<NotificationTicketViewLike> = {}): NotificationTicketViewLike {
   return {
     id: '01-first',
     title: 'First ticket',
-    execution: 'blocked',
-    blockedCause: 'verification-failed',
+    execution: 'needs-decision',
     file: '.scratch/demo/issues/01-first.md',
     ...overrides,
   }
@@ -728,30 +931,16 @@ test('the orchestrator-failed version is stable per record and changes for a new
   assert.notEqual(first[0].stateVersion, anotherKind[0].stateVersion, 'a different failure kind is a different version')
 })
 
-test('orchestrator-failed is separate from run.failed and adds to the existing four events', () => {
+test('orchestrator-failed adds to the current needs-human and completed events', () => {
   const cases: Array<[string, Partial<NotificationObservation>]> = [
     ['run.needs-human', {
-      tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
-    }],
-    ['run.failed', {
-      tickets: [ticket({
-        id: '01-first',
-        execution: 'blocked',
-        verificationFailures: 2,
-        verificationFailureSince: 4,
-        lastExecution: 5,
-      })],
+      tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+      humanDecisions: [decision({ task: '03-decide' })],
     }],
     ['run.completed', {
       tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
       review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
-    }],
-    ['batch.advanced', {
-      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
-      batchAdvance: {
-        batchId: 'batch-7',
-        newlyPassed: [{ workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
-      },
+      deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
     }],
   ]
   for (const [label, extra] of cases) {
@@ -765,7 +954,6 @@ test('orchestrator-failed is separate from run.failed and adds to the existing f
     )
     const orchestrator = withFailure.filter(event => event.kind === 'run.orchestrator-failed')
     assert.equal(orchestrator.length, 1, `${label} adds exactly one run.orchestrator-failed`)
-    assert.equal(orchestrator[0].verificationFailures, undefined, 'the new kind never carries the run.failed streak')
     assert.equal(orchestrator[0].orchestratorFailure?.kind, 'model-error')
   }
 })
@@ -789,4 +977,386 @@ test('detection rejects a malformed orchestrator-failure record', () => {
     })),
     /non-empty orchestrator failure time/u,
   )
+})
+
+/** One open major repair request carrying the controller's written title + four lines. */
+function majorRepair(overrides: Partial<RepairRequest> = {}): RepairRequest {
+  return {
+    id: 'rr-aaa',
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    task: 'demo/06',
+    kind: 'authorization',
+    risk: 'major',
+    status: 'open',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: '.scratch/demo/issues/06.md line 42: TypeError: cannot read properties of undefined',
+    suggestion: 'Ask the human before changing the boundary; see superagent_task.',
+    createdAt: '2026-12-21T11:00:00.000Z',
+    requestedBy: 'controller-session',
+    human: {
+      title: '这处改动要不要扩大授权范围',
+      decide: '是否允许这次修复改到授权边界之外的代码。',
+      whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+      recommendation: '先扩大这一处范围，再由领域主责收尾。',
+      howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起。',
+      version: 1,
+    },
+    ...overrides,
+  }
+}
+
+function repairObservation(request: RepairRequest): NotificationObservation {
+  const state = notificationRepairRequestState(request)
+  return observation(state === undefined ? {} : { majorRepairRequests: [state] })
+}
+
+test('an open major repair request with written text is one needs-human event that never reads the technical fields', () => {
+  const request = majorRepair()
+  const state = notificationRepairRequestState(request)
+  assert.ok(state)
+  const events = detectNotificationEvents(observation({ majorRepairRequests: [state] }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.workspace, WORKSPACE)
+  assert.equal(event.feature, FEATURE)
+  assert.equal(event.deferred, undefined, 'a repair request takes the immediate needs-human path')
+  assert.equal(event.itemKey, 'repair:rr-aaa')
+  assert.equal(event.stateVersion, 'needs-human:repair:rr-aaa@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.equal(event.humanDecision, undefined)
+  assert.deepEqual(event.majorRepair, {
+    id: 'rr-aaa',
+    version: 1,
+    task: 'demo/06',
+    title: '这处改动要不要扩大授权范围',
+    decide: '是否允许这次修复改到授权边界之外的代码。',
+    whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+    recommendation: '先扩大这一处范围，再由领域主责收尾。',
+    howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起。',
+  })
+  const rendered = renderNotification(event, 'zh')
+  for (const technical of [
+    FEATURE,
+    'demo/06',
+    'controller-session',
+    'src/private/scope.ts',
+    'TypeError',
+    'superagent_task',
+  ]) {
+    assert.equal(rendered.includes(technical), false, `${technical} stays out of the message`)
+  }
+})
+
+test('only an open major request with a complete written block notifies', () => {
+  for (const [label, request] of [
+    ['routine', majorRepair({ risk: 'routine' })],
+    ['accepted', majorRepair({ status: 'accepted' })],
+    ['rejected', majorRepair({ status: 'rejected' })],
+    ['stale', majorRepair({ status: 'stale' })],
+    ['without written text', majorRepair({ human: undefined })],
+    ['with a partial block', majorRepair({
+      human: { ...majorRepair().human!, decide: '' },
+    })],
+  ] as [string, RepairRequest][]) {
+    assert.equal(notificationRepairRequestState(request), undefined, `${label} is not a notification source`)
+    assert.deepEqual(detectNotificationEvents(repairObservation(request)), [], `${label} produces no event`)
+  }
+})
+
+test('a repair request version is stable on replay and a new version or request notifies once more', () => {
+  const base = notificationRepairRequestState(majorRepair())!
+  const replay = notificationRepairRequestState(majorRepair())!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [base] }))[0].stateVersion,
+    detectNotificationEvents(observation({ majorRepairRequests: [replay] }))[0].stateVersion,
+    'the same request and version replay the same state version',
+  )
+  const next = notificationRepairRequestState(majorRepair({
+    human: { ...majorRepair().human!, recommendation: '改成先进 hotfix。', version: 2 },
+  }))!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [next] }))[0].stateVersion,
+    'needs-human:repair:rr-aaa@v2',
+    'a rewritten line is a new version and notifies once more',
+  )
+  const another = notificationRepairRequestState(majorRepair({ id: 'rr-bbb', task: 'demo/07' }))!
+  assert.equal(
+    detectNotificationEvents(observation({ majorRepairRequests: [another] }))[0].stateVersion,
+    'needs-human:repair:rr-bbb@v1',
+    'a new request is a new state version',
+  )
+})
+
+test('an escalated decision and an open major repair request are two separate events', () => {
+  const repair = notificationRepairRequestState(majorRepair())!
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+    humanDecisions: [decision()],
+    majorRepairRequests: [repair],
+  }))
+  assert.deepEqual(events.map(event => event.itemKey), ['decision:hd-aaa', 'repair:rr-aaa'])
+  assert.deepEqual(events.map(event => event.stateVersion), [
+    'needs-human:hd-aaa@v1',
+    'needs-human:repair:rr-aaa@v1',
+  ])
+  assert.equal(writtenHumanRequest(events[0])?.title, 'Choose the write scope')
+  assert.equal(writtenHumanRequest(events[1])?.title, '这处改动要不要扩大授权范围')
+})
+
+test('a repair request task is named feature-qualified once', () => {
+  const qualified = notificationRepairRequestState(majorRepair({ task: 'demo/09' }))
+  assert.equal(qualified?.task, 'demo/09')
+  const bare = notificationRepairRequestState(majorRepair({ task: '09' }))
+  assert.equal(bare?.task, 'demo/09', 'a bare number is qualified with the feature')
+})
+
+/* -------------------------------------------------------------------------- */
+/* The authorization source (human-friendly-notifications/05)                  */
+/* -------------------------------------------------------------------------- */
+
+/** The system-written authorization request, as the observer hands it over. */
+function authorizationDecision(
+  overrides: Partial<NotificationHumanDecisionState> = {},
+): NotificationHumanDecisionState {
+  return {
+    id: 'hd-auth',
+    version: 1,
+    source: 'authorization',
+    task: 'authorization',
+    title: 'Run authorization needed',
+    decide: 'Should I authorize one run for this work now?',
+    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+    recommendation: 'My recommendation: authorize one run so the ready work can start.',
+    howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
+      + '"Leave it for now" to hold.',
+    ...overrides,
+  }
+}
+
+test('an unauthorized feature that needs a run produces one human-decision event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+    authorization: { needed: true },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.itemKey, 'decision:hd-auth', 'the authorization request owns its own dedupe slot')
+  assert.equal(event.stateVersion, 'needs-human:hd-auth@v1')
+  assert.deepEqual(event.tickets, [], 'no ticket fact travels with the message')
+  assert.equal(event.deferred, undefined, 'it takes the immediate needs-human path unless quiet hours hold it')
+  assert.equal(event.humanDecision?.source, 'authorization')
+  assert.equal(event.humanDecision?.task, 'authorization')
+  assert.equal(event.humanDecision?.title, 'Run authorization needed')
+  assert.equal(event.humanDecision?.decide, 'Should I authorize one run for this work now?')
+})
+
+test('the authorization event is suppressed once the feature is authorized, revoked or needs no run', () => {
+  const base = {
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+  }
+  assert.deepEqual(
+    detectNotificationEvents(observation({ ...base, authorization: { needed: false } })),
+    [],
+    'an effective authorization (or a revoked / no-run observation) produces no new event',
+  )
+  assert.deepEqual(
+    detectNotificationEvents(observation(base)),
+    [],
+    'without the observed authorization fact detection fails closed: the record alone never notifies',
+  )
+})
+
+test('the authorization event stays silent when the observation needs no ticket and dedupes by id and version', () => {
+  // The synthetic request names no ticket: it is the ready Task set that makes
+  // the feature need a run, and the observer already resolved that. No
+  // needs-decision ticket has to exist.
+  const base = {
+    tickets: [] as NotificationTicketState[],
+    humanDecisions: [authorizationDecision()],
+    authorization: { needed: true },
+  }
+  const first = detectNotificationEvents(observation(base))
+  assert.equal(first.length, 1, 'the request does not need a needs-decision ticket')
+  const replay = detectNotificationEvents(observation(base))
+  assert.equal(replay[0].stateVersion, first[0].stateVersion,
+    're-observing the same request and version replays the same state version (no nagging)')
+
+  const nextVersion = detectNotificationEvents(observation({
+    ...base,
+    humanDecisions: [authorizationDecision({ version: 2 })],
+  }))
+  assert.equal(nextVersion.length, 1, 'a rewritten request is one new message')
+  assert.equal(nextVersion[0].stateVersion, 'needs-human:hd-auth@v2')
+
+  const two = detectNotificationEvents(observation({
+    ...base,
+    humanDecisions: [
+      authorizationDecision(),
+      decision({ id: 'hd-bbb', task: '03-decide' }),
+    ],
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision' })],
+  }))
+  assert.deepEqual(two.map(event => event.itemKey), ['decision:hd-auth', 'decision:hd-bbb'],
+    'the two sources keep separate dedupe slots and are never merged')
+})
+
+test('an authorization request whose needed flag flips back on is the same request, not a new nag', () => {
+  const base = {
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+  }
+  const sent = detectNotificationEvents(observation({ ...base, authorization: { needed: true } }))
+  const authorized = detectNotificationEvents(observation({ ...base, authorization: { needed: false } }))
+  const again = detectNotificationEvents(observation({ ...base, authorization: { needed: true } }))
+  assert.equal(sent[0].stateVersion, again[0].stateVersion,
+    'the same request id and version recur, so the existing dedupe suppresses the second message')
+  assert.deepEqual(authorized, [])
+})
+
+
+// --- feishu-human-loop/01: run start / end / stop key milestones ---
+
+test('a running run produces one start milestone anchored to grantId, preferring it over startedAt', () => {
+  const events = detectNotificationEvents(observation({
+    run: {
+      status: 'running',
+      grantId: 'grant-run-1',
+      startedAt: '2026-12-21T11:00:00.000Z',
+    },
+  }))
+  assert.equal(events.length, 1)
+  const event = events[0]!
+  assert.equal(event.kind, 'run.lifecycle')
+  assert.equal(event.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
+  assert.equal(event.itemKey, 'run-lifecycle:grant:grant-run-1:started')
+  assert.deepEqual(event.tickets, [])
+  assert.deepEqual(event.lifecycle, { phase: 'started' })
+  assert.equal(event.deferred, undefined, 'pure progress is windowed by the policy, not an interrupt')
+
+  const legacy = detectNotificationEvents(observation({
+    run: { status: 'running', startedAt: '2026-12-21T11:00:00.000Z' },
+  }))
+  assert.equal(legacy.length, 1)
+  assert.equal(legacy[0]!.stateVersion, 'run-lifecycle:started:2026-12-21T11:00:00.000Z:started')
+  assert.equal(legacy[0]!.lifecycle?.phase, 'started')
+})
+
+test('each terminal status is a distinct milestone of the same run identity and carries its stop facts', () => {
+  for (const [status, phase] of [
+    ['completed', 'completed'],
+    ['stopped', 'stopped'],
+    ['needs-decision', 'needs-decision'],
+  ] as const) {
+    const events = detectNotificationEvents(observation({
+      run: {
+        status,
+        grantId: 'grant-run-1',
+        startedAt: '2026-12-21T11:00:00.000Z',
+        stopReason: 'review-findings',
+        stopMessage: 'the overall review recorded findings',
+      },
+    }))
+    assert.equal(events.length, 1, status)
+    assert.equal(events[0]!.kind, 'run.lifecycle')
+    assert.equal(events[0]!.stateVersion, `run-lifecycle:grant:grant-run-1:${phase}`)
+    assert.equal(events[0]!.lifecycle?.phase, phase)
+    assert.equal(events[0]!.lifecycle?.stopReason, 'review-findings')
+    assert.equal(events[0]!.lifecycle?.detail, 'the overall review recorded findings')
+    assert.deepEqual(events[0]!.tickets, [])
+  }
+})
+
+test('waiting states and missing / unknown statuses produce no milestone', () => {
+  for (const status of ['waiting-integration', 'waiting-review', '', 'unknown-status']) {
+    const events = detectNotificationEvents(observation({
+      run: { status, grantId: 'grant-run-1', startedAt: '2026-12-21T11:00:00.000Z' },
+    }))
+    assert.deepEqual(events, [], `status ${JSON.stringify(status)} is not a milestone`)
+  }
+})
+
+test('legacy run records with neither grantId nor startedAt fail closed and never crash or alarm', () => {
+  for (const run of [
+    { status: 'running' },
+    { status: 'stopped', stopReason: 'soft-stop' },
+    { status: 'completed' },
+    { status: 'needs-decision' },
+    { status: 'stopped', grantId: '   ', startedAt: '  ' },
+    { status: 'stopped', grantId: undefined, startedAt: undefined },
+  ]) {
+    assert.deepEqual(detectNotificationEvents(observation({ run })), [],
+      'no stable identity means no milestone and no false alarm')
+  }
+})
+
+test('a terminal milestone is suppressed when run.completed or run.orchestrator-failed already expresses the same terminal fact', () => {
+  const completedBase = {
+    tickets: [ticket({ id: '01-first', execution: 'done', title: 'First ticket' })],
+    review: {
+      verdict: 'pass' as const,
+      cycle: 2,
+      reviewedTaskIds: ['01-first'],
+    },
+    deliverySummary: {
+      title: '交付完成',
+      summary: '把改动交付并验证通过。',
+    },
+  }
+  const run = { status: 'completed', grantId: 'grant-run-1', startedAt: '2026-12-21T11:00:00.000Z' }
+  const completedEvents = detectNotificationEvents(observation({ ...completedBase, run }))
+  assert.deepEqual(completedEvents.map(event => event.kind), ['run.completed'],
+    'the delivery three-line message is the only terminal notice')
+
+  const failure = {
+    kind: 'model-error' as const,
+    message: 'the orchestrator crashed',
+    at: '2026-12-21T11:40:00.000Z',
+    grantId: 'grant-run-1',
+  }
+  for (const status of ['completed', 'stopped', 'needs-decision']) {
+    const events = detectNotificationEvents(observation({
+      run: { ...run, status },
+      orchestratorFailure: failure,
+    }))
+    assert.deepEqual(events.map(event => event.kind), ['run.orchestrator-failed'],
+      'the short orchestrator failure alert already expresses the terminal fact')
+  }
+})
+
+test('a terminal milestone stays available when the same observation does not qualify for run.completed', () => {
+  // A stopped run with unfinished tickets is not a delivery; the generic stop
+  // milestone must still fire even though a pass review record exists.
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'pending' }),
+    ],
+    review: { verdict: 'pass', cycle: 1, reviewedTaskIds: ['01-first', '02-second'] },
+    deliverySummary: { title: 'not delivered yet', summary: 'this run stopped before delivery.' },
+    run: {
+      status: 'stopped',
+      grantId: 'grant-run-1',
+      startedAt: '2026-12-21T11:00:00.000Z',
+      stopReason: 'no-progressable-work',
+    },
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0]!.kind, 'run.lifecycle')
+  assert.equal(events[0]!.lifecycle?.phase, 'stopped')
+  assert.equal(events[0]!.lifecycle?.stopReason, 'no-progressable-work')
+})
+
+test('a terminal stop with neither stopReason nor stopMessage still yields a readable minimal milestone', () => {
+  const events = detectNotificationEvents(observation({
+    run: { status: 'stopped', grantId: 'grant-run-1' },
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0]!.lifecycle, { phase: 'stopped' })
+  const text = renderNotification(events[0]!, 'en')
+  assert.match(text, /the run for feature `demo` stopped/u)
 })

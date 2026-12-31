@@ -15,10 +15,11 @@
  */
 
 import { spawn } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
 import type { VerificationRepoConfig } from './config.js'
+import type { WorkspaceVerificationAffectedConfig } from './workspace-verify-config.js'
 
 /** Output kept from one verification command (tail of stdout+stderr). */
 const OUTPUT_LIMIT = 8_000_000
@@ -44,6 +45,9 @@ const FAILURE_ITEM_LIMIT = 300
  * when another feature advanced the requirement HEAD while the command ran.
  */
 const VERIFICATION_ATTEMPTS = 2
+
+/** How often a running verification reports its accumulated output while it runs. */
+const OUTPUT_STREAM_INTERVAL_MS = 250
 
 /** One captured verification command output for the persisted failure log. */
 export interface VerificationOutput {
@@ -156,13 +160,27 @@ export interface VerificationRepoResult {
   /** Requirement HEAD after the judged (last) command run. */
   headAfter?: string
   /**
-   * The requirement HEAD the verification started from: the target commit it
-   * was pinned to before the first command ran. With the per-Workspace
-   * verify/merge lock held, a passing or failing verification is about this
-   * commit (HEAD stays unchanged during the command); a superseded verdict
-   * names it as the target that was invalidated.
+   * The requirement HEAD of the judged (last) verification attempt: the commit
+   * the verdict is about (the HEAD the last command run started from). Without
+   * a HEAD move that is the HEAD before the first command ran; after an
+   * automatic requeue it is the new HEAD the last attempt started from. A
+   * superseded verdict names the target of its invalidated last attempt.
    */
   verifiedCommit?: string
+  /**
+   * The requirement HEAD this verdict is about. Same value as `verifiedCommit`;
+   * the explicit `verifiedHead` name is what the reuse/report wording uses.
+   */
+  verifiedHead?: string
+  /**
+   * What the gate decided to run for this repository: the full command, a set of
+   * impacted tests selected from the changed paths, or a prior passing result
+   * reused without running a command. Carries the changed paths, selected tests
+   * and the readable reason (verify-efficiency/02).
+   */
+  selection?: VerificationSelectionEvidence
+  /** Selected impacted test paths when `selection.mode` is `affected`. */
+  selectedTests?: string[]
   /** How many times the configured command ran (2 when a moved HEAD requeued it). */
   attempts?: number
   /**
@@ -186,9 +204,11 @@ export interface VerificationRepoResult {
   /** One-line, human-readable result summary. */
   summary: string
   /**
-   * Workspace-relative path of the persisted full-output log. Present only
-   * for a failed, timed-out, dirty or superseded run whose output was saved;
-   * a passing verification never writes or names a log.
+   * Workspace-relative path of the persisted full-output log. Present for a
+   * failed, timed-out, dirty or superseded run whose output was saved, and for
+   * a passing verify request (closeout / verification retry), which also writes
+   * a log so its result stays locatable. Inline integration verification still
+   * writes a log only on failure.
    */
   logPath?: string
 }
@@ -210,6 +230,8 @@ export interface VerificationGateResult {
    * was pinned to the same commit (the common single-repository case).
    */
   verifiedCommit?: string
+  /** Same as verifiedCommit: the verified requirement HEAD when every repo agreed. */
+  verifiedHead?: string
   /** The verified target commit per repository slot, whenever one was recorded. */
   verifiedCommits?: Record<string, string>
 }
@@ -375,7 +397,12 @@ function errorText(error: unknown): string {
  * Execute one verification command through the platform shell with a hard
  * timeout and optional abort signal. The whole process group is killed on
  * timeout/abort so a lingering child cannot keep the gate waiting.
- * @param input - command text, working directory, timeout, and signal.
+ *
+ * `onOutput` is called while the command is still running (throttled to one
+ * snapshot per `OUTPUT_STREAM_INTERVAL_MS`) and once more with the final
+ * output before this promise resolves, so a person watching the wait sees the
+ * live tail rather than only the post-exit output.
+ * @param input - command text, working directory, timeout, signal, and output callback.
  * @returns captured output and a readable outcome.
  */
 export async function runVerificationCommand(input: {
@@ -383,6 +410,10 @@ export async function runVerificationCommand(input: {
   cwd: string
   timeoutMs: number
   signal?: AbortSignal
+  /** Extra environment variables (the affected selection exports its changed paths). */
+  env?: Record<string, string>
+  /** Receives the output captured so far while the command runs, and the final output. */
+  onOutput?: (output: VerificationOutput) => void
 }): Promise<VerificationCommandResult> {
   return await new Promise<VerificationCommandResult>((resolve) => {
     const started = Date.now()
@@ -393,11 +424,38 @@ export async function runVerificationCommand(input: {
     let aborted = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let removeAbort = (): void => {}
+    let reportTimer: ReturnType<typeof setTimeout> | undefined
+    let lastReportAt = 0
+
+    const reportOutput = (): void => {
+      if (input.onOutput === undefined) return
+      lastReportAt = Date.now()
+      try {
+        input.onOutput({ stdout, stderr })
+      } catch {
+        // A progress consumer must never break the verification command.
+      }
+    }
+
+    /** Coalesce the chunk bursts: at most one live report per interval. */
+    const scheduleReport = (): void => {
+      if (input.onOutput === undefined || reportTimer !== undefined) return
+      const wait = Math.max(0, OUTPUT_STREAM_INTERVAL_MS - (Date.now() - lastReportAt))
+      reportTimer = setTimeout(() => {
+        reportTimer = undefined
+        reportOutput()
+      }, wait)
+      reportTimer.unref?.()
+    }
 
     const finish = (status: 'passed' | 'failed' | 'timeout', exitCode: number | null): void => {
       if (settled) return
       settled = true
       if (timer !== undefined) clearTimeout(timer)
+      if (reportTimer !== undefined) {
+        clearTimeout(reportTimer)
+        reportTimer = undefined
+      }
       removeAbort()
       const durationMs = Date.now() - started
       const tail = summarizeCommandOutput(stdout, stderr)
@@ -416,6 +474,8 @@ export async function runVerificationCommand(input: {
       // The whole failure summary, not only its failing-test list, stays inside
       // the failure budget; the list comes first so a cut only drops the tail.
       if (status === 'failed' && !aborted) summary = oneLine(summary, FAILURE_SUMMARY_LIMIT)
+      // The last live snapshot is always the complete captured output.
+      reportOutput()
       resolve({
         status,
         exitCode,
@@ -431,7 +491,7 @@ export async function runVerificationCommand(input: {
       child = spawn(input.command, {
         cwd: input.cwd,
         shell: true,
-        env: process.env,
+        env: input.env === undefined ? process.env : { ...process.env, ...input.env },
         stdio: ['ignore', 'pipe', 'pipe'],
         // A separate process group lets the timeout kill the shell's children too.
         detached: process.platform !== 'win32',
@@ -475,9 +535,11 @@ export async function runVerificationCommand(input: {
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
       stdout = appendOutput(stdout, chunk)
+      scheduleReport()
     })
     child.stderr?.on('data', (chunk: string) => {
       stderr = appendOutput(stderr, chunk)
+      scheduleReport()
     })
     child.on('error', (error) => {
       stderr = appendOutput(stderr, `\n${error.message}`)
@@ -615,10 +677,13 @@ function dirtyWorktreeVerdictText(paths: readonly string[], rerun: boolean): str
 export async function verifyRequirementWorktree(input: {
   repo: string
   requirementPath: string
-  config: VerificationRepoConfig | undefined
+  config: (VerificationRepoConfig & { affected?: WorkspaceVerificationAffectedConfig }) | undefined
   git: GitRunner
   signal?: AbortSignal
-  /** Receives the judged command run's captured output for the failure log. */
+  /**
+   * Receives the judged command run's captured output: streamed while the
+   * command runs (throttled) and once with the final output for the log.
+   */
   onOutput?: (output: VerificationOutput) => void
   /**
    * True when this Task's previous verification verdict already ended with a
@@ -626,6 +691,14 @@ export async function verifyRequirementWorktree(input: {
    * a second dirty verdict is the failure fallback instead of a supersede.
    */
   dirtyWorktreeRerun?: boolean
+  /**
+   * This repository's ledger entry (last passing full verdict and last passing
+   * verdict) used for same-HEAD reuse, docs-only skip and affected selection.
+   * Absent means nothing is known → the full command runs.
+   */
+  ledgerEntry?: VerificationLedgerRepoEntry
+  /** Readable ledger-read problem; the full command runs when set. */
+  ledgerWarning?: string
 }): Promise<VerificationRepoResult> {
   const base = {
     repo: input.repo,
@@ -673,26 +746,120 @@ export async function verifyRequirementWorktree(input: {
       timeoutMs,
       durationMs: 0,
       dirtyPaths: before.dirtyPaths ?? [],
-      ...(before.head === undefined ? {} : { verifiedCommit: before.head }),
+      ...(before.head === undefined ? {} : { verifiedCommit: before.head, verifiedHead: before.head }),
       summary: `The requirement worktree is not clean before verification: ${dirtyText(before.dirtyPaths ?? [])}. The command did not run.`,
     }
+  }
+
+  // Decide between reusing a passing verdict, running only the impacted tests,
+  // or running the full configured command (verify-efficiency/02). Every
+  // undecidable case is the safe full-command fallback. The same planner runs
+  // again for after.head when a concurrent merge moves HEAD mid-verification
+  // (verify-efficiency/04), so a requeued attempt never runs a selection that
+  // was derived from the old HEAD's changed paths.
+  const planForHead = async (head: string): Promise<VerificationSelectionPlan> => await planVerificationSelection({
+    repo: input.repo,
+    requirementPath: input.requirementPath,
+    head,
+    config: {
+      command,
+      timeoutMs,
+      ...(config.affected === undefined ? {} : { affected: config.affected }),
+    },
+    ...(input.ledgerEntry === undefined ? {} : { ledgerEntry: input.ledgerEntry }),
+    ...(input.ledgerWarning === undefined ? {} : { ledgerWarning: input.ledgerWarning }),
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  let plan: VerificationSelectionPlan | undefined
+  if (before.head !== undefined && before.head !== '') {
+    plan = await planForHead(before.head)
+  }
+  let selection: VerificationSelectionEvidence | undefined = plan?.evidence
+
+  if (plan?.evidence.mode === 'reused' && before.head !== undefined) {
+    // Confirm the clean, unchanged scene one more time before returning a
+    // passing verdict without running a command.
+    const check = await readWorktreeState(input.git, input.requirementPath, input.signal)
+    if (check.error === undefined && check.head === before.head && (check.dirtyPaths ?? []).length === 0) {
+      return {
+        ...base,
+        status: 'passed',
+        command,
+        timeoutMs,
+        durationMs: 0,
+        attempts: 0,
+        verifiedCommit: before.head,
+        verifiedHead: before.head,
+        selection: plan.evidence,
+        summary: `reused the passing ${plan.evidence.reusedKind ?? 'full'} verification of verified head `
+          + `${plan.evidence.reusedVerifiedHead ?? 'unknown'}; no command ran; ${plan.evidence.reason}`,
+      }
+    }
+    if (check.error === undefined && (check.dirtyPaths ?? []).length > 0) {
+      return {
+        ...base,
+        status: 'dirty',
+        command,
+        timeoutMs,
+        durationMs: 0,
+        dirtyPaths: check.dirtyPaths ?? [],
+        verifiedCommit: before.head,
+        verifiedHead: before.head,
+        selection: plan.evidence,
+        summary: `The requirement worktree is not clean before verification: ${dirtyText(check.dirtyPaths ?? [])}. `
+          + 'The command did not run and the previous pass was not reused.',
+      }
+    }
+    // The scene changed between the before read and the reuse decision: do not
+    // reuse; run the command instead and let the normal state checks judge it.
+    selection = {
+      mode: 'full',
+      verifiedHead: before.head,
+      reason: 'the requirement worktree state changed before the reused result could be confirmed; '
+        + 'the configured full verification runs instead',
+      fallback: true,
+    }
+  }
+
+  // Run the commands of one selection plan: the affected command selected for
+  // this HEAD, or the configured full command. A replanned attempt can change
+  // both the command and its environment.
+  const runFor = async (chosen: VerificationSelectionPlan | undefined): Promise<{
+    run: VerificationCommandResult
+    command: string
+    timeoutMs: number
+  }> => {
+    const affectedRun = chosen?.evidence.mode === 'affected' ? chosen.affected : undefined
+    const chosenCommand = affectedRun?.command ?? command
+    const chosenTimeoutMs = affectedRun?.timeoutMs ?? timeoutMs
+    const result = await runVerificationCommand({
+      command: chosenCommand,
+      cwd: input.requirementPath,
+      timeoutMs: chosenTimeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
+      ...(affectedRun?.env === undefined ? {} : { env: affectedRun.env }),
+    })
+    return { run: result, command: chosenCommand, timeoutMs: chosenTimeoutMs }
   }
 
   const problems: string[] = []
   const headMoves: VerificationHeadMove[] = []
   let headBefore = before.head
   let attempts = 1
-  let run = await runVerificationCommand({
-    command,
-    cwd: input.requirementPath,
-    timeoutMs,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  })
+  let attempt = await runFor(plan)
+  let run = attempt.run
+  let runCommand = attempt.command
+  let runTimeoutMs = attempt.timeoutMs
   let after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   // A concurrent merge by another feature advances the same requirement
   // worktree while the command runs, so the verdict belongs to a tree that no
-  // longer exists. Never judge that run: re-run the verification once on the
-  // new HEAD (the automatic requeue) and judge only the last attempt.
+  // longer exists. Never judge that run: re-plan for after.head and re-run the
+  // verification once on the new HEAD (the automatic requeue), judging only the
+  // last attempt. The new plan is derived from after.head — new HEAD, new
+  // changed paths, new selected tests — and an undecidable new HEAD falls back
+  // to the full command. The old HEAD's selection is never judged as a pass.
   while (
     attempts < VERIFICATION_ATTEMPTS
     && after.error === undefined
@@ -702,13 +869,33 @@ export async function verifyRequirementWorktree(input: {
   ) {
     headMoves.push({ from: headBefore, to: after.head })
     headBefore = after.head
+    const replanned = await planForHead(headBefore)
+    if (replanned.evidence.mode === 'reused') {
+      // The new HEAD is already covered by a passing ledger verdict (the same
+      // HEAD, or documentation-only changes since it). A requeued attempt
+      // must not report "reused; no command ran" for a HEAD that just moved
+      // under it, so re-verify this HEAD with the full configured command.
+      plan = {
+        evidence: {
+          mode: 'full',
+          verifiedHead: headBefore,
+          reason: `the requeued HEAD ${headBefore} matches a passing ledger verdict, but after a HEAD move `
+            + 'during verification the full command re-verifies it instead of reusing a command result',
+          ...(replanned.evidence.changedPaths === undefined
+            ? {}
+            : { changedPaths: replanned.evidence.changedPaths }),
+          fallback: true,
+        },
+      }
+    } else {
+      plan = replanned
+    }
+    selection = plan.evidence
     attempts += 1
-    run = await runVerificationCommand({
-      command,
-      cwd: input.requirementPath,
-      timeoutMs,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
+    attempt = await runFor(plan)
+    run = attempt.run
+    runCommand = attempt.command
+    runTimeoutMs = attempt.timeoutMs
     after = await readWorktreeState(input.git, input.requirementPath, input.signal)
   }
   if (after.error !== undefined) {
@@ -740,7 +927,6 @@ export async function verifyRequirementWorktree(input: {
       `${DIRTY_WORKTREE_AFTER_VERIFICATION}: ${dirtyText(dirtyAfter)}`,
     )
   }
-  input.onOutput?.({ stdout: run.stdout, stderr: run.stderr })
   const headMoveText = verificationHeadMoveText(headMoves, superseded)
   const dirtySummary = dirtyWorktreeVerdict === undefined
     ? ''
@@ -763,11 +949,18 @@ export async function verifyRequirementWorktree(input: {
   return {
     ...base,
     status,
-    command,
-    timeoutMs,
+    command: runCommand,
+    timeoutMs: runTimeoutMs,
     durationMs: run.durationMs,
     ...(run.exitCode === null || run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
-    ...(before.head === undefined ? {} : { verifiedCommit: before.head }),
+    // The judged (last) attempt is about the HEAD it started from: after a
+    // requeue that is the new after.head, never the target the invalidated
+    // first attempt started from.
+    ...(headBefore === undefined ? {} : { verifiedCommit: headBefore, verifiedHead: headBefore }),
+    ...(selection === undefined ? {} : { selection }),
+    ...(selection?.mode === 'affected' && selection.selectedTests !== undefined
+      ? { selectedTests: selection.selectedTests }
+      : {}),
     ...(headBefore === undefined ? {} : { headBefore }),
     ...(after.head === undefined ? {} : { headAfter: after.head }),
     attempts,
@@ -852,25 +1045,29 @@ function verificationLogContent(
   return lines.join('\n')
 }
 
-/**
- * Persist the full output of a failed verification so a person never has to
- * re-run a multi-minute suite to read it. The file lives under
- * `.scratch/<feature>/verifications/<task>-<timestamp>.log`; the same path is
- * attached to each failed repository result (workspace-relative) so the
- * ticket Execution record can name it. A passing verification never calls this
- * and never writes a log, so the success-path record does not grow.
- * @param input - workspace root, feature, task id, results and captured output.
- * @returns the workspace-relative log path, or undefined when nothing failed
- *   or the log could not be written (the verification verdict still stands).
- */
-export async function recordVerificationFailureLog(input: {
+/** Input of the persistent verification-output log writer. */
+export interface VerificationLogInput {
   workspace: string
   feature: string
   task: string
   results: VerificationRepoResult[]
   outputs: ReadonlyMap<string, VerificationOutput>
   now?: Date
-}): Promise<string | undefined> {
+}
+
+/**
+ * Persist the full output of a failed verification so a person never has to
+ * re-run a multi-minute suite to read it. The file lives under
+ * `.scratch/<feature>/verifications/<task>-<timestamp>.log`; the same path is
+ * attached to each failed repository result (workspace-relative) so the
+ * ticket Execution record can name it. A passing verification never calls this
+ * and never writes a log, so the success-path record does not grow; the verify
+ * request path uses {@link recordVerificationLog} to include a pass.
+ * @param input - workspace root, feature, task id, results and captured output.
+ * @returns the workspace-relative log path, or undefined when nothing failed
+ *   or the log could not be written (the verification verdict still stands).
+ */
+export async function recordVerificationFailureLog(input: VerificationLogInput): Promise<string | undefined> {
   const failed = input.results.filter(result => result.status === 'failed'
     || result.status === 'timeout' || result.status === 'dirty' || result.status === 'superseded')
   const entries: VerificationOutputEntry[] = []
@@ -878,6 +1075,32 @@ export async function recordVerificationFailureLog(input: {
     const output = input.outputs.get(result.repo)
     if (output !== undefined) entries.push({ repo: result.repo, result, output })
   }
+  return await writeVerificationLog(input, entries)
+}
+
+/**
+ * Persist the full output of one verification request. Unlike
+ * {@link recordVerificationFailureLog} this includes a passing result too, so
+ * the success is locatable under `.scratch/<feature>/verifications/...` as
+ * well; a verify request (closeout or verification retry) calls this.
+ * @param input - workspace root, feature, task id, results and captured output.
+ * @returns the workspace-relative log path, or undefined when no result
+ *   produced output or the log could not be written (the verdict still stands).
+ */
+export async function recordVerificationLog(input: VerificationLogInput): Promise<string | undefined> {
+  const entries: VerificationOutputEntry[] = []
+  for (const result of input.results) {
+    const output = input.outputs.get(result.repo)
+    if (output !== undefined) entries.push({ repo: result.repo, result, output })
+  }
+  return await writeVerificationLog(input, entries)
+}
+
+/** Write the log body for the given output entries and attach its path to each result. */
+async function writeVerificationLog(
+  input: VerificationLogInput,
+  entries: readonly VerificationOutputEntry[],
+): Promise<string | undefined> {
   if (entries.length === 0) return undefined
   const now = input.now ?? new Date()
   const stem = logSafeSegment((input.task.split('/').pop() ?? input.task).trim())
@@ -885,9 +1108,11 @@ export async function recordVerificationFailureLog(input: {
   const fileName = `${stem}-${stamp}.log`
   const relative = `.scratch/${input.feature}/verifications/${fileName}`
   const absolute = join(input.workspace, '.scratch', input.feature, 'verifications', fileName)
-  const outcome = failed.some(result => result.status === 'failed' || result.status === 'timeout')
+  const outcome = entries.some(({ result }) => result.status === 'failed' || result.status === 'timeout')
     ? 'failed'
-    : failed.some(result => result.status === 'superseded') ? 'superseded' : 'dirty'
+    : entries.some(({ result }) => result.status === 'superseded')
+      ? 'superseded'
+      : entries.some(({ result }) => result.status === 'dirty') ? 'dirty' : 'passed'
   try {
     await mkdir(dirname(absolute), { recursive: true })
     await writeFile(absolute, verificationLogContent({
@@ -913,14 +1138,30 @@ export async function recordVerificationFailureLog(input: {
  */
 export function verificationEvidence(result: VerificationRepoResult): string[] {
   const repo = JSON.stringify(result.repo)
+  const selectionSuffix = result.selection === undefined
+    ? ''
+    : `; ${verificationSelectionText(result.selection)}`
   switch (result.status) {
-    case 'passed':
+    case 'passed': {
+      const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
+      if (result.selection?.mode === 'reused') {
+        return [
+          `${VERIFICATION_EVIDENCE_PREFIX} passed (reused; no command ran) for repository ${repo}: `
+            + `verified head ${result.selection.verifiedHead}; summary: ${oneLine(result.summary)}${log}`
+            + selectionSuffix,
+        ]
+      }
+      const verifiedHead = result.verifiedHead !== undefined && result.verifiedHead !== result.verifiedCommit
+        ? `verified head ${result.verifiedHead}; `
+        : ''
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} passed for repository ${repo}: `
           + `command ${JSON.stringify(result.command ?? '')}; duration ${result.durationMs}ms; exit 0; `
           + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
-          + `summary: ${oneLine(result.summary)}`,
+          + verifiedHead
+          + `summary: ${oneLine(result.summary)}${log}${selectionSuffix}`,
       ]
+    }
     case 'failed':
     case 'timeout':
     case 'dirty':
@@ -933,7 +1174,7 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
         `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${repo}: ${command}${duration}${exit}`
           + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
           + `summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}; `
-          + verificationCommandFixHint(),
+          + verificationCommandFixHint() + selectionSuffix,
       ]
     }
     case 'superseded': {
@@ -944,7 +1185,8 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} superseded for repository ${repo}: ${command}${duration}${exit}`
           + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
-          + `attempts ${result.attempts ?? 1}; summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}`,
+          + `attempts ${result.attempts ?? 1}; summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}`
+          + selectionSuffix,
       ]
     }
     case 'not-configured':
@@ -1001,7 +1243,7 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
   else if (superseded.length > 0) outcome = 'superseded'
   else if (repos.length > 0 && repos.every(repo => repo.status === 'not-configured')) outcome = 'not-configured'
   else if (repos.length > 0 && repos.every(repo => repo.status === 'skipped')) outcome = 'skipped'
-  const message = outcome === 'failed'
+  let message = outcome === 'failed'
     ? `${unresolved.join('; ')}. ${verificationCommandFixHint()}`
     : outcome === 'superseded'
       ? superseded
@@ -1014,6 +1256,15 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
         : outcome === 'skipped'
           ? 'Post-integration verification was skipped by the ticket.'
           : `Post-integration verification passed for ${repos.map(repo => JSON.stringify(repo.repo)).join(', ')}.`
+  // The selection / reuse / fallback decision is user-visible: a reader of the
+  // record or of the run message sees which verified head was used, which
+  // tests were selected and why, without opening the ledger.
+  const selectionNotes = repos
+    .filter(repo => repo.selection !== undefined)
+    .map(repo => `${JSON.stringify(repo.repo)}: ${verificationSelectionText(repo.selection!)}`)
+  if (selectionNotes.length > 0) {
+    message = `${message} Selection: ${oneLine(selectionNotes.join('; '), 4_000)}`
+  }
   const verifiedCommits: Record<string, string> = {}
   for (const repo of repos) {
     if (repo.verifiedCommit !== undefined) verifiedCommits[repo.repo] = repo.verifiedCommit
@@ -1025,9 +1276,706 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
     verification,
     unresolved,
     message,
-    ...(distinct.length === 1 ? { verifiedCommit: distinct[0]! } : {}),
+    ...(distinct.length === 1 ? { verifiedCommit: distinct[0]!, verifiedHead: distinct[0]! } : {}),
     ...(Object.keys(verifiedCommits).length === 0 ? {} : { verifiedCommits }),
   }
+}
+
+// ---------------------------------------------------------------------------
+// Verified-HEAD reuse, docs-only skip and changed-path affected selection
+// (verify-efficiency/02)
+// ---------------------------------------------------------------------------
+
+/** Version of the per-feature verification ledger file. */
+export const VERIFICATION_LEDGER_VERSION = 1
+
+/**
+ * Workspace-relative path of the per-feature verification ledger: the durable
+ * per-repository record of the last passing full verification
+ * (`lastFullVerifiedHead` / `lastFullVerified`) and of the most recent passing
+ * verdict (`lastPassed`), used for same-HEAD and docs-only reuse.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the workspace-relative ledger path.
+ */
+export function verificationLedgerRelativePath(feature: string): string {
+  return `.scratch/${feature}/verification-ledger.json`
+}
+
+/**
+ * Absolute path of a feature's verification ledger.
+ * @param workspace - Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the absolute ledger path.
+ */
+export function verificationLedgerPath(workspace: string, feature: string): string {
+  return join(workspace, '.scratch', feature, 'verification-ledger.json')
+}
+
+/** One passing verification verdict remembered in the ledger. */
+export interface VerificationLedgerPass {
+  /** Requirement HEAD the pass is about. */
+  head: string
+  /** `full` ran the configured full command; `affected` ran only selected impacted tests. */
+  kind: 'full' | 'affected'
+  /**
+   * The repository's configured full verification command the pass is valid
+   * for. A later pass with a different full command invalidates reuse.
+   */
+  fullCommand: string
+  /** The command that actually ran and passed. */
+  command: string
+  /** Test paths selected by the changed-path mapping when `kind` is `affected`. */
+  selectedTests?: string[]
+  /**
+   * Signature of the affected selection config the pass was produced with.
+   * Changing the mapping or the affected command invalidates an affected pass.
+   */
+  affectedSignature?: string
+  /** ISO timestamp the pass was recorded. */
+  at: string
+  /** Task whose verification produced the pass. */
+  taskId: string
+  /** Workspace-relative log of the passing output, when one was written. */
+  logPath?: string
+}
+
+/** The ledger facts for one repository slot of one feature. */
+export interface VerificationLedgerRepoEntry {
+  /** Requirement HEAD of the last passing full verification (the changed-path baseline). */
+  lastFullVerifiedHead?: string
+  /** The full pass behind `lastFullVerifiedHead`. */
+  lastFullVerified?: VerificationLedgerPass
+  /**
+   * The most recent passing verdict (full or affected). Same-HEAD reuse and the
+   * docs-only skip read this; a code change is selected against the last
+   * fully verified head above.
+   */
+  lastPassed?: VerificationLedgerPass
+}
+
+/** Persisted per-feature verification ledger, keyed by repository slot. */
+export interface VerificationLedger {
+  version: typeof VERIFICATION_LEDGER_VERSION
+  repos: Record<string, VerificationLedgerRepoEntry>
+}
+
+/** What reading one feature's verification ledger found. */
+export interface VerificationLedgerRead {
+  ledger: VerificationLedger
+  path: string
+  /** Readable problem when the file was unreadable or invalid; the ledger is then empty. */
+  warning?: string
+}
+
+function emptyVerificationLedger(): VerificationLedger {
+  return { version: VERIFICATION_LEDGER_VERSION, repos: {} }
+}
+
+function isLedgerRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeLedgerPass(value: unknown): VerificationLedgerPass | undefined {
+  if (!isLedgerRecord(value)) return undefined
+  if (typeof value.head !== 'string' || value.head.trim() === '') return undefined
+  if (value.kind !== 'full' && value.kind !== 'affected') return undefined
+  if (typeof value.fullCommand !== 'string' || typeof value.command !== 'string') return undefined
+  if (typeof value.at !== 'string' || value.at === '') return undefined
+  if (typeof value.taskId !== 'string' || value.taskId === '') return undefined
+  let selectedTests: string[] | undefined
+  if (value.selectedTests !== undefined) {
+    if (!Array.isArray(value.selectedTests)
+      || value.selectedTests.some(item => typeof item !== 'string' || item.trim() === '')) return undefined
+    selectedTests = value.selectedTests.map(item => String(item))
+  }
+  if (value.logPath !== undefined && typeof value.logPath !== 'string') return undefined
+  if (value.affectedSignature !== undefined && typeof value.affectedSignature !== 'string') return undefined
+  return {
+    head: value.head,
+    kind: value.kind,
+    // Normalize on read as well: older ledgers recorded the raw configured
+    // command while planning compares the trimmed one.
+    fullCommand: value.fullCommand.trim(),
+    command: value.command,
+    ...(selectedTests === undefined ? {} : { selectedTests }),
+    ...(typeof value.affectedSignature === 'string' ? { affectedSignature: value.affectedSignature } : {}),
+    at: value.at,
+    taskId: value.taskId,
+    ...(typeof value.logPath === 'string' ? { logPath: value.logPath } : {}),
+  }
+}
+
+/**
+ * Read `<workspace>/.scratch/<feature>/verification-ledger.json`.
+ *
+ * A missing ledger is an empty ledger (nothing can be reused, so the next
+ * verification runs the full command). A ledger that cannot be read or parsed
+ * is also an empty ledger plus a readable `warning`: an unreadable ledger
+ * never skips verification.
+ * @param input - Workspace root and feature directory name.
+ * @returns the ledger and the readable read problem, when any.
+ */
+export async function readVerificationLedger(input: {
+  workspace: string
+  feature: string
+}): Promise<VerificationLedgerRead> {
+  const path = verificationLedgerPath(input.workspace, input.feature)
+  let text: string
+  try {
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ledger: emptyVerificationLedger(), path }
+    }
+    const reason = error instanceof Error ? error.message : String(error)
+    return {
+      ledger: emptyVerificationLedger(),
+      path,
+      warning: `the verification ledger at ${path} could not be read (${reason})`,
+    }
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return {
+      ledger: emptyVerificationLedger(),
+      path,
+      warning: `the verification ledger at ${path} is not valid JSON (${reason})`,
+    }
+  }
+  if (!isLedgerRecord(raw) || raw.version !== VERIFICATION_LEDGER_VERSION || !isLedgerRecord(raw.repos)) {
+    return {
+      ledger: emptyVerificationLedger(),
+      path,
+      warning: `the verification ledger at ${path} has an unsupported shape`,
+    }
+  }
+  const repos: Record<string, VerificationLedgerRepoEntry> = {}
+  for (const [repo, value] of Object.entries(raw.repos)) {
+    if (!isLedgerRecord(value)) continue
+    const lastPassed = normalizeLedgerPass(value.lastPassed)
+    const lastFullVerified = normalizeLedgerPass(value.lastFullVerified)
+    const lastFullVerifiedHead = typeof value.lastFullVerifiedHead === 'string'
+      ? value.lastFullVerifiedHead
+      : undefined
+    if (lastPassed === undefined && lastFullVerified === undefined) continue
+    repos[repo] = {
+      ...(lastFullVerifiedHead === undefined ? {} : { lastFullVerifiedHead }),
+      ...(lastFullVerified === undefined ? {} : { lastFullVerified }),
+      ...(lastPassed === undefined ? {} : { lastPassed }),
+    }
+  }
+  return { ledger: { version: VERIFICATION_LEDGER_VERSION, repos }, path }
+}
+
+const verificationLedgerWriteTails = new Map<string, Promise<unknown>>()
+
+/** Serialize in-process ledger writes per file so concurrent passes never lose an entry. */
+function serializedVerificationLedgerWrite<T>(path: string, task: () => Promise<T>): Promise<T> {
+  const previous = verificationLedgerWriteTails.get(path) ?? Promise.resolve()
+  const next = previous.then(task, task)
+  verificationLedgerWriteTails.set(path, next)
+  return next.finally(() => {
+    if (verificationLedgerWriteTails.get(path) === next) verificationLedgerWriteTails.delete(path)
+  })
+}
+
+async function writeVerificationLedger(
+  workspace: string,
+  feature: string,
+  ledger: VerificationLedger,
+): Promise<void> {
+  const path = verificationLedgerPath(workspace, feature)
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    await writeFile(temporary, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8')
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+/**
+ * Record one passing verification verdict in the feature ledger.
+ *
+ * Only a real pass is recorded: a failed / superseded / reused result writes
+ * nothing (a reuse does not create a new verification). A full pass also moves
+ * `lastFullVerifiedHead` / `lastFullVerified`; an affected pass only moves
+ * `lastPassed`, so the changed-path baseline stays the last FULL verification.
+ * @param input - Workspace, feature, repository slot, task, result and the
+ *   configured full command the pass is valid for.
+ * @returns the recorded pass, or undefined when this result records nothing.
+ */
+export async function recordVerificationLedgerPass(input: {
+  workspace: string
+  feature: string
+  repo: string
+  taskId: string
+  result: VerificationRepoResult
+  /** The repository's configured full verification command the pass is valid for. */
+  fullCommand: string
+  /** Signature of the affected selection config, when the pass is an affected pass. */
+  affectedSignature?: string
+  now?: Date
+}): Promise<VerificationLedgerPass | undefined> {
+  const result = input.result
+  if (result.status !== 'passed') return undefined
+  if (result.selection?.mode === 'reused') return undefined
+  const head = result.verifiedHead ?? result.verifiedCommit
+  if (head === undefined || head === '') return undefined
+  const kind: 'full' | 'affected' = result.selection?.mode === 'affected' ? 'affected' : 'full'
+  const selectedTests = kind === 'affected' ? result.selection?.selectedTests : undefined
+  const pass: VerificationLedgerPass = {
+    head,
+    kind,
+    // The configured full command is compared after trimming (the planning
+    // side trims too), so store the same normalized value. Otherwise a
+    // command with leading/trailing whitespace never hits same-HEAD or
+    // docs-only reuse.
+    fullCommand: input.fullCommand.trim(),
+    command: result.command ?? input.fullCommand,
+    ...(selectedTests === undefined ? {} : { selectedTests: [...selectedTests] }),
+    ...(kind === 'affected' && input.affectedSignature !== undefined
+      ? { affectedSignature: input.affectedSignature }
+      : {}),
+    at: (input.now ?? new Date()).toISOString(),
+    taskId: input.taskId,
+    ...(result.logPath === undefined ? {} : { logPath: result.logPath }),
+  }
+  const path = verificationLedgerPath(input.workspace, input.feature)
+  await serializedVerificationLedgerWrite(path, async () => {
+    const read = await readVerificationLedger({ workspace: input.workspace, feature: input.feature })
+    const ledger = read.ledger
+    const entry: VerificationLedgerRepoEntry = { ...(ledger.repos[input.repo] ?? {}) }
+    if (kind === 'full') {
+      entry.lastFullVerifiedHead = head
+      entry.lastFullVerified = pass
+    }
+    entry.lastPassed = pass
+    ledger.repos[input.repo] = entry
+    await writeVerificationLedger(input.workspace, input.feature, ledger)
+  })
+  return pass
+}
+
+/** What the gate decided for one repository's verification. */
+export interface VerificationSelectionEvidence {
+  /** `full`: the configured command; `affected`: selected impacted tests; `reused`: a prior pass reused. */
+  mode: 'full' | 'affected' | 'reused'
+  /** Requirement HEAD this decision is about. */
+  verifiedHead: string
+  /** Human-readable why: why reuse, why affected, why the full fallback. */
+  reason: string
+  /** Changed paths since the baseline that drove the decision. */
+  changedPaths?: string[]
+  /** Selected impacted test paths when mode is `affected`. */
+  selectedTests?: string[]
+  /** For `reused`: the head whose passing verdict is reused. */
+  reusedVerifiedHead?: string
+  /** For `reused`: whether the requirement HEAD is unchanged or only docs/non-code changed. */
+  reuseBasis?: 'same-head' | 'docs-only'
+  /** For `reused`: the reused pass kind. */
+  reusedKind?: 'full' | 'affected'
+  /** For `reused`: the source task, timestamp and log path of the reused pass. */
+  reusedFromTask?: string
+  reusedAt?: string
+  reusedLogPath?: string
+  /** For `full`: true when this is the safe fallback because selection could not be determined. */
+  fallback?: boolean
+}
+
+/** The gate's selection decision for one repository verification. */
+export interface VerificationSelectionPlan {
+  /** Facts attached to the repo result and its evidence. */
+  evidence: VerificationSelectionEvidence
+  /** When evidence.mode is `affected`: the command to run, its timeout and its environment. */
+  affected?: { command: string; timeoutMs: number; env: Record<string, string> }
+}
+
+const DOCUMENTATION_EXTENSIONS = new Set(['.md', '.mdx', '.markdown', '.rst', '.txt', '.adoc', '.asciidoc'])
+const DOCUMENTATION_BASENAMES = new Set([
+  'readme', 'license', 'licence', 'notice', 'changelog', 'contributing', 'authors',
+])
+const DOCUMENTATION_DIRECTORIES = new Set(['docs', 'doc', 'documentation'])
+
+/**
+ * Whether one repository-relative path is documentation / non-code: a
+ * documentation extension (`.md`, `.mdx`, `.rst`, `.txt`, ...), a documentation
+ * basename (`README`, `LICENSE`, ...) or any file inside a `docs/` directory.
+ * Everything else (source, tests, config, lockfiles, build scripts) counts as
+ * code and needs a real verification decision.
+ * @param path - repository-relative path, POSIX or platform separators.
+ * @returns true only for a documentation / non-code path.
+ */
+export function isDocumentationPath(path: string): boolean {
+  const normalized = path.replace(/\\/gu, '/').replace(/^\.\//u, '').trim()
+  if (normalized === '') return false
+  const segments = normalized.split('/').filter(segment => segment !== '')
+  if (segments.length === 0) return false
+  const base = (segments[segments.length - 1] ?? '').toLowerCase()
+  const dot = base.lastIndexOf('.')
+  const extension = dot === -1 ? '' : base.slice(dot)
+  if (DOCUMENTATION_EXTENSIONS.has(extension)) return true
+  if (DOCUMENTATION_BASENAMES.has(base)) return true
+  return segments.slice(0, -1).some(segment => DOCUMENTATION_DIRECTORIES.has(segment.toLowerCase()))
+}
+
+function segmentMatchesPattern(segment: string, pattern: string): boolean {
+  let expression = '^'
+  for (const character of pattern) {
+    if (character === '*') expression += '[^/]*'
+    else if (character === '?') expression += '[^/]'
+    else expression += character.replace(/[.+^${}()|[\]\\]/gu, '\\$&')
+  }
+  return new RegExp(`${expression}$`, 'u').test(segment)
+}
+
+/**
+ * Match one repository-relative path against a POSIX glob pattern: `*` and `?`
+ * inside one path segment, `**` across zero or more segments.
+ * @param path - repository-relative path.
+ * @param pattern - configured changed-path pattern.
+ * @returns true when the path matches the pattern.
+ */
+export function pathMatchesAffectedPattern(path: string, pattern: string): boolean {
+  const pathSegments = path.replace(/\\/gu, '/').replace(/^\.\//u, '').split('/').filter(segment => segment !== '')
+  const patternSegments = pattern.replace(/\\/gu, '/').replace(/^\.\//u, '').split('/').filter(segment => segment !== '')
+  const memo = new Map<string, boolean>()
+  const match = (pathIndex: number, patternIndex: number): boolean => {
+    const key = `${pathIndex}:${patternIndex}`
+    const cached = memo.get(key)
+    if (cached !== undefined) return cached
+    let result: boolean
+    if (patternIndex === patternSegments.length) {
+      result = pathIndex === pathSegments.length
+    } else if (patternSegments[patternIndex] === '**') {
+      result = match(pathIndex, patternIndex + 1)
+        || (pathIndex < pathSegments.length && match(pathIndex + 1, patternIndex))
+    } else if (pathIndex === pathSegments.length) {
+      result = false
+    } else {
+      result = segmentMatchesPattern(pathSegments[pathIndex] ?? '', patternSegments[patternIndex] ?? '')
+        && match(pathIndex + 1, patternIndex + 1)
+    }
+    memo.set(key, result)
+    return result
+  }
+  return patternSegments.length > 0 && match(0, 0)
+}
+
+/** Result of mapping changed paths to impacted test paths. */
+export type AffectedTestSelection =
+  | { ok: true; tests: string[] }
+  | { ok: false; reason: string; unmatched: string[] }
+
+/**
+ * Select impacted test paths from the changed paths and the configured
+ * changed-path → test-paths mapping. ANY changed path without a mapping makes
+ * the selection undecidable (`ok: false`) so the caller falls back to the full
+ * command; an empty selection is never a pass.
+ * @param changedPaths - repository-relative changed paths since the baseline.
+ * @param affected - the repository's affected config (pattern → test paths).
+ * @returns the selected test paths, or the readable reason it cannot be decided.
+ */
+export function selectAffectedTests(
+  changedPaths: readonly string[],
+  affected: Pick<WorkspaceVerificationAffectedConfig, 'map'> | undefined,
+): AffectedTestSelection {
+  const map = affected?.map ?? {}
+  const patterns = Object.keys(map)
+  if (patterns.length === 0) {
+    return { ok: false, reason: 'no affected-test mapping is configured', unmatched: [...changedPaths] }
+  }
+  const selected: string[] = []
+  const unmatched: string[] = []
+  for (const changed of changedPaths) {
+    const matched = patterns.filter(pattern => pathMatchesAffectedPattern(changed, pattern))
+    if (matched.length === 0) {
+      unmatched.push(changed)
+      continue
+    }
+    for (const pattern of matched) {
+      for (const test of map[pattern] ?? []) {
+        if (!selected.includes(test)) selected.push(test)
+      }
+    }
+  }
+  if (unmatched.length > 0) {
+    return {
+      ok: false,
+      reason: `changed path(s) without an affected-test mapping: ${unmatched.join(', ')}`,
+      unmatched,
+    }
+  }
+  if (selected.length === 0) {
+    return { ok: false, reason: 'the affected-test mapping selected no test path', unmatched: [] }
+  }
+  return { ok: true, tests: selected }
+}
+
+function shellQuoteArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/**
+ * Fill the affected command template: every `{tests}` occurrence becomes the
+ * shell-quoted selected test paths; without the placeholder the quoted list is
+ * appended. The changed paths are also passed in the environment by the gate.
+ * @param template - configured `affected.command`.
+ * @param tests - selected impacted test paths.
+ * @returns the shell command text to run.
+ */
+export function renderAffectedCommand(template: string, tests: readonly string[]): string {
+  const quoted = tests.map(shellQuoteArgument).join(' ')
+  if (template.includes('{tests}')) return template.split('{tests}').join(quoted)
+  return `${template} ${quoted}`
+}
+
+/** Resolve after the changed paths since `from` when `from` is an ancestor of `to`. */
+async function changedPathsSince(
+  git: GitRunner,
+  cwd: string,
+  from: string,
+  to: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+  const options = { cwd, ...(signal === undefined ? {} : { signal }) }
+  try {
+    await git.run(['merge-base', '--is-ancestor', from, to], options)
+  } catch (error) {
+    return { ok: false, error: `cannot prove ${from} is an ancestor of ${to}: ${errorText(error)}` }
+  }
+  try {
+    // --no-renames lists a rename as a deletion of the old path plus an
+    // addition of the new one. With rename detection on, git reports only the
+    // destination, so moving a source file into docs/ would look like a
+    // docs-only change and be reused without running any test.
+    const diff = await git.run(['diff', '--name-only', '--no-renames', from, to], options)
+    return {
+      ok: true,
+      paths: diff.stdout.split(/\r?\n/u).map(line => line.trim()).filter(line => line !== ''),
+    }
+  } catch (error) {
+    return { ok: false, error: errorText(error) }
+  }
+}
+
+/**
+ * Stable signature of an affected selection config. An affected pass recorded
+ * with a different signature (mapping / affected command / timeout changed)
+ * is not reused: the mapping that selected its tests no longer applies.
+ * @param affected - the repository's affected config, when present.
+ * @returns the signature, or undefined when there is no affected config.
+ */
+export function affectedConfigSignature(
+  affected: WorkspaceVerificationAffectedConfig | undefined,
+): string | undefined {
+  if (affected === undefined) return undefined
+  const map = Object.keys(affected.map).sort().map(pattern => [
+    pattern,
+    [...(affected.map[pattern] ?? [])].sort(),
+  ])
+  return JSON.stringify({ command: affected.command, timeoutMs: affected.timeoutMs, map })
+}
+
+/**
+ * Decide how one repository verification should run:
+ *
+ * 1. the requirement HEAD equals the last passing verdict's head → reuse it;
+ * 2. only documentation/non-code paths changed since that head → reuse it;
+ * 3. otherwise (code changed) map `git diff --name-only <lastFullVerifiedHead>..HEAD`
+ *    through the configured affected mapping and run only the selected tests;
+ * 4. anything undecidable (no ledger / no full pass / changed command /
+ *    non-ancestor / unknown changed path / missing mapped test) → the full
+ *    configured command.
+ *
+ * A reuse is only valid while the configured FULL command is unchanged: a new
+ * command invalidates the old pass.
+ * @param input - repository, current HEAD, config, ledger entry and git runner.
+ * @returns the decision plus the affected command when it should run.
+ */
+export async function planVerificationSelection(input: {
+  repo: string
+  requirementPath: string
+  /** Current requirement HEAD, read from the clean worktree before planning. */
+  head: string
+  config: VerificationRepoConfig & { affected?: WorkspaceVerificationAffectedConfig }
+  ledgerEntry?: VerificationLedgerRepoEntry | undefined
+  ledgerWarning?: string | undefined
+  git: GitRunner
+  signal?: AbortSignal | undefined
+  /** Test whether a repo-relative path exists (defaults to stat in requirementPath). */
+  pathExists?: (relativePath: string) => Promise<boolean>
+}): Promise<VerificationSelectionPlan> {
+  const head = input.head
+  const configCommand = input.config.command.trim()
+  const entry = input.ledgerEntry
+  const pathExists = input.pathExists ?? (async (relativePath: string): Promise<boolean> => {
+    try {
+      await stat(join(input.requirementPath, relativePath))
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  const reused = (
+    basis: 'same-head' | 'docs-only',
+    source: VerificationLedgerPass,
+    changedPaths?: readonly string[],
+  ): VerificationSelectionPlan => {
+    const paths = changedPaths === undefined ? undefined : [...changedPaths]
+    const reason = basis === 'same-head'
+      ? `requirement HEAD ${head} is the same HEAD as the last passing ${source.kind} verification `
+        + `(task ${source.taskId}, ${source.at}); its result is reused without running a command`
+      : `only documentation/non-code paths changed since the passing ${source.kind} verification at `
+        + `verified head ${source.head}${paths === undefined || paths.length === 0 ? '' : ` (${paths.join(', ')})`}; `
+        + 'its result is reused without running a command'
+    return {
+      evidence: {
+        mode: 'reused',
+        verifiedHead: head,
+        reason,
+        ...(paths === undefined ? {} : { changedPaths: paths }),
+        reusedVerifiedHead: source.head,
+        reuseBasis: basis,
+        reusedKind: source.kind,
+        reusedFromTask: source.taskId,
+        reusedAt: source.at,
+        ...(source.logPath === undefined ? {} : { reusedLogPath: source.logPath }),
+      },
+    }
+  }
+
+  const full = (reason: string, changedPaths?: readonly string[], fallback = false): VerificationSelectionPlan => ({
+    evidence: {
+      mode: 'full',
+      verifiedHead: head,
+      reason,
+      ...(changedPaths === undefined ? {} : { changedPaths: [...changedPaths] }),
+      ...(fallback ? { fallback: true } : {}),
+    },
+  })
+
+  // The last passing verdict is only reusable when its full command still
+  // matches, and — for an affected pass — the selection config that produced
+  // it is unchanged (a changed mapping invalidates the old selection).
+  const lastPassed = entry?.lastPassed
+  const lastPassedSignature = lastPassed?.kind === 'affected' ? lastPassed.affectedSignature : undefined
+  const lastPassedValid = lastPassed !== undefined
+    && lastPassed.fullCommand.trim() === configCommand
+    && (lastPassed.kind === 'full'
+      || (lastPassedSignature !== undefined
+        && lastPassedSignature === affectedConfigSignature(input.config.affected)))
+
+  // 1. Same requirement HEAD: reuse the last passing verdict as-is.
+  if (lastPassedValid && lastPassed !== undefined && lastPassed.head === head) {
+    return reused('same-head', lastPassed)
+  }
+
+  // 2. Only documentation / non-code changes since the last passing verdict:
+  //    reuse it without running anything.
+  if (lastPassedValid && lastPassed !== undefined) {
+    const diff = await changedPathsSince(input.git, input.requirementPath, lastPassed.head, head, input.signal)
+    if (diff.ok && diff.paths.every(isDocumentationPath)) {
+      return reused('docs-only', lastPassed, diff.paths)
+    }
+  }
+
+  // 3. Code changed (or nothing reusable): select impacted tests against the
+  //    last FULLY verified head. Undecidable → the full command.
+  const lastFull = entry?.lastFullVerified
+  if (lastFull === undefined || entry?.lastFullVerifiedHead !== lastFull.head) {
+    return full(input.ledgerWarning === undefined
+      ? 'no passing full verification is recorded for this repository; the full verification must run'
+      : `${input.ledgerWarning}; no previous passing full verification can be used, so the full verification must run`)
+  }
+  if (lastFull.fullCommand.trim() !== configCommand) {
+    return full('the configured verification command changed since the last full verification; '
+      + 'the old pass is not valid for the current command, so the full verification must run')
+  }
+  const diff = await changedPathsSince(input.git, input.requirementPath, lastFull.head, head, input.signal)
+  if (!diff.ok) {
+    return full(`cannot determine the changed paths since the last fully verified head ${lastFull.head} `
+      + `(${diff.error}); safe fallback to the full verification`, undefined, true)
+  }
+  const changedPaths = diff.paths
+  if (changedPaths.every(isDocumentationPath)) {
+    return reused('docs-only', lastFull, changedPaths)
+  }
+  // Documentation paths never affect the verification result; only the code
+  // paths have to be covered by the affected-test mapping. A code path with no
+  // mapping is "unknown" and makes the gate fall back to the full command.
+  const codePaths = changedPaths.filter(path => !isDocumentationPath(path))
+  const affected = input.config.affected
+  if (affected === undefined) {
+    return full(`code changed since the last fully verified head ${lastFull.head} `
+      + `(${codePaths.join(', ')}) and no affected-test selection is configured; safe fallback to the full verification`, changedPaths, true)
+  }
+  const selection = selectAffectedTests(codePaths, affected)
+  if (!selection.ok) {
+    return full(`${selection.reason}; safe fallback to the full verification`, changedPaths, true)
+  }
+  const missing: string[] = []
+  for (const test of selection.tests) {
+    if (!(await pathExists(test))) missing.push(test)
+  }
+  if (missing.length > 0) {
+    return full(`the affected-test mapping selected test path(s) that do not exist in the requirement worktree `
+      + `(${missing.join(', ')}); safe fallback to the full verification`, changedPaths, true)
+  }
+  return {
+    evidence: {
+      mode: 'affected',
+      verifiedHead: head,
+      reason: `changed code paths since the last fully verified head ${lastFull.head} (${codePaths.join(', ')}) `
+        + `map to the selected impacted tests: ${selection.tests.join(', ')}`,
+      changedPaths: [...changedPaths],
+      selectedTests: [...selection.tests],
+    },
+    affected: {
+      command: renderAffectedCommand(affected.command, selection.tests),
+      timeoutMs: affected.timeoutMs,
+      env: {
+        SUPERAGENT_VERIFY_CHANGED_PATHS: changedPaths.join('\n'),
+        SUPERAGENT_VERIFY_SELECTED_TESTS: selection.tests.join('\n'),
+        SUPERAGENT_VERIFY_BASE_HEAD: lastFull.head,
+        SUPERAGENT_VERIFY_HEAD: head,
+      },
+    },
+  }
+}
+
+/**
+ * Render the selection decision as one-line readable text: the verified head,
+ * the selected tests, and whether / why the gate reused a pass or fell back to
+ * the full command. Used in the ticket evidence and the visible gate message.
+ * @param selection - the decision evidence carried by a repo result.
+ * @returns the readable one-line text.
+ */
+export function verificationSelectionText(selection: VerificationSelectionEvidence): string {
+  const changed = selection.changedPaths === undefined || selection.changedPaths.length === 0
+    ? ''
+    : `; changed paths: ${selection.changedPaths.join(', ')}`
+  if (selection.mode === 'reused') {
+    const source = selection.reusedFromTask === undefined
+      ? ''
+      : ` (source task ${selection.reusedFromTask}${selection.reusedAt === undefined ? '' : `, ${selection.reusedAt}`})`
+    return `verification reused for verified head ${selection.verifiedHead}: reused the passing `
+      + `${selection.reusedKind ?? 'full'} verification recorded for verified head `
+      + `${selection.reusedVerifiedHead ?? 'unknown'}${source}; basis: ${selection.reuseBasis ?? 'same-head'}; `
+      + `no command ran; reason: ${selection.reason}${changed}`
+  }
+  if (selection.mode === 'affected') {
+    return `verification selection: affected tests for verified head ${selection.verifiedHead}; selected tests: `
+      + `${(selection.selectedTests ?? []).join(', ')}; reason: ${selection.reason}${changed}`
+  }
+  return `verification selection: full${selection.fallback === true ? ' (fallback)' : ''} for verified head `
+    + `${selection.verifiedHead}; reason: ${selection.reason}${changed}`
 }
 
 /**

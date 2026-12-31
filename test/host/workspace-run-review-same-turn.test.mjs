@@ -16,7 +16,8 @@ import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
-  emitText,
+  latestNotificationGrantId,
+emitText,
   emitToolCall,
   runPlan,
   scriptedWorker,
@@ -38,21 +39,31 @@ import {
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
 
-/** Every user message the orchestrator received, in order. */
-function userTexts(options) {
+/** The compact waiting-review notification cards the orchestrator received, oldest first. */
+function reviewCards(options) {
   return (options.messages ?? [])
     .filter(message => message.role === 'user')
-    .map(message => messageText({ messages: [message] }))
+    .map(message => {
+      const text = messageText({ messages: [message] })
+      const start = text.lastIndexOf('{"v":1')
+      if (start < 0) return undefined
+      try {
+        return JSON.parse(text.slice(start).trim())
+      } catch {
+        return undefined
+      }
+    })
+    .filter(card => card?.k === 'orchestrator-review')
 }
 
-/** Count the same-turn review prompts among the orchestrator's user messages. */
+/** Count the same-turn review prompt cards. */
 function sameTurnReviewPrompts(options) {
-  return userTexts(options).filter(text => text.includes('Perform the overall review now, in this same turn')).length
+  return reviewCards(options).filter(card => card.n.includes('in this same turn')).length
 }
 
-/** Count the legacy SUPERAGENT_REVIEW_REQUIRED wakes among its user messages. */
+/** Count the post-turn fallback wake cards (the same review asked again). */
 function legacyReviewWakes(options) {
-  return userTexts(options).filter(text => text.includes('SUPERAGENT_REVIEW_REQUIRED')).length
+  return reviewCards(options).filter(card => !card.n.includes('in this same turn')).length
 }
 
 /** Turn starts recorded in the orchestrator's own Session. */
@@ -78,7 +89,13 @@ test('the waiting-review prompt lands in the same turn and a pass review complet
       sawLegacyWake ||= legacyReviewWakes(options) > 0
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        // The first activation delivers the role and report contract once, so
+        // the same-turn review prompt below only has to ask for the review.
+        const activation = messageText(options)
+        const contract = orchestratorModule.orchestratorRoleContract({ workspace, feature: 'demo' })
+        assert.equal(activation.split(contract).length - 1, 1, 'the first activation delivers the contract exactly once')
+        assert.equal(activation.includes('SUPERAGENT_REPORT completed'), true)
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(activation)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -88,12 +105,21 @@ test('the waiting-review prompt lands in the same turn and a pass review complet
         // The start call returned waiting-review. The Host's review prompt is
         // already in this turn: no SUPERAGENT_REVIEW_REQUIRED wake was sent and
         // the Session is still in its first, open turn.
-        const texts = userTexts(options)
         assert.equal(sameTurnReviewPrompts(options), 1, 'the same-turn review prompt is in the message history')
-        assert.equal(legacyReviewWakes(options), 0, 'the old review wake was not sent')
-        const lastText = texts.at(-1) ?? ''
-        assert.match(lastText, /Perform the overall review now, in this same turn/u)
-        assert.match(lastText, /superagent_review action "status"/u)
+        assert.equal(legacyReviewWakes(options), 0, 'the post-turn fallback wake was not sent')
+        const card = reviewCards(options).at(-1)
+        assert.ok(card, 'the same-turn review prompt is one compact Host notification card')
+        assert.equal(card.v, 1)
+        assert.equal(card.f, 'demo')
+        assert.deepEqual(card.a.tx, ['demo/01'], 'the card names the finalised Task set')
+        assert.deepEqual(card.r, { t: 'superagent_review', a: 'status', w: workspace, f: 'demo' })
+        assert.match(card.n, /Perform the overall review now, in this same turn/u)
+        assert.match(card.n, /Call superagent_review action "status"/u)
+        assert.match(card.p, /no current pass overall review/u)
+        assert.equal(JSON.stringify(card).includes('You are the run orchestrator'), false,
+          'the review card does not repeat the role contract')
+        assert.equal(JSON.stringify(card).includes('SUPERAGENT_REPORT completed'), false,
+          'the review card does not repeat the report contract')
         turnStartsAtReview = turnStarts(orchestratorId)
         promptsAtReview = sameTurnReviewPrompts(options)
         assert.equal(turnStartsAtReview, 1, 'the review prompt is consumed in the same Session turn')
@@ -179,7 +205,7 @@ test('a findings overall review recorded in the same turn marks the run needs-de
       sawLegacyWake ||= legacyReviewWakes(options) > 0
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -266,7 +292,7 @@ test('a turn that ends without the review is woken once, and the already-woken s
       const lastToolText = lastTool === undefined ? '' : messageText({ messages: [lastTool] })
       if (step === 0) {
         step = 1
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
         return
@@ -284,10 +310,10 @@ test('a turn that ends without the review is woken once, and the already-woken s
         // The turn ended, so the Host's legacy wake opens a new turn. Instead
         // of reviewing this already-woken orchestrator resumes with start.
         step = 3
-        assert.equal(legacyReviewWakes(options), 1, 'the Host sent exactly one legacy review wake')
+        assert.equal(legacyReviewWakes(options), 1, 'the Host sent exactly one post-turn review wake card')
         assert.equal(sameTurnReviewPrompts(options), 1, 'no second same-turn prompt was sent')
         turnStartsAfterWake = turnStarts(delegatedOrchestratorId)
-        const grantId = /"grantId": "([^"]+)"/u.exec(messageText(options))?.[1]
+        const grantId = reviewCards(options).at(-1)?.a?.g
           ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId)
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
@@ -342,7 +368,7 @@ test('a turn that ends without the review is woken once, and the already-woken s
   }, 'the run to complete after the fallback wake review')
   await waitUntil(() => step === 5, 'the orchestrator to finish its report')
 
-  assert.equal(legacyWakesSeen, 1, 'the legacy wake was delivered exactly once')
+  assert.equal(legacyWakesSeen, 1, 'the post-turn review wake card was delivered exactly once')
   assert.equal(promptsSeen, 1, 'the same-turn prompt was delivered exactly once for the suspension')
   assert.equal(turnStartsAfterWake, 2, 'the legacy wake opened a second turn')
   assert.match(resumeResultText, /waiting-review/u)

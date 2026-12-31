@@ -10,10 +10,12 @@ const WORKSPACE_TOOL = 'superagent_workspace'
 const CONTEXT_TOOL = 'superagent_context'
 const TASK_TOOL = 'superagent_task'
 const PACKET_TOOL = 'superagent_task_packet'
+const WORKER_TOOL = 'superagent_worker'
 
 let host
 let ctx
 let pluginModule
+let LlmAdapter
 const handles = []
 
 before(async () => {
@@ -21,6 +23,9 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
 })
 
 after(async () => {
@@ -28,11 +33,14 @@ after(async () => {
   await host?.close()
 })
 
-async function newAgent(sessionId, cwd, meta = {}) {
+async function newAgent(sessionId, cwd, meta = {}, agentOptions = {
+  provider: 'deepseek-official',
+  model: 'deepseek-flash',
+}) {
   const handle = await ctx.agents.create({
     sessionId,
     meta: { cwd, ...meta },
-    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    agentOptions,
   })
   handles.push(handle)
   return handle.agent
@@ -42,7 +50,7 @@ async function freshDir(label) {
   return mkdtemp(join(host.home, `${label}-`))
 }
 
-async function createBoundWorkspaceWithRepos(label, slots = ['repo-a']) {
+async function createBoundWorkspaceWithRepos(label, slots = ['repo-a'], agentOptions) {
   const base = await freshDir(label)
   const workspace = join(base, 'workspace')
   const repos = slots.map((slot, index) => ({
@@ -54,7 +62,7 @@ async function createBoundWorkspaceWithRepos(label, slots = ['repo-a']) {
     title: `${label} workbench`,
     repos,
   })
-  const agent = await newAgent(`${label}-main`, base)
+  const agent = await newAgent(`${label}-main`, base, {}, agentOptions)
   const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
   assert.equal(entered.isError, false, entered.text)
   return { base, workspace: await realpath(workspace), repos, agent }
@@ -226,7 +234,13 @@ test('validates and builds a transient Task Packet with all five blocks from rea
     id: 'ctx-blue-widget',
     path: join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'),
   }])
-  assert.deepEqual(permissions.tools, ['read', 'write', 'bash'])
+  assert.deepEqual(
+    permissions.tools,
+    ['read', 'write', 'bash', 'edit'],
+    'the write Task Packet plan [read, write, bash] is normalized to include edit only',
+  )
+  assert.match(value.markdown, /^- Tools: read, write, bash, edit$/m,
+    'the Worker-facing Task Packet markdown carries the normalized tool list')
   assert.deepEqual(permissions.skills, [])
   assert.deepEqual(permissions.readBoundary, ['Read the assigned task worktree and Workspace docs.'])
   assert.deepEqual(permissions.writeBoundary, ['Write only the listed paths in the assigned task worktree.'])
@@ -1312,4 +1326,252 @@ test('a context path that cannot be materialized fails validation with a clear r
   assert.match(result.text, /context/i)
   assert.match(result.text, /could not be (?:created|written)|missing|unavailable/i)
   assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('Task Packet normalization adds edit only to write Tasks that already grant write or bash', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-normalize')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+  )
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  const permissionsWith = tools => ({ ...packetArgs().permissions, tools })
+  const packetWithTools = async (tools, overrides = {}) => {
+    const validated = await callPacket(agent, packetArgs({
+      ...overrides,
+      permissions: permissionsWith(tools),
+    }))
+    assert.equal(validated.isError, false, validated.text)
+    return validated.result.value
+  }
+
+  const writeAndBash = await packetWithTools(['read', 'write', 'bash'])
+  assert.deepEqual(writeAndBash.packet.permissions.tools, ['read', 'write', 'bash', 'edit'],
+    'the submitted [read, write, bash] plan gains edit and no other tool')
+  assert.match(writeAndBash.markdown, /^- Tools: read, write, bash, edit$/m)
+
+  const writeOnly = await packetWithTools(['read', 'write'])
+  assert.deepEqual(writeOnly.packet.permissions.tools, ['read', 'write', 'edit'],
+    'write alone is a file-write capability and gains only edit')
+
+  const bashOnly = await packetWithTools(['read', 'bash'])
+  assert.deepEqual(bashOnly.packet.permissions.tools, ['read', 'bash', 'edit'],
+    'bash alone is a file-write capability and gains only edit')
+
+  const alreadyAssigned = await packetWithTools(['read', 'write', 'edit', 'glob'])
+  assert.deepEqual(alreadyAssigned.packet.permissions.tools, ['read', 'write', 'edit', 'glob'],
+    'an already assigned edit is neither duplicated nor moved')
+
+  const noWriteCapability = await packetWithTools(['read', 'glob', 'grep'])
+  assert.deepEqual(noWriteCapability.packet.permissions.tools, ['read', 'glob', 'grep'],
+    'a non-read-only plan with no file-write tool is not widened')
+
+  const readOnly = await packetWithTools(['read', 'glob', 'grep'], { readOnly: true, repos: [] })
+  assert.deepEqual(readOnly.packet.permissions.tools, ['read', 'glob', 'grep'],
+    'a read-only Task Packet never gains edit or bash')
+  assert.match(readOnly.markdown, /^- Tools: read, glob, grep$/m,
+    'the read-only Task Packet markdown offers exactly the submitted read-only tools')
+})
+
+function taskPacketRequestText(options) {
+  return (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+}
+
+function isTaskPacketWorkerRequest(options) {
+  return /# Task Packet \S+ — /u.test(taskPacketRequestText(options))
+}
+
+async function* emitTaskPacketText(text) {
+  yield { type: 'block-start', index: 0, blockType: 'text' }
+  yield { type: 'text-delta', index: 0, text }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+async function* emitTaskPacketToolCall(name, value, id = 'tool-call') {
+  const args = JSON.stringify(value)
+  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+  yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+  yield {
+    type: 'block-end',
+    index: 0,
+    block: { type: 'tool-call', id, name, arguments: args },
+  }
+  yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+}
+
+function taskPacketWorkerReport(overrides = {}) {
+  return {
+    status: 'done',
+    artifacts: ['repo-a: README.md'],
+    verification: ['The edit tool call updated README.md in the task worktree.'],
+    unresolved: ['No open questions remain.'],
+    continuation: 'Ready for Domain Lead verification and integration.',
+    commits: [],
+    ...overrides,
+  }
+}
+
+test('real Host: a write Worker granted [read, write, bash] sees and calls edit, while unassigned tools stay denied', async () => {
+  const provider = 'harness-packet-edit'
+  const visibleTools = []
+  let guardDenial
+  class TargetedEditWorkerAdapter extends LlmAdapter {
+    async *stream(options) {
+      if (!isTaskPacketWorkerRequest(options)) {
+        yield* emitTaskPacketText('final answer')
+        return
+      }
+      if (options.messages.at(-1)?.role !== 'tool') {
+        visibleTools.push((options.tools ?? []).map(tool => tool.name))
+        const workerAgent = ctx.agents.get(options.sessionId)
+        assert.ok(workerAgent !== undefined, 'the Worker Agent exists while its request is live')
+        guardDenial = ctx.tools.checkGuards({ name: 'cua_run_code', arguments: {}, agent: workerAgent })
+        yield* emitTaskPacketToolCall('edit', {
+          file_path: editTarget,
+          old_string: '# fixture',
+          new_string: '# edited by the Worker through edit',
+        })
+        return
+      }
+      yield* emitTaskPacketText(JSON.stringify(taskPacketWorkerReport()))
+    }
+  }
+  // The adapter is built before the worktree exists, so the target path is
+  // filled in before the Worker is dispatched.
+  let editTarget
+  const disposeAdapter = ctx.llm.registerAdapter([provider], new TargetedEditWorkerAdapter())
+  const disposeCua = ctx.tools.register({
+    name: 'cua_run_code',
+    description: 'Unassigned CUA probe tool that the Worker must never see or call.',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute() { return 'cua executed' },
+  })
+  try {
+    const { workspace, agent } = await createBoundWorkspaceWithRepos(
+      'packet-worker-edit',
+      ['repo-a'],
+      { provider, model: 'fake-model' },
+    )
+    await writeTicket(
+      workspace,
+      'demo',
+      '01-build-widget.md',
+      '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    )
+    await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+    editTarget = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a', 'README.md')
+    assert.equal(await readFile(editTarget, 'utf8'), '# fixture\n')
+
+    const dispatched = await callTool(ctx, agent, WORKER_TOOL, packetArgs({
+      repos: [{
+        repo: 'repo-a',
+        writablePaths: ['README.md'],
+        writableModules: [],
+        testEnvironment: 'pnpm test',
+        testEvidence: 'pnpm test passes',
+      }],
+    }))
+    assert.equal(dispatched.isError, false, dispatched.text)
+    assert.equal(dispatched.result.value.outcome, 'done', dispatched.result.value.message)
+    assert.equal(dispatched.result.value.execution, 'review')
+    assert.equal(
+      await readFile(editTarget, 'utf8'),
+      '# edited by the Worker through edit\n',
+      'the real edit tool executed on the task worktree',
+    )
+  } finally {
+    disposeCua()
+    disposeAdapter()
+  }
+
+  assert.equal(visibleTools.length, 1, 'the Worker made one model request offering its tools')
+  const offered = visibleTools[0]
+  for (const allowed of ['read', 'write', 'bash', 'edit']) {
+    assert.ok(offered.includes(allowed), `the write Worker sees ${allowed}: ${offered.join(', ')}`)
+  }
+  for (const denied of ['cua_run_code', 'apply_patch', 'glob', 'grep', 'subagent', 'skill']) {
+    assert.equal(offered.includes(denied), false, `the write Worker does not see unassigned ${denied}`)
+  }
+  assert.equal(guardDenial?.info?.code, 'WORKER_TOOL_NOT_ALLOWED',
+    'the worker-policy guard still refuses an unassigned cua_run_code call')
+})
+
+test('real Host: a read-only Worker still sees no edit or bash and its guard refuses both', async () => {
+  const provider = 'harness-packet-readonly'
+  const visibleTools = []
+  const denials = {}
+  class ReadOnlyWorkerAdapter extends LlmAdapter {
+    async *stream(options) {
+      if (!isTaskPacketWorkerRequest(options) || options.messages.at(-1)?.role === 'tool') {
+        yield* emitTaskPacketText(JSON.stringify(taskPacketWorkerReport({
+          artifacts: [],
+          verification: ['Read-only inspection only.'],
+        })))
+        return
+      }
+      visibleTools.push((options.tools ?? []).map(tool => tool.name))
+      const workerAgent = ctx.agents.get(options.sessionId)
+      assert.ok(workerAgent !== undefined, 'the read-only Worker Agent exists while its request is live')
+      for (const name of ['edit', 'bash', 'write']) {
+        denials[name] = ctx.tools.checkGuards({ name, arguments: {}, agent: workerAgent })?.info?.code
+      }
+      yield* emitTaskPacketText(JSON.stringify(taskPacketWorkerReport({
+        artifacts: [],
+        verification: ['Read-only inspection only.'],
+      })))
+    }
+  }
+  const disposeAdapter = ctx.llm.registerAdapter([provider], new ReadOnlyWorkerAdapter())
+  try {
+    const { workspace, agent } = await createBoundWorkspaceWithRepos(
+      'packet-worker-readonly',
+      ['repo-a'],
+      { provider, model: 'fake-model' },
+    )
+    await writeTicket(
+      workspace,
+      'demo',
+      '01-build-widget.md',
+      '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    )
+    const dispatched = await callTool(ctx, agent, WORKER_TOOL, packetArgs({
+      readOnly: true,
+      repos: [],
+      permissions: {
+        tools: ['read', 'glob', 'grep'],
+        skills: [],
+        readBoundary: ['Read the assigned docs only.'],
+        writeBoundary: ['No writes: this is a read-only Task.'],
+        whenToReportOrAsk: ['Report missing information as blocked instead of expanding the scope.'],
+      },
+    }))
+    assert.equal(dispatched.isError, false, dispatched.text)
+    assert.equal(dispatched.result.value.outcome, 'done', dispatched.result.value.message)
+    assert.equal(dispatched.result.value.readOnly, true)
+  } finally {
+    disposeAdapter()
+  }
+  assert.equal(visibleTools.length, 1)
+  for (const allowed of ['read', 'glob', 'grep']) {
+    assert.ok(visibleTools[0].includes(allowed), `the read-only Worker sees ${allowed}`)
+  }
+  for (const denied of ['edit', 'bash', 'write', 'apply_patch', 'cua_run_code']) {
+    assert.equal(visibleTools[0].includes(denied), false, `the read-only Worker never sees ${denied}`)
+  }
+  for (const name of ['edit', 'bash', 'write']) {
+    assert.equal(denials[name], 'WORKER_TOOL_NOT_ALLOWED', `the guard refuses ${name} for the read-only Worker`)
+  }
 })

@@ -12,6 +12,8 @@ import {
 } from './helpers/workspace-fixture.mjs'
 import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -34,8 +36,8 @@ const MAX_DEPTH_PATCH = `- id: subagent
 `
 
 const STATE_DIR = 'dsh-superagent-workbench'
-const AUTO_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
-const AUTO_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
+const AUTO_KIND = 'SUPERAGENT_AUTO_SCHEDULE'
+const SESSION_NOTIFICATION_SOURCE_KIND = 'superagent-session-notification'
 
 let host
 let ctx
@@ -65,8 +67,7 @@ function messageText(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function orchestratorPromptsOf(options) {
@@ -224,14 +225,44 @@ async function waitForRun(workspace, feature, status, label = `${feature} run ${
   return last
 }
 
-function autoPairsFrom(text) {
-  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_PAIRS_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_PAIRS_PREFIX.length))
+/** One `options.messages` entry rendered as text. */
+function oneMessageText(message) {
+  if (typeof message?.content === 'string') return message.content
+  if (!Array.isArray(message?.content)) return ''
+  return message.content.filter(block => block?.type === 'text').map(block => block.text).join('')
 }
 
-function autoStateFrom(text) {
-  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_STATE_PREFIX))
-  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_STATE_PREFIX.length))
+/**
+ * The compact Host schedule card from the model context, if this turn carries
+ * one. The wake is now a non-user Host notification card whose body is one
+ * JSON object, so the card is parsed from its content rather than from old
+ * protocol lines.
+ */
+function autoCardFrom(options) {
+  const messages = options.messages ?? []
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    const text = oneMessageText(message)
+    if (!text.startsWith('{') || !text.includes(AUTO_KIND)) continue
+    let card
+    try {
+      card = JSON.parse(text)
+    } catch {
+      continue
+    }
+    if (card !== null && typeof card === 'object' && card.k === AUTO_KIND) return { card, message, text }
+  }
+  return undefined
+}
+
+/** The candidate pairs a schedule card names, in the shape the tests assert. */
+function autoPairsFromCard(card) {
+  return (card.a?.ws ?? []).map(row => ({ workspace: row.w, feature: row.f, ready: [...(row.r ?? [])] }))
+}
+
+/** The state version and read time a schedule card carries. */
+function autoStateFromCard(card) {
+  return { version: card.ver, capturedAt: card.at }
 }
 
 function errorCode(result) {
@@ -258,28 +289,32 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* worker(options)
           return
         }
-        const prompts = orchestratorPromptsOf(options)
-        if (prompts.length > 0) {
+        const orchestratorCards = notificationCardsOf(options)
+          .filter(card => card.k.startsWith('orchestrator-'))
+        if (orchestratorCards.length > 0 || messageText(options).includes('Superagent Run Orchestrator')) {
           // A fixed orchestrator Session keeps its whole history across runs
-          // and Host restarts, so the LAST orchestrator prompt is the one
-          // naming the grant this turn works under (never a stale earlier one).
-          const promptText = messageText({ messages: [prompts.at(-1)] })
-          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+          // and Host restarts. The latest user card is this turn's trigger and
+          // the latest card naming a grant is the grant this turn works under.
+          // DSH may append instruction/reminder user messages after the
+          // activation prompt; the turn's trigger is the latest notification
+          // card anywhere in the user messages, not necessarily the last one.
+          const trigger = notificationCardsOf(options).at(-1)
+          const grantId = latestNotificationGrantId(options)
+            ?? /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
           if (grantId === undefined) {
-            // The first-finalisation hook creates the fixed orchestrator
-            // Session before any delegate exists: answer its standby prompt
-            // without calling a tool, then wait for the grant-bearing prompt.
-            assert.match(promptText, /draft to pending/u)
+            assert.equal(trigger?.k, 'orchestrator-standby',
+              'the orchestrator is asked to stand by before any grant exists')
             yield* emitText('standing by for a run grant')
             return
           }
           // The Host will not complete the delegated run until the overall
-          // review is recorded; answer its prompt with one pass review.
-          if (lastUserMessageText(options).includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          // review is recorded; answer its review card with one pass review.
+          if (trigger?.k === 'orchestrator-review') {
             if (!reviewedGrants.has(grantId)) {
               reviewedGrants.add(grantId)
-              const feature = /Superagent feature "([^"]+)"/u.exec(promptText)?.[1]
-              assert.ok(feature, 'the orchestrator prompt names the feature')
+              const feature = trigger.a?.f
+                ?? /Superagent feature "([^"]+)"/u.exec(messageText(options))?.[1]
+              assert.ok(feature, 'the orchestrator notification names the feature')
               yield* emitToolCall(REVIEW_TOOL, {
                 action: 'record',
                 feature,
@@ -294,13 +329,12 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           }
           // Wakes from an earlier run stay in the kept history: only the ones
           // naming this turn's grant count for the continued orchestrator.
-          const wakes = wakeMessagesOf(options).filter(message => (
-            messageText({ messages: [message] }).includes(`"grantId": "${grantId}"`)
-          ))
+          const wakes = integrationWakeMessagesOf(options)
+            .filter(message => integrationWakeGrantId(message) === grantId)
           const handled = state.handledWakes.get(grantId) ?? 0
           if (wakes.length > handled) {
             state.handledWakes.set(grantId, wakes.length)
-            const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+            const wakeGrantId = integrationWakeGrantId(wakes.at(-1))
             assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
             assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
@@ -314,11 +348,18 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* emitText('orchestrator finished')
           return
         }
-        const text = messageText(options)
-        const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
-        if (pairs !== undefined) {
+        const wake = autoCardFrom(options)
+        if (wake !== undefined) {
+          const { card, message, text } = wake
+          const pairs = autoPairsFromCard(card)
           state.prompts += 1
-          state.wakeStates?.push({ pairs, state: autoStateFrom(text), text })
+          state.wakeStates?.push({
+            pairs,
+            state: autoStateFromCard(card),
+            text,
+            card,
+            source: message.source,
+          })
           const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`)
             && !(state.suppressAutoDelegation?.has(`${pair.workspace}\u0000${pair.feature}`) ?? false))
           if (pending !== undefined) {
@@ -455,9 +496,20 @@ test('a review-only feature with no pending Task is auto-scheduled and its revie
     ))
     assert.ok(entry)
     assert.deepEqual(entry.pairs, [{ workspace: target.workspace, feature, ready: [] }],
-      'the machine-readable pairs snapshot keeps the pending-only ready list')
-    assert.match(entry.text, /awaiting integration \(review\)/u,
+      'the card action fields keep the pending-only ready list')
+    assert.equal(entry.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND,
+      'the wake is a non-user Host notification card, not a plain user message')
+    assert.equal(entry.source?.notification, AUTO_KIND)
+    assert.deepEqual(entry.card.a.ws, [{
+      w: target.workspace,
+      f: feature,
+      r: [],
+      i: [`${feature}/01`],
+    }], 'the card names the reviewed Task awaiting integration')
+    assert.match(entry.card.p, /awaiting integration \(review\)/u,
       'the wake explains that this run is for integration, not a new Worker')
+    assert.equal(entry.text.includes('SUPERAGENT_AUTO_SCHEDULE_PAIRS'), false,
+      'the old protocol pair line is gone')
 
     // The controller delegated it with an empty plan and the run integrated the
     // reviewed Task without dispatching another Worker.
@@ -505,7 +557,7 @@ test('the auto-schedule wake carries a comparable state version and the time the
       { workspace: target.workspace, feature, ready: [`${feature}/01`] },
     ])
     const state = entry.state
-    assert.ok(state, 'the auto-schedule wake carries a machine-readable state line')
+    assert.ok(state, 'the auto-schedule wake card carries the state version')
     const { portfolioAutoScheduleStateVersion } = await import(
       pathToFileURL(join(host.workspace, 'lib', 'portfolio-auto-schedule.js')).href
     )
@@ -513,9 +565,26 @@ test('the auto-schedule wake carries a comparable state version and the time the
     assert.equal(
       state.version,
       portfolioAutoScheduleStateVersion(entry.pairs),
-      'the version recomputes from the pairs snapshot the message names',
+      'the version recomputes from the pairs snapshot the card names',
     )
-    assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+    assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the card `at` names when the values were read')
+
+    // The delivered Host notification card: a non-user source, one compact
+    // JSON line as the model-facing body, a bounded preview/chars and a read
+    // pointer to an existing Host tool. The old prose payload is gone.
+    assert.equal(entry.source?.kind, SESSION_NOTIFICATION_SOURCE_KIND)
+    assert.equal(entry.source?.form, 'notice')
+    assert.equal(entry.source?.notification, AUTO_KIND)
+    assert.equal(entry.source?.version, state.version)
+    assert.equal(entry.card.v, 1)
+    assert.equal(entry.card.k, AUTO_KIND)
+    assert.equal(entry.card.f, '*')
+    assert.deepEqual(entry.card.r, { t: 'superagent_portfolio', a: 'status' })
+    assert.ok(entry.card.c >= entry.card.p.length)
+    assert.ok(entry.card.n.includes('delegate'), 'the card states the next step')
+    assert.equal(entry.text.split('\n').length, 1, 'the model-facing body is one compact JSON line')
+    assert.equal(entry.text.includes('SUPERAGENT_AUTO_SCHEDULE_STATE'), false, 'the old state line is gone')
+    assert.ok(entry.text.length < 1_800, `the card stays compact (${entry.text.length} characters)`)
   } finally {
     await callAuthority(target.agent, { action: 'revoke' })
     autoState.suppressAutoDelegation.delete(key)

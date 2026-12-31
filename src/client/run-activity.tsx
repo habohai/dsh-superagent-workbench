@@ -13,7 +13,9 @@
  * Elapsed time comes from the real records. The run row's `time` uses the
  * run record's `startedAt` while executing and the integration queue
  * request's `startedAt` while the run waits in `waiting-integration`; the
- * conversation dock has ONE clock and always counts from `run.startedAt`.
+ * conversation dock counts from the same request's `startedAt` while a queue
+ * wait is shown, so a verification wait shows its own elapsed time instead of
+ * the whole run's.
  */
 
 import {
@@ -240,12 +242,21 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
    * built-in control owns the confirmation; hard stop is offered explicitly
    * in the expanded body through the same `superagent_run` stop action.
    */
-  function stopFunctionOf(state: SessionState, feature: string): () => Promise<boolean> {
+  function stopFunctionOf(
+    state: SessionState,
+    feature: string,
+    workspace: string,
+  ): () => Promise<boolean> {
     let stopFunction = state.stopFunctions.get(feature)
     if (stopFunction === undefined) {
       stopFunction = async (): Promise<boolean> => {
         try {
-          return stopAccepted(await deps.stopRun(state.sessionId, { action: 'stop', feature, mode: 'soft' }))
+          return stopAccepted(await deps.stopRun(state.sessionId, {
+            action: 'stop',
+            feature,
+            ...(workspace === '' ? {} : { workspace }),
+            mode: 'soft',
+          }))
         } catch {
           return false
         }
@@ -274,7 +285,7 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
           action: { kind: 'expand' },
           details: { description: runDescriptionOf(run, deps.t) },
           ...(STOPPABLE_RUN_STATUSES.has(run.runStatus)
-            ? { onStop: stopFunctionOf(state, run.feature) }
+            ? { onStop: stopFunctionOf(state, run.feature, read.workspace) }
             : {}),
         }
       })
@@ -428,6 +439,224 @@ function elapsedLabel(seconds: number, t: Translator): string {
     hours: Math.floor(seconds / 3600),
     minutes: Math.floor((seconds % 3600) / 60),
   })
+}
+
+/**
+ * Whole seconds as m:ss for a verification wait or its terminal duration.
+ * @param seconds - whole seconds elapsed, never negative.
+ * @returns the compact m:ss label.
+ */
+function minuteSecondLabel(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+}
+
+/** Bounded number of verification output lines the dock renders. */
+const VERIFICATION_TAIL_LINES = 20
+/** Longest single verification output line the dock renders. */
+const VERIFICATION_TAIL_LINE_CHARS = 500
+
+/**
+ * The bounded output tail of one verification request, or undefined when the
+ * command has produced no output yet. The Host already keeps a bounded tail;
+ * this second bound keeps an older or hand-built read from filling the dock.
+ * @param request - the waiting verification request.
+ * @returns at most the last 20 non-blank lines, or undefined for no output.
+ */
+function verificationTailOf(request: RunActivityWaitingRequest): string | undefined {
+  const raw = request.outputTail
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  const tail = raw
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .slice(-VERIFICATION_TAIL_LINES)
+    .map(line => (
+      line.length <= VERIFICATION_TAIL_LINE_CHARS
+        ? line
+        : `${line.slice(0, VERIFICATION_TAIL_LINE_CHARS - 1)}…`
+    ))
+  while (tail.length > 0 && (tail[tail.length - 1] ?? '').trim() === '') tail.pop()
+  return tail.length === 0 ? undefined : tail.join('\n')
+}
+
+/** Whether a queue request kind is a verification request (closeout or retry). */
+function isVerificationKind(kind: string | undefined): boolean {
+  return kind === 'verify' || kind === 'closeout'
+}
+
+/**
+ * The verification request the wait dock explains: a running verify request
+ * first, then the latest verification recorded for the feature (for example
+ * after it settled while the run still waits for the overall review).
+ * @param run - the run whose wait dock is rendered.
+ * @returns the verification request to show, or undefined when none exists.
+ */
+function verificationOf(run: RunActivityRun): RunActivityWaitingRequest | undefined {
+  const requests = run.waiting?.reason === 'waiting-integration' ? run.waiting.requests : []
+  const current = requests.find(request => isVerificationKind(request.kind) && request.status === 'running')
+    ?? requests.find(request => isVerificationKind(request.kind)
+      && request.status !== 'done' && request.status !== 'failed' && request.status !== 'blocked')
+    ?? requests.find(request => isVerificationKind(request.kind))
+  if (current !== undefined) return current
+  return run.verification !== undefined && isVerificationKind(run.verification.kind)
+    ? run.verification
+    : undefined
+}
+
+/** The elapsed whole seconds a settled verification took, from its own facts. */
+function verificationDurationSecondsOf(request: RunActivityWaitingRequest): number | undefined {
+  if (typeof request.durationMs === 'number' && Number.isFinite(request.durationMs)) {
+    return Math.max(0, Math.round(request.durationMs / 1000))
+  }
+  const started = isoMs(request.startedAt)
+  const finished = isoMs(request.finishedAt)
+  if (started !== undefined && finished !== undefined) return Math.max(0, Math.floor((finished - started) / 1000))
+  return undefined
+}
+
+/** Localized one-line label for a terminal verification outcome. */
+function verificationOutcomeLabel(outcome: string, t: Translator): string {
+  switch (outcome) {
+    case 'passed':
+      return t('activity.verification.passed')
+    case 'failed':
+      return t('activity.verification.failed')
+    case 'skipped':
+      return t('activity.verification.skipped')
+    case 'not-configured':
+      return t('activity.verification.notConfigured')
+    case 'superseded':
+      return t('activity.verification.superseded')
+    case 'error':
+      return t('activity.verification.error')
+    default:
+      return t('activity.verification.result', { outcome })
+  }
+}
+
+/**
+ * The expanded dock's verification block: start time and elapsed from the
+ * request's own `startedAt`, its command, the bounded live output tail (or the
+ * explicit "no output" copy), and once settled its outcome, duration and full
+ * workspace-relative log path. It never renders the complete log.
+ */
+function VerificationProgress({
+  request,
+  now,
+  t,
+}: {
+  readonly request: RunActivityWaitingRequest
+  readonly now: number
+  readonly t: Translator
+}): ReactNode {
+  const startedAt = request.startedAt
+  const startedMs = isoMs(startedAt)
+  const terminal = request.outcome !== undefined
+    || request.status === 'done' || request.status === 'blocked' || request.status === 'failed'
+  const elapsedSeconds = terminal
+    ? verificationDurationSecondsOf(request)
+    : startedMs === undefined ? undefined : Math.max(0, Math.floor((now - startedMs) / 1000))
+  const tail = verificationTailOf(request)
+  const outcome = request.outcome
+  const logPaths = request.logPaths !== undefined && request.logPaths.length > 0
+    ? request.logPaths
+    : request.logPath === undefined ? [] : [request.logPath]
+  const summary = request.summary === undefined ? '' : singleLine(request.summary)
+  const command = singleLine(request.detail ?? '')
+  return (
+    <section
+      data-run-wait-dock-verification=""
+      data-verification-status={request.status ?? ''}
+      data-verification-outcome={outcome ?? ''}
+      style={{ minWidth: 0, marginTop: 4, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+    >
+      <div data-run-wait-dock-verification-command="" style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+        {command === ''
+          ? t('activity.verification.title')
+          : t('activity.verification.command', { command })}
+      </div>
+      {startedAt === undefined && elapsedSeconds === undefined
+        ? null
+        : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {startedAt === undefined
+              ? null
+              : (
+                <time
+                  data-run-wait-dock-verification-started=""
+                  dateTime={startedAt}
+                  title={startedAt}
+                  style={{ flex: 'none', fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {t('activity.verification.started', { clock: progressClock(startedAt) })}
+                </time>
+              )}
+            {elapsedSeconds === undefined
+              ? null
+              : (
+                <span
+                  data-run-wait-dock-verification-elapsed=""
+                  style={{ flex: 'none', fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {t(terminal ? 'activity.verification.duration' : 'activity.verification.elapsed', {
+                    elapsed: minuteSecondLabel(elapsedSeconds),
+                  })}
+                </span>
+              )}
+          </div>
+        )}
+      {outcome === undefined
+        ? null
+        : (
+          <div
+            data-run-wait-dock-verification-result=""
+            data-outcome={outcome}
+            style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+          >
+            {verificationOutcomeLabel(outcome, t)}
+          </div>
+        )}
+      {summary === ''
+        ? null
+        : <div data-run-wait-dock-verification-summary="" style={{ overflowWrap: 'anywhere' }}>{summary}</div>}
+      <div data-run-wait-dock-verification-output="">
+        <div style={{ opacity: 0.75 }}>{t('activity.verification.output')}</div>
+        {tail === undefined
+          ? <div data-run-wait-dock-output-empty="">{t('activity.verification.outputEmpty')}</div>
+          : (
+            <pre
+              data-run-wait-dock-output-tail=""
+              style={{
+                margin: 0,
+                maxHeight: 120,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: 11,
+                lineHeight: '15px',
+              }}
+            >
+              {tail}
+            </pre>
+          )}
+      </div>
+      {logPaths.length === 0
+        ? (terminal
+          ? <div data-run-wait-dock-log-empty="">{t('activity.verification.logMissing')}</div>
+          : null)
+        : logPaths.map(path => (
+          <div
+            key={path}
+            data-run-wait-dock-verification-log=""
+            style={{ overflowWrap: 'anywhere' }}
+          >
+            {t('activity.verification.log')}{' '}
+            <code data-run-wait-dock-log-path="" title={path}>{path}</code>
+          </div>
+        ))}
+    </section>
+  )
 }
 
 /**
@@ -711,7 +940,13 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
   const [expanded, setExpanded] = useState(false)
   const listId = useId()
   const entries = progressDisplayListOf(run.activity ?? [])
-  const startedAt = isoMs(run.startedAt)
+  const verification = verificationOf(run)
+  // While a queue request is running, the wait counts from that request's own
+  // startedAt (a verification's elapsed time is not the whole run's elapsed).
+  const anchor = run.waiting?.reason === 'waiting-integration'
+    ? pickWaitRequest(run)?.startedAt ?? run.updatedAt ?? run.startedAt
+    : run.startedAt
+  const startedAt = isoMs(anchor)
   const seconds = startedAt === undefined ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000))
   const headline = t('activity.dock.headline', {
     state: waitDockStateLabel(run.runStatus, t),
@@ -801,37 +1036,44 @@ function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
       >
         {!expanded
           ? null
-          : entries.length === 0
-            ? <div data-run-wait-dock-empty="">{t('activity.dock.empty')}</div>
-            : (
-              <ol
-                data-run-wait-dock-progress-list=""
-                style={{ listStyle: 'none', margin: 0, padding: 0, minWidth: 0 }}
-              >
-                {entries.map((entry, index) => (
-                  <li
-                    key={`${entry.requestId}:${entry.at}:${index}`}
-                    data-run-wait-dock-progress-entry=""
-                    data-progress-phase={entry.phase}
-                    style={{ display: 'flex', gap: 6, alignItems: 'baseline', minWidth: 0 }}
+          : (
+            <>
+              {verification === undefined
+                ? null
+                : <VerificationProgress request={verification} now={now} t={t} />}
+              {entries.length === 0
+                ? <div data-run-wait-dock-empty="">{t('activity.dock.empty')}</div>
+                : (
+                  <ol
+                    data-run-wait-dock-progress-list=""
+                    style={{ listStyle: 'none', margin: 0, padding: 0, minWidth: 0 }}
                   >
-                    <time
-                      dateTime={entry.at}
-                      title={entry.at}
-                      style={{ flex: 'none', fontVariantNumeric: 'tabular-nums', opacity: 0.75 }}
-                    >
-                      {progressClock(entry.at)}
-                    </time>
-                    <span
-                      data-run-wait-dock-progress-text=""
-                      style={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}
-                    >
-                      {progressEntryPhraseOf(entry, t)}
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            )}
+                    {entries.map((entry, index) => (
+                      <li
+                        key={`${entry.requestId}:${entry.at}:${index}`}
+                        data-run-wait-dock-progress-entry=""
+                        data-progress-phase={entry.phase}
+                        style={{ display: 'flex', gap: 6, alignItems: 'baseline', minWidth: 0 }}
+                      >
+                        <time
+                          dateTime={entry.at}
+                          title={entry.at}
+                          style={{ flex: 'none', fontVariantNumeric: 'tabular-nums', opacity: 0.75 }}
+                        >
+                          {progressClock(entry.at)}
+                        </time>
+                        <span
+                          data-run-wait-dock-progress-text=""
+                          style={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}
+                        >
+                          {progressEntryPhraseOf(entry, t)}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+            </>
+          )}
       </div>
     </section>
   )
@@ -860,11 +1102,18 @@ function runSummaryOf(run: RunActivityRun, now: number, t: Translator): string |
           : t('activity.wait.integrate', { kind: request.kind, task: request.task, seconds })
       }
       switch (request.phase) {
-        case 'verifying':
-          return t('activity.summary.verifying', {
-            detail: singleLine(request.detail ?? `${request.kind} ${request.task}`),
-            elapsed: elapsed ?? '',
-          })
+        case 'verifying': {
+          const detail = singleLine(request.detail ?? `${request.kind} ${request.task}`)
+          // Name when this verification started and its own m:ss elapsed time.
+          if (request.startedAt !== undefined && seconds !== undefined) {
+            return t('activity.summary.verifyingStarted', {
+              detail,
+              clock: progressClock(request.startedAt),
+              elapsed: minuteSecondLabel(seconds),
+            })
+          }
+          return t('activity.summary.verifying', { detail, elapsed: elapsed ?? '' })
+        }
         case 'waiting':
           // The queue detail is already the readable wait reason
           // (for example `waiting: verify-in-progress`); the orchestrator
@@ -1018,10 +1267,13 @@ function RunActivityBody({ run, sessionId, workspace, stopRun, runDraftCommand, 
               )}
           </>
         )}
+      {run.verification === undefined
+        ? null
+        : <VerificationProgress request={run.verification} now={Date.now()} t={t} />}
       {(run.activity?.length ?? 0) > 0
         ? <RunActivityProgress entries={run.activity ?? []} t={t} />
         : null}
-      <RunStopControl run={run} sessionId={sessionId} stopRun={stopRun} t={t} />
+      <RunStopControl run={run} sessionId={sessionId} workspace={workspace} stopRun={stopRun} t={t} />
     </div>
   )
 }
@@ -1239,6 +1491,7 @@ type StopPhase = 'idle' | 'armed' | 'stopping' | 'requested' | 'failed'
 interface RunStopControlProps {
   readonly run: RunActivityRun
   readonly sessionId: string
+  readonly workspace: string
   readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunActivityRequest) => Promise<unknown>
   readonly t: Translator
 }
@@ -1249,7 +1502,7 @@ interface RunStopControlProps {
  * soft / hard stop semantics. The panel's own row stop button is the soft
  * stop through the same command.
  */
-function RunStopControl({ run, sessionId, stopRun, t }: RunStopControlProps): ReactNode {
+function RunStopControl({ run, sessionId, workspace, stopRun, t }: RunStopControlProps): ReactNode {
   const [mode, setMode] = useState<'soft' | 'hard'>('soft')
   const [phase, setPhase] = useState<StopPhase>('idle')
   const [notice, setNotice] = useState<string | undefined>(undefined)
@@ -1271,7 +1524,12 @@ function RunStopControl({ run, sessionId, stopRun, t }: RunStopControlProps): Re
     setPhase('stopping')
     void (async () => {
       try {
-        const value = await stopRun(sessionId, { action: 'stop', feature: run.feature, mode })
+        const value = await stopRun(sessionId, {
+          action: 'stop',
+          feature: run.feature,
+          ...(workspace === '' ? {} : { workspace }),
+          mode,
+        })
         if (stopAccepted(value)) {
           setPhase('requested')
           setNotice(stopMessageOf(value) ?? t('activity.stop.requested'))

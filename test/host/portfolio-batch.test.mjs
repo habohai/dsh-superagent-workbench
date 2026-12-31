@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -10,6 +10,8 @@ import {
   createWorkbenchWorkspace,
 } from './helpers/workspace-fixture.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -48,8 +50,7 @@ function messageText(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function errorCode(result) {
@@ -234,9 +235,9 @@ before(async () => {
       }
       const text = messageText(options)
       if (text.includes('Superagent Run Orchestrator')) {
-        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
-        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+        if (lastUserNotificationCard(options)?.k === 'orchestrator-review') {
           if (!reviewedGrants.has(grantId)) {
             reviewedGrants.add(grantId)
             const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
@@ -259,7 +260,7 @@ before(async () => {
           // An integration queue result wakes the suspended orchestrator to
           // call superagent_run start again under the SAME grant.
           handledWakes.set(grantId, wakes.length)
-          const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+          const wakeGrantId = integrationWakeGrantId(wakes.at(-1))
           assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
           assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
           yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
@@ -551,4 +552,45 @@ test('a controller delegate without an authorized batch item is refused', async 
   assert.equal(delegated.isError, true)
   assert.equal(errorCode(delegated), 'batch-item-not-authorized')
   assert.match(delegated.text, /authorized batch|batch-item-not-authorized/u)
+})
+
+test('all ready skips legacy marker-only and compacted archived features', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('batch-allready-archived')
+  const marker = `${JSON.stringify({ archivedAt: '2026-12-31T10:00:00.000Z', archivedBy: controllerSessionId })}\n`
+  await seedReadyFeature(target.workspace, 'live-ready')
+  await seedReadyFeature(target.workspace, 'legacy-archived')
+  await writeFile(join(target.workspace, '.scratch', 'legacy-archived', '.archive.json'), marker, 'utf8')
+  await seedReadyFeature(target.workspace, 'cold-archived')
+  const coldArchive = join(target.workspace, '.scratch', 'archive', 'cold-archived')
+  await mkdir(coldArchive, { recursive: true })
+  await rename(
+    join(target.workspace, '.scratch', 'cold-archived', 'spec.md'),
+    join(coldArchive, 'spec.md'),
+  )
+  await rename(
+    join(target.workspace, '.scratch', 'cold-archived', 'issues'),
+    join(coldArchive, 'issues'),
+  )
+  await writeFile(join(target.workspace, '.scratch', 'cold-archived', '.archive.json'), marker, 'utf8')
+
+  await invokeWorkspaceBatch(controller, '/workspace-dispatch all ready')
+  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'batch_authorize', allReady: true })
+  assert.equal(authorized.isError, false, authorized.text)
+  const batch = authorized.result.value.batch
+  assert.equal(batch.allReady, true)
+  const pairs = batch.items.map(item => `${item.workspace} ${item.feature}`)
+  assert.ok(pairs.includes(`${target.workspace} live-ready`), 'the active ready feature is authorized')
+  for (const archived of ['legacy-archived', 'cold-archived']) {
+    assert.equal(
+      pairs.some(pair => pair === `${target.workspace} ${archived}`),
+      false,
+      `${archived} is never listed in an allReady batch`,
+    )
+    assert.equal(
+      batch.items.some(item => item.workspace === target.workspace && item.feature === archived),
+      false,
+      `${archived} has no batch item`,
+    )
+  }
 })

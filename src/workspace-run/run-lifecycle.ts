@@ -51,6 +51,8 @@ import type {
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   clearOrchestratorFailures,
+  orchestratorNotifications,
+  orchestratorReviewNotification,
   orchestratorScopes,
   recordOrchestratorFailure,
   restoreOrchestratorScope,
@@ -367,6 +369,10 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         } catch (error) {
           ctx.logger.warn('superagent: clearing the orchestrator failure record after a successful run start failed: %o', error)
         }
+        // The run record is durably `running` (new run or resumed run), with
+        // any stale orchestrator failure cleared first. Observe now so the one
+        // `run.lifecycle` start notice is produced (feishu-human-loop/01).
+        notifyFeatureChanged(root, feature)
 
         // The live run loop refreshes both the run record heartbeat and the
         // durable lease heartbeat. The timer is independent of loop progress so
@@ -478,6 +484,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           scheduleCloseout,
           suspendOrWait,
           suspendedResult,
+          ensurePendingScheduled,
+          releaseUnclaimedWorktreeWaits,
         } = integrationQueue
 
         /* ------------------------------------------------------------------ *
@@ -602,7 +610,13 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             intervalMs: rt.heartbeatIntervalMs > 0
               ? rt.heartbeatIntervalMs
               : DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
-            poll: observeSchedulingChanges,
+            poll: async () => {
+              // A pending queue request whose pump was lost must heal while a
+              // Worker is in flight too, not only inside the blocked
+              // waiting-integration wait.
+              await ensurePendingScheduled()
+              return await observeSchedulingChanges()
+            },
           })
           try {
             await Promise.race([
@@ -665,16 +679,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           }
         }
 
-        /** Text of the waiting-review prompt. `wake` selects the old post-turn marker. */
-        const reviewPromptText = (featureName: string, wake: boolean): string => [
-          ...(wake ? [`SUPERAGENT_REVIEW_REQUIRED: the run for feature ${featureName} is not complete.`] : []),
-          `Every finalised Task of feature ${featureName} is done and integrated (draft tickets are not part of the current Task set), but the feature has no current pass overall review.`,
-          wake ? 'Perform the overall review now, before anything else.' : 'Perform the overall review now, in this same turn, before anything else.',
-          `Call superagent_review action "status" for feature ${featureName}, then action "record" with verdict "pass" `
-            + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
-          'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
-          'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
-        ].join('\n')
+        /**
+         * Finalised Task ids of one waiting-review suspension, captured when
+         * the gate decided and reused by the post-turn fallback so both
+         * prompts describe the very same review as one decision.
+         */
+        let reviewTaskIds: readonly string[] = []
 
         /**
          * Prompt the orchestrator to perform the overall review now, in the
@@ -724,13 +734,23 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             // The orchestrator is inside the start tool call that produced the
             // waiting-review gate. `sendMessage` steers the running Session,
             // so the prompt is announced at the next step of this turn —
-            // there is no delayed wake and no ended turn in between.
-            await ctx.subagents.sendMessage(
-              mainAgent,
-              SessionId(owner),
-              [{ type: 'text', text: reviewPromptText(record.feature, false) }],
-              { signal: new AbortController().signal },
-            )
+            // there is no delayed wake and no ended turn in between. The
+            // prompt itself is one compact Host notification card.
+            const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+              sender: mainAgent,
+              sessionId: owner,
+              notification: orchestratorReviewNotification({
+                workspace: record.workspace,
+                feature: record.feature,
+                grantId: runGrantId,
+                taskIds: reviewTaskIds,
+              }),
+              signal: new AbortController().signal,
+            })
+            if (!delivery.delivered) {
+              throw new Error(delivery.error
+                ?? `the Host notification was not delivered (${delivery.reason ?? 'unknown'})`)
+            }
           } catch (error) {
             progress.reviewWoken = false
             try {
@@ -766,12 +786,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 )
                 return
               }
-              await ctx.subagents.sendMessage(
-                mainAgent,
-                SessionId(current.owner),
-                [{ type: 'text', text: reviewPromptText(current.feature, true) }],
-                { signal: new AbortController().signal },
-              )
+              const delivery = await orchestratorNotifications(ctx).toOrchestrator({
+                sender: mainAgent,
+                sessionId: current.owner,
+                notification: orchestratorReviewNotification({
+                  workspace: current.workspace,
+                  feature: current.feature,
+                  grantId: runGrantId,
+                  taskIds: reviewTaskIds,
+                  afterTurn: true,
+                }),
+                signal: new AbortController().signal,
+              })
+              if (!delivery.delivered) {
+                ctx.logger.warn(
+                  'superagent: re-prompting the run orchestrator for the overall review after its turn ended failed: %s',
+                  delivery.error ?? String(delivery.reason ?? 'unknown'),
+                )
+              }
             } catch (error) {
               ctx.logger.warn('superagent: re-prompting the run orchestrator for the overall review after its turn ended failed: %o', error)
               try {
@@ -801,6 +833,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               if (gate.kind === 'missing') {
                 status = 'waiting-review'
                 waitingReview = true
+                // The review card names the exact finalised set the gate
+                // judged, so the prompt and its post-turn fallback describe
+                // the same decision instead of a stale list.
+                reviewTaskIds = partitionFinalisedTasks(listed.tasks).finalised
+                  .map(task => task.id)
+                  .sort()
               } else if (gate.kind === 'findings') {
                 status = 'needs-decision'
                 stopState = {
@@ -946,9 +984,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           })
           // The run record just reached its terminal state (completed, stopped
           // or needs-decision). A `completed` run with a covering pass review is
-          // the `run.completed` event; a `dispatch-failed` stop is the
-          // `run.needs-human` one. Observe after the durable write succeeded.
-          notifyFeatureChanged(root, feature)
+          // the `run.completed` event; a stopped / needs-decision run is the
+          // `run.lifecycle` interrupt (or an existing orchestrator-failed
+          // alert). Observe after the durable write succeeded and after any
+          // stale failure row is cleared so the observation cannot emit two
+          // messages for the same terminal fact.
           await grants.run(async (grantState) => {
             revokeRunGrant(grantState, runGrantId, {
               at: now,
@@ -956,6 +996,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             })
           })
           grantRevoked = true
+          // The terminal run no longer runs a wait loop. Any queue request it
+          // still leaves pending (for example an unclaimed worktree request of
+          // a stopped run) must still be drained: re-arm its lane consumer so
+          // a lost pump self-heals without relying on a blocked waiter.
+          await ensurePendingScheduled()
           // A completed or reviewed-needs-decision run is proof that the
           // feature's orchestrator did start and finish its granted run: drop
           // any older run-start-failed / model-error row for the feature.
@@ -967,6 +1012,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               ctx.logger.warn('superagent: clearing the orchestrator failure record after run completion failed: %o', error)
             }
           }
+          notifyFeatureChanged(root, feature)
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${stopState === undefined ? '' : ` (${stopState.reason})`}.`,
@@ -1040,6 +1086,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           await observeSchedulingChanges()
           while (true) {
             observeStop()
+            // A stopped run no longer treats an unclaimed worktree request as
+            // integration work it must wait for (for example after a Worker
+            // timeout); release it before any result application could
+            // dispatch its Worker, then finalize `stopped`.
+            if (run.stop !== undefined) await releaseUnclaimedWorktreeWaits()
             // Every round re-reads the derived graph, so a ticket edited outside
             // the tools (a hand-edited Blocked by / Depends on, a deleted ticket)
             // records its wake and a ticket held for a new plan is retried as
@@ -1106,6 +1157,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                   // terminal queue results observed so far, then end the run
                   // as stopped without waiting for the remaining requests.
                   observeStop()
+                  await releaseUnclaimedWorktreeWaits()
                   await applyPendingResults()
                   break
                 }

@@ -1,9 +1,9 @@
 /**
- * Real Host acceptance for planning-repair-channel/06: after the planning
- * Session settles a repair request, the Host sends the Portfolio Controller
- * Session one short reverse notification. The test boots the real DSH Host,
- * the real Workspace binding, the real repair ledger and the real
- * `sessionController.prompt` path — no fake Host and no fake Task scan.
+ * Real Host acceptance for session-host-notifications/01: settling a repair
+ * request is pure information. The Host has already handled the settle, so no
+ * `SUPERAGENT_REPAIR_SETTLED` message, no wake and no session-context entry is
+ * produced. The settled Host state (the repair-request ledger) stays
+ * queryable through the existing read paths.
  */
 
 import assert from 'node:assert/strict'
@@ -23,8 +23,6 @@ import { emitText } from './helpers/workspace-run-script.mjs'
 const WORKSPACE_TOOL = 'superagent_workspace'
 const REPAIR_TOOL = 'superagent_repair'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
-const NOTIFY_MARKER = 'SUPERAGENT_REPAIR_SETTLED'
-const NOTIFY_REQUEST_PREFIX = 'SUPERAGENT_REPAIR_SETTLED_REQUEST '
 
 let host
 let ctx
@@ -41,6 +39,13 @@ function messageText(options) {
       .map(block => block.text)
       .join('')
   }).join('\n')
+}
+
+function eventText(event) {
+  const content = event.data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(block => block?.type === 'text').map(block => block.text).join('')
 }
 
 async function newAgent(sessionId, cwd) {
@@ -63,15 +68,6 @@ async function waitIdle(agent, timeoutMs = 5000) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   await agent.whenIdle()
-}
-
-async function waitFor(predicate, label, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    if (await predicate()) return
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
 }
 
 async function createBoundWorkspace(label) {
@@ -110,32 +106,12 @@ function repairArgs(workspace, overrides = {}) {
   }
 }
 
-function eventText(event) {
-  const content = event.data?.content
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-  return content.filter(block => block?.type === 'text').map(block => block.text).join('')
-}
-
 /** Every reverse settlement notification in the controller's durable Session log. */
 async function notificationEvents() {
   const snapshot = await ctx.sessionQuery.readSession(controllerSessionId)
   return snapshot.events
-    .filter(event => event.type === 'user/message' && eventText(event).includes(NOTIFY_MARKER))
+    .filter(event => event.type === 'user/message' && eventText(event).includes('SUPERAGENT_REPAIR_SETTLED'))
     .map(event => eventText(event))
-}
-
-async function notificationsFor(requestId) {
-  const events = await notificationEvents()
-  return events.filter(event => event.includes(NOTIFY_REQUEST_PREFIX)
-    && event.split('\n').some(line => line.startsWith(NOTIFY_REQUEST_PREFIX)
-      && JSON.parse(line.slice(NOTIFY_REQUEST_PREFIX.length)).requestId === requestId))
-}
-
-function notificationPayload(text) {
-  const line = text.split('\n').find(row => row.startsWith(NOTIFY_REQUEST_PREFIX))
-  assert.ok(line !== undefined, `no notification JSON line in: ${text}`)
-  return JSON.parse(line.slice(NOTIFY_REQUEST_PREFIX.length))
 }
 
 async function readJson(path) {
@@ -145,7 +121,6 @@ async function readJson(path) {
 const dataDirectory = () => join(host.home, 'data', 'dsh-superagent-workbench')
 const ledgerPath = () => join(dataDirectory(), 'repair-requests.json')
 const journalPath = () => join(dataDirectory(), 'repair-settle-notifications.json')
-const controllerPath = () => join(dataDirectory(), 'portfolio-controller.json')
 
 before(async () => {
   host = await openRealHost()
@@ -179,7 +154,7 @@ after(async () => {
   await host?.close()
 })
 
-test('settling a repair request notifies the controller once with requestId, feature/task, status and resolution', async () => {
+test('settling a repair request sends no notification, writes no journal and wakes nobody', async () => {
   const { workspace, agent } = await createBoundWorkspace('notify-one')
   await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
   await writeFile(join(workspace, '.scratch', 'demo', 'spec.md'), '# demo spec\n\nBuild the widget.\n', 'utf8')
@@ -189,6 +164,10 @@ test('settling a repair request notifies the controller once with requestId, fea
   assert.equal(recorded.isError, false, recorded.text)
   const requestId = recorded.result.value.request.id
   assert.equal(recorded.result.value.request.status, 'open')
+
+  await waitIdle(controller)
+  const logBefore = await ctx.sessionQuery.readSession(controllerSessionId)
+  const userMessagesBefore = logBefore.events.filter(event => event.type === 'user/message').length
 
   const settled = await callTool(ctx, agent, REPAIR_TOOL, {
     action: 'settle',
@@ -200,32 +179,50 @@ test('settling a repair request notifies the controller once with requestId, fea
   assert.equal(settled.isError, false, settled.text)
   assert.match(settled.text, new RegExp(`Settled repair request ${requestId} as accepted`, 'u'))
 
-  // The ledger is terminal and the controller gets one reverse notification
-  // through the real sessionController.prompt path.
+  // The ledger is terminal. The Host handled the settle; there is no state a
+  // notification would still need to carry.
   const ledger = await readJson(ledgerPath())
   assert.equal(ledger.requests[requestId].status, 'accepted')
   assert.equal(ledger.requests[requestId].resolution, 'Applied the acceptance fix.')
   assert.equal(ledger.requests[requestId].reference, 'commit abc123')
 
-  await waitFor(async () => (await notificationsFor(requestId)).length === 1, 'the controller settlement notification')
-  const notifications = await notificationsFor(requestId)
-  assert.equal(notifications.length, 1, 'the controller is notified exactly once')
-  const text = notifications[0]
-  assert.equal(text.split('\n')[0], NOTIFY_MARKER, 'the notification starts with the reverse-notification marker')
-  const payload = notificationPayload(text)
-  assert.equal(payload.requestId, requestId)
-  assert.equal(payload.workspace, workspace)
-  assert.equal(payload.feature, 'demo')
-  assert.equal(payload.task, 'demo/01')
-  assert.equal(payload.status, 'accepted')
-  assert.equal(payload.resolution, 'Applied the acceptance fix.')
-  assert.equal(payload.reference, 'commit abc123')
-  assert.match(text, /Repair request .* for demo \/ demo\/01 was settled as accepted/u)
-  assert.match(text, /Resolution: Applied the acceptance fix\./u)
-  assert.match(text, /Reference: commit abc123/u)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  await waitIdle(controller)
 
-  // A repeated settle of the same terminal state is refused and does not
-  // notify again; a terminal-state conversion is refused the same way.
+  // No message, no wake, no context: the controller log gains no user/message
+  // and contains no SUPERAGENT_REPAIR_SETTLED marker or Host notification
+  // source. This is the pure-information classification, not a failed send.
+  assert.deepEqual(await notificationEvents(), [])
+  const logAfter = await ctx.sessionQuery.readSession(controllerSessionId)
+  assert.equal(logAfter.events.filter(event => event.type === 'user/message').length, userMessagesBefore,
+    'settling does not wake the controller or add a context entry')
+  const userNotificationEvents = logAfter.events.filter(event =>
+    event.type === 'user/message' && event.data?.source?.kind === 'superagent-session-notification')
+  assert.deepEqual(userNotificationEvents, [], 'no Host notification card is produced for a settle')
+  assert.equal(JSON.stringify(logAfter.events).includes('SUPERAGENT_REPAIR_SETTLED'), false)
+
+  // The old durable notification journal is never created.
+  await assert.rejects(readFile(journalPath(), 'utf8'), (error) => error.code === 'ENOENT')
+
+  // The Host state remains queryable through the existing read paths.
+  const read = await callTool(ctx, agent, REPAIR_TOOL, { action: 'read' })
+  assert.equal(read.isError, false, read.text)
+  assert.equal(read.result.value.openRequests, 0, 'the settled request is no longer open')
+  assert.match(read.result.value.report, /Recently settled/u)
+
+  const ledgerRead = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'repair_requests',
+    workspace,
+  })
+  assert.equal(ledgerRead.isError, false, ledgerRead.text)
+  const found = ledgerRead.result.value.requests.find(row => row.id === requestId)
+  assert.ok(found, 'the controller sees the settled request through the read-only action')
+  assert.equal(found.status, 'accepted')
+  assert.equal(found.resolution, 'Applied the acceptance fix.')
+  assert.equal(found.reference, 'commit abc123')
+
+  // A repeated settle of the same terminal state is refused and still changes
+  // nothing; a terminal-state conversion is refused the same way.
   const repeated = await callTool(ctx, agent, REPAIR_TOOL, {
     action: 'settle',
     requestId,
@@ -243,13 +240,10 @@ test('settling a repair request notifies the controller once with requestId, fea
   assert.equal(conversion.isError, true, conversion.text)
   assert.match(conversion.text, /already accepted/u)
   await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal((await notificationsFor(requestId)).length, 1, 'repeated settle never re-notifies')
-
-  const journal = await readJson(journalPath())
-  const entry = journal.notifications[`${requestId}:accepted`]
-  assert.ok(entry, 'the notification journal records the delivered terminal state')
-  assert.equal(entry.attempts, 1)
-  assert.equal(typeof entry.notifiedAt, 'string')
+  assert.deepEqual(await notificationEvents(), [])
+  assert.equal((await ctx.sessionQuery.readSession(controllerSessionId)).events
+    .filter(event => event.type === 'user/message').length, userMessagesBefore)
+  await assert.rejects(readFile(journalPath(), 'utf8'), (error) => error.code === 'ENOENT')
 })
 
 test('the controller can read the repair ledger read-only and still cannot settle', async () => {
@@ -314,88 +308,4 @@ test('the controller can read the repair ledger read-only and still cannot settl
   assert.equal(controllerSettle.isError, true, controllerSettle.text)
   assert.match(controllerSettle.text, /not in the Portfolio Controller whitelist/u)
   assert.equal(await readFile(ledgerPath(), 'utf8'), ledgerBefore, 'the controller write attempt leaves the ledger byte-identical')
-})
-
-test('a notification failure does not fail the settle; it is journaled and retried by a later settle', async () => {
-  const { workspace, agent } = await createBoundWorkspace('notify-fail')
-  await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
-  await writeFile(join(workspace, '.scratch', 'demo', 'spec.md'), '# demo spec\n\nBuild the widget.\n', 'utf8')
-  const controller = await ensureController()
-
-  // A second request is left open and then settled while the recorded
-  // controller identity names a Session that cannot be resolved.
-  const recorded = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
-    task: 'demo/02',
-    phenomenon: 'The acceptance still contradicts the spec.',
-  }))
-  assert.equal(recorded.isError, false, recorded.text)
-  const requestId = recorded.result.value.request.id
-
-  const controllerRecordBefore = await readFile(controllerPath(), 'utf8')
-  const brokenController = JSON.parse(controllerRecordBefore)
-  brokenController.controller.sessionId = 'missing-controller-session'
-  await writeFile(controllerPath(), `${JSON.stringify(brokenController, null, 2)}\n`, 'utf8')
-
-  try {
-    const settled = await callTool(ctx, agent, REPAIR_TOOL, {
-      action: 'settle',
-      requestId,
-      status: 'accepted',
-      resolution: 'Settled while the controller prompt is failing.',
-      reference: 'commit def456',
-    })
-    assert.equal(settled.isError, false, `a notification failure must not fail the settle: ${settled.text}`)
-    assert.match(settled.text, new RegExp(`Settled repair request ${requestId} as accepted`, 'u'))
-
-    const ledger = await readJson(ledgerPath())
-    assert.equal(ledger.requests[requestId].status, 'accepted', 'the settle is persisted despite the failed notification')
-
-    const failedJournal = await readJson(journalPath())
-    const failedEntry = failedJournal.notifications[`${requestId}:accepted`]
-    assert.ok(failedEntry, 'the failed notification is recorded in the durable journal')
-    assert.equal(failedEntry.attempts, 1)
-    assert.equal(failedEntry.notifiedAt, undefined)
-    assert.equal(typeof failedEntry.lastError, 'string')
-    assert.notEqual(failedEntry.lastError, '', 'the failure carries a readable error')
-    assert.equal(failedEntry.resolution, 'Settled while the controller prompt is failing.')
-    await new Promise(resolve => setTimeout(resolve, 100))
-    assert.equal((await notificationsFor(requestId)).length, 0, 'no notification reached the controller while delivery failed')
-  } finally {
-    await writeFile(controllerPath(), controllerRecordBefore, 'utf8')
-  }
-
-  // The next successful settle drains the earlier failed entry and delivers
-  // both notifications, once each.
-  const recordedNext = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
-    task: 'demo/03',
-    phenomenon: 'Another request waits for a planning decision.',
-  }))
-  assert.equal(recordedNext.isError, false, recordedNext.text)
-  const nextId = recordedNext.result.value.request.id
-  const settledNext = await callTool(ctx, agent, REPAIR_TOOL, {
-    action: 'settle',
-    requestId: nextId,
-    status: 'stale',
-    resolution: 'The request no longer applies.',
-  })
-  assert.equal(settledNext.isError, false, settledNext.text)
-
-  await waitFor(async () => (await notificationsFor(requestId)).length === 1, 'the retried notification of the failed settle')
-  await waitFor(async () => (await notificationsFor(nextId)).length === 1, 'the notification of the later settle')
-  const retried = await notificationsFor(requestId)
-  const retriedPayload = notificationPayload(retried[0])
-  assert.equal(retriedPayload.requestId, requestId)
-  assert.equal(retriedPayload.status, 'accepted')
-  assert.equal(retriedPayload.resolution, 'Settled while the controller prompt is failing.')
-  assert.equal(retriedPayload.reference, 'commit def456')
-
-  const delivered = await readJson(journalPath())
-  const deliveredEntry = delivered.notifications[`${requestId}:accepted`]
-  assert.equal(deliveredEntry.attempts, 2, 'the failed entry was retried once')
-  assert.equal(typeof deliveredEntry.notifiedAt, 'string')
-  assert.equal(deliveredEntry.lastError, undefined)
-
-  await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal((await notificationsFor(requestId)).length, 1, 'the retry never delivers the same terminal state twice')
-  assert.equal((await notificationsFor(nextId)).length, 1)
 })

@@ -7,6 +7,8 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   deferred,
   emitText,
   emitToolCall,
@@ -107,6 +109,10 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   assert.equal(context.isError, true)
   assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
   assert.match(context.text, /orchestrator whitelist|Context authority|Domain Lead/i)
+  assert.match(context.text, /read, glob and grep/u,
+    'the refusal points at the allowed read-only tools')
+  assert.match(context.text, /need-human/u,
+    'the refusal points at reporting need-human instead of escalating')
 
   // The orchestrator may inspect the overall review state, but it cannot close
   // external issues or turn findings into tickets through the review.
@@ -398,7 +404,8 @@ test('a controller model switch reaches the fixed orchestrator while an explicit
       const prompts = (options.messages ?? []).filter(message => message.role === 'user'
         && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
       const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
-      const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      const grantId = latestNotificationGrantId(options)
+        ?? /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
       if (grantId === undefined) {
         // The first finalisation standby turn holds here so the Session is
         // already created on the controller's original model before switching.

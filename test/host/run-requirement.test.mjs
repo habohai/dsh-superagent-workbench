@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callPanel, callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
-import { emitText, emitToolCall, runPlan, ticketBody } from './helpers/workspace-run-script.mjs'
+import { emitText, emitToolCall, notificationCardOf, runPlan, ticketBody } from './helpers/workspace-run-script.mjs'
 
 const PORTFOLIO_TOOL = 'superagent_portfolio'
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -73,10 +73,13 @@ function markerOf(text) {
 function findHandoffMessage(messages) {
   for (const message of messages ?? []) {
     if (message?.role !== 'user') continue
-    const text = textOf(message)
-    if (!text.includes(PANEL_MARKER)) continue
-    const payload = markerOf(text)
-    if (payload !== undefined) return { message, text, payload }
+    const card = notificationCardOf(message)
+    if (card?.k !== 'requirement-handoff') continue
+    return {
+      message,
+      text: textOf(message),
+      payload: { workspace: card.a.ws, workspaceTitle: card.a.wt, feature: card.a.f },
+    }
   }
   return undefined
 }
@@ -295,7 +298,8 @@ async function ensureController() {
 function controllerPanelPromptEvents(controller) {
   return controller.session.snapshotEvents().filter(event => (
     event.type === 'user/message'
-      && JSON.stringify(event.data?.content ?? '').includes(PANEL_MARKER)
+      && event.data?.source?.kind === 'superagent-session-notification'
+      && event.data?.source?.notification === 'requirement-handoff'
   ))
 }
 
@@ -377,9 +381,13 @@ test('the click hands the requirement to the controller, which dispatches the or
   // human /workspace-dispatch command on its first line.
   await waitUntil(() => handoff.openedText !== undefined, 'the controller to dispatch the orchestrator')
   assert.equal(handoff.prompts, before + 1, 'the click sent exactly one controller handoff')
-  assert.equal(handoff.lastHandoffSource?.kind, 'user', 'the controller reads the handoff as user input')
-  const firstLine = (handoff.lastHandoffText ?? '').split(/\r?\n/u)[0]
-  assert.equal(firstLine, '/workspace-dispatch panel-run-click workbench.demo')
+  assert.equal(handoff.lastHandoffSource?.kind, 'superagent-session-notification',
+    'the controller reads the handoff as a Host notification card')
+  const handoffCard = JSON.parse(handoff.lastHandoffText ?? '{}')
+  assert.equal(handoffCard.k, 'requirement-handoff')
+  assert.equal(handoffCard.a.wt, 'panel-run-click workbench')
+  assert.equal(handoffCard.a.f, 'demo')
+  assert.equal(handoffCard.a.ws, target.workspace)
   assert.deepEqual(handoff.pending, {
     workspace: target.workspace,
     workspaceTitle: 'panel-run-click workbench',
@@ -389,9 +397,9 @@ test('the click hands the requirement to the controller, which dispatches the or
   const events = controller.session.snapshotEvents()
   assert.ok(
     events.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-dispatch'),
-    'the real Host injected the workspace-dispatch skill for the relayed message',
+      && event.data.source?.kind === 'superagent-session-notification'
+      && event.data.source?.notification === 'requirement-handoff'),
+    'the controller received the requirement handoff card',
   )
   assert.ok(controllerPanelPromptEvents(controller).length >= 1)
 

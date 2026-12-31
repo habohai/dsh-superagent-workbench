@@ -10,6 +10,8 @@ import {
   createWorkbenchWorkspace,
 } from './helpers/workspace-fixture.mjs'
 import {
+  lastUserNotificationCard, latestNotificationGrantId,
+  integrationWakeGrantId, integrationWakeMessagesOf, notificationCardOf, notificationCardsOf,
   emitText,
   emitToolCall,
   report,
@@ -75,8 +77,7 @@ function reportMessagesOf(options) {
 }
 
 function wakeMessagesOf(options) {
-  return (options.messages ?? []).filter(message => message.role === 'user'
-    && messageText({ messages: [message] }).includes('integration queue request'))
+  return integrationWakeMessagesOf(options)
 }
 
 function eventText(event) {
@@ -91,7 +92,11 @@ function hostReportsOf(agent) {
   return agent.session.snapshotEvents()
     .filter(event => event.type === 'user/message'
       && event.data?.source?.kind === 'superagent-orchestrator-report')
-    .map(event => ({ source: event.data.source, text: eventText(event) }))
+    .map(event => ({
+      source: event.data.source,
+      text: eventText(event),
+      card: JSON.parse(eventText(event)),
+    }))
 }
 
 async function newAgent(sessionId, cwd) {
@@ -302,7 +307,7 @@ function completingOrchestrator(feature, workspace, options = {}) {
   return async function* handler(turn) {
     const text = messageText(turn)
     const latest = lastMessageText(turn)
-    grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
+    grantId = latestNotificationGrantId(turn) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
     assert.ok(grantId, `the orchestrator prompt names its grant for ${feature}`)
     const toolNames = (turn.tools ?? []).map(tool => tool.name)
     assert.equal(
@@ -336,7 +341,7 @@ function completingOrchestrator(feature, workspace, options = {}) {
     // The Host refuses to complete the delegated run until the overall review
     // is recorded: answer its review hard check with one pass review.
     if (phase === 'running' && (latest.includes('waiting-review')
-      || text.includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      || lastUserNotificationCard(options)?.k === 'orchestrator-review')) {
       phase = 'review'
       yield* emitToolCall(REVIEW_TOOL, {
         action: 'record',
@@ -389,7 +394,7 @@ function failingOrchestrator(feature, workspace) {
   return async function* handler(turn) {
     const text = messageText(turn)
     const latest = lastMessageText(turn)
-    grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
+    grantId = latestNotificationGrantId(turn) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
     assert.ok(grantId)
     assert.equal((turn.tools ?? []).some(tool => tool.name === 'send_message'), false)
     assert.equal(initialMatterText(turn).includes('send_message'), false)
@@ -551,10 +556,13 @@ test('a feature that passed review is reported to the human and the batch advanc
     'the Host to deliver both completed reports to the Controller',
   )
   const controllerReports = hostReportsOf(controller)
-  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT completed')
-    && report.text.includes('feature: alpha')), 'the Host delivered alpha\'s report to the Controller')
-  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT completed')
-    && report.text.includes('feature: beta')), 'the Host delivered beta\'s report to the Controller')
+  assert.ok(controllerReports.some(report => report.card.a.st === 'completed'
+    && report.card.a.f === 'alpha'), 'the Host delivered alpha\'s report card to the Controller')
+  assert.ok(controllerReports.some(report => report.card.a.st === 'completed'
+    && report.card.a.f === 'beta'), 'the Host delivered beta\'s report card to the Controller')
+  assert.ok(controllerReports.every(report => report.card.k === 'orchestrator-report'
+    && report.card.v === 1), 'every delivered report is one compact Host notification card')
+  assert.ok(controllerReports.every(report => report.source.form === 'notice'))
   assert.ok(controllerReports.every(report => report.source.state === 'completed'))
   assert.ok(controllerReports.every(report => typeof report.source.grantId === 'string'))
 
@@ -602,10 +610,10 @@ test('a feature that passed review is reported to the human and the batch advanc
   const reportEvents = snapshot.events
     .filter(event => event.type === 'user/message'
       && event.data?.source?.kind === 'superagent-orchestrator-report')
-    .map(event => eventText(event))
-  assert.equal(reportEvents.filter(text => text.includes('feature: alpha')).length, 1,
+    .map(event => JSON.parse(eventText(event)))
+  assert.equal(reportEvents.filter(card => card.a.f === 'alpha' && card.a.st === 'completed').length, 1,
     'alpha\'s completed report reached the controller exactly once')
-  assert.equal(reportEvents.filter(text => text.includes('feature: beta')).length, 1)
+  assert.equal(reportEvents.filter(card => card.a.f === 'beta' && card.a.st === 'completed').length, 1)
 
   // The batch_advance call site handed the transient newlyPassed rows to the
   // notification observer once per real pass; the repeated advance above
@@ -648,7 +656,7 @@ test('a feature waiting for a human does not stop the others; the controller agg
   orchestratorHandlers.set('blocked-one', async function* (options) {
     const text = messageText(options)
     const latest = lastMessageText(options)
-    const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+    const grantId = latestNotificationGrantId(options) ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
     assert.ok(grantId)
     assert.equal((options.tools ?? []).some(tool => tool.name === 'send_message'), false)
     assert.equal(initialMatterText(options).includes('send_message'), false)
@@ -738,13 +746,13 @@ test('a feature waiting for a human does not stop the others; the controller agg
     `the controller surfaced the blocked feature across Workspaces: ${JSON.stringify(humanSurfaced)}`,
   )
   await waitUntil(
-    () => hostReportsOf(controller).some(report => report.text.includes('SUPERAGENT_REPORT need-human')
-      && report.text.includes('feature: blocked-one')),
+    () => hostReportsOf(controller).some(report => report.card.a.st === 'need-human'
+      && report.card.a.f === 'blocked-one'),
     'the Host to deliver the need-human report to the Controller',
   )
   const controllerReports = hostReportsOf(controller)
-  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT need-human')
-    && report.text.includes('feature: blocked-one')), 'the Host delivered the need-human report')
+  assert.ok(controllerReports.some(report => report.card.a.st === 'need-human'
+    && report.card.a.f === 'blocked-one'), 'the Host delivered the need-human report card')
   assert.equal(controllerReports.some(report => report.text.includes('send_message')), false)
 
   await waitForBatchTerminal(controller, batchId, 'the continuing feature to finish')
@@ -804,14 +812,22 @@ test('a controller-delegated run delivers its final-answer report to the Portfol
   const reports = hostReportsOf(controller).filter(report => report.source.grantId === grantId)
   assert.equal(reports.length, 1, 'the controller receives the one report of its delegate')
   const text = reports[0].text
-  assert.match(text, /^SUPERAGENT_REPORT completed\n/u)
-  assert.match(text, new RegExp(`workspace: ${escapeRegExp(bound.workspace)}`, 'u'))
-  assert.match(text, /feature: direct/u)
-  assert.match(text, new RegExp(`grant: ${grantId}`, 'u'))
-  assert.match(text, /overall review verdict is pass/u)
+  const card = reports[0].card
+  // The body is one compact card, not the old multi-line report payload.
+  assert.equal(card.v, 1)
+  assert.equal(card.k, 'orchestrator-report')
+  assert.equal(card.a.st, 'completed')
+  assert.equal(card.a.ws, bound.workspace)
+  assert.equal(card.a.f, 'direct')
+  assert.equal(card.a.g, grantId)
+  assert.match(card.p, /^SUPERAGENT_REPORT completed/u)
+  assert.match(card.n, /overall review passed/u, 'the card next step states the passing verdict')
+  assert.deepEqual(card.r, { t: 'superagent_run', a: 'status', w: bound.workspace, f: 'direct' })
+  assert.ok(card.n.length > 0, 'the card names the next step of the authorizing Session')
+  assert.equal(text.includes('send_message'), false, 'the delivered report never depends on a messaging tool')
   assert.equal(reports[0].source.state, 'completed')
   assert.equal(reports[0].source.grantId, grantId)
-  assert.equal(text.includes('send_message'), false, 'the delivered report never depends on a messaging tool')
+  assert.equal(reports[0].source.form, 'notice')
 })
 
 test('a final answer without a report line records the orchestrator-report-missing need_you row with the closing text', async () => {
@@ -890,8 +906,16 @@ test('a failed orchestrator report is parsed and delivered to the Portfolio Cont
   )
   const delivered = hostReportsOf(controller).find(candidate => candidate.source.grantId === grantId && candidate.source.state === 'failed')
   assert.ok(delivered)
-  assert.match(delivered.text, /^SUPERAGENT_REPORT failed\n/u)
-  assert.match(delivered.text, /feature: failing/u)
-  assert.match(delivered.text, new RegExp(`grant: ${grantId}`, 'u'))
-  assert.match(delivered.text, /re-authorize or retry/u)
+  const failedCard = JSON.parse(delivered.text)
+  assert.equal(failedCard.v, 1)
+  assert.equal(failedCard.k, 'orchestrator-report')
+  assert.equal(failedCard.a.st, 'failed')
+  assert.equal(failedCard.a.f, 'failing')
+  assert.equal(failedCard.a.g, grantId)
+  assert.match(failedCard.p, /^SUPERAGENT_REPORT failed/u)
+  assert.match(failedCard.n, /re-authorize or retry/u)
+  assert.deepEqual(failedCard.r, {
+    t: 'superagent_run', a: 'status', w: bound.workspace, f: 'failing',
+  })
+  assert.equal(delivered.source.form, 'notice')
 })

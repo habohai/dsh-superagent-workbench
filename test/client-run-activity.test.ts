@@ -10,6 +10,7 @@ import type {
   RunActivityTicket,
   WorkspaceRunActivityRead,
 } from '../src/run-activity-contract.js'
+import { isWorkspaceRunActivityRead } from '../src/run-activity-contract.js'
 import { createWorkspaceRunActivityReader } from '../src/run-activity.js'
 
 const require = createRequire(import.meta.url)
@@ -110,10 +111,14 @@ function iso(at: number): string {
   return new Date(at).toISOString()
 }
 
-function clockOf(clock: Clock): string {
-  const date = new clock.Date(clock.now())
+function clockAt(at: number): string {
+  const date = new Date(at)
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function clockOf(clock: Clock): string {
+  return clockAt(clock.now())
 }
 
 function jsonResponse(value: unknown, status = 200): FakeResponse {
@@ -602,7 +607,8 @@ test('the orchestrator row summarizes a verification as one line with its comman
   await settle()
 
   const item = snapshot.getSnapshot()[0]!
-  assert.match(item.text, /验证中 pnpm check · 1 分 20 秒/, 'the row says what it verifies and for how long')
+  assert.match(item.text, /验证中 pnpm check · 开始时间 \d{2}:\d{2}:\d{2} · 已运行 1:20/,
+    'the row says what it verifies, when it started and its own m:ss elapsed time')
   assert.equal(item.text.includes('\n'), false, 'the row is exactly one line')
   assert.equal(item.text.includes('tests passed'), false, 'the output tail never reaches the panel')
   assert.equal((item.details?.description ?? []).join(' ').includes('tests passed'), false)
@@ -1529,7 +1535,12 @@ test('an inactive run has no built-in stop callback; a running run exposes the s
   assert.equal(call.agentId, 'session-1')
   assert.match(call.line, /^\/superagent-run /)
   const request = JSON.parse(call.line.slice('/superagent-run '.length))
-  assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+  assert.deepEqual(request, {
+    action: 'stop',
+    feature: 'demo',
+    workspace: '/workspace/demo',
+    mode: 'soft',
+  })
   unsubscribe()
 })
 
@@ -1556,7 +1567,12 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
     await settle()
     assert.equal(harness.commandCalls.length, 1)
     let request = JSON.parse(harness.commandCalls[0]!.line.slice('/superagent-run '.length))
-    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+    assert.deepEqual(request, {
+      action: 'stop',
+      feature: 'demo',
+      workspace: '/workspace/demo',
+      mode: 'soft',
+    })
     assert.equal(button.getAttribute('data-stop-state'), 'requested')
     assert.ok(container.querySelector('[data-run-activity-stop-notice]'))
 
@@ -1569,7 +1585,12 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
     await settle()
     assert.equal(harness.commandCalls.length, 2)
     request = JSON.parse(harness.commandCalls[1]!.line.slice('/superagent-run '.length))
-    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'hard' })
+    assert.deepEqual(request, {
+      action: 'stop',
+      feature: 'demo',
+      workspace: '/workspace/demo',
+      mode: 'hard',
+    })
   })
   unsubscribe()
 })
@@ -1732,7 +1753,9 @@ test('the conversation dock is one localized line that expands in place to the f
   for (const [language, headlineCopy, phrases] of [
     [
       'zh',
-      `等待集成 · demo · 12 秒 — 正在验证 pnpm check · 现在 ${clockOf(clock)}`,
+      // The wait counts from the verify request's own startedAt (7s), not
+      // from the whole run's startedAt (12s).
+      `等待集成 · demo · 7 秒 — 正在验证 pnpm check · 现在 ${clockOf(clock)}`,
       [
         '正在准备 04 的 worktree',
         '正在准备 03 的 worktree',
@@ -1742,7 +1765,7 @@ test('the conversation dock is one localized line that expands in place to the f
     ],
     [
       'en',
-      `Waiting for integration · demo · 12s — Verifying pnpm check · now ${clockOf(clock)}`,
+      `Waiting for integration · demo · 7s — Verifying pnpm check · now ${clockOf(clock)}`,
       [
         'Preparing the worktree for 04',
         'Preparing the worktree for 03',
@@ -1794,7 +1817,7 @@ test('the conversation dock is one localized line that expands in place to the f
         false,
         'the raw diagnostic text never reaches the dock',
       )
-      assert.equal(/7s|7 秒/.test(headlineCopy), false, 'elapsed does not come from the queue request')
+      assert.equal(/12s|12 秒/.test(headlineCopy), false, 'elapsed is the verify request\'s, not the whole run\'s')
 
       await click(button)
       assert.equal(button.getAttribute('aria-expanded'), 'true', 'clicking the line expands it in place')
@@ -1958,8 +1981,8 @@ test('the dock reads the shared activity route lazily and its registration dispo
     assert.equal(clock.pending(), 1, 'one shared refresh timer while mounted')
     assert.match(
       mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
-      /5s/,
-      'the elapsed label counts from the run startedAt',
+      /7s/,
+      'the elapsed label counts from the waiting queue request startedAt',
     )
 
     await act(async () => {
@@ -1968,7 +1991,7 @@ test('the dock reads the shared activity route lazily and its registration dispo
     await settle()
     assert.match(
       mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
-      /6s/,
+      /8s/,
       'the shared tick refreshes the elapsed label',
     )
   } finally {
@@ -1999,4 +2022,258 @@ test('the dock reads the shared activity route lazily and its registration dispo
   } finally {
     await mountedAgain.unmount()
   }
+})
+
+
+test('the wait dock shows a running verification\'s own start time, m:ss elapsed and live tail', async () => {
+  const clock = createClock()
+  const startedAt = iso(clock.now() - 83_000)
+  const run = waitingRun({
+    orchestrator: 'session-1',
+    // The run began ten minutes ago: its elapsed time must not become the
+    // verification's elapsed time.
+    startedAt: iso(clock.now() - 600_000),
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-verify',
+        kind: 'verify',
+        task: '02',
+        status: 'running',
+        startedAt,
+        phase: 'verifying',
+        detail: 'pnpm check',
+        heartbeatAt: iso(clock.now() - 1_000),
+        outputTail: 'line one\nline two\nlast tail line',
+      }],
+    },
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'zh')
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.zh) }, async (container) => {
+    assert.match(
+      container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
+      /等待集成 · demo · 1 分 23 秒 — 正在验证 pnpm check/,
+      'the dock elapsed counts from the verify request startedAt, not the 10 minute run',
+    )
+    const button = container.querySelector<HTMLButtonElement>('[data-run-wait-dock-toggle]')
+    assert.ok(button)
+    assert.equal(container.querySelector('[data-run-wait-dock-verification]'), null, 'collapsed by default')
+    await click(button)
+    const block = container.querySelector<HTMLElement>('[data-run-wait-dock-verification]')
+    assert.ok(block, 'the expanded dock renders the verification block')
+    assert.equal(block.getAttribute('data-verification-status'), 'running')
+    assert.equal(block.getAttribute('data-verification-outcome'), '')
+    assert.equal(
+      block.querySelector('[data-run-wait-dock-verification-command]')?.textContent,
+      '验证 · pnpm check',
+      'the block names the verification command',
+    )
+    const started = block.querySelector<HTMLTimeElement>('[data-run-wait-dock-verification-started]')
+    assert.ok(started, 'the block shows the verification start time')
+    assert.equal(started.getAttribute('dateTime'), startedAt)
+    assert.equal(started.textContent, `开始时间 ${clockAt(clock.now() - 83_000)}`)
+    assert.equal(
+      block.querySelector('[data-run-wait-dock-verification-elapsed]')?.textContent,
+      '已运行 1:23',
+      'the elapsed label is the request-scoped m:ss time',
+    )
+    assert.equal(
+      block.querySelector('[data-run-wait-dock-output-tail]')?.textContent,
+      'line one\nline two\nlast tail line',
+      'the live tail shows the newest lines while the command runs',
+    )
+    assert.equal(block.querySelector('[data-run-wait-dock-output-empty]'), null)
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-result]'), null,
+      'no result is shown before the verification settles')
+
+    await act(async () => {
+      clock.advance(1_000)
+    })
+    await settle()
+    assert.equal(
+      container.querySelector('[data-run-wait-dock-verification-elapsed]')?.textContent,
+      '已运行 1:24',
+      'the m:ss elapsed label advances each second from the verify request startedAt',
+    )
+    assert.equal(
+      container.querySelector('[data-run-wait-dock-output-tail]')?.textContent,
+      'line one\nline two\nlast tail line',
+      'the tail stays the same until a newer tail arrives',
+    )
+  })
+  assert.equal(harness.commandCalls.length, 0, 'the verification block is read-only')
+})
+
+test('the wait dock shows 暂无输出 when a running verification produced no output, and caps a long tail', async () => {
+  const clock = createClock()
+  const empty = waitingRun({
+    orchestrator: 'session-1',
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-verify',
+        kind: 'verify',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 5_000),
+        phase: 'verifying',
+        detail: 'pnpm check',
+      }],
+    },
+  })
+  for (const [language, emptyCopy] of [['zh', '暂无输出'], ['en', 'No output yet']] as const) {
+    const mod = loadClient(async () => jsonResponse(readFixture([empty], 'session-1')), clock)
+    const harness = createClientContext(mod, language)
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, async (container) => {
+      await click(container.querySelector('[data-run-wait-dock-toggle]'))
+      const block = container.querySelector('[data-run-wait-dock-verification]')
+      assert.ok(block)
+      assert.equal(block.querySelector('[data-run-wait-dock-output-tail]'), null)
+      assert.equal(
+        block.querySelector('[data-run-wait-dock-output-empty]')?.textContent,
+        emptyCopy,
+        'no output is an explicit copy, not an empty block',
+      )
+    })
+  }
+
+  // A hand-built read with an oversized tail is still bounded to the newest
+  // 20 lines and 500 characters per line.
+  const longTail = [
+    ...Array.from({ length: 30 }, (_, index) => `old line ${index}`),
+    'x'.repeat(1_000),
+  ].join('\n')
+  const capped = waitingRun({
+    orchestrator: 'session-1',
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-verify',
+        kind: 'verify',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 5_000),
+        phase: 'verifying',
+        detail: 'pnpm check',
+        outputTail: longTail,
+      }],
+    },
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([capped], 'session-1')), clock)
+  const harness = createClientContext(mod, 'en')
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.en) }, async (container) => {
+    await click(container.querySelector('[data-run-wait-dock-toggle]'))
+    const tail = container.querySelector('[data-run-wait-dock-output-tail]')?.textContent ?? ''
+    const lines = tail.split('\n')
+    assert.equal(lines.length, 20, 'only the newest 20 lines are rendered')
+    assert.equal(lines[0], 'old line 11', 'the oldest shown line is the bounded tail start')
+    assert.equal(lines.at(-1)?.length, 500, 'one long line is truncated to its length budget')
+  })
+})
+
+test('the wait dock shows the settled verification result, duration and full log path', async () => {
+  const clock = createClock()
+  const startedAt = iso(clock.now() - 90_000)
+  const finishedAt = iso(clock.now() - 7_000)
+  const logPath = '.scratch/demo/verifications/02-2026-12-28T09-00-00-000Z.log'
+  const verification = {
+    requestId: 'queue-verify',
+    kind: 'verify',
+    task: '02',
+    status: 'done',
+    startedAt,
+    finishedAt,
+    phase: 'done',
+    detail: 'pnpm check',
+    outcome: 'passed',
+    durationMs: 83_000,
+    logPath,
+    logPaths: [logPath],
+    summary: 'Post-integration verification passed for demo/02.',
+    outputTail: 'all green',
+  }
+  // The verify request settled and the run moved on to the overall review:
+  // the wait object has no pending request but the verification is still shown.
+  const run = waitingRun({
+    orchestrator: 'session-1',
+    status: 'waiting',
+    runStatus: 'waiting-review',
+    waiting: { reason: 'waiting-review', requests: [] },
+    verification,
+  })
+  assert.equal(isWorkspaceRunActivityRead(readFixture([run], 'session-1')), true,
+    'the contract accepts a run carrying a verification projection')
+
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'zh')
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.zh) }, async (container) => {
+    await click(container.querySelector('[data-run-wait-dock-toggle]'))
+    const block = container.querySelector<HTMLElement>('[data-run-wait-dock-verification]')
+    assert.ok(block, 'the verification result stays after the wait ends')
+    assert.equal(block.getAttribute('data-verification-status'), 'done')
+    assert.equal(block.getAttribute('data-verification-outcome'), 'passed')
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-result]')?.textContent, '验证通过')
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-duration]')?.textContent
+      ?? block.querySelector('[data-run-wait-dock-verification-elapsed]')?.textContent, '耗时 1:23')
+    assert.equal(block.querySelector('[data-run-wait-dock-log-path]')?.textContent, logPath,
+      'the complete workspace-relative log path is shown, not a file name')
+    assert.equal(
+      block.querySelector('[data-run-wait-dock-verification-summary]')?.textContent,
+      'Post-integration verification passed for demo/02.',
+    )
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-started]')
+      ?.textContent, `开始时间 ${clockAt(clock.now() - 90_000)}`)
+    assert.equal(block.querySelector('[data-run-wait-dock-output-tail]')?.textContent, 'all green')
+  })
+})
+
+test('the wait dock reads a terminal wait request result and shows a failed verification', async () => {
+  const clock = createClock()
+  const startedAt = iso(clock.now() - 40_000)
+  const finishedAt = iso(clock.now() - 28_000)
+  const logPath = '.scratch/demo/verifications/02-2026-12-28T09-02-00-000Z.log'
+  const run = waitingRun({
+    orchestrator: 'session-1',
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-verify',
+        kind: 'verify',
+        task: '02',
+        status: 'done',
+        startedAt,
+        finishedAt,
+        phase: 'done',
+        detail: 'pnpm check',
+        outcome: 'failed',
+        durationMs: 12_000,
+        logPath,
+        summary: 'Post-integration verification failed for demo/02: 1 failing test.',
+        outputTail: '✖ one failing test',
+      }],
+    },
+  })
+  let mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  let harness = createClientContext(mod, 'zh')
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.zh) }, async (container) => {
+    await click(container.querySelector('[data-run-wait-dock-toggle]'))
+    const block = container.querySelector<HTMLElement>('[data-run-wait-dock-verification]')
+    assert.ok(block)
+    assert.equal(block.getAttribute('data-verification-outcome'), 'failed')
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-result]')?.textContent, '验证失败')
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-elapsed]')?.textContent, '耗时 0:12')
+    assert.equal(block.querySelector('[data-run-wait-dock-log-path]')?.textContent, logPath)
+    assert.match(block.querySelector('[data-run-wait-dock-output-tail]')?.textContent ?? '', /one failing test/)
+  })
+
+  mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  harness = createClientContext(mod, 'en')
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.en) }, async (container) => {
+    await click(container.querySelector('[data-run-wait-dock-toggle]'))
+    const block = container.querySelector<HTMLElement>('[data-run-wait-dock-verification]')
+    assert.ok(block)
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-result]')?.textContent, 'Verification failed')
+    assert.equal(block.querySelector('[data-run-wait-dock-verification-elapsed]')?.textContent, 'duration 0:12')
+  })
 })

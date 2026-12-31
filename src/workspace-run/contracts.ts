@@ -135,6 +135,12 @@ export interface WorkspaceRunStopInput {
   agent: Agent
   /** Feature of the run to stop; omittable when the Workspace has one active run. */
   feature?: string
+  /**
+   * Explicit Workspace root. Required for the Portfolio Controller, which is
+   * never bound to a Workspace; a bound Domain Lead or run orchestrator may
+   * omit it.
+   */
+  workspace?: string
   /** Stop mode; omitted means the soft stop (no new dispatch). */
   mode?: WorkspaceRunStopMode
   signal?: AbortSignal

@@ -459,6 +459,11 @@ test('the controller workbench owns the single-entry Workspace area', async () =
       'the area is a single entry: one detect action, no separate create / import buttons',
     )
     assert.ok(container.querySelector('[data-run-stop]'), 'the controller keeps stop current run')
+    assert.equal(
+      container.querySelector<HTMLSelectElement>('[data-run-stop-workspace]')?.value,
+      WORKSPACE.root,
+      'a single known Workspace is selected explicitly for the controller stop',
+    )
     assert.equal(container.querySelector('[data-run-requirement]'), null, 'no removed run-requirement block')
     assert.equal(container.querySelector('[data-feature-archive-section]'), null, 'no Domain Lead archive section')
     assert.equal(container.querySelector('[data-authority-summary]'), null)

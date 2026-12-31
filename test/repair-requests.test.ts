@@ -12,6 +12,7 @@ import {
   RepairRequestStore,
   convertRepairRequest,
   openMajorRepairRequests,
+  readRepairRequestHuman,
   repairRequestKey,
   repairRequestStatePath,
   requestRepair,
@@ -1180,4 +1181,148 @@ test('the panel approve / reject settles through the shared write, records the r
     /no recorded Domain Lead Session/u,
   )
   assert.equal(JSON.stringify(state), before, 'a Workspace without a Domain Lead writes nothing')
+})
+
+/** The written human text a major repair request carries. */
+function humanText(overrides: Record<string, string> = {}) {
+  return {
+    title: 'Allow the extra write scope',
+    decide: '是否允许这张票改 src/outside-scope.ts',
+    whyNow: '不改这一处，这次修复重跑仍会被拒。',
+    recommendation: '扩大写范围到 src/outside-scope.ts 后重跑。',
+    howToReply: '回复 1 同意 / 2 保持原范围 / 3 先挂起',
+    ...overrides,
+  }
+}
+
+test('a major request persists the written title and four lines; a routine request never needs them', () => {
+  const routine = requested()
+  assert.equal(routine.request.human, undefined, 'a routine request carries no human text and is not refused')
+
+  const major = requested({ risk: 'major', human: humanText() })
+  assert.equal(major.request.risk, 'major')
+  assert.deepEqual(major.request.human, { ...humanText(), version: 1 })
+  assert.equal(major.request.phenomenon, 'The ticket acceptance contradicts the spec.',
+    'the technical fields stay untouched beside the written block')
+})
+
+test('the written block is validated as a whole: a partial, blank, multi-line or oversized value is refused', () => {
+  const cases: [Partial<ReturnType<typeof humanText>>, RegExp][] = [
+    [{ title: '' }, /non-empty humanTitle/u],
+    [{ decide: '   ' }, /non-empty humanDecide/u],
+    [{ whyNow: 'first line\nsecond line' }, /humanWhyNow.*one line/u],
+    [{ recommendation: 'x'.repeat(601) }, /humanRecommendation.*longer than 600/u],
+    [{ title: 'x'.repeat(121) }, /humanTitle.*longer than 120/u],
+  ]
+  for (const [overrides, reason] of cases) {
+    assert.throws(
+      () => requested({ risk: 'major', human: humanText(overrides) }),
+      reason,
+      `expected a readable refusal for ${JSON.stringify(overrides).slice(0, 40)}`,
+    )
+  }
+  // A caller that passes only part of the block is refused instead of storing a
+  // half-written notification.
+  assert.throws(
+    () => requested({ risk: 'major', human: { ...humanText(), whyNow: undefined as unknown as string } }),
+    /requires humanWhyNow: write humanTitle, humanDecide, humanWhyNow/u,
+  )
+})
+
+test('the written version bumps only when a written value changes; a refresh without the block keeps it', () => {
+  const state = emptyState()
+  const first = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed once.',
+    human: humanText(),
+    actor: controller,
+    now: NOW,
+  })
+  assert.equal(first.created, true)
+  const created = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed again.',
+    human: humanText(),
+    actor: controller,
+    now: NOW + 1000,
+  })
+  assert.equal(created.created, false)
+  assert.equal(created.request.id, first.request.id)
+  assert.equal(created.request.human?.version, 1, 'the same text is not a new version')
+
+  const changed = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed again.',
+    human: humanText({ recommendation: '先进 hotfix，再由 dev 合并。' }),
+    actor: controller,
+    now: NOW + 2000,
+  })
+  assert.equal(changed.request.human?.version, 2, 'a changed line is a new version')
+  assert.equal(changed.request.human?.recommendation, '先进 hotfix，再由 dev 合并。')
+
+  const withoutBlock = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed a third time.',
+    actor: controller,
+    now: NOW + 3000,
+  })
+  assert.equal(withoutBlock.request.human?.version, 2, 'a refresh without the block keeps the stored text')
+  assert.equal(withoutBlock.request.human?.title, 'Allow the extra write scope')
+})
+
+test('the written block survives a fresh store and an incomplete hand-edited block reads as no human text', async () => {
+  await withHome('repair-human', async () => {
+    const store = new RepairRequestStore()
+    const created = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'major',
+      phenomenon: 'The ticket acceptance contradicts the spec.',
+      human: humanText(),
+      actor: controller,
+      now: NOW,
+    }))
+    const reread = await new RepairRequestStore().read()
+    assert.deepEqual(reread.requests[created.request.id].human, { ...humanText(), version: 1 })
+
+    // A hand-edited row that lost one line is not a notification source: it
+    // reads as "no human text" instead of making the ledger unreadable or
+    // falling back to phenomenon / evidence.
+    const path = repairRequestStatePath()
+    const raw = JSON.parse(await readFile(path, 'utf8'))
+    delete raw.requests[created.request.id].human.decide
+    await writeFile(path, `${JSON.stringify(raw, null, 2)}\n`, 'utf8')
+    const degraded = await new RepairRequestStore().read()
+    const record = degraded.requests[created.request.id]
+    assert.equal(record.human, undefined)
+    assert.equal(record.status, 'open')
+    assert.equal(readRepairRequestHuman(record), undefined,
+      'the technical fields are never used as a substitute for the written text')
+  })
+})
+
+test('readRepairRequestHuman returns only a complete written block', () => {
+  const major = requested({ risk: 'major', human: humanText() }).request
+  assert.deepEqual(readRepairRequestHuman(major), { ...humanText(), version: 1 })
+  assert.equal(readRepairRequestHuman(requested().request), undefined)
+  const handBuilt = { ...major, human: { ...humanText(), version: 0 } } as RepairRequest
+  assert.equal(readRepairRequestHuman(handBuilt), undefined, 'an invalid version is not notifiable')
 })

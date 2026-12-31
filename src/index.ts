@@ -29,6 +29,7 @@ import { Config as ConfigSchema } from './config.js'
 import {
   completeDeferredRegistrations,
   createRegisterShared,
+  requirePortfolioRegistration,
   requireTasksRegistration,
   requireWorkspaceRegistration,
 } from './register/shared.js'
@@ -38,6 +39,7 @@ import { registerTasks } from './register/tasks.js'
 import { registerRuns } from './register/runs.js'
 import { registerPortfolio } from './register/portfolio.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
+import { createAgentSessionNotificationDeliverer } from './session-notifications.js'
 import { hostLanguage } from './host-language.js'
 import {
   orchestratorScopes,
@@ -54,16 +56,50 @@ import { createFeatureStateReader, registerFeatureStateTools } from './feature-s
 import { registerWorkspaceRetroSkill } from './skills.js'
 import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
-import { NotificationQuietHoursStore, NotificationStore } from './notification-store.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
+import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend } from './notification-store.js'
+import { HumanDecisionStore } from './human-decisions.js'
+import { DeliverySummaryStore } from './delivery-notes.js'
 import {
-  configuredFeishuGateway,
-  createFeishuConversationDirectory,
-} from './conversation-directory.js'
+  ControllerFeishuBindingStore,
+  createControllerFeishuConversationDirectory,
+  initializeControllerFeishuBinding,
+} from './controller-feishu-binding.js'
+import { migrateControllerFeishuNotificationTargets } from './controller-feishu-binding-migration.js'
+import {
+  CONTROLLER_FEISHU_SERVICE_NAME,
+  createControllerFeishuChannel,
+  createControllerFeishuReplySender,
+} from './controller-feishu-channel.js'
+import { createControllerFeishuCommandBridge } from './controller-feishu-commands.js'
+import {
+  composeCardCallbackHandlers,
+  createControllerFeishuQuestionBridge,
+} from './controller-feishu-questions.js'
+import { createControllerFeishuApprovalBridge } from './controller-feishu-approvals.js'
+import type { ControllerFeishuApprovalEventSource } from './controller-feishu-approvals.js'
 import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
+import type { NotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
+import { createLarkCliNotifyTransport } from './notification-lark.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
+import {
+  createCardRoutingNotifyTransport,
+  createLarkCliCardMessageUpdater,
+  createLarkCliInteractiveCardTransport,
+} from './notification-card.js'
+import {
+  createLarkCliCardUpdater,
+  createLarkCliOperatorNameResolver,
+  createNeedsHumanCardCallbackConsumer,
+  createNeedsHumanCardCallbackHandler,
+  NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME,
+} from './notification-card-callback.js'
+import type { NeedsHumanCardCallbackConsumer } from './notification-card-callback.js'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { createNotificationPolicy, createNotificationPolicyTickThrottle, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 import {
   createNotificationObserver,
@@ -87,6 +123,17 @@ export * from './notification-policy.js'
 export * from './notification-render.js'
 export * from './notification-send.js'
 export * from './notification-transport.js'
+export * from './notification-lark.js'
+export * from './notification-card.js'
+export * from './notification-card-callback.js'
+export * from './session-notifications.js'
+export * from './delivery-notes.js'
+export * from './controller-feishu-binding.js'
+export * from './controller-feishu-binding-migration.js'
+export * from './controller-feishu-channel.js'
+export * from './controller-feishu-commands.js'
+export * from './controller-feishu-questions.js'
+export * from './controller-feishu-approvals.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -99,6 +146,7 @@ export const inject = [
   'sessionQuery',
   'skills',
   'subagents',
+  'subprocess',
   'tools',
   'tokenMeter',
   'userQuestions',
@@ -196,36 +244,120 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
 
   // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
-  // ticket 02's event sender and the Feishu gateway transport (implementation
-  // A), and ticket 04's model-written sentence for the delivery-complete
-  // kinds. Coalescing (03) and quiet hours (05) live in the policy provided
-  // below; they publish through this sender.
+  // ticket 02's event sender, needs-human-notifications/05's lark-cli transport
+  // (the default) and the explicit-opt-in gateway tool fallback, and ticket
+  // 04's model-written sentence for the delivery-complete kinds. Coalescing
+  // (03) and quiet hours (05) live in the policy provided below; they publish
+  // through this sender.
   //
-  // The conversation directory is the read-only Feishu gateway adapter: only
-  // the Portfolio Controller Session's active p2p grant for the gateway's
-  // current bot (habo-assistant's botOpenId) is notifiable. Groups, other
-  // Sessions and other bots stay unbound, and an unreadable gateway state
-  // degrades to unbound instead of throwing. The gateway config is looked up
-  // lazily because the gateway entry may become active after this plugin
-  // applies. The sender never throws: with no `feishu_send_to_chat` tool (or
-  // no owning Agent) it logs one warning, records no state version and leaves
+  // The default transport calls the official lark-cli through the Host's
+  // `ctx.subprocess` as the locally logged-in bot. It needs no habo-assistant
+  // gateway entry, tool registration or Session binding; only a target chat
+  // explicitly listed in `notify.larkCli.chatAllowlist` is sent to (an empty
+  // list fails closed). `notify.larkCli.transport: 'tool'` keeps the old
+  // `feishu_send_to_chat` path as an explicit opt-in fallback.
+  //
+  // The conversation directory is Workbench-owned (controller-feishu-channel/01):
+  // it exposes only the current Portfolio Controller Session's persisted p2p
+  // binding to the dedicated bot identified by `notify.larkCli.profile`. An
+  // empty profile, an explicit unbind and any non-p2p target read as unbound.
+  // On the first start without state, the binding is seeded from that bot's
+  // current owner p2p; nothing here reads habo-assistant's gateway directory
+  // or its binding data. The sender never throws: a missing lark-cli / login,
+  // a non-zero exit or a timeout (or, for the opt-in tool transport, a missing
+  // tool or Agent) logs one warning, records no state version and leaves
   // run/ticket state untouched, so a later attempt can still deliver.
   const language = hostLanguage(ctx)
-  const conversationDirectory = createFeishuConversationDirectory({
-    gatewayConfig: () => configuredFeishuGateway(ctx),
+  const larkCliConfig = effective.notify.larkCli
+  const controllerFeishuBindingStore = new ControllerFeishuBindingStore()
+  const conversationDirectory = createControllerFeishuConversationDirectory({
+    store: controllerFeishuBindingStore,
+    profile: () => larkCliConfig.profile,
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
+  // Persist the one-time initial binding before notification resolution starts.
+  // A state on disk (bound or explicitly unbound) is never re-discovered, so
+  // an explicit unbind survives every restart. Discovery failure writes
+  // nothing and a later start may try again.
+  try {
+    const seeded = await initializeControllerFeishuBinding({
+      store: controllerFeishuBindingStore,
+      profile: larkCliConfig.profile,
+      command: larkCliConfig.command,
+      subprocess: ctx.get('subprocess'),
+    })
+    if (seeded.status === 'bound') {
+      ctx.logger.info(
+        'superagent: seeded the controller Feishu binding to p2p chat %s (profile %s)',
+        seeded.binding?.conversation.chatId,
+        larkCliConfig.profile,
+      )
+    } else if (seeded.status === 'discovery-failed' || seeded.status === 'state-invalid' || seeded.status === 'write-failed') {
+      ctx.logger.warn('superagent: controller Feishu initial binding skipped: %s', seeded.message)
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: controller Feishu initial binding failed: %o', error)
+  }
   const notificationStore = new NotificationStore()
-  const notificationOperations = createNotifyOperations({
+  // controller-feishu-channel/02: once the Workbench-owned controller binding
+  // is usable for the configured dedicated-bot profile, move the stored
+  // notification targets (subscriptions and the workspace-switch chat /
+  // thread) to the bound p2p. Dedupe memory and pending entries are re-keyed
+  // / re-targeted with it so a state version already sent is not sent again
+  // and a waiting notification is not lost. With no profile, no binding or a
+  // binding for another profile the notification data is not touched. Old
+  // main-bot `cardActions` are deliberately not migrated. The migration is
+  // idempotent: an already migrated state is a strict no-op.
+  try {
+    const targetMigration = await migrateControllerFeishuNotificationTargets({
+      notificationStore,
+      bindingStore: controllerFeishuBindingStore,
+      profile: larkCliConfig.profile,
+    })
+    if (targetMigration.changed) {
+      ctx.logger.info(
+        'superagent: migrated notification targets to the controller Feishu p2p chat %s '
+          + '(%d subscription(s), %d workspace switch(es), %d dedupe slot(s), %d pending notification(s))',
+        targetMigration.targetChatId,
+        targetMigration.subscriptions,
+        targetMigration.workspaceSwitches,
+        targetMigration.lastSent,
+        targetMigration.pending,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: migrating notification targets to the controller Feishu binding failed: %o', error)
+  }
+  // The decision ledger is read only by the "see details" callback: the main
+  // card is rendered from the event alone, and the detail view may name the
+  // ticket number and the escalation's handling record.
+  const humanDecisionStore = new HumanDecisionStore()
+  const baseNotificationOperations = createNotifyOperations({
     store: notificationStore,
     directory: conversationDirectory,
     language,
-    // The notification target is the Portfolio Controller Session's gateway-bot
-    // p2p binding, never the calling Domain Lead Session's own binding. Both
-    // `superagent_notify` and the panel's workspace command resolve through
-    // this one reader.
+    // The notification target is the Portfolio Controller Session's own
+    // dedicated-bot p2p binding, never the calling Domain Lead Session's own
+    // binding. Both `superagent_notify` and the panel's workspace command
+    // resolve through this one reader.
     controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
   })
+  // For the default lark-cli transport the binding must not gate a send: the
+  // transport decides sendability from chatAllowlist and the local CLI,
+  // exactly as the spec's "no habo-assistant / no Session binding"
+  // requirement says. Keep the Workbench-owned directory for subscription
+  // resolution (`status` / `on` still resolve the controller's own p2p
+  // binding), but derive needsSend from the notification state alone, so an
+  // already-recorded target can send even when there is no binding right now.
+  // The explicit-opt-in tool transport keeps the directory's canSend check.
+  const notificationOperations: NotifyOperations = larkCliConfig.transport === 'tool'
+    ? baseNotificationOperations
+    : {
+        ...baseNotificationOperations,
+        async needsSend(key, version) {
+          return notificationNeedsSend(await notificationStore.read(), key, version)
+        },
+      }
   // The panel's `superagent-workspace` command runs in the workspace domain,
   // which is registered before this notification runtime; publishing the
   // operations as a Host service lets the command handler read / write the
@@ -236,29 +368,276 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     workspace: requireWorkspaceRegistration(shared).workspaceOperations,
     language,
   })
-  const notificationTransport = createToolNotifyTransport({
-    tools: ctx.tools,
-    agent: async (message: NotifyTransportMessage) => {
-      const binding = await conversationDirectory.resolve(message)
-      if (binding !== undefined) {
-        const bound = ctx.agents.get(SessionId(binding.sessionId))
-        if (bound !== undefined) return bound
-      }
-      // The controller is the Host's fallback sender identity; the gateway
-      // still refuses a chat it has not bound to that Session.
-      const controller = await shared.portfolioControllerStore.read()
-      const controllerSessionId = controller.controller?.sessionId
-      return controllerSessionId === undefined
-        ? undefined
-        : ctx.agents.get(SessionId(controllerSessionId))
-    },
+  const notificationTransport = larkCliConfig.transport === 'tool'
+    ? createToolNotifyTransport({
+        tools: ctx.tools,
+        agent: async (message: NotifyTransportMessage) => {
+          const binding = await conversationDirectory.resolve(message)
+          if (binding !== undefined) {
+            const bound = ctx.agents.get(SessionId(binding.sessionId))
+            if (bound !== undefined) return bound
+          }
+          // The controller is the Host's fallback sender identity; the gateway
+          // still refuses a chat it has not bound to that Session.
+          const controller = await shared.portfolioControllerStore.read()
+          const controllerSessionId = controller.controller?.sessionId
+          return controllerSessionId === undefined
+            ? undefined
+            : ctx.agents.get(SessionId(controllerSessionId))
+        },
+      })
+    : createCardRoutingNotifyTransport(
+        createLarkCliNotifyTransport({
+          subprocess: ctx.get('subprocess'),
+          command: larkCliConfig.command,
+          profile: larkCliConfig.profile,
+          chatAllowlist: larkCliConfig.chatAllowlist,
+        }),
+        createLarkCliInteractiveCardTransport({
+          subprocess: ctx.get('subprocess'),
+          command: larkCliConfig.command,
+          profile: larkCliConfig.profile,
+          chatAllowlist: larkCliConfig.chatAllowlist,
+        }),
+      )
+
+  // controller-feishu-channel/05: the Workbench-owned inbound channel for the
+  // dedicated bot's bound owner p2p. It is built before the card callback
+  // runtime so ticket 08's question bridge can read its Feishu turn origin;
+  // its consumer is started below. The binding is read fresh for every event,
+  // so a rebind applies at once and an unbind makes every inbound event
+  // ignored without restarting the consumer.
+  const controllerFeishuChannel = createControllerFeishuChannel({
+    bindingStore: controllerFeishuBindingStore,
+    profile: () => larkCliConfig.profile,
+    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+    prompt: (request, signal) => ctx.sessionController.prompt({
+      requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
+      sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
+      mode: 'queue',
+      content: request.content,
+    }, signal),
+    subprocess: ctx.get('subprocess'),
+    command: larkCliConfig.command,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
   })
+
+  // needs-human-notifications/06: the opt-in interactive-card callback
+  // runtime. `notify.larkCli.cardCallbacks` defaults to false. When it is on,
+  // one persistent `lark-cli event consume card.action.trigger --as bot`
+  // subprocess is owned by this plugin fiber: the sender marks card sending
+  // available only after that child printed its ready marker, and while it is
+  // not ready (startup, reconnect, fatal "not subscribed" / "app has no
+  // published version") every needs-human notification keeps the 04 Markdown
+  // text with its 1/2/3 options and logs one warning.
+  let cardCallbackConsumer: NeedsHumanCardCallbackConsumer | undefined
+  if (larkCliConfig.transport === 'lark-cli' && larkCliConfig.cardCallbacks) {
+    const cardWarn = (message: string, detail?: unknown): void => ctx.logger.warn(message, detail)
+    const cardHandler = createNeedsHumanCardCallbackHandler({
+      store: notificationStore,
+      chatAllowlist: larkCliConfig.chatAllowlist,
+      sessionController: {
+        prompt: (request, signal) => ctx.sessionController.prompt({
+          requestId: brandString<SessionPromptRequest['requestId']>(request.requestId),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(request.sessionId),
+          mode: 'queue',
+          content: request.content,
+        }, signal),
+      },
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      // authorization-card-run/02: the "act" choice of a current authorization
+      // request is relayed as a Host requirement-handoff evidence card to the
+      // Portfolio Controller instead of the ordinary user choice reply. The 01
+      // entry lives on the portfolio operations published by registerPortfolio.
+      handoffAuthorizationCardClick: input => (
+        requirePortfolioRegistration(shared).portfolioControllerOperations.handoffAuthorizationCardClick(input)
+      ),
+      updateCard: createLarkCliCardUpdater({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+      }),
+      // The selected card names the clicking operator instead of showing the
+      // raw open_id. The lookup runs as the user identity via lark-cli's
+      // contact +get-user; a failure only warns and the card falls back to
+      // the localized "you" without delaying the injection that already ran.
+      resolveOperatorName: createLarkCliOperatorNameResolver({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+      }),
+      // A "see details" click reads the current request (for the ticket number
+      // and the handling record) and re-detects a superseded card; the detail
+      // message goes through the same lark-cli transport as every other text
+      // notification, into the card's own chat.
+      readDecision: async (requestId) => (await humanDecisionStore.read()).requests[requestId],
+      sendDetail: (message) => notificationTransport.send({
+        chatId: message.chatId,
+        ...(message.threadId === undefined ? {} : { threadId: message.threadId }),
+        text: message.text,
+        ...(message.card === undefined ? {} : { card: message.card }),
+        idempotencyKey: message.idempotencyKey,
+      }),
+      warn: cardWarn,
+    })
+    // controller-feishu-channel/08: the single-select `ask_user_question`
+    // bridge rides the one existing `card.action.trigger` consumer. Its
+    // callback handler is composed in front of the needs-human handler: a
+    // controller-question button click is answered by the bridge, every other
+    // callback falls through to the needs-human handler unchanged (the bridge
+    // returns `undefined` for a callback that is not its action kind). No
+    // second card consumer is created.
+    const questionBridge = createControllerFeishuQuestionBridge({
+      isFeishuTurn: sessionId => controllerFeishuChannel.isFeishuTurn(sessionId),
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      binding: () => controllerFeishuChannel.binding(),
+      isCardConsumerReady: () => cardCallbackConsumer?.isReady() === true,
+      sendCard: message => notificationTransport.send(message),
+      // dl-human-questions/02: only a Session uniquely bound as a Workspace's
+      // Domain Lead (the same 1:1 binding the role policy uses) may mirror an
+      // explicitly marked decision question; ambiguous or absent bindings
+      // fail closed to DSH only.
+      isDomainLead: async (sessionId) => {
+        const state = await shared.store.read()
+        return uniqueBoundWorkspace(Object.values(state.workspaces), sessionId) !== undefined
+      },
+      // Ticket 01's by-message_id patch capability closes/marks the Feishu
+      // card when the same request is answered first in DSH.
+      updateCard: createLarkCliCardMessageUpdater({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+        chatAllowlist: larkCliConfig.chatAllowlist,
+      }),
+      language,
+      warn: cardWarn,
+    })
+    // controller-feishu-channel/10: the `approval/request` bridge rides the
+    // same one `card.action.trigger` consumer. Every approval that is not a
+    // Feishu-originated controller turn is delegated with `next()`; a
+    // Feishu-originated controller turn gets an "Allow once / Reject" card
+    // resolving the real ApprovalOutcome. Calls are composed with the
+    // question bridge and the needs-human handler, never a second consumer.
+    const approvalBridge = createControllerFeishuApprovalBridge({
+      isFeishuTurn: sessionId => controllerFeishuChannel.isFeishuTurn(sessionId),
+      controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+      binding: () => controllerFeishuChannel.binding(),
+      isCardConsumerReady: () => cardCallbackConsumer?.isReady() === true,
+      sendCard: message => notificationTransport.send(message),
+      language,
+      warn: cardWarn,
+    })
+    const cardHandlerChain = composeCardCallbackHandlers(questionBridge, approvalBridge, cardHandler)
+    const consumer = createNeedsHumanCardCallbackConsumer({
+      subprocess: ctx.get('subprocess'),
+      handler: cardHandlerChain,
+      command: larkCliConfig.command,
+      profile: larkCliConfig.profile,
+      warn: cardWarn,
+    })
+    cardCallbackConsumer = consumer
+    ctx.provide(NEEDS_HUMAN_CARD_CALLBACK_SERVICE_NAME, consumer)
+    ctx.effect(() => () => consumer.stop(), 'superagent: notification card callback consumer')
+    // Only a Feishu-originated Portfolio Controller turn is taken over; any
+    // other request (or an unsupported shape) calls next() and stays with the
+    // ordinary DSH answerers. `prepend` keeps this bridge outermost even when
+    // the bundled `@deepseek-ai/dsh-api-remotes` forwarder was registered
+    // first (the Web/Desktop bundle order): a Domain Lead decision then shows
+    // in Feishu while the same request is still forwarded to native DSH, and
+    // `next()` reaches that forwarder when this bridge delegates. Only this
+    // listener is prepended; `approval/request` below keeps its order.
+    ctx.on('user-questions/request', (request, next) => questionBridge.handleRequest(request, next), { prepend: true })
+    ctx.effect(() => () => questionBridge.dispose(), 'superagent: controller Feishu question bridge')
+    // controller-feishu-channel/10: the DSH `approval/request` waterfall is a
+    // second event key (not a second card consumer). The structural event
+    // source keeps this module independent of the optional approval package
+    // that types the Cordis `events` entry.
+    const approvalEventSource = ctx as unknown as ControllerFeishuApprovalEventSource
+    approvalEventSource.on('approval/request', (request, next) => approvalBridge.handleRequest(request, next))
+    ctx.effect(() => () => approvalBridge.dispose(), 'superagent: controller Feishu approval bridge')
+    consumer.start()
+    // controller-feishu-channel/09: while a controller question is waiting, a
+    // text message of the bound p2p is that question's `custom` answer, not an
+    // ordinary human message. The channel owns it when the bridge returns true;
+    // anything else still falls through to the normal queue prompt.
+    ctx.effect(
+      () => controllerFeishuChannel.registerInboundTextHandler(inbound => questionBridge.handleInboundText(inbound)),
+      'superagent: controller Feishu question inbound text',
+    )
+  }
+  // controller-feishu-channel/11: bound-p2p human text may be a real DSH human
+  // slash command. The bridge asks the DSH commands registry (through
+  // `ctx.commands.execute`, never a local name list) to run the exact line as
+  // the human input on the current controller Agent; a name or syntax the
+  // registry does not admit falls through to the ordinary queue prompt. A
+  // command's success / error text is replied to the same Feishu message, and
+  // the model turn a command starts is marked as Feishu-originated for tickets
+  // 08 / 10. It is registered after the question handler above, so a waiting
+  // native question still owns inbound text as its custom answer (ticket 09);
+  // it is registered even without card callbacks. No tool or permanent button
+  // is added.
+  const controllerFeishuCommands = createControllerFeishuCommandBridge({
+    execute: async (request) => {
+      // The commands registry runs against the exact controller Agent. A cold
+      // Session is resumed through the same Session Controller seam the
+      // ordinary prompt path uses; an unresolvable Session is a readable
+      // command error reply, not a silent drop.
+      const resolved = await ctx.sessionController.resolveAgent(SessionId(request.sessionId))
+      if ('error' in resolved) {
+        throw new Error(
+          `the controller Session ${request.sessionId} could not be resolved for the command: `
+            + `${resolved.error.code}: ${resolved.error.message}`,
+        )
+      }
+      return ctx.commands.execute(resolved.agent, request.line, [], request.signal)
+    },
+    reply: createControllerFeishuReplySender({
+      subprocess: ctx.get('subprocess'),
+      command: larkCliConfig.command,
+      profile: () => larkCliConfig.profile,
+    }),
+    channel: controllerFeishuChannel,
+    binding: () => controllerFeishuChannel.binding(),
+    warn: (message) => ctx.logger.warn(message),
+  })
+  ctx.effect(
+    () => controllerFeishuChannel.registerInboundTextHandler(
+      inbound => controllerFeishuCommands.handleInboundText(inbound),
+    ),
+    'superagent: controller Feishu human command bridge',
+  )
+  // controller-feishu-channel/05: the Workbench-owned inbound channel for the
+  // dedicated bot's bound owner p2p. It starts one persistent
+  // `lark-cli event consume im.message.receive_v1 --as bot` consumer (through
+  // the same `ctx.subprocess` as the card callback consumer, but for a
+  // different EventKey: `card.action.trigger` is untouched) only when the
+  // dedicated-bot profile is configured and ticket 01 has a usable controller
+  // binding. The binding is read fresh for every event, so a rebind applies at
+  // once and an unbind makes every inbound event ignored without restarting
+  // the consumer. Accepted text/post messages of the bound p2p chat are
+  // deduped by durable message_id and injected with sessionController.prompt
+  // in `queue` mode, in arrival order, without interrupting the current turn.
+  ctx.provide(CONTROLLER_FEISHU_SERVICE_NAME, controllerFeishuChannel)
+  ctx.on('session/event', (session, event) => {
+    controllerFeishuChannel.observeSessionEvent(String(session.id), event)
+  }, { global: true })
+  ctx.effect(() => () => controllerFeishuChannel.stop(), 'superagent: controller Feishu inbound channel')
+  try {
+    if (await controllerFeishuChannel.start()) {
+      ctx.logger.info('superagent: started the controller Feishu im.message.receive_v1 consumer')
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: starting the controller Feishu inbound channel failed: %o', error)
+  }
   const notificationSender = createNotificationSender({
     store: notificationStore,
     operations: notificationOperations,
     transport: notificationTransport,
     language,
     warn: (message, detail) => ctx.logger.warn(message, detail),
+    ...(cardCallbackConsumer === undefined
+      ? {}
+      : { cards: { isReady: () => cardCallbackConsumer?.isReady() === true } }),
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 
@@ -290,10 +669,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // submits only state versions that `lastSent` has not seen.
   const notificationObserver = createNotificationObserver({
     tasks: requireTasksRegistration(shared).taskOperations,
+    // The second human-decision source (human-friendly-notifications/05): the
+    // derived `authorization` need-you row. The Task operations answer it with
+    // the same predicates the row uses and write the system-authored four
+    // lines; the read grants nothing.
+    authorization: requireTasksRegistration(shared).taskOperations,
     runs: shared.runStore,
     reviews: shared.finalReviewStore,
     workspaces: shared.store,
     notifications: notificationStore,
+    decisions: humanDecisionStore,
+    repairRequests: shared.repairRequestStore,
+    deliverySummaries: new DeliverySummaryStore(),
     policy: notificationPolicy,
     failures: () => readOrchestratorFailures(),
     warn: (message, detail) => ctx.logger.warn(message, detail),
@@ -451,7 +838,12 @@ function startPortfolioAutoScheduler(
     ...(onTick === undefined ? {} : { onTick }),
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
-      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      // The wake is a non-user Host notification card delivered through the
+      // ordinary Agent inbox: resolveAgent resumes a cold controller and
+      // followup keeps queue semantics (a live turn is never steered).
+      deliver: createAgentSessionNotificationDeliverer({
+        resolveAgent: sessionId => ctx.sessionController.resolveAgent(sessionId),
+      }),
       warn: (message, detail) => ctx.logger.warn(message, detail),
     },
   })
