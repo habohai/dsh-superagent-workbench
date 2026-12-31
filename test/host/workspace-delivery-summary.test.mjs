@@ -39,6 +39,7 @@ before(async () => {
     events: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-events.js')).href),
     observer: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-observer.js')).href),
     render: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-render.js')).href),
+    card: await import(pathToFileURL(join(host.workspace, 'lib', 'notification-card.js')).href),
   }
   // import / create bind a fresh Domain Lead and queue its handover prompt; the
   // profile's fake model must answer so the Session settles.
@@ -167,7 +168,7 @@ test('only the bound Domain Lead can write it; every other Session is refused wi
   assert.equal(await storedSummary(workspace), undefined)
 })
 
-test('a passing review without the written record produces no delivery event; with it, exactly the three lines', async () => {
+test('a passing review without the written record produces no delivery event; with it, exactly the three lines in text and display card', async () => {
   const { workspace, lead } = await boundWorkspace('delivery-event')
   const observation = {
     workspace,
@@ -204,6 +205,26 @@ test('a passing review without the written record produces no delivery event; wi
   ].join('\n'))
   assert.equal(text.includes(FEATURE), false, 'the internal feature directory never appears')
   assert.equal(text.includes('01-first'), false, 'no ticket id appears')
+
+  // notification-readability/03: the same event renders as a button-less
+  // Card 2.0 with the Domain Lead's delivery title and the three fixed lines.
+  assert.equal(modules.card.isDisplayOnlyCardEvent(events[0]), true)
+  const card = modules.card.renderDisplayOnlyCard(events[0], 'zh')
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(card.header.template, 'green')
+  assert.equal(card.header.title.content, TITLE, 'the Domain Lead-written delivery title is the card header')
+  const cardElements = card.body.elements
+  assert.deepEqual(cardElements.map(element => element.tag), ['markdown'], 'a delivery card has no technical details panel')
+  assert.equal(cardElements[0].content, [
+    `**交付了什么：** ${SUMMARY}`,
+    '**结果如何：** 整体验收通过。',
+    '**是否需要人操作：** 无需处理。',
+  ].join('\n'))
+  const serialized = JSON.stringify(card)
+  for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', FEATURE, '01-first', '.scratch/']) {
+    assert.equal(serialized.includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+  }
 })
 
 test('a successful write triggers exactly one observation of that feature; a refused write triggers none', async () => {

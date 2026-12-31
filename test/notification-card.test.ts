@@ -15,7 +15,11 @@ import {
   createCardRoutingNotifyTransport,
   createLarkCliCardMessageUpdater,
   createLarkCliInteractiveCardTransport,
+  displayCardHeaderTemplate,
   humanDecisionCardAction,
+  isDisplayOnlyCardEvent,
+  renderDisplayCard,
+  renderDisplayOnlyCard,
   larkCliMessageChatId,
   larkCliSentMessageId,
   humanDecisionChoiceSemantics,
@@ -1539,4 +1543,283 @@ test('the human detail view is a Card 2.0 with the same default width as the dec
   assert.match(body, /^- \*\*票号：\*\* `demo\/03-decide`/mu)
   assert.equal(body.includes('## '), false, 'the card header owns the title; the body has no Markdown heading')
   assert.equal(hasMarkdownTable(body), false)
+})
+
+/* -------------------------------------------------------------------------- *
+ * notification-readability/03: button-less display Card 2.0
+ * -------------------------------------------------------------------------- */
+
+function lifecycleEvent(
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
+  overrides: Partial<NotifyEvent> = {},
+): NotifyEvent {
+  const key = `run-lifecycle:test:${phase}`
+  return {
+    kind: 'run.lifecycle',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: { phase },
+    ...overrides,
+  }
+}
+
+function deliveryEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.completed',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'completed:review-2',
+    tickets: [],
+    review: { verdict: 'pass', cycle: 2 },
+    delivery: {
+      title: '登录改造已完成',
+      summary: '新的登录流程已经上线，旧入口仍然可用。',
+    },
+    ...overrides,
+  }
+}
+
+function failureEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.orchestrator-failed',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z',
+    tickets: [],
+    orchestratorFailure: {
+      kind: 'model-error',
+      message: 'the orchestrator stopped on a model error',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+    ...overrides,
+  }
+}
+
+function technicalPanels(card: FeishuCardJson): Array<{
+  tag: string
+  expanded?: boolean
+  header?: { title?: { content?: string } }
+  elements?: Array<{ tag?: string; content?: string }>
+}> {
+  const body = card.body as { elements?: Array<Record<string, unknown>> } | undefined
+  return (body?.elements ?? []).filter(element => element.tag === 'collapsible_panel') as never
+}
+
+/** A card is display-only when it has no button, no action row, no callback and no action value anywhere. */
+function assertNoInteractivity(card: FeishuCardJson, label: string): void {
+  const serialized = JSON.stringify(card)
+  for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', 'superagent-needs-human', 'superagent-human-decision', '"value"']) {
+    assert.equal(serialized.includes(forbidden), false, `${label}: ${forbidden} never appears on a display card`)
+  }
+}
+
+test('only delivery, orchestrator failure and the three lifecycle interrupts are display-only card events', () => {
+  assert.equal(isDisplayOnlyCardEvent(deliveryEvent()), true)
+  assert.equal(isDisplayOnlyCardEvent(failureEvent()), true)
+  for (const phase of ['stopped', 'needs-decision', 'findings'] as const) {
+    assert.equal(isDisplayOnlyCardEvent(lifecycleEvent(phase)), true, phase)
+  }
+  for (const phase of ['started', 'completed'] as const) {
+    assert.equal(isDisplayOnlyCardEvent(lifecycleEvent(phase)), false, `${phase} stays pure progress`)
+  }
+  assert.equal(isDisplayOnlyCardEvent(event()), false, 'run.needs-human keeps its actionable card path')
+  assert.throws(() => renderDisplayOnlyCard(event(), 'en'), /not rendered as a display-only card/u)
+  assert.throws(() => renderDisplayOnlyCard(lifecycleEvent('started'), 'en'), /not rendered as a display-only card/u)
+  assert.throws(() => renderDisplayOnlyCard(lifecycleEvent('completed'), 'en'), /not rendered as a display-only card/u)
+  assert.equal(displayCardHeaderTemplate(deliveryEvent()), 'green')
+  assert.equal(displayCardHeaderTemplate(failureEvent()), 'red')
+  assert.equal(displayCardHeaderTemplate(lifecycleEvent('stopped')), 'orange')
+  assert.equal(displayCardHeaderTemplate(lifecycleEvent('needs-decision')), 'orange')
+  assert.equal(displayCardHeaderTemplate(lifecycleEvent('findings')), 'orange')
+})
+
+test('the delivery card is the Domain Lead title plus the three fixed lines, green and button-less', () => {
+  const source = deliveryEvent({ displayTitle: '不应覆盖交付标题' })
+  const zh = renderDisplayOnlyCard(source, 'zh')
+  assert.equal(zh.schema, '2.0')
+  assert.deepEqual(zh.config, { update_multi: true, width_mode: 'default' })
+  assert.equal((zh.header as { template: string }).template, 'green')
+  assert.equal(headerTitle(zh), '登录改造已完成', 'the written delivery title owns the header')
+  assert.equal(markdownText(zh), [
+    '**交付了什么：** 新的登录流程已经上线，旧入口仍然可用。',
+    '**结果如何：** 整体验收通过。',
+    '**是否需要人操作：** 无需处理。',
+  ].join('\n'), 'exactly the three fixed delivery facts')
+  assert.equal(elements(zh).length, 1, 'a delivery has no technical details panel')
+  assert.equal(markdownText(zh).includes('demo'), false)
+  assert.equal(markdownText(zh).includes('不应覆盖交付标题'), false, 'the optional feature display title never overrides the delivery title')
+  assert.equal(hasMarkdownTable(markdownText(zh)), false)
+  assertNoInteractivity(zh, 'delivery/zh')
+
+  const en = renderDisplayOnlyCard(source, 'en')
+  assert.equal((en.header as { template: string }).template, 'green')
+  assert.equal(headerTitle(en), '登录改造已完成')
+  assert.equal(markdownText(en), [
+    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
+    '**The result:** the overall review passed.',
+    '**Do you need to do anything:** nothing to do.',
+  ].join('\n'))
+  assertNoInteractivity(en, 'delivery/en')
+  assert.deepEqual(renderDisplayCard(source, 'en'), en, 'the simple display-card alias is the same pure render')
+})
+
+test('lifecycle interrupts are orange card 2.0 notices led by a readable what-happened sentence', () => {
+  const cases = [
+    {
+      phase: 'stopped',
+      lifecycle: { phase: 'stopped', stopReason: 'task-blocked', detail: 'Worker reported: TypeError in src/private/a.ts' },
+      enTitle: '登录改造 has paused for now',
+      zhTitle: '「登录改造」暂时停住了',
+      enWhat: 'One piece of work needs a person to look at it first.',
+      zhWhat: '其中一项工作需要人先看一下。',
+    },
+    {
+      phase: 'needs-decision',
+      lifecycle: { phase: 'needs-decision', stopReason: 'no-progressable-work', detail: 'waiting for a human choice on scope' },
+      enTitle: '登录改造 needs your decision',
+      zhTitle: '「登录改造」需要你决定',
+      enWhat: 'This work is waiting on a decision from you; the Domain Lead is putting the context together.',
+      zhWhat: '这次工作停在了需要你决定的地方，领域主责正在整理前因后果。',
+    },
+    {
+      phase: 'findings',
+      lifecycle: { phase: 'findings', cycle: 3, stopReason: 'verification-failed:tests', detail: 'Worker said 5 tests failed' },
+      enTitle: '登录改造: the overall review still has issues to address',
+      zhTitle: '「登录改造」整体评审还有问题待处理',
+      enWhat: 'The overall review (cycle 3) found issues that still need to be addressed, so this work cannot be delivered yet.',
+      zhWhat: '整体评审（第 3 轮）发现还有一些问题需要处理，所以这次工作还不能交付。',
+    },
+  ] as const
+  for (const item of cases) {
+    const source = lifecycleEvent(item.phase, {
+      lifecycle: item.lifecycle as NotifyEvent['lifecycle'],
+      displayTitle: '登录改造',
+    })
+    for (const language of ['zh', 'en'] as const) {
+      const card = renderDisplayOnlyCard(source, language)
+      const label = `${item.phase}/${language}`
+      assert.equal(card.schema, '2.0', label)
+      assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' }, label)
+      assert.equal((card.header as { template: string }).template, 'orange', `${label}: reminder colour`)
+      assert.equal(headerTitle(card), language === 'zh' ? item.zhTitle : item.enTitle, label)
+      const body = markdownText(card)
+      if (language === 'zh') {
+        assert.match(body, /^\*\*发生了什么：\*\* /mu, `${label}: what happened comes first`)
+        assert.ok(body.includes(item.zhWhat), `${label}: known reason as a normal sentence`)
+        assert.match(body, /^\*\*接下来：\*\* /mu, label)
+        assert.match(body, /^\*\*需要你操作吗：\*\* /mu, label)
+      } else {
+        assert.match(body, /^\*\*What happened:\*\* /mu, `${label}: what happened comes first`)
+        assert.ok(body.includes(item.enWhat), `${label}: known reason as a normal sentence`)
+        assert.match(body, /^\*\*Next:\*\* /mu, label)
+        assert.match(body, /^\*\*Do you need to do anything:\*\* /mu, label)
+      }
+      // The main text is pure human copy; raw facts live only in the collapsed panel.
+      for (const raw of ['demo', '登录改造', item.lifecycle.stopReason, 'task-blocked', 'no-progressable-work', 'verification-failed', 'Worker', 'TypeError', 'src/private/a.ts', 'tests failed', item.phase === 'findings' ? 'findings' : 'stopped']) {
+        assert.equal(body.includes(raw), false, `${label}: ${raw} stays out of the card main text`)
+      }
+      const panels = technicalPanels(card)
+      assert.equal(panels.length, 1, `${label}: one technical-details panel`)
+      assert.equal(panels[0].expanded, false, `${label}: collapsed by default`)
+      assert.equal(panels[0].header?.title?.content, language === 'zh' ? '技术详情' : 'Technical details')
+      const panelText = (panels[0].elements ?? []).map(element => element.content ?? '').join('\n')
+      assert.ok(panelText.includes('`demo`'), `${label}: the slug is kept only as technical detail`)
+      assert.ok(panelText.includes(item.lifecycle.stopReason), `${label}: raw stop reason is only technical detail`)
+      for (const raw of ['Worker reported: TypeError in src/private/a.ts', 'waiting for a human choice on scope', 'Worker said 5 tests failed']) {
+        if (String(item.lifecycle.detail) === raw) assert.ok(panelText.includes(raw), `${label}: raw detail only in the panel`)
+      }
+      assertNoInteractivity(card, label)
+    }
+  }
+})
+
+test('an unknown stopReason or failure kind never echoes its raw token into the card main text', () => {
+  const unknownStop = lifecycleEvent('stopped', {
+    lifecycle: { phase: 'stopped', stopReason: 'future-unknown-reason', detail: 'Worker: some internal failure detail' },
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const card = renderDisplayOnlyCard(unknownStop, language)
+    const body = markdownText(card)
+    assert.equal(body.includes('future-unknown-reason'), false)
+    assert.equal(body.includes('some internal failure detail'), false)
+    assert.equal(body.includes('demo'), false)
+    assert.ok(language === 'zh' ? body.includes('这次工作中途停下了，具体原因还在确认。') : body.includes('This work stopped partway through; the exact cause is still being checked.'))
+    assert.equal(technicalPanels(card)[0]?.expanded, false)
+    assert.ok((technicalPanels(card)[0]?.elements ?? []).map(element => element.content ?? '').join('\n').includes('future-unknown-reason'))
+    assertNoInteractivity(card, `unknown-stop/${language}`)
+  }
+
+  const unknownKind = failureEvent({
+    orchestratorFailure: { kind: 'some-new-internal-kind' as NotifyEvent['orchestratorFailure'] extends infer F ? F extends { kind: infer K } ? K : never : never, message: 'Worker english failure detail', at: '2026-12-22T10:00:00.000Z' },
+  })
+  for (const language of ['zh', 'en'] as const) {
+    const card = renderDisplayOnlyCard(unknownKind, language)
+    const body = markdownText(card)
+    assert.equal(body.includes('some-new-internal-kind'), false)
+    assert.equal(body.includes('Worker english failure detail'), false)
+    assert.equal(body.includes('demo'), false)
+    assert.ok(language === 'zh' ? body.includes('这次自动推进没有顺利完成，具体原因还在确认。') : body.includes('The automated work did not complete successfully; the exact cause is still being checked.'))
+    const panel = technicalPanels(card)[0]
+    assert.equal(panel?.expanded, false)
+    assert.ok(JSON.stringify(panel).includes('some-new-internal-kind'))
+    assert.ok(JSON.stringify(panel).includes('Worker english failure detail'))
+    assertNoInteractivity(card, `unknown-failure/${language}`)
+  }
+})
+
+test('every orchestrator failure kind is a red button-less card with a readable sentence and collapsed raw facts', () => {
+  const kinds = ['launch-failed', 'run-start-failed', 'model-error', 'report-missing', 'contract-tag-missing']
+  for (const kind of kinds) {
+    for (const language of ['zh', 'en'] as const) {
+      const message = `Worker english diagnostic for ${kind} in /Users/private/workspace`
+      const card = renderDisplayOnlyCard(failureEvent({
+        orchestratorFailure: { kind: kind as NotifyEvent['orchestratorFailure'] extends infer F ? F extends { kind: infer K } ? K : never : never, message, at: '2026-12-22T10:00:00.000Z' },
+        displayTitle: '登录改造',
+      }), language)
+      const label = `${kind}/${language}`
+      assert.equal(card.schema, '2.0', label)
+      assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' }, label)
+      assert.equal((card.header as { template: string }).template, 'red', `${label}: failure uses the alert colour`)
+      assert.ok(language === 'zh' ? headerTitle(card).includes('「登录改造」这次没能自动推进') : headerTitle(card).includes('登录改造 could not proceed automatically'))
+      const body = markdownText(card)
+      if (language === 'zh') {
+        assert.match(body, /^\*\*发生了什么：\*\* /mu, label)
+        assert.match(body, /^\*\*接下来：\*\* /mu, label)
+        assert.match(body, /^\*\*需要你操作吗：\*\* /mu, label)
+      } else {
+        assert.match(body, /^\*\*What happened:\*\* /mu, label)
+        assert.match(body, /^\*\*Next:\*\* /mu, label)
+        assert.match(body, /^\*\*Do you need to do anything:\*\* /mu, label)
+      }
+      for (const raw of [kind, message, 'Worker', 'demo', '登录改造', '/Users/']) {
+        assert.equal(body.includes(raw), false, `${label}: ${raw} stays out of the main text`)
+      }
+      const panel = technicalPanels(card)[0]
+      assert.equal(panel?.expanded, false, `${label}: technical details are collapsed by default`)
+      const panelText = JSON.stringify(panel)
+      assert.ok(panelText.includes(kind), `${label}: raw failure kind is technical detail only`)
+      assert.ok(panelText.includes(message), `${label}: Worker detail is technical detail only`)
+      assert.ok(panelText.includes('demo'), `${label}: the slug is technical detail only`)
+      assertNoInteractivity(card, label)
+    }
+  }
+})
+
+test('delivery and alert cards both stay pure JSON with no action buttons or records', () => {
+  const cards = [
+    renderDisplayOnlyCard(deliveryEvent(), 'zh'),
+    renderDisplayOnlyCard(lifecycleEvent('stopped', { lifecycle: { phase: 'stopped', stopReason: 'task-blocked' } }), 'en'),
+    renderDisplayOnlyCard(lifecycleEvent('needs-decision'), 'zh'),
+    renderDisplayOnlyCard(lifecycleEvent('findings', { lifecycle: { phase: 'findings', cycle: 2 } }), 'en'),
+    renderDisplayOnlyCard(failureEvent(), 'zh'),
+  ]
+  for (const card of cards) {
+    assert.equal(card.schema, '2.0')
+    assertNoInteractivity(card, headerTitle(card))
+    assert.equal(elements(card).some(element => element.tag === 'column_set'), false, 'no button column layout')
+    assert.equal(hasMarkdownTable(markdownText(card)), false, 'no Markdown table in the card body')
+  }
 })

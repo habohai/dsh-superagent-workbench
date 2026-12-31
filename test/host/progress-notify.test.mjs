@@ -48,6 +48,7 @@ before(async () => {
     operations: await load('notify-operations.js'),
     policy: await load('notification-policy.js'),
     render: await load('notification-render.js'),
+    card: await load('notification-card.js'),
     send: await load('notification-send.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
@@ -112,6 +113,19 @@ class FakeLarkCliProcess {
         message.title = payload.zh_cn.title
         message.markdown = md.text
         message.mdTag = md.tag
+      } else if (hostFlagValue(argv, '--msg-type') === 'interactive') {
+        // Card 2.0 messages carry the JSON document on stdin. `card` is the
+        // raw parsed card; `title` / `markdown` mirror what the assertions on
+        // post messages read, limited to the main card header and the
+        // top-level markdown elements (never the collapsed technical panel).
+        const card = JSON.parse(text)
+        message.card = card
+        message.title = card.header?.title?.content
+        const cardElements = card.body?.elements ?? []
+        message.markdown = cardElements
+          .filter(element => element.tag === 'markdown')
+          .map(element => element.content ?? '')
+          .join('\n')
       }
       this.messages.push(message)
       if (this.sendFailure !== undefined) {
@@ -145,13 +159,20 @@ async function createRuntime(workspace, options = {}) {
   })
   const warnings = []
   const fakeLark = new FakeLarkCliProcess()
-  const transport = modules.lark.createLarkCliNotifyTransport({
+  // The default Host transport routes a message with a `card` to the
+  // interactive card channel and everything else to the post transport. The
+  // runtime mirrors that default so display-only cards are observable here.
+  const larkOptions = {
     subprocess: fakeLark,
     command: 'lark-cli',
     profile: options.profile ?? '',
     chatAllowlist: options.chatAllowlist ?? [CHAT],
     timeoutMs: 2_000,
-  })
+  }
+  const transport = modules.card.createCardRoutingNotifyTransport(
+    modules.lark.createLarkCliNotifyTransport(larkOptions),
+    modules.card.createLarkCliInteractiveCardTransport(larkOptions),
+  )
   const sender = modules.send.createNotificationSender({
     store,
     operations,
@@ -572,9 +593,12 @@ test('a completed message is delivered as the fixed three-line delivery with no 
     assert.equal(calls.length, 1)
     const rendered = modules.send.renderNotification(event, 'en')
     const expectedPost = modules.lark.splitPostMarkdown(rendered)
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'interactive',
+      'a delivery uses the default interactive card channel without any callback consumer')
     assert.equal(calls[0].title, expectedPost.title)
-    assert.equal(calls[0].title, '登录改造已完成', 'the heading is the Domain Lead-written delivery title')
-    assert.equal(calls[0].markdown, expectedPost.body, 'the message body is the fixed template without its heading')
+    assert.equal(calls[0].title, '登录改造已完成', 'the card header is the Domain Lead-written delivery title')
+    assert.equal(calls[0].markdown.trimEnd(), expectedPost.body.trimEnd(),
+      'the card body carries the same readable three lines as the text')
     assert.equal(calls[0].markdown.trimEnd().split('\n').join('\n'), [
       '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
       '**The result:** the overall review passed.',
@@ -582,6 +606,17 @@ test('a completed message is delivered as the fixed three-line delivery with no 
     ].join('\n'), 'exactly three result lines')
     assert.doesNotMatch(calls[0].markdown, /demo|01-first|\.scratch\//u,
       'no internal directory, ticket id or statistic appears')
+    const card = calls[0].card
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.header.template, 'green')
+    assert.equal(card.body.elements.length, 1, 'a delivery has no technical details panel')
+    const serialized = JSON.stringify(card)
+    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
+      assert.equal(serialized.includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+    }
+    assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for a button-less display card')
+    assert.deepEqual((await runtime.store.read()).cardActions, {}, 'no card action record is written')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -650,16 +685,31 @@ test('a detected orchestrator failure reaches lark-cli urgently as a short human
       'contract-tag-missing': 'A repository for this work has no contract tag yet, so it cannot start automatically.',
     }
     for (const [index, kind] of kinds.entries()) {
+      assert.equal(hostFlagValue(calls[index].argv, '--msg-type'), 'interactive',
+        `${kind}: the orchestrator failure is a display Card 2.0`)
+      assert.equal(calls[index].card.schema, '2.0', kind)
+      assert.equal(calls[index].card.header.template, 'red', `${kind}: the failure uses the alert colour`)
       assert.equal(calls[index].title, 'The automated work did not complete')
       assert.equal(calls[index].markdown.includes('demo'), false, 'the short alert names no feature directory')
       assert.match(calls[index].markdown, new RegExp(`^\\*\\*What happened:\\*\\* ${summaries[kind].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'mu'),
         `${kind}: the failure kind is mapped to one plain sentence`)
-      assert.match(calls[index].markdown, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
+      assert.match(calls[index].markdown, /^\*\*Next:\*\* /mu)
+      assert.match(calls[index].markdown, /^\*\*Do you need to do anything:\*\* Open "waiting for you"/mu)
       assert.match(calls[index].markdown, /re-authorize or retry the run/u)
       assert.equal(calls[index].markdown.includes(`the orchestrator failed with ${kind}`), false,
-        `${kind}: the raw failure message stays out of the post`)
-      assert.equal(calls[index].markdown.includes(kind), false, `${kind}: no raw kind token reaches the post`)
+        `${kind}: the raw failure message stays out of the card main text`)
+      assert.equal(calls[index].markdown.includes(kind), false, `${kind}: no raw kind token reaches the card main text`)
+      const panel = calls[index].card.body.elements.find(element => element.tag === 'collapsible_panel')
+      assert.ok(panel, `${kind}: raw facts are kept in the technical-details panel`)
+      assert.equal(panel.expanded, false, `${kind}: the technical details are collapsed by default`)
+      assert.ok(JSON.stringify(panel).includes(kind), `${kind}: the raw failure kind is only technical detail`)
+      const serialized = JSON.stringify(calls[index].card)
+      for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
+        assert.equal(serialized.includes(forbidden), false, `${kind}: display card never carries ${forbidden}`)
+      }
     }
+    assert.equal(runtime.warnings.length, 0, 'the no-consumer default sends display cards without a callback warning')
+    assert.deepEqual((await runtime.store.read()).cardActions, {}, 'display cards write no action records')
     const replay = modules.events.detectNotificationEvents({
       workspace,
       feature: FEATURE,
@@ -800,7 +850,15 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 2)
     assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
     assert.equal(calls[0].markdown.trimEnd().split('\n').length, 3, 'three result lines')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'interactive',
+      'the morning delivery leaves as its own display card even though it passed through sendMany')
+    assert.equal(calls[0].card.schema, '2.0')
+    assert.equal(calls[0].card.header.template, 'green')
+    assert.equal(JSON.stringify(calls[0].card).includes('"tag":"button"'), false, 'the delivery card is button-less')
     assert.equal(calls[1].title, 'Progress summary', 'the digest heading is the human post title')
+    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'post',
+      'the morning digest with the decision and the failure stays a post')
+    assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for the display card')
     assert.match(calls[1].markdown, /^\*\*Needs your decision or action\*\*$/mu)
     assert.match(calls[1].markdown, /^### Choose the write scope · requirement `demo`$/mu)
     assert.match(calls[1].markdown, /^- \*\*Choose the write scope\*\*$/mu)
@@ -2097,21 +2155,39 @@ function pendingRunCompleted(pending) {
   return (pending ?? []).filter(entry => entry.eventKind === 'run.completed')
 }
 
+/** Main markdown of a Card 2.0 payload (top-level elements only, never collapsed technical details). */
+function cardMainMarkdown(card) {
+  const elements = Array.isArray(card?.body?.elements) ? card.body.elements : []
+  return elements
+    .filter(element => element.tag === 'markdown')
+    .map(element => element.content ?? '')
+    .join('\n')
+}
+
+/** The human-visible body text of one lark-cli invocation, post or Card 2.0. */
+function invocationMessageBody(invocation) {
+  const payload = JSON.parse(invocation.stdin)
+  return payload?.schema === '2.0'
+    ? cardMainMarkdown(payload)
+    : payload?.zh_cn?.content?.[0]?.[0]?.text
+}
+
 /**
  * lark-cli invocations that sent a `run.completed` delivery message. Progress
  * posts, summaries and digests now also carry human titles, so deliveries are
  * identified by their fixed written-delivery line instead of a title prefix.
+ * Deliveries are display cards on the default transport, so both the card JSON
+ * and the readable post fallback are recognised.
  */
 function deliveryInvocations(invocations) {
   return invocations.filter(invocation => {
     if (!invocation.args.includes('--content')) return false
-    let payload
+    let body
     try {
-      payload = JSON.parse(invocation.stdin)
+      body = invocationMessageBody(invocation)
     } catch {
       return false
     }
-    const body = payload?.zh_cn?.content?.[0]?.[0]?.text
     return typeof body === 'string'
       && (body.includes('**What was delivered:**') || body.includes('**交付了什么：**'))
   })
@@ -2200,14 +2276,29 @@ test('writing the delivery summary closes a historical run.completed gap once; a
 
     const firstInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the one delivery message')
     assert.equal(firstInvocations[0].args.includes('+messages-send'), true)
-    const firstPayload = JSON.parse(firstInvocations[0].stdin)
-    assert.equal(firstPayload.zh_cn.title, DELIVERY_TITLE)
-    assert.deepEqual(firstPayload.zh_cn.content[0][0].text.trimEnd().split('\n'), [
+    assert.equal(hostFlagValue(firstInvocations[0].args, '--msg-type'), 'interactive',
+      'the real default Host sends a delivery as a display card without any callback consumer')
+    const firstCard = JSON.parse(firstInvocations[0].stdin)
+    assert.equal(firstCard.schema, '2.0')
+    assert.deepEqual(firstCard.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(firstCard.header.template, 'green')
+    assert.equal(firstCard.header.title.content, DELIVERY_TITLE)
+    const firstCardText = cardMainMarkdown(firstCard)
+    assert.deepEqual(firstCardText.trimEnd().split('\n'), [
       `**What was delivered:** ${DELIVERY_SUMMARY}`,
       '**The result:** the overall review passed.',
       '**Do you need to do anything:** nothing to do.',
     ], 'the written summary plus the two fixed lines: exactly three result lines')
-    assert.doesNotMatch(firstPayload.zh_cn.content[0][0].text, /demo|01-first|\.scratch\//u)
+    assert.doesNotMatch(firstCardText, /demo|01-first|\.scratch\//u)
+    assert.equal(firstCard.body.elements.length, 1, 'a delivery card carries no technical details panel')
+    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
+      assert.equal(JSON.stringify(firstCard).includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+    }
+    assert.deepEqual(
+      JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8')).cardActions,
+      {},
+      'a display card records no clickable action mapping',
+    )
     const afterFirst = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.deepEqual(runCompletedLastSent(afterFirst.lastSent), {
       [JSON.stringify([CHAT, seeded.workspace, FEATURE, 'run.completed'])]: 'completed:review-1',
@@ -2242,9 +2333,11 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.equal(nextCycle.events[0].stateVersion, 'completed:review-2')
     assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
     const twoInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 2, 'the new review-cycle delivery')
-    const secondPayload = JSON.parse(twoInvocations[1].stdin)
-    assert.equal(secondPayload.zh_cn.title, '登录改造与回滚都已完成')
-    assert.equal(secondPayload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(twoInvocations[1].args, '--msg-type'), 'interactive')
+    const secondCard = JSON.parse(twoInvocations[1].stdin)
+    assert.equal(secondCard.schema, '2.0')
+    assert.equal(secondCard.header.title.content, '登录改造与回滚都已完成')
+    assert.equal(cardMainMarkdown(secondCard).trimEnd().split('\n').length, 3)
 
     await write('登录改造与回滚都已完成', '登录改造上线，旧入口仍可用，回滚路径也验证通过。')
     await waitFor(() => observed.length === 5, 'the repeated new-cycle summary write to observe once')
@@ -2337,8 +2430,11 @@ test('a delivery summary written inside quiet hours waits for the morning digest
     assert.equal(morning.digests.length, 0, 'the delivery is not folded into a digest')
     const invocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the morning delivery')
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
-    assert.equal(payload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
+      'the morning delivery tick still sends the delivery as its own display card')
+    assert.equal(payload.schema, '2.0')
+    assert.equal(payload.header.title.content, DELIVERY_TITLE)
+    assert.equal(cardMainMarkdown(payload).trimEnd().split('\n').length, 3)
     const delivered = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.equal(delivered.pending.length, 0)
     assert.deepEqual(runCompletedLastSent(delivered.lastSent), {
@@ -2541,7 +2637,11 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     const invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
+      'the morning delivery is a display card')
+    assert.equal(payload.schema, '2.0')
+    assert.equal(payload.header.title.content, DELIVERY_TITLE)
+    assert.equal(cardMainMarkdown(payload).trimEnd().split('\n').length, 3)
     assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5/u,
       'the superseded findings snapshots never reach lark-cli')
     assert.equal((await seeded.readNotifications()).pending.length, 0)

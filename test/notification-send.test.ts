@@ -43,6 +43,11 @@ import type {
   NotifySubprocessRuntime,
   NotifySubprocessSpawnSpec,
 } from '../src/notification-lark.js'
+import {
+  createCardRoutingNotifyTransport,
+  createLarkCliInteractiveCardTransport,
+} from '../src/notification-card.js'
+import type { FeishuCardJson } from '../src/notification-card.js'
 import { Config as ConfigSchema } from '../src/config.js'
 
 const SESSION = 'main-session'
@@ -443,7 +448,7 @@ test('needs-human notifications are Feishu post Markdown: heading, bold, list an
   }
 })
 
-test('the non-needs-human single notifications also route to Feishu post Markdown', () => {
+test('the non-needs-human readable text fallbacks also keep Feishu post Markdown formatting', () => {
   const workspace = '/workspace/demo'
   const completed = completedEvent(workspace)
   const orchestrator = orchestratorFailedEvent(workspace)
@@ -956,7 +961,7 @@ test('two subscribed chats each receive the event', async () => {
   }
 })
 
-test('a failed transport logs a warning and leaves the version unsent for a retry', async () => {
+test('a failed display-card transport falls back to readable text, logs warnings and retries as a card', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -964,17 +969,84 @@ test('a failed transport logs a warning and leaves the version unsent for a retr
     const warnings: string[] = []
     const notifications = sender(h, transport.transport, { warnings })
 
-    const first = await notifications.publish(completedEvent(h.workspace))
+    const event = completedEvent(h.workspace)
+    const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'failed')
     assert.equal(first.results[0].code, 'transport-unavailable')
     assert.match(first.results[0].reason ?? '', /no gateway/u)
-    assert.equal(warnings.length, 1)
+    assert.equal(transport.sent.length, 2, 'the failed card is followed by one readable text attempt')
+    assert.ok(transport.sent[0].card !== undefined, 'the first attempt is the display card')
+    assert.equal(transport.sent[1].card, undefined, 'the fallback carries no card')
+    assert.equal(transport.sent[1].text, renderNotification(event, 'en'))
+    assert.match(transport.sent[1].idempotencyKey ?? '', /:text$/u)
+    assert.equal(warnings.length, 2, 'one warning for the card fallback and one for the failed delivery')
+    assert.match(warnings[0] ?? '', /display card/u)
+    assert.match(warnings[0] ?? '', /Sending the readable text instead/u)
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), true)
 
     transport.state.delivered = true
-    const second = await notifications.publish(completedEvent(h.workspace))
+    const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'sent')
+    assert.ok(transport.sent[2].card !== undefined, 'a retry of the same version asks for the display card again')
+    assert.equal(transport.sent[2].idempotencyKey, transport.sent[0].idempotencyKey)
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed display card falls back to the readable text in the same delivery and records no action', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'card-channel-down',
+      async send(message) {
+        sent.push(message)
+        if (message.card !== undefined) {
+          return { delivered: false, code: 'transport-unavailable', detail: 'interactive channel unavailable' }
+        }
+        return { delivered: true }
+      },
+    }
+    const warnings: string[] = []
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: (message) => {
+        warnings.push(message)
+      },
+    })
+    const event = lifecycleEvent('stopped', {
+      workspace: h.workspace,
+      stateVersion: 'run-lifecycle:grant:grant-run-1:stopped',
+      lifecycle: { phase: 'stopped', stopReason: 'worker-blocked', detail: 'Worker wrote: retry after fixing src/a.ts' },
+    })
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(sent.length, 2, 'one failed card attempt plus one readable text fallback')
+    assert.ok(sent[0].card !== undefined, 'the first attempt is the display card')
+    assert.equal(sent[1].card, undefined, 'the fallback carries no card payload')
+    assert.equal(sent[1].text, renderNotification(event, 'en'), 'the fallback is the 02 readable text')
+    assert.match(sent[1].text, /^\*\*What happened:\*\*/mu)
+    assert.match(sent[1].text, /^\*\*Next:\*\*/mu)
+    assert.match(sent[1].text, /^\*\*Do you need to do anything:\*\*/mu)
+    assert.equal(sent[1].idempotencyKey, `${sent[0].idempotencyKey}:text`)
+    assert.equal(sent[1].chatId, CHAT)
+    assert.equal(sent[1].threadId, THREAD)
+    assert.equal(warnings.length, 1, 'only the card fallback is warned; the delivered text adds none')
+    assert.match(warnings[0] ?? '', /display card/u)
+    assert.match(warnings[0] ?? '', /transport-unavailable/u)
+    assert.match(warnings[0] ?? '', /Sending the readable text instead/u)
+    assert.equal(/callback consumer is not ready/u.test(warnings[0] ?? ''), false)
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'a button-less display card never writes an action record')
+    assert.equal(Object.values(state.lastSent).includes(event.stateVersion), true,
+      'the fallback delivery records the state version as sent')
   } finally {
     await h.close()
   }
@@ -1252,6 +1324,51 @@ function larkPost(spec: NotifySubprocessSpawnSpec): LarkPostPayload {
   return JSON.parse(larkBody(spec)) as LarkPostPayload
 }
 
+function larkCard(spec: NotifySubprocessSpawnSpec): FeishuCardJson {
+  return JSON.parse(larkBody(spec)) as FeishuCardJson
+}
+
+/** Top-level card markdown only: the default-collapsed technical panel is not part of the main text. */
+function cardMarkdown(card: FeishuCardJson): string {
+  const elements = (card.body as { elements?: Array<{ tag?: string; content?: string }> } | undefined)?.elements ?? []
+  return elements.filter(element => element.tag === 'markdown').map(element => element.content ?? '').join('\n')
+}
+
+function cardHeaderTitle(card: FeishuCardJson): string {
+  return (card.header as { title: { content: string } }).title.content
+}
+
+/** A card-routing transport over one fake lark-cli subprocess: text goes to `post`, card to `interactive`. */
+function larkCardRoutingTransport(fake: RecordingLarkSubprocess): NotifyTransport {
+  const options = {
+    subprocess: fake,
+    command: 'lark-cli',
+    profile: '',
+    chatAllowlist: [CHAT],
+  }
+  return createCardRoutingNotifyTransport(
+    createLarkCliNotifyTransport(options),
+    createLarkCliInteractiveCardTransport(options),
+  )
+}
+
+function lifecycleEvent(
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
+  overrides: Partial<NotifyEvent> = {},
+): NotifyEvent {
+  const key = `run-lifecycle:test:${phase}`
+  return {
+    kind: 'run.lifecycle',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: { phase },
+    ...overrides,
+  }
+}
+
 function larkFlag(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag)
   return index === -1 ? undefined : argv[index + 1]
@@ -1351,112 +1468,199 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   // The gateway transport still exists, but the default path never receives it.
   createToolNotifyTransport({ tools: gateway })
   const fake = new RecordingLarkSubprocess()
-  const transport = createLarkCliNotifyTransport({
-    subprocess: fake,
-    command: 'lark-cli',
-    profile: '',
-    chatAllowlist: [CHAT],
-  })
+  const transport = larkCardRoutingTransport(fake)
   const notifications = simpleSender(transport)
   const result = await notifications.send(completedEvent('/workspace/demo'), { chatId: CHAT })
   assert.equal(result.outcome, 'sent')
   assert.equal(gatewayCalls, 0, 'the default path never calls feishu_send_to_chat')
   assert.equal(fake.calls.length, 1)
   assert.equal(fake.calls[0].argv.includes('+messages-send'), true)
-  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post')
+  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'interactive',
+    'the default transport routes a delivery to the interactive card channel without a callback consumer')
+  assert.equal(cardHeaderTitle(larkCard(fake.calls[0])), '登录改造已完成')
 })
 
-test('all four event kinds are delivered as post JSON through the lark-cli transport', async () => {
+test('delivery, orchestrator failure and lifecycle interrupts route to interactive display cards while plain needs-human stays post', async () => {
   const fake = new RecordingLarkSubprocess()
-  const transport = createLarkCliNotifyTransport({
-    subprocess: fake,
-    command: 'lark-cli',
-    chatAllowlist: [CHAT],
-  })
-  const notifications = simpleSender(transport)
+  const notifications = simpleSender(larkCardRoutingTransport(fake))
   const workspace = '/workspace/demo'
-  const lifecycleKey = 'run-lifecycle:grant:grant-run-1:stopped'
-  const lifecycleEvent: NotifyEvent = {
-    kind: 'run.lifecycle',
+  const stopped = lifecycleEvent('stopped', {
     workspace,
-    feature: 'demo',
-    stateVersion: lifecycleKey,
-    itemKey: lifecycleKey,
-    tickets: [],
     lifecycle: { phase: 'stopped', stopReason: 'no-progressable-work' },
-  }
+  })
   const events: NotifyEvent[] = [
     needsHumanEvent(workspace),
     completedEvent(workspace),
     orchestratorFailedEvent(workspace),
-    lifecycleEvent,
+    stopped,
   ]
-  assert.deepEqual(events.map(event => event.kind), [
-    'run.needs-human',
-    'run.completed',
-    'run.orchestrator-failed',
-    'run.lifecycle',
-  ])
-
   for (const event of events) {
     const result = await notifications.send(event, { chatId: CHAT })
     assert.equal(result.outcome, 'sent', event.kind)
   }
   assert.equal(fake.calls.length, events.length)
-  const expectedTitles = [
-    '[Superagent needs a human] demo',
-    '登录改造已完成',
-    'The automated work did not complete',
-    'This work has paused for now',
-  ]
-  for (const [index, event] of events.entries()) {
-    const spec = fake.calls[index]
-    assert.equal(spec.argv.includes('+messages-send'), true)
-    assert.equal(larkFlag(spec.argv, '--as'), 'bot')
-    assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
-    assert.equal(larkFlag(spec.argv, '--msg-type'), 'post')
-    assert.equal(larkFlag(spec.argv, '--content'), '-')
-    assert.equal(spec.argv.includes('--markdown'), false)
-    const key = larkFlag(spec.argv, '--idempotency-key')
-    assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-    const expected = splitPostMarkdown(renderNotification(event, 'en'))
-    const payload = larkPost(spec)
-    assert.equal(payload.zh_cn.title, expectedTitles[index], `${event.kind}: the heading is the post title`)
-    assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]],
-      `${event.kind}: the remaining Markdown is the md content`)
-    assert.ok(expected.body.trim().length > 0)
-    assert.equal(expected.body.includes(expectedTitles[index]), false,
-      `${event.kind}: the title is not repeated in the body`)
-  }
-  const needsHumanPost = larkPost(fake.calls[0])
+
+  // A needs-human event without a ready callback consumer keeps the safe post
+  // path: its buttons must never be advertised when they cannot be clicked.
+  const needsHumanSpec = fake.calls[0]
+  assert.equal(larkFlag(needsHumanSpec.argv, '--msg-type'), 'post')
+  const needsHumanPost = larkPost(needsHumanSpec)
   assert.equal(needsHumanPost.zh_cn.title, '[Superagent needs a human] demo')
   const needsHumanBody = needsHumanPost.zh_cn.content[0][0].text
   assert.doesNotMatch(needsHumanBody, /^## /mu, 'the title heading is not repeated in the body')
   assert.match(needsHumanBody, /^\*\*Next step:\*\*/mu)
   assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
-  assert.match(needsHumanBody, /`superagent_task`/u)
   assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
 
-  const lifecyclePost = larkPost(fake.calls[3])
-  const lifecycleBody = lifecyclePost.zh_cn.content[0][0].text
-  assert.match(lifecycleBody, /^\*\*What happened:\*\* There is no work that can move forward right now/mu)
-  assert.match(lifecycleBody, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
-  assert.match(lifecycleBody, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
-  assert.match(lifecycleBody, /separate decision card with the context will follow/u)
-  assert.doesNotMatch(lifecycleBody, /no-progressable-work|`stopped`|\[Superagent|\bfeature\b/u,
-    'raw stop reason, status token and internal subject stay out of the progress post')
-  assert.equal(lifecycleBody.includes('"tag"'), false, 'the milestone is plain Markdown, never a Feishu card')
-  assert.equal(lifecycleBody.includes('"behaviors"'), false, 'the milestone carries no button callbacks')
+  const expectedCards = [
+    { index: 1, title: '登录改造已完成', template: 'green' },
+    { index: 2, title: 'The automated work did not complete', template: 'red' },
+    { index: 3, title: 'This work has paused for now', template: 'orange' },
+  ]
+  for (const expected of expectedCards) {
+    const spec = fake.calls[expected.index]
+    assert.equal(spec.argv.includes('+messages-send'), true)
+    assert.equal(larkFlag(spec.argv, '--as'), 'bot')
+    assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
+    assert.equal(larkFlag(spec.argv, '--msg-type'), 'interactive',
+      `${events[expected.index].kind}: the display card goes out on the interactive channel`)
+    assert.equal(larkFlag(spec.argv, '--content'), '-')
+    assert.equal(spec.argv.includes('--markdown'), false)
+    const key = larkFlag(spec.argv, '--idempotency-key')
+    assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+    const card = larkCard(spec)
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(cardHeaderTitle(card), expected.title)
+    assert.equal((card.header as { template: string }).template, expected.template)
+    const serialized = JSON.stringify(card)
+    assert.equal(serialized.includes('"tag":"button"'), false, `${events[expected.index].kind}: no button`)
+    assert.equal(serialized.includes('"tag":"action"'), false, `${events[expected.index].kind}: no action row`)
+    assert.equal(serialized.includes('behaviors'), false, `${events[expected.index].kind}: no callback behavior`)
+    assert.equal(serialized.includes('actionId'), false, `${events[expected.index].kind}: no action value`)
+  }
+
+  const delivery = larkCard(fake.calls[1])
+  assert.deepEqual(cardMarkdown(delivery).split('\n'), [
+    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
+    '**The result:** the overall review passed.',
+    '**Do you need to do anything:** nothing to do.',
+  ], 'the delivery card keeps exactly the three fixed lines')
+  assert.equal(JSON.stringify(delivery).includes('demo'), false, 'the slug stays out of the delivery card')
+
+  const failure = larkCard(fake.calls[2])
+  const failureBody = cardMarkdown(failure)
+  assert.match(failureBody, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
+  assert.match(failureBody, /^\*\*Next:\*\* Once you re-authorize or retry/mu)
+  assert.match(failureBody, /^\*\*Do you need to do anything:\*\* Open "waiting for you"/mu)
+  for (const raw of ['model-error', 'the orchestrator stopped on a model error', 'demo']) {
+    assert.equal(failureBody.includes(raw), false, `${raw} stays out of the card main text`)
+  }
+  const failurePanel = (failure.body as { elements: Array<{ tag: string; expanded?: boolean }> }).elements
+    .find(element => element.tag === 'collapsible_panel')
+  assert.equal(failurePanel?.expanded, false, 'the raw failure facts are in the default-collapsed technical panel')
+  assert.ok(JSON.stringify(failurePanel).includes('model-error'))
+  assert.ok(JSON.stringify(failurePanel).includes('the orchestrator stopped on a model error'))
+
+  const stoppedCard = larkCard(fake.calls[3])
+  const stoppedBody = cardMarkdown(stoppedCard)
+  assert.match(stoppedBody, /^\*\*What happened:\*\* There is no work that can move forward right now/mu)
+  assert.match(stoppedBody, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
+  assert.match(stoppedBody, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
+  assert.doesNotMatch(stoppedBody, /no-progressable-work|`stopped`|\[Superagent|\bfeature\b|demo/u,
+    'raw stop reason, status token and feature slug stay out of the interrupt card main text')
 })
 
-test('a findings interrupt is sent as a plain post through lark-cli with no interactive card or button callbacks', async () => {
+test('started and completed progress phases stay plain posts on the card-routing transport', async () => {
+  for (const phase of ['started', 'completed'] as const) {
+    const fake = new RecordingLarkSubprocess()
+    const notifications = simpleSender(larkCardRoutingTransport(fake))
+    const event = lifecycleEvent(phase)
+    const result = await notifications.send(event, { chatId: CHAT })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(fake.calls.length, 1)
+    const spec = fake.calls[0]
+    assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', `${phase}: pure progress keeps the light post`)
+    const payload = larkPost(spec)
+    const expected = splitPostMarkdown(renderNotification(event, 'en'))
+    assert.equal(payload.zh_cn.title, expected.title)
+    assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]])
+    assert.equal(larkBody(spec).includes('"schema":"2.0"'), false, `${phase}: no card JSON`)
+    assert.match(payload.zh_cn.content[0][0].text, /^\*\*Now:\*\*/mu)
+    assert.match(payload.zh_cn.content[0][0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now/mu)
+  }
+})
+
+test('a single display event delivered through sendMany as its own message is a card; merged groups and digests stay post', async () => {
+  const singleFake = new RecordingLarkSubprocess()
+  const single = simpleSender(larkCardRoutingTransport(singleFake))
+  const completed = completedEvent('/workspace/demo')
+  const singleResult = await single.sendMany([completed], { chatId: CHAT }, { mode: 'coalesced' })
+  assert.equal(singleResult.outcome, 'sent')
+  assert.equal(larkFlag(singleFake.calls[0].argv, '--msg-type'), 'interactive',
+    'the quiet-hours morning delivery leaves as its own display card')
+  assert.equal(cardHeaderTitle(larkCard(singleFake.calls[0])), '登录改造已完成')
+
+  const mergedEvents = [
+    lifecycleEvent('findings', { lifecycle: { phase: 'findings', cycle: 3 } }),
+    orchestratorFailedEvent('/workspace/demo'),
+  ]
+  for (const mode of ['coalesced', 'digest'] as const) {
+    const fake = new RecordingLarkSubprocess()
+    const notifications = simpleSender(larkCardRoutingTransport(fake))
+    const result = await notifications.sendMany(mergedEvents, { chatId: CHAT }, { mode })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post',
+      `${mode}: a genuinely grouped message stays a post`)
+    const payload = larkPost(fake.calls[0])
+    assert.equal(payload.zh_cn.title, mode === 'digest' ? 'Progress summary' : 'Recent progress')
+    assert.equal(larkBody(fake.calls[0]).includes('"tag":"button"'), false)
+  }
+
+  const digestFake = new RecordingLarkSubprocess()
+  const digest = simpleSender(larkCardRoutingTransport(digestFake))
+  const digestEvent = orchestratorFailedEvent('/workspace/demo')
+  const digestResult = await digest.sendMany([digestEvent], { chatId: CHAT }, { mode: 'digest' })
+  assert.equal(digestResult.outcome, 'sent')
+  assert.equal(larkFlag(digestFake.calls[0].argv, '--msg-type'), 'post',
+    'a digest never becomes a card, even with one event')
+  assert.equal(larkPost(digestFake.calls[0]).zh_cn.title, 'Progress summary')
+})
+
+test('the tool transport keeps the readable text fallback for display events it cannot send as cards', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const calls: ExecuteInput[] = []
+    const transport = createToolNotifyTransport({
+      tools: {
+        async execute(input) {
+          calls.push(input)
+          return { results: [{ result: { isError: false } }] }
+        },
+      },
+    })
+    const warnings: string[] = []
+    const notifications = sender(h, transport, { warnings })
+    const event = completedEvent(h.workspace)
+    const result = await notifications.publish(event)
+    assert.equal(result.results[0].outcome, 'sent')
+    assert.equal(calls.length, 1)
+    const body = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
+    assert.equal(body.chat, THREAD)
+    assert.equal(body.text, renderNotification(event, 'en'), 'the gateway receives the readable text, never card JSON')
+    assert.equal(body.text.includes('"schema"'), false)
+    assert.match(body.text, /^\*\*What was delivered:\*\*/mu)
+    assert.equal(warnings.length, 0, 'the tool channel is a normal text fallback, not a warning')
+    assert.deepEqual((await h.store.read()).cardActions, {})
+  } finally {
+    await h.close()
+  }
+})
+
+test('a findings interrupt is a button-less interactive card whose raw details are collapsed', async () => {
   const fake = new RecordingLarkSubprocess()
-  const transport = createLarkCliNotifyTransport({
-    subprocess: fake,
-    command: 'lark-cli',
-    chatAllowlist: [CHAT],
-  })
-  const notifications = simpleSender(transport)
+  const notifications = simpleSender(larkCardRoutingTransport(fake))
   const workspace = '/workspace/demo'
   const key = 'run-lifecycle:review:findings:cycle-3'
   const findings: NotifyEvent = {
@@ -1474,19 +1678,29 @@ test('a findings interrupt is sent as a plain post through lark-cli with no inte
   assert.equal(fake.calls.length, 1)
   const spec = fake.calls[0]!
   assert.equal(spec.argv.includes('+messages-send'), true)
-  assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'never an interactive card')
-  const payload = larkPost(spec)
-  assert.equal(payload.zh_cn.title, 'The overall review still has issues to address')
-  const body = payload.zh_cn.content[0][0].text
+  assert.equal(larkFlag(spec.argv, '--msg-type'), 'interactive', 'the interrupt is an interactive card')
+  const card = larkCard(spec)
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal((card.header as { template: string }).template, 'orange', 'interrupt cards use the reminder colour')
+  assert.equal(cardHeaderTitle(card), 'The overall review still has issues to address')
+  const body = cardMarkdown(card)
   assert.match(body, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
   assert.match(body, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
   assert.match(body, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
   assert.match(body, /separate decision card with the context will follow/u)
-  assert.doesNotMatch(body, /\[Superagent|\bfindings\b|\bfeature\b|review-findings/u,
-    'no raw phase word or internal status token in the post')
-  assert.match(body, /^\*\*Requirement:\*\* `demo`$/mu, 'the slug is only a secondary identifier line')
-  assert.equal(body.includes('"tag"'), false, 'plain Markdown, never a Feishu card')
-  assert.equal(body.includes('"behaviors"'), false, 'the interrupt carries no button callbacks')
+  assert.doesNotMatch(body, /\[Superagent|\bfindings\b|\bfeature\b|review-findings|demo/u,
+    'no raw phase word, internal status token or feature slug in the card main text')
+  const elements = (card.body as { elements: Array<{ tag: string; expanded?: boolean }> }).elements
+  const panel = elements.find(element => element.tag === 'collapsible_panel')
+  assert.ok(panel !== undefined, 'the requirement identifier sits in the technical-details panel')
+  assert.equal(panel?.expanded, false)
+  assert.match(JSON.stringify(panel), /`demo`/u)
+  const serialized = JSON.stringify(card)
+  assert.equal(serialized.includes('"tag":"button"'), false, 'a display card has no button')
+  assert.equal(serialized.includes('"tag":"action"'), false, 'a display card has no action row')
+  assert.equal(serialized.includes('behaviors'), false, 'the interrupt carries no button callbacks')
+  assert.equal(serialized.includes('actionId'), false, 'no action value reaches the card')
   assert.ok(larkFlag(spec.argv, '--idempotency-key') !== undefined)
 })
 
@@ -1700,7 +1914,7 @@ test('a not-ready card consumer falls back to the 04 Markdown with 1/2/3 options
   }
 })
 
-test('with cards disabled no warning is logged and non-needs-human events never get a card', async () => {
+test('with cards disabled no warning is logged; needs-human stays text while display cards still send without actions', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1721,20 +1935,36 @@ test('with cards disabled no warning is logged and non-needs-human events never 
     assert.match(transport.sent[0].text, /^\*\*Reply options\*\*/mu)
     assert.equal(warnings.length, 0, 'cards disabled is the normal 04 text path, not a fallback warning')
 
-    const completedTransport = recordingTransport()
-    const withCards = createNotificationSender({
-      store: h.store,
-      operations: h.operations,
-      transport: completedTransport.transport,
-      language: 'en',
-      cards: { isReady: () => true },
-    })
-    const done = completedEvent(h.workspace, { stateVersion: 'completed:review-5' })
-    const doneResult = await withCards.send(done, { chatId: CHAT, threadId: THREAD })
-    assert.equal(doneResult.outcome, 'sent')
-    assert.equal(completedTransport.sent[0].card, undefined, 'run.completed keeps the text/markdown path')
-    assert.equal(completedTransport.sent[0].text, renderNotification(done, 'en'))
-    assert.deepEqual((await h.store.read()).cardActions, {})
+    // A display-only card needs no callback consumer at all: with `cards`
+    // absent or not ready it is still attached, while the readable text stays
+    // in the message as the transport fallback.
+    for (const [label, cards] of [
+      ['not injected', undefined],
+      ['not ready', { isReady: () => false }],
+    ] as const) {
+      const displayTransport = recordingTransport()
+      const displayWarnings: string[] = []
+      const displaySender = createNotificationSender({
+        store: h.store,
+        operations: h.operations,
+        transport: displayTransport.transport,
+        language: 'en',
+        warn: (message) => {
+          displayWarnings.push(message)
+        },
+        ...(cards === undefined ? {} : { cards }),
+      })
+      const done = completedEvent(h.workspace, {
+        stateVersion: label === 'not injected' ? 'completed:review-5' : 'completed:review-6',
+      })
+      const doneResult = await displaySender.send(done, { chatId: CHAT, threadId: THREAD })
+      assert.equal(doneResult.outcome, 'sent', label)
+      const card = displayTransport.sent[0].card as Record<string, unknown>
+      assert.equal(card?.schema, '2.0', `${label}: run.completed goes out as a display Card 2.0`)
+      assert.equal(displayTransport.sent[0].text, renderNotification(done, 'en'), `${label}: readable text stays alongside`)
+      assert.equal(displayWarnings.length, 0, `${label}: no callback-not-ready warning for a button-less card`)
+      assert.deepEqual((await h.store.read()).cardActions, {}, `${label}: no action record is written`)
+    }
   } finally {
     await h.close()
   }
