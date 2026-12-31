@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   REPAIR_REPORT_OPEN_HEADING,
@@ -191,8 +194,10 @@ test('repeated renders of the same inputs are byte-identical and carry no wall-c
 })
 
 test('reading the report is read-only: it only reads the ledger and the shared need_you scan', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'repair-report-readonly-'))
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
   const state = ledger(
-    request({ id: 'open-routine' }),
+    request({ id: 'open-routine', workspace }),
     request({ id: 'other-workspace', workspace: OTHER_WORKSPACE, task: 'other/01' }),
   )
   const before = JSON.parse(JSON.stringify(state)) as RepairRequestState
@@ -202,7 +207,7 @@ test('reading the report is read-only: it only reads the ledger and the shared n
       async needYou() {
         calls.push('needYou')
         return {
-          workspace: WORKSPACE,
+          workspace,
           tasks: [{
             id: 'demo/01',
             feature: 'demo',
@@ -225,10 +230,255 @@ test('reading the report is read-only: it only reads the ledger and the shared n
 
   assert.deepEqual(calls, ['needYou', 'read', 'needYou', 'read'], 'the report reads both sources once per run and never writes')
   assert.deepEqual(state, before, 'the ledger is untouched')
-  assert.equal(first.workspace, WORKSPACE, 'the report is scoped to the bound Workspace')
+  assert.equal(first.workspace, workspace, 'the report is scoped to the bound Workspace')
   assert.deepEqual(first.open.map(entry => entry.task), ['demo/01'])
   assert.equal(renderRepairReport(first), renderRepairReport(second), 'repeating the read prints the same report')
   assert.equal(Object.keys(deps.repairRequests).includes('run'), false, 'the read path has no write surface')
+})
+
+test('the report only shows open and recently settled requests of existing unarchived features', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'repair-report-active-scope-'))
+  const scratch = join(workspace, '.scratch')
+  // Active feature: live directory with tickets and no archive marker.
+  await mkdir(join(scratch, 'live', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'live', 'spec.md'), '# live spec\n', 'utf8')
+  // Cold-stored archive: marker stays in the live directory, content moved to
+  // the reserved cold-storage directory.
+  await mkdir(join(scratch, 'cold'), { recursive: true })
+  await writeFile(join(scratch, 'cold', '.archive.json'), JSON.stringify({
+    archivedAt: '2026-12-30T00:00:00.000Z',
+    archivedBy: 'planning-session',
+    feature: 'cold',
+    workspace,
+  }), 'utf8')
+  await mkdir(join(scratch, 'archive', 'cold', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'archive', 'cold', 'SUMMARY.md'), '# cold summary\n', 'utf8')
+  // Legacy marker-only archive: the marker sits beside the still-live content.
+  await mkdir(join(scratch, 'legacy', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'legacy', '.archive.json'), JSON.stringify({ feature: 'legacy' }), 'utf8')
+  await writeFile(join(scratch, 'legacy', 'spec.md'), '# legacy spec\n', 'utf8')
+  // Deleted feature `smoke` has no directory at all.
+
+  const state = ledger(
+    request({ id: 'open-live', workspace, feature: 'live', task: 'live/01' }),
+    request({ id: 'open-cold', workspace, feature: 'cold', task: 'cold/01' }),
+    request({ id: 'open-legacy', workspace, feature: 'legacy', task: 'legacy/01' }),
+    request({ id: 'open-deleted', workspace, feature: 'smoke', task: 'smoke/01' }),
+    request({
+      id: 'accepted-live',
+      workspace,
+      feature: 'live',
+      task: 'live/02',
+      status: 'accepted',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active accepted example.',
+    }),
+    request({
+      id: 'accepted-cold-newer',
+      workspace,
+      feature: 'cold',
+      task: 'cold/02',
+      status: 'accepted',
+      settledAt: '2026-12-28T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Archived accepted example.',
+    }),
+    request({
+      id: 'accepted-deleted-newest',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/02',
+      status: 'accepted',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted accepted example.',
+    }),
+    request({
+      id: 'rejected-live',
+      workspace,
+      feature: 'live',
+      task: 'live/03',
+      kind: 'config',
+      status: 'rejected',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active rejected example.',
+    }),
+    request({
+      id: 'rejected-legacy-newer',
+      workspace,
+      feature: 'legacy',
+      task: 'legacy/03',
+      kind: 'config',
+      status: 'rejected',
+      settledAt: '2026-12-28T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Legacy archived rejected example.',
+    }),
+    request({
+      id: 'stale-live',
+      workspace,
+      feature: 'live',
+      task: 'live/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-20T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Active stale example.',
+    }),
+    request({
+      id: 'stale-cold-newer',
+      workspace,
+      feature: 'cold',
+      task: 'cold/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-28T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Archived stale example.',
+    }),
+    request({
+      id: 'stale-deleted-newest',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/04',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted stale example.',
+    }),
+  )
+  // Every record is `open` or terminal exactly as written: the read never
+  // rewrites a status, drops a record or adds one to hide it.
+  const before = JSON.parse(JSON.stringify(state)) as RepairRequestState
+  const deps = {
+    tasks: {
+      async needYou() {
+        return { workspace, tasks: [] }
+      },
+    },
+    repairRequests: {
+      async read() {
+        return state
+      },
+      async run() {
+        throw new Error('the repair report read path must never write the ledger')
+      },
+    },
+  } as unknown as RepairReportDeps
+
+  const report = await readRepairReport(deps, { agent: {} as never })
+  assert.deepEqual(report.open.map(entry => entry.task), ['live/01'],
+    'only the existing unarchived feature stays in the open list')
+  assert.equal(report.recent.accepted?.task, 'live/02', 'a newer archived or deleted accepted example is skipped')
+  assert.equal(report.recent.rejected?.task, 'live/03', 'a newer legacy-archived rejected example is skipped')
+  assert.equal(report.recent.stale?.task, 'live/04', 'newer archived and deleted stale examples are skipped')
+  assert.deepEqual(state, before, 'the ledger keeps every record and its recorded status untouched')
+
+  const text = renderRepairReport(report)
+  assert.match(text, /## Open repair requests \(1\)/u)
+  for (const hidden of ['cold/01', 'legacy/01', 'smoke/01', 'cold/02', 'smoke/02', 'legacy/03', 'cold/04', 'smoke/04']) {
+    assert.equal(text.includes(hidden), false, `${hidden} never enters the report`)
+  }
+  assert.match(text, /accepted: .*live\/02 .*Active accepted example\./u)
+  assert.match(text, /rejected: .*live\/03 .*Active rejected example\./u)
+  assert.match(text, /stale: .*live\/04 .*Active stale example\./u)
+})
+
+test('a status with only archived or deleted history has no recently settled example', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'repair-report-no-active-example-'))
+  await mkdir(join(workspace, '.scratch', 'live'), { recursive: true })
+  await mkdir(join(workspace, '.scratch', 'legacy'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'legacy', '.archive.json'), '{}', 'utf8')
+  const state = ledger(
+    request({ id: 'open-live', workspace, feature: 'live', task: 'live/01' }),
+    request({
+      id: 'accepted-deleted',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/01',
+      status: 'accepted',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted feature accepted history.',
+    }),
+    request({
+      id: 'rejected-legacy',
+      workspace,
+      feature: 'legacy',
+      task: 'legacy/01',
+      status: 'rejected',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Legacy archived rejected history.',
+    }),
+    request({
+      id: 'stale-deleted',
+      workspace,
+      feature: 'smoke',
+      task: 'smoke/02',
+      status: 'stale',
+      settledAt: '2026-12-29T00:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Deleted feature stale history.',
+    }),
+  )
+  const before = JSON.parse(JSON.stringify(state)) as RepairRequestState
+  const report = await readRepairReport({
+    tasks: {
+      async needYou() {
+        return { workspace, tasks: [] }
+      },
+    },
+    repairRequests: {
+      async read() {
+        return state
+      },
+    },
+  } as unknown as RepairReportDeps, { agent: {} as never })
+  assert.deepEqual(report.open.map(entry => entry.task), ['live/01'])
+  assert.equal(report.recent.accepted, undefined, 'no active accepted example is fabricated')
+  assert.equal(report.recent.rejected, undefined, 'no active rejected example is fabricated')
+  assert.equal(report.recent.stale, undefined, 'no active stale example is fabricated')
+  assert.deepEqual(state, before)
+  const text = renderRepairReport(report)
+  assert.match(text, /accepted: none recorded/u)
+  assert.match(text, /rejected: none recorded/u)
+  assert.match(text, /stale: none recorded/u)
+  assert.equal(text.includes('smoke/01'), false)
+  assert.equal(text.includes('legacy/01'), false)
+})
+
+test('the pure builder applies an explicit active feature set to open and settled requests', () => {
+  const report = buildRepairReport({
+    workspace: WORKSPACE,
+    tickets: [],
+    activeFeatures: new Set(['live']),
+    requests: [
+      request({ id: 'open-live', feature: 'live', task: 'live/01' }),
+      request({ id: 'open-gone', feature: 'smoke', task: 'smoke/01' }),
+      request({
+        id: 'accepted-gone',
+        feature: 'smoke',
+        task: 'smoke/02',
+        status: 'accepted',
+        settledAt: '2026-12-29T00:00:00.000Z',
+        settledBy: 'planning-session',
+      }),
+      request({
+        id: 'accepted-live',
+        feature: 'live',
+        task: 'live/02',
+        status: 'accepted',
+        settledAt: '2026-12-20T00:00:00.000Z',
+        settledBy: 'planning-session',
+      }),
+    ],
+  })
+  assert.deepEqual(report.open.map(entry => entry.task), ['live/01'])
+  assert.equal(report.recent.accepted?.task, 'live/02')
 })
 
 test('the packaged skill is human-only, in the Worker deny list and ships the read-only asset', () => {

@@ -232,6 +232,15 @@ async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms))
 }
 
+/** Real temp Workspace root; each named feature gets a live unarchived directory. */
+async function activeWorkspace(...features: string[]): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'planning-wakeup-live-'))
+  for (const feature of features) {
+    await mkdir(join(root, '.scratch', feature), { recursive: true })
+  }
+  return root
+}
+
 async function writeTicket(root: string, number = '01'): Promise<string> {
   const directory = join(root, '.scratch', 'demo', 'issues')
   await mkdir(directory, { recursive: true })
@@ -435,21 +444,23 @@ test('several events inside the debounce window merge into exactly one notificat
 })
 
 test('a card reports the state read at card-generation time, not the state captured when the event fired', async () => {
+  const root = await activeWorkspace('demo')
   const { wakeup, deliveries, rows, requests } = harness({
+    records: [{ root, planningSessionId: SESSION }],
     rows: [ticketRow('demo/01', 'blocked')],
-    requests: [requestRecord()],
+    requests: [requestRecord({ workspace: root })],
     // Long enough that only the explicit flush() below delivers the batch.
     debounceMs: 10_000,
   })
 
   // The events fire while the ticket is still blocked and the request is open.
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
 
   // Before the batch is flushed the ticket moves on and the request settles.
   // The event payload ("blocked") and the earlier open request are both stale.
   rows[0] = ticketRow('demo/01', 'needs-decision')
-  requests[0] = requestRecord({ status: 'accepted' })
+  requests[0] = requestRecord({ workspace: root, status: 'accepted' })
 
   const result = await wakeup.flush()
   assert.equal(deliveries.length, 1)
@@ -472,7 +483,7 @@ test('a card reports the state read at card-generation time, not the state captu
 
   // Re-delivering the same wake stays idempotent: a repeated event and an
   // unchanged scan neither send another card nor change the version.
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const repeated = await wakeup.flush()
   assert.deepEqual(repeated.delivered, [])
   assert.deepEqual((await wakeup.scan()).delivered, [])
@@ -483,7 +494,7 @@ test('a card reports the state read at card-generation time, not the state captu
   rows[0] = ticketRow('demo/01', 'blocked')
   const currentItems: PlanningWakeupItem[] = [{
     kind: 'ticket',
-    workspace: WORKSPACE,
+    workspace: root,
     feature: 'demo',
     task: 'demo/01',
     execution: 'blocked',
@@ -493,7 +504,7 @@ test('a card reports the state read at card-generation time, not the state captu
 
   // The next event again carries a stale payload (needs-decision); the new
   // card still reports the live blocked state and a fresh version.
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'needs-decision' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/01', execution: 'needs-decision' })
   await wakeup.flush()
   assert.equal(deliveries.length, 2)
   const next = deliveryCard(deliveries[1]!)
@@ -585,12 +596,14 @@ test('a wake keeps only the entries that still need a person and carries their l
 })
 
 test('settling the delivered entries sends nothing, and a newly blocked ticket is still delivered', async () => {
+  const root = await activeWorkspace('demo')
   const { wakeup, deliveries, rows, requests } = harness({
+    records: [{ root, planningSessionId: SESSION }],
     rows: [ticketRow('demo/01', 'blocked')],
-    requests: [requestRecord()],
+    requests: [requestRecord({ workspace: root })],
   })
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
   await wakeup.flush()
   assert.equal(deliveries.length, 1)
   assert.deepEqual(cardTickets(deliveryCard(deliveries[0]!)), [
@@ -604,15 +617,15 @@ test('settling the delivered entries sends nothing, and a newly blocked ticket i
   // request is accepted. A new scan over the same stale snapshot must stay
   // silent instead of re-delivering the old inventory.
   rows[0] = ticketRow('demo/01', 'done')
-  requests[0] = requestRecord({ status: 'accepted' })
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  requests[0] = requestRecord({ workspace: root, status: 'accepted' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const stale = await wakeup.flush()
   assert.deepEqual(stale.delivered, [])
   assert.equal(deliveries.length, 1, 'an all-stale wake is never delivered')
 
   // A genuinely new blocked ticket is a new inventory and is delivered alone.
   rows.push(ticketRow('demo/02', 'blocked'))
-  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'blocked' })
+  wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/02', execution: 'blocked' })
   const fresh = await wakeup.flush()
   assert.equal(deliveries.length, 2)
   assert.equal(fresh.delivered.length, 1)
@@ -679,13 +692,16 @@ test('a busy Domain Lead still receives the notification without interrupting th
 })
 
 test('an open repair request wakes the Domain Lead and a changed request count wakes it again', async () => {
-  const { wakeup, deliveries, requests } = harness()
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  const root = await activeWorkspace('demo')
+  const { wakeup, deliveries, requests } = harness({
+    records: [{ root, planningSessionId: SESSION }],
+  })
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
   await wakeup.flush()
   assert.equal(deliveries.length, 0, 'a request that is not in the ledger is an empty inventory')
 
-  requests.push(requestRecord())
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  requests.push(requestRecord({ workspace: root }))
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
   await wakeup.flush()
   assert.equal(deliveries.length, 1)
   const card = deliveryCard(deliveries[0]!)
@@ -697,18 +713,105 @@ test('an open repair request wakes the Domain Lead and a changed request count w
   assert.match(card.p, /1 open \(0 major, 1 routine\)/u)
 
   // Refreshing the same open request is not a new inventory.
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
   await wakeup.flush()
   assert.equal(deliveries.length, 1)
 
-  requests.push(requestRecord({ id: 'request-2', task: 'demo/02', risk: 'major', kind: 'authorization' }))
-  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-2' })
+  requests.push(requestRecord({ id: 'request-2', workspace: root, task: 'demo/02', risk: 'major', kind: 'authorization' }))
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-2' })
   await wakeup.flush()
   assert.equal(deliveries.length, 2, 'a new open request changes the request count and wakes again')
   const next = deliveryCard(deliveries[1]!)
   assert.match(next.p, /2 open repair request\(s\)/u)
   assert.match(next.p, /1 major, 1 routine/u)
   assert.deepEqual(cardRequests(next).map(request => request.i), ['request-1', 'request-2'])
+})
+
+test('archived and deleted feature requests never enter the wake inventory, action items or trigger a wake', async () => {
+  const root = await activeWorkspace()
+  const scratch = join(root, '.scratch')
+  // Cold-stored archive: marker stays in the live directory, content moved out.
+  await mkdir(join(scratch, 'cold'), { recursive: true })
+  await writeFile(join(scratch, 'cold', '.archive.json'), JSON.stringify({
+    archivedAt: '2026-12-30T00:00:00.000Z',
+    archivedBy: 'planning-session',
+    feature: 'cold',
+    workspace: root,
+  }), 'utf8')
+  await mkdir(join(scratch, 'archive', 'cold', 'issues'), { recursive: true })
+  // Legacy marker-only archive: marker sits beside still-live content.
+  await mkdir(join(scratch, 'legacy', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'legacy', '.archive.json'), JSON.stringify({ feature: 'legacy' }), 'utf8')
+  await writeFile(join(scratch, 'legacy', 'spec.md'), '# legacy spec\n', 'utf8')
+  // Deleted feature `smoke` has no live directory at all.
+  const requests = [
+    requestRecord({ id: 'open-cold', workspace: root, feature: 'cold', task: 'cold/01' }),
+    requestRecord({ id: 'open-legacy', workspace: root, feature: 'legacy', task: 'legacy/01' }),
+    requestRecord({ id: 'open-smoke', workspace: root, feature: 'smoke', task: 'smoke/01' }),
+  ]
+  const before = JSON.parse(JSON.stringify(requests)) as RepairRequest[]
+  const { wakeup, deliveries } = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    requests,
+  })
+
+  // Only archived / deleted open requests: nothing is delivered at all.
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'open-cold' })
+  const archivedOnly = await wakeup.flush()
+  assert.deepEqual(archivedOnly.delivered, [])
+  assert.deepEqual(deliveries, [], 'archived and deleted requests never trigger a wake')
+  assert.deepEqual(requests, before, 'the ledger records stay open and byte-for-byte unchanged')
+
+  // A genuinely active feature and its open request wake alone.
+  await mkdir(join(scratch, 'live'), { recursive: true })
+  requests.push(requestRecord({ id: 'open-live', workspace: root, feature: 'live', task: 'live/01' }))
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'open-live' })
+  const active = await wakeup.flush()
+  assert.equal(active.delivered.length, 1)
+  assert.equal(deliveries.length, 1)
+  assert.deepEqual(
+    active.delivered[0]!.items.map(item => item.kind === 'request' ? item.requestId : item.task),
+    ['open-live'],
+    'only the active feature request enters the inventory',
+  )
+  const card = deliveryCard(deliveries[0]!)
+  assert.deepEqual(cardRequests(card), [
+    { i: 'open-live', f: 'live', t: 'live/01', k: 'ticket', r: 'routine' },
+  ], 'archived and deleted requests stay out of the action items')
+  assert.match(card.p, /0 need_you ticket\(s\) and 1 open repair request\(s\)/u)
+  assert.match(card.p, /1 open \(0 major, 1 routine\)/u)
+
+  // Refreshing or recording an archived request leaves the active inventory
+  // unchanged and never delivers again.
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'open-cold' })
+  const repeated = await wakeup.flush()
+  assert.deepEqual(repeated.delivered, [])
+  assert.equal(deliveries.length, 1, 'an unchanged active inventory is not delivered twice')
+  requests.push(requestRecord({ id: 'open-cold-2', workspace: root, feature: 'cold', task: 'cold/02' }))
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'open-cold-2' })
+  const unchanged = await wakeup.flush()
+  assert.deepEqual(unchanged.delivered, [])
+  assert.equal(deliveries.length, 1, 'a new archived request does not look like a new inventory')
+
+  // A new active request still changes the inventory and wakes again with only active items.
+  requests.push(requestRecord({
+    id: 'open-live-2',
+    workspace: root,
+    feature: 'live',
+    task: 'live/02',
+    risk: 'major',
+    kind: 'authorization',
+  }))
+  wakeup.repairRequestRecorded({ workspace: root, requestId: 'open-live-2' })
+  const grew = await wakeup.flush()
+  assert.equal(grew.delivered.length, 1)
+  assert.equal(deliveries.length, 2, 'a new active request wakes again')
+  const next = deliveryCard(deliveries[1]!)
+  assert.deepEqual(cardRequests(next).map(request => request.i), ['open-live', 'open-live-2'])
+  assert.match(next.p, /2 open repair request\(s\)/u)
+  assert.match(next.p, /1 major, 1 routine/u)
+  assert.deepEqual(requests.slice(0, 3), before, 'archived and deleted ledger records were never rewritten')
+  wakeup.stop()
 })
 
 test('the startup scan re-delivers a Task that turned blocked while the Host was down', async () => {
