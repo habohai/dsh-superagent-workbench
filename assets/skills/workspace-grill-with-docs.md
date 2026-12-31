@@ -155,6 +155,19 @@ another question tool or question UI.
    - Write only those three sections. Leave `Problem Statement`, `Solution`,
      `User Stories`, `Implementation Decisions`, and `Testing Decisions` to
      `/workspace-to-spec` or the human.
+   - The spec header may already carry, or the human may explicitly give or
+     confirm, one optional single-line display title for notifications:
+     `**Display title:** <text>` at the top of the file (before the first
+     `##` section), in the user's own language and maintained by the Domain
+     Lead. It is display-only and is not one of the three grill sections or a
+     fixed field; when absent, notifications fall back to an event title with
+     the feature slug as a secondary identifier. Keep an existing line as
+     written; when the human has explicitly given or confirmed the name, you
+     may record only that name on that one header line. Otherwise never
+     invent, automatically generate or translate a title, and never add or
+     rewrite one in a historical spec just to backfill the convention;
+     omitting it is always valid. Apart from that optional line, this skill's
+     write scope stays limited to the sections and records named here.
    - Keep the Q&A in the conversation: write no transcript and no `grill.md`.
      An unresolved item carries only the question and the reason, never the
      conversation.
