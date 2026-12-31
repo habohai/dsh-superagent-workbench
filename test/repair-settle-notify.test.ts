@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
@@ -43,19 +46,19 @@ function planningAgent(): Agent {
 }
 
 /** Serialize the settle write the way `RepairRequestStore.run` does. */
-function settleDeps(state: RepairRequestState): WorkspaceRepairDeps {
+function settleDeps(state: RepairRequestState, workspaceRoot: string = WORKSPACE): WorkspaceRepairDeps {
   let tail: Promise<unknown> = Promise.resolve()
   return {
     tasks: {
       async needYou() {
-        return { workspace: WORKSPACE, tasks: [] }
+        return { workspace: workspaceRoot, tasks: [] }
       },
     },
     workspace: {
       async requireBoundMain() {
         return {
           workspace: {
-            root: WORKSPACE,
+            root: workspaceRoot,
             planningSessionId: PLANNING_SESSION,
           },
         }
@@ -100,29 +103,39 @@ test('settling writes the terminal Host state and sends no notification at all',
 })
 
 test('the settled request stays readable from Host state (read report and ledger)', async () => {
-  const state = ledger(request({ id: 'open-1' }))
-  const deps = settleDeps(state)
-  const settled = await settleWorkspaceRepairRequest(deps, {
-    agent: planningAgent(),
-    requestId: 'open-1',
-    status: 'rejected',
-    resolution: 'The proposed change contradicts the spec.',
-  })
+  // A real Workspace whose `.scratch/demo` is an active feature: the live
+  // directory exists and carries no `.archive.json` marker, so the read view
+  // must keep the settled request visible.
+  const workspace = await mkdtemp(join(tmpdir(), 'repair-settle-notify-'))
+  try {
+    await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
+    const state = ledger(request({ id: 'open-1', workspace }))
+    const deps = settleDeps(state, workspace)
+    const settled = await settleWorkspaceRepairRequest(deps, {
+      agent: planningAgent(),
+      requestId: 'open-1',
+      status: 'rejected',
+      resolution: 'The proposed change contradicts the spec.',
+    })
 
-  const report = await readRepairReport(deps, { agent: planningAgent() })
-  assert.equal(report.workspace, WORKSPACE)
-  assert.equal(report.open.length, 0, 'the terminal request is no longer an open request')
-  assert.equal(report.recent.rejected?.task, settled.task)
-  assert.equal(report.recent.rejected?.status, 'rejected')
-  assert.equal(report.recent.rejected?.resolution, 'The proposed change contradicts the spec.')
+    const report = await readRepairReport(deps, { agent: planningAgent() })
+    assert.equal(state.requests['open-1']?.workspace, workspace)
+    assert.equal(report.workspace, workspace)
+    assert.equal(report.open.length, 0, 'the terminal request is no longer an open request')
+    assert.equal(report.recent.rejected?.task, settled.task)
+    assert.equal(report.recent.rejected?.status, 'rejected')
+    assert.equal(report.recent.rejected?.resolution, 'The proposed change contradicts the spec.')
 
-  const rebuilt = buildRepairReport({
-    workspace: WORKSPACE,
-    tickets: [],
-    requests: Object.values(state.requests),
-  })
-  assert.equal(rebuilt.open.length, 0)
-  assert.equal(rebuilt.recent.rejected?.task, settled.task)
+    const rebuilt = buildRepairReport({
+      workspace,
+      tickets: [],
+      requests: Object.values(state.requests),
+    })
+    assert.equal(rebuilt.open.length, 0)
+    assert.equal(rebuilt.recent.rejected?.task, settled.task)
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
+  }
 })
 
 test('the pure informational settlement path cannot enter the shared actionable card queue', async () => {
