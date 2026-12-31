@@ -622,7 +622,7 @@ async function registerFakeGateway(calls) {
   }))
 }
 
-test('a detected orchestrator failure reaches lark-cli urgently as a plain template for all five kinds', async () => {
+test('a detected orchestrator failure reaches lark-cli urgently as a short human alert for all five kinds', async () => {
   const { workspace } = await createFeatureWorkspace('orchestrator-failed')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -642,13 +642,23 @@ test('a detected orchestrator failure reaches lark-cli urgently as a plain templ
       assert.equal(result.outcome, 'sent', `${kind} is sent immediately`)
     }
     assert.equal(calls.length, kinds.length)
+    const summaries = {
+      'launch-failed': 'The assistant could not be launched.',
+      'run-start-failed': 'The assistant launched, but this work could not begin.',
+      'model-error': 'The assistant hit a model error and could not continue.',
+      'report-missing': 'The assistant ended without returning a result, so this work did not finish.',
+      'contract-tag-missing': 'A repository for this work has no contract tag yet, so it cannot start automatically.',
+    }
     for (const [index, kind] of kinds.entries()) {
-      assert.equal(calls[index].title, '[Superagent orchestrator failed]')
+      assert.equal(calls[index].title, 'The automated work did not complete')
       assert.equal(calls[index].markdown.includes('demo'), false, 'the short alert names no feature directory')
-      assert.match(calls[index].markdown, new RegExp(`the orchestrator failed with ${kind}`))
-      assert.match(calls[index].markdown, /^\*\*What happened:\*\* /mu)
-      assert.match(calls[index].markdown, /^\*\*What you need to do:\*\* /mu)
+      assert.match(calls[index].markdown, new RegExp(`^\\*\\*What happened:\\*\\* ${summaries[kind].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'mu'),
+        `${kind}: the failure kind is mapped to one plain sentence`)
+      assert.match(calls[index].markdown, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
       assert.match(calls[index].markdown, /re-authorize or retry the run/u)
+      assert.equal(calls[index].markdown.includes(`the orchestrator failed with ${kind}`), false,
+        `${kind}: the raw failure message stays out of the post`)
+      assert.equal(calls[index].markdown.includes(kind), false, `${kind}: no raw kind token reaches the post`)
     }
     const replay = modules.events.detectNotificationEvents({
       workspace,
@@ -685,11 +695,16 @@ test('the coalescing window sends one message containing every event of one feat
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, '[Superagent progress summary] demo has 2 event(s)', 'the coalesced heading is the real post title')
-    assert.match(calls[0].markdown, /^- \[\*\*needs a human\*\*\] /mu, 'the event kind is a bold label')
-    assert.match(calls[0].markdown, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[0].markdown, /produced 2 event\(s\) inside the coalescing window/u)
+    assert.equal(calls[0].title, 'Recent progress', 'the coalesced heading is the human post title')
+    assert.match(calls[0].markdown, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
+    assert.match(calls[0].markdown, /^### Some items need your attention · requirement `demo`$/mu,
+      'the requirement heading is human and the slug stays a secondary identifier')
+    assert.match(calls[0].markdown, /^  - `02-draft` · Draft follow-up — draft: awaiting finalisation$/mu)
+    assert.match(calls[0].markdown, /^  - overall review findings \(cycle 3\)$/mu)
+    assert.match(calls[0].markdown, /^  - \*\*What you need to do:\*\* /mu)
     assert.match(calls[0].markdown, /02-draft/u)
+    assert.doesNotMatch(calls[0].markdown, /\[Superagent|event\(s\)|folded|coalescing window|feature demo|has 2 event/u,
+      'no raw prefix, counts or scheduling wording survive')
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
@@ -729,8 +744,14 @@ test('the token bucket folds the seventh message into one digest delivered on th
     const tick = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
     assert.equal(tick.digests.length, 1)
     assert.equal(calls.length, 7)
-    assert.match(calls[6].markdown, /folded into this single digest/u)
+    assert.equal(calls[6].title, 'Progress summary')
+    assert.match(calls[6].markdown, /^\*\*Needs your decision or action\*\*$/mu)
+    assert.match(calls[6].markdown, /^### Some items need your attention · requirement `bucket-6`$/mu)
+    assert.match(calls[6].markdown, /^  - `bucket-6-ticket` · bucket-6 ticket — needs-decision: waiting for your decision$/mu)
+    assert.match(calls[6].markdown, /^  - \*\*What you need to do:\*\* answer the open question in this chat/mu)
     assert.match(calls[6].markdown, /bucket-6-ticket/u)
+    assert.doesNotMatch(calls[6].markdown, /\[Superagent|folded|coalescing window|event\(s\)|feature bucket-6/u,
+      'the digest is human copy without scheduling jargon')
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -779,12 +800,16 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 2)
     assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
     assert.equal(calls[0].markdown.trimEnd().split('\n').length, 3, 'three result lines')
-    assert.match(calls[1].title, /^\[Superagent event digest\] /u, 'the digest heading is the real post title')
-    assert.match(calls[1].markdown, /^- \[\*\*needs a human\*\*\] /mu)
-    assert.match(calls[1].markdown, /^- \[\*\*orchestrator failed\*\*\] /mu)
-    assert.match(calls[1].markdown, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[1].markdown, /folded into this single digest/u)
-    assert.match(calls[1].markdown, /feature demo/u)
+    assert.equal(calls[1].title, 'Progress summary', 'the digest heading is the human post title')
+    assert.match(calls[1].markdown, /^\*\*Needs your decision or action\*\*$/mu)
+    assert.match(calls[1].markdown, /^### Choose the write scope · requirement `demo`$/mu)
+    assert.match(calls[1].markdown, /^- \*\*Choose the write scope\*\*$/mu)
+    assert.match(calls[1].markdown, /^  - \*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+    assert.match(calls[1].markdown, /^- \*\*The automated work did not complete\*\*$/mu)
+    assert.match(calls[1].markdown, /^  - \*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
+    assert.match(calls[1].markdown, /^  - \*\*What you need to do:\*\* Open "waiting for you"/mu)
+    assert.doesNotMatch(calls[1].markdown, /\[Superagent|needs a human|orchestrator failed|folded|feature demo|model-error|the orchestrator stopped/u,
+      'no raw template prefix, kind, technical reason or scheduling wording')
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -2074,8 +2099,8 @@ function pendingRunCompleted(pending) {
 
 /**
  * lark-cli invocations that sent a `run.completed` delivery message. Progress
- * `run.lifecycle` messages render with their fixed `[Superagent ...]` title and
- * are left to their own rules; deliveries carry the Domain Lead's written title.
+ * posts, summaries and digests now also carry human titles, so deliveries are
+ * identified by their fixed written-delivery line instead of a title prefix.
  */
 function deliveryInvocations(invocations) {
   return invocations.filter(invocation => {
@@ -2086,8 +2111,9 @@ function deliveryInvocations(invocations) {
     } catch {
       return false
     }
-    const title = payload?.zh_cn?.title
-    return typeof title === 'string' && !title.startsWith('[Superagent ')
+    const body = payload?.zh_cn?.content?.[0]?.[0]?.text
+    return typeof body === 'string'
+      && (body.includes('**What was delivered:**') || body.includes('**交付了什么：**'))
   })
 }
 
@@ -2590,10 +2616,14 @@ test('rate limiting retracts superseded findings, keeps the still-current cycle 
     let invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const digestPayload = JSON.parse(invocations[0].stdin)
-    assert.match(digestPayload.zh_cn.title, /^\[Superagent event digest\]/u)
+    assert.equal(digestPayload.zh_cn.title, 'Progress summary')
     const digestText = digestPayload.zh_cn.content[0][0].text
-    assert.match(digestText, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.match(digestText, /^\*\*Worth noting\*\*$/mu)
+    assert.match(digestText, /^### The overall review still has issues to address · requirement `demo`$/mu)
+    assert.match(digestText, /^  - \*\*What happened:\*\* The overall review \(cycle 4\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
+    assert.match(digestText, /^Nothing is needed from you right now\.$/mu)
     assert.doesNotMatch(digestText, /cycle 3/u, 'the retracted rate-limit findings snapshot is never sent')
+    assert.doesNotMatch(digestText, /\[Superagent|`findings`|review-findings|overall review \(cycle 4\) for this feature recorded findings/u)
 
     const later = await policy.tick({ now: dueAt + 2 * 60_000 })
     assert.equal(later.sent.length + later.digests.length, 0)
