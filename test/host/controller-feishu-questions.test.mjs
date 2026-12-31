@@ -53,6 +53,21 @@ const ASK_USER_PATCH = `
       name: '@deepseek-ai/dsh-tool-ask-user'
 `
 
+// dl-human-questions/05: the shipped Desktop/Web assembly mounts the bundled
+// api-remotes forwarder before this workbench plugin. This startup patch makes
+// the real forwarder register its `user-questions/request` listener first, so
+// the regression at the end of this file can distinguish a prepended bridge
+// from an appended one. The first Host above deliberately omits it because its
+// "ordinary DSH answerer" is a test-registered listener placed after the
+// forwarder would hold the waterfall.
+const ASK_USER_WITH_FORWARDER_PATCH = `
+- insert:
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+    - id: api-remotes
+      name: '@deepseek-ai/dsh-api-remotes'
+`
+
 let host
 let ctx
 let channel
@@ -305,8 +320,13 @@ function questionPayload() {
   }]
 }
 
-before(async () => {
-  host = await openRealHost({ extraPatch: ASK_USER_PATCH })
+async function bootQuestionHost(extraPatch) {
+  domainLeadHandle = undefined
+  controllerHandle = undefined
+  adapterDispose = undefined
+  gateCount = 0
+  waitingSteps.length = 0
+  host = await openRealHost({ extraPatch })
   ctx = host.ctx
 
   workspace = join(host.home, 'controller-feishu-question-workspace')
@@ -470,6 +490,10 @@ before(async () => {
   assert.ok(consumer, 'the Host provides the existing card callback consumer')
   await waitFor(() => channel.isReady(), 'the fake im.message.receive_v1 consumer ready marker')
   await waitFor(() => consumer.isReady(), 'the fake card.action.trigger consumer ready marker')
+}
+
+before(async () => {
+  await bootQuestionHost(ASK_USER_PATCH)
 })
 
 after(async () => {
@@ -1247,5 +1271,252 @@ test('real Host: bound p2p text answers an optionless DL decision as custom, the
     assert.equal((await cardPatches()).length, patchesBefore + 1, 'the late DSH answer does not patch again')
   } finally {
     off()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* dl-human-questions/05: registration order with the bundled forwarder        */
+/* -------------------------------------------------------------------------- */
+
+test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs ahead of the forwarder; Feishu-first answers the tool and cancels the native wait; DSH-first still patches by message_id; unmarked stays DSH-only; cancel/timeout settle both sides', async () => {
+  // This regression needs the shipped registration order, so finish the base
+  // Host used above and boot one whose startup patch already contains the real
+  // `@deepseek-ai/dsh-api-remotes` forwarder before the workbench plugin is
+  // mounted. With an appended (non-prepended) bridge, the forwarder would be
+  // outermost and would hold every `user-questions/request` without the bridge
+  // ever seeing it: the Feishu sends asserted below would all be zero.
+  try {
+    adapterDispose?.()
+  } catch {
+    // The Host may already be closed.
+  }
+  try {
+    await controllerHandle?.dispose()
+  } catch {
+    // The Host may already be closed.
+  }
+  try {
+    await domainLeadHandle?.dispose()
+  } catch {
+    // The Host may already be closed.
+  }
+  await host.close()
+  await bootQuestionHost(ASK_USER_WITH_FORWARDER_PATCH)
+
+  const gateway = ctx.get('typertGateway')
+  assert.ok(gateway, 'the real Host provides the typertGateway service')
+  const pendingRemoteEvents = () => [...gateway.pendingRemoteEvents.values()]
+    .map(({ frame }) => ({ event: frame.event, agentId: frame.agentId }))
+
+  // 1. Real registration order: the bridge is the prepended outermost
+  // listener, the bundled api-remotes forwarder registered at startup is next.
+  const hooks = ctx.events._hooks['user-questions/request'] || []
+  assert.deepEqual(hooks.map(hook => ({
+    fiber: hook.ctx?.fiber?.name,
+    prepend: hook.prepend ?? null,
+  })), [
+    { fiber: 'superagent-workbench', prepend: true },
+    { fiber: 'Include', prepend: null },
+  ], 'the prepended workbench bridge precedes the bundled forwarder registered before the plugin')
+  // Only the user-questions listener was prepended: approval/request keeps the
+  // real api-remotes order observed before this change.
+  const approvalHooks = ctx.events._hooks['approval/request'] || []
+  assert.deepEqual(approvalHooks.map(hook => ({
+    fiber: hook.ctx?.fiber?.name,
+    prepend: hook.prepend ?? null,
+  })), [
+    { fiber: 'Include', prepend: null },
+    { fiber: 'superagent-workbench', prepend: null },
+  ], 'approval/request order is unchanged and was not prepended')
+  assert.deepEqual(pendingRemoteEvents(), [], 'no native question is pending before the test asks')
+
+  // 2. Feishu-first on a marked DL decision with the real forwarder present.
+  {
+    const id = 'dl-forwarder-feishu-first'
+    const text = 'Finalise the DL forwarder-order requirement?'
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Finalise the plan?',
+      options: [{ label: 'Finalise' }, { label: 'Revise' }],
+    }], await ensureDomainLeadHandle())
+
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1,
+      'the marked DL Feishu card while the bundled forwarder is present')
+    const card = JSON.parse((await dlDecisionCardSends(text)).at(-1).stdin)
+    const buttons = cardButtons(card)
+    assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+
+    // The same request is simultaneously held by the real Gateway as one
+    // pending native Remote event forwarded from the bundled forwarder.
+    await waitFor(() => pendingRemoteEvents().length === 1, 'the real Gateway pending native Remote event')
+    assert.deepEqual(pendingRemoteEvents(), [{ event: 'user-questions/request', agentId: DOMAIN_LEAD_SESSION }],
+      'the marked DL question is forwarded to native DSH while Feishu also shows it')
+
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[1], 'evt-dl-host-forwarder-feishu-first'))
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['Revise'] }] },
+      'the DL ask_user_question tool returns the Feishu-selected answer through the real forwarder chain')
+    await waitFor(() => pendingRemoteEvents().length === 0,
+      'the Gateway native Remote event to be cancelled after the Feishu-first answer')
+
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the Feishu card patch after the Feishu-first answer')
+    const patch = (await cardPatches()).at(-1)
+    assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
+    const settledButtons = cardButtons(patchedCard(patch))
+    assert.equal(settledButtons.every(button => button.disabled === true), true)
+    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
+    assert.match(JSON.stringify(patchedCard(patch)), /Answered in Feishu/u)
+
+    // Duplicate / late Feishu callbacks, and no native answerer remains: the
+    // Gateway already cancelled and dropped the forwarded pending event.
+    const patchesAfter = (await cardPatches()).length
+    const sendsAfter = (await dlDecisionCardSends(text)).length
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[0], 'evt-dl-host-forwarder-feishu-first'))
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[0], 'evt-dl-host-forwarder-feishu-first-dup'))
+    await pause(300)
+    assert.equal((await cardPatches()).length, patchesAfter, 'duplicate callbacks send no second patch')
+    assert.equal((await dlDecisionCardSends(text)).length, sendsAfter, 'duplicate callbacks send no second card')
+    assert.deepEqual(pendingRemoteEvents(), [], 'no native pending question remains answerable after Feishu-first settlement')
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['Revise'] }] },
+      'the first, Feishu answer remains the recorded tool result')
+  }
+
+  // 3. DSH-first with the real forwarder: a real Gateway result settlement
+  // reaches the DL tool and the Feishu card is patched disabled by message_id.
+  {
+    const id = 'dl-forwarder-dsh-first'
+    const text = 'Finalise the DL forwarder DSH-first requirement?'
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Finalise the plan?',
+      options: [{ label: 'Finalise' }, { label: 'Revise' }],
+    }], await ensureDomainLeadHandle())
+
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1,
+      'the marked DL Feishu card for the DSH-first case')
+    const card = JSON.parse((await dlDecisionCardSends(text)).at(-1).stdin)
+    const buttons = cardButtons(card)
+    await waitFor(() => pendingRemoteEvents().length === 1, 'the forwarded native question for the DSH-first case')
+    const pending = pendingRemoteEvents().length === 1 ? [...gateway.pendingRemoteEvents.values()][0] : undefined
+    assert.ok(pending, 'the real Gateway holds the forwarded question')
+    // Settle the forwarded Remote event with the answer a real DSH client
+    // would return (Gateway settlement of the native waterfall).
+    gateway.settleRemoteEvent(pending, { kind: 'result', value: { answers: [{ id, selected: ['Finalise'] }] } })
+
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['Finalise'] }] },
+      'the DL ask_user_question tool returns the DSH-selected answer')
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1,
+      'the Feishu card patch after the DSH-first answer with the real forwarder')
+    const patch = (await cardPatches()).at(-1)
+    assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
+    const settled = patchedCard(patch)
+    const settledButtons = cardButtons(settled)
+    assert.equal(settledButtons.every(button => button.disabled === true), true)
+    assert.deepEqual(settledButtons.map(button => button.text.content), ['✓ Finalise', 'Revise'])
+    assert.match(JSON.stringify(settled), /Answered in DSH/u)
+    await waitFor(() => pendingRemoteEvents().length === 0, 'no native pending event after the DSH-first answer')
+
+    // A late Feishu click after DSH settled changes nothing.
+    const patchesAfter = (await cardPatches()).length
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[1], 'evt-dl-host-forwarder-dsh-first-late'))
+    await pause(300)
+    assert.equal((await cardPatches()).length, patchesAfter, 'a late Feishu click after DSH settled sends no second patch')
+  }
+
+  // 4. An unmarked DL clarification is forwarded natively only: no Feishu
+  // card and no patch, and the native Gateway answer still reaches the tool.
+  {
+    const id = 'dl-forwarder-unmarked'
+    const text = 'Which clarification tone should the DL use with the real forwarder?'
+    const sendsBefore = (await cardSends()).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: 'Clarification',
+      options: [{ label: 'Plain' }, { label: 'Detailed' }],
+    }], await ensureDomainLeadHandle())
+    await waitFor(() => pendingRemoteEvents().length === 1, 'the real Gateway pending event for the unmarked question')
+    assert.deepEqual(pendingRemoteEvents(), [{ event: 'user-questions/request', agentId: DOMAIN_LEAD_SESSION }])
+    await pause(250)
+    assert.equal((await cardSends()).length, sendsBefore, 'an unmarked DL question sends no Feishu card even with the real forwarder present')
+    assert.equal((await cardPatches()).length, patchesBefore, 'an unmarked DL question sends no Feishu card update')
+    const pending = [...gateway.pendingRemoteEvents.values()][0]
+    assert.ok(pending)
+    gateway.settleRemoteEvent(pending, { kind: 'result', value: { answers: [{ id, selected: ['Plain'] }] } })
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['Plain'] }] },
+      'the unmarked question is answered only through native DSH')
+    assert.deepEqual(pendingRemoteEvents(), [])
+    assert.equal((await cardSends()).length, sendsBefore)
+    assert.equal((await cardPatches()).length, patchesBefore)
+  }
+
+  // 5. Cancellation of the original request withdraws the native wait and
+  // expires the Feishu card with disabled controls.
+  {
+    const id = 'dl-forwarder-cancel'
+    const text = 'Probe cancel with the real forwarder?'
+    const patchesBefore = (await cardPatches()).length
+    const controller = new AbortController()
+    const asked = ctx.userQuestions.ask({
+      agent: (await ensureDomainLeadHandle()).agent,
+      signal: controller.signal,
+      questions: [{
+        id,
+        question: text,
+        header: '[DL-DECISION] Finalise the plan?',
+        options: [{ label: 'Finalise' }, { label: 'Revise' }],
+      }],
+    }).then(value => ({ ok: true, value }), error => ({ ok: false, name: error?.name, code: error?.code }))
+    await waitFor(async () => (await dlDecisionCardSends(text)).length >= 1, 'the Feishu card for the cancel case')
+    await waitFor(() => pendingRemoteEvents().length === 1, 'the forwarded native question for the cancel case')
+    controller.abort(new Error('probe cancel'))
+    const settled = await asked
+    assert.equal(settled.ok, false)
+    assert.equal(settled.code, 'ASK_ABORTED')
+    await waitFor(() => pendingRemoteEvents().length === 0, 'the Gateway pending event to be cancelled on original abort')
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the expired Feishu patch on original abort')
+    const expired = patchedCard((await cardPatches()).at(-1))
+    assert.equal(cardButtons(expired).every(button => button.disabled === true), true)
+    assert.match(JSON.stringify(expired), /Expired/u)
+    assert.equal(JSON.stringify(expired).includes('✓'), false)
+  }
+
+  // 6. Host timeout of the original request settles both sides the same way.
+  {
+    const id = 'dl-forwarder-timeout'
+    const text = 'Probe timeout with the real forwarder?'
+    const patchesBefore = (await cardPatches()).length
+    const asked = ctx.userQuestions.ask({
+      agent: (await ensureDomainLeadHandle()).agent,
+      timeoutMs: 400,
+      questions: [{
+        id,
+        question: text,
+        header: '[DL-DECISION] Finalise the plan?',
+        options: [{ label: 'Finalise' }, { label: 'Revise' }],
+      }],
+    }).then(value => ({ ok: true, value }), error => ({ ok: false, name: error?.name, code: error?.code }))
+    await waitFor(async () => (await dlDecisionCardSends(text)).length >= 1, 'the Feishu card for the timeout case')
+    await waitFor(() => pendingRemoteEvents().length === 1, 'the forwarded native question for the timeout case')
+    const settled = await asked
+    assert.equal(settled.ok, false)
+    assert.equal(settled.code, 'ASK_TIMED_OUT')
+    await waitFor(() => pendingRemoteEvents().length === 0, 'the Gateway pending event to be cancelled on timeout')
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the expired Feishu patch on timeout')
+    const expired = patchedCard((await cardPatches()).at(-1))
+    assert.equal(cardButtons(expired).every(button => button.disabled === true), true)
+    assert.match(JSON.stringify(expired), /Expired/u)
   }
 })

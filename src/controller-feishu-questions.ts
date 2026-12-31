@@ -1431,10 +1431,18 @@ export function createControllerFeishuQuestionBridge(
   /**
    * Show the same Domain Lead decision in both entries. `next()` starts the
    * ordinary DSH answerers first; the downstream request signal is extended
-   * with a bridge-owned cancellation signal so a Feishu-first answer cancels
-   * the live DSH client waterfall (the native card closes and the tool row
-   * shows the recorded answer). The first settlement wins and is idempotent;
-   * the Feishu card is patched by message_id to a disabled settled state.
+   * with a bridge-owned cancellation signal so a Feishu-first answer aborts
+   * the downstream wait (a caller that observes that signal - such as the
+   * bundled client contract - withdraws its card and rejects late answers).
+   * This mechanism only runs when this bridge is reached before any
+   * exclusive answerer. dl-human-questions/05 observed that the bundled
+   * `@deepseek-ai/dsh-api-remotes` forwarder is registered earlier in the
+   * shipped Desktop/Web profile and consumes the request first; the plugin
+   * therefore registers its `user-questions/request` listener with Cordis
+   * `{ prepend: true }`, which puts this bridge outermost so it wraps the
+   * signal before calling `next()` into the real forwarder (or any other
+   * answerer). The first settlement wins and is idempotent; the Feishu card
+   * is patched by message_id to a disabled settled state.
    */
   async function handleDomainLeadDual(
     request: ControllerFeishuQuestionRequest,
@@ -1626,8 +1634,9 @@ export function createControllerFeishuQuestionBridge(
       }
       if (settled.kind === 'dsh') return settled.answer
       if (settled.kind === 'expired' || settled.kind === 'dsh-error') {
-        // A disposed bridge or a cancelled/timed-out request also withdraws
-        // the live native question from any connected DSH client.
+        // A disposed bridge or a cancelled/timed-out request also aborts the
+        // downstream wait (observed by the bundled client contract as a
+        // withdrawn card; reachability caveat on handleDomainLeadDual).
         dshCancel.abort(settled.error)
         throw settled.error
       }
