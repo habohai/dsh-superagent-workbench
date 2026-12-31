@@ -851,11 +851,14 @@ test('an authorization request is one immediate message and is deduped by id and
 
 function lifecycleEvent(
   workspace: string,
-  phase: 'started' | 'completed' | 'stopped' | 'needs-decision',
-  overrides: { grantId?: string; feature?: string } = {},
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
+  overrides: { grantId?: string; feature?: string; cycle?: number } = {},
 ): NotifyEvent {
   const grantId = overrides.grantId ?? 'grant-run-1'
-  const key = `run-lifecycle:grant:${grantId}:${phase}`
+  const cycle = overrides.cycle ?? 3
+  const key = phase === 'findings'
+    ? `run-lifecycle:review:findings:cycle-${cycle}`
+    : `run-lifecycle:grant:${grantId}:${phase}`
   return {
     kind: 'run.lifecycle',
     workspace,
@@ -865,6 +868,7 @@ function lifecycleEvent(
     tickets: [],
     lifecycle: {
       phase,
+      ...(phase === 'findings' ? { cycle } : {}),
       ...(phase === 'stopped' || phase === 'needs-decision'
         ? { stopReason: 'no-progressable-work', detail: 'the last ticket needs the Domain Lead' }
         : {}),
@@ -950,6 +954,35 @@ test('run.lifecycle stopped and needs-decision are interrupts sent immediately w
     } finally {
       await h.close()
     }
+  }
+})
+
+test('a findings lifecycle interrupt is sent at once without a card; a new findings cycle sends again while the same one is deduped', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const first = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
+    assert.equal(first.outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.deepEqual((await h.store.read()).pending, [], 'the findings interrupt never enters a coalescing window')
+    assert.match(h.sent[0]!.text, /overall review findings/u)
+    assert.match(h.sent[0]!.text, /cycle 3/u)
+    assert.match(h.sent[0]!.text, /Domain Lead is handling/u)
+    assert.match(h.sent[0]!.text, /decision card/u)
+    assert.equal(h.sent[0]!.card, undefined, 'the findings interrupt is a plain post with no card or buttons')
+    assert.doesNotMatch(h.sent[0]!.text, /"tag":|"type": "button"|"behaviors"/u)
+
+    const repeated = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
+    assert.equal(repeated.outcome, 'suppressed', 'the same findings cycle is never sent twice')
+    assert.equal(h.sent.length, 1)
+
+    const next = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
+    assert.equal(next.outcome, 'sent', 'a new findings cycle is a new interrupt')
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1]!.text, /cycle 4/u)
+    assert.deepEqual((await h.store.read()).pending, [])
+  } finally {
+    await h.close()
   }
 })
 

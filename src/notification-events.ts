@@ -10,7 +10,6 @@
  * - `blocked` / `failed` tickets (a failed Worker report is the Domain Lead's
  *   retry decision, not a human decision),
  * - unfinalised `draft` tickets,
- * - overall-review `findings`,
  * - a `dispatch-failed` run,
  * - a post-integration verification failure (including the second and later
  *   failures of one streak),
@@ -40,6 +39,27 @@
  * written block's `version`; a routine request, a settled request and a major
  * request without a complete written block produce nothing, and the technical
  * fields (`phenomenon` / `evidence`) are never rendered.
+ *
+ * A new overall-review `findings` conclusion is an interrupt notice on the
+ * same `run.lifecycle` kind (feishu-human-loop/02), never a new event kind and
+ * never a `run.needs-human` card. It is its own lifecycle phase, `findings`,
+ * whose stable dedupe identity is the recorded review cycle:
+ * `run-lifecycle:review:findings:cycle-<cycle>`. The latest recorded review is
+ * the only authority: a `pass` (delivered by `run.completed`) or a findings
+ * record superseded by a newer pass never produces a findings event, and a
+ * repeated observation or Host restart re-derives the same version so the
+ * existing `needsSend`/`markSent` dedupe keeps it silent while a newer findings
+ * cycle notifies once more. One observation produces at most one interrupt:
+ * when the run stopped because of those same findings
+ * (`needs-decision` / `review-findings`), the findings notice is the one
+ * message and the generic stop milestone is not added; when the run stopped
+ * for another reason the single interrupt carries that stop fact alongside
+ * the findings conclusion and keeps a version per `(findings cycle, run stop)`
+ * so every other stop covered by 01 still notifies. An open
+ * `run.orchestrator-failed` record already expresses the interrupt and keeps
+ * its short alert as the only message, exactly as it suppresses the generic
+ * terminal milestone; a `run.completed` delivery stays the only terminal
+ * message of a pass.
  *
  * `run.completed` is a delivery result, not a progress report
  * (human-friendly-notifications/04). It is detected only when the overall
@@ -135,7 +155,11 @@ export interface NotificationRunState {
 /** The recorded overall review facts detection reads. */
 export interface NotificationReviewState {
   verdict: 'pass' | 'findings'
-  /** Review cycle number, used as the `run.completed` state version. */
+  /**
+   * Review cycle number: the stable anchor of the `run.completed` state
+   * version for a pass and of the `run.lifecycle` findings interrupt version
+   * for a findings conclusion.
+   */
   cycle?: number
   /**
    * Task ids the review covered. When present, the pass only counts for the
@@ -346,23 +370,44 @@ export interface NotifyEventOrchestratorFailureFact {
   orchestrator?: string
 }
 
-/** The phases of the key run milestone carried by a `run.lifecycle` event. */
-export type RunLifecyclePhase = 'started' | 'completed' | 'stopped' | 'needs-decision'
+/**
+ * The phases of the key run milestone carried by a `run.lifecycle` event.
+ *
+ * `findings` is the overall-review findings interrupt (feishu-human-loop/02),
+ * carried by the same kind so it reuses the same immediate send path, quiet
+ * hours and dedupe without adding an event kind.
+ */
+export type RunLifecyclePhase = 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings'
 
 /**
  * The run facts carried by a `run.lifecycle` event.
  *
  * `started` and `completed` are pure progress: they take the existing quiet
- * hours / coalescing window / dedupe / rate-limit path. `stopped` and
- * `needs-decision` are interrupt notices: they take the existing immediate
- * path (still subject to quiet-hours `allow`) and carry no buttons.
+ * hours / coalescing window / dedupe / rate-limit path. `stopped`,
+ * `needs-decision` and `findings` are interrupt notices: they take the
+ * existing immediate path (still subject to quiet-hours `allow`) and carry no
+ * buttons. `findings` additionally carries the review cycle that anchors its
+ * dedupe identity; when the same observation also stopped the run for another
+ * reason, `stopReason` / `detail` carry that stop fact in the same one message.
  */
 export interface NotifyEventRunLifecycleFact {
   phase: RunLifecyclePhase
-  /** Why the run stopped or needs a decision, when the record recorded one. */
+  /** Review cycle of the findings conclusion. Present on a `findings` interrupt. */
+  cycle?: number
+  /**
+   * Why the run stopped or needs a decision, when the record recorded one.
+   * On a `findings` interrupt this is present only when the run also stopped
+   * for a different reason than those findings.
+   */
   stopReason?: string
   /** Readable stop detail, when the record recorded one. */
   detail?: string
+}
+
+/** The recorded overall review a `findings` interrupt is derived from. */
+interface FindingsReviewFact {
+  verdict: 'findings'
+  cycle?: number
 }
 
 /** One detected notification event, ready for rendering and dedupe. */
@@ -516,11 +561,10 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   if (completed !== undefined) events.push(completed)
   const orchestratorFailed = detectOrchestratorFailed(normalized)
   if (orchestratorFailed !== undefined) events.push(orchestratorFailed)
-  const lifecycle = detectRunLifecycle(normalized, {
+  events.push(...detectRunLifecycle(normalized, {
     completedExpressed: completed !== undefined,
     orchestratorFailureExpressed: orchestratorFailed !== undefined,
-  })
-  if (lifecycle !== undefined) events.push(lifecycle)
+  }))
   return events
 }
 
@@ -736,55 +780,157 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
 const RUN_LIFECYCLE_WAITING_STATUSES: readonly string[] = ['waiting-integration', 'waiting-review']
 
 /**
- * Detect the key run milestone notification (feishu-human-loop/01).
+ * Detect the key run milestone notifications (feishu-human-loop/01) and the
+ * overall-review findings interrupt carried on the same kind
+ * (feishu-human-loop/02).
  *
- * The state version is anchored to the run's stable identity, `grantId` first
+ * The run's state version is anchored to its stable identity, `grantId` first
  * and `startedAt` for legacy records that only have the latter. A record with
- * neither identity is ignored: a legacy record without enough fields must
- * never crash detection or invent a run to notify about. The waiting states
- * produce nothing, and a terminal already expressed by `run.completed` or
- * `run.orchestrator-failed` is left to those notices instead of duplicating it
- * with the generic end notice.
+ * neither identity is ignored for run milestones: a legacy record without
+ * enough fields must never crash detection or invent a run to notify about.
+ * The waiting states produce nothing for the run itself, and a terminal
+ * already expressed by `run.completed` or `run.orchestrator-failed` is left to
+ * those notices instead of duplicating it with the generic end notice.
+ *
+ * A recorded findings verdict contributes the `findings` interrupt regardless
+ * of the run record (the review conclusion is its own authoritative fact).
+ * When a run milestone and the findings interrupt fall on the same observation
+ * they still produce at most one interrupt: the findings notice absorbs the
+ * same-fact `needs-decision` / `review-findings` stop, or carries another stop
+ * reason in the same message under a version that also names that stop so a
+ * later, different stop is never suppressed. Pure-progress milestones
+ * (`started` / `completed`) are not interrupts and remain alongside it.
  */
 function detectRunLifecycle(
   observation: NotificationObservation,
   expressed: { completedExpressed: boolean; orchestratorFailureExpressed: boolean },
-): NotifyEvent | undefined {
+): NotifyEvent[] {
+  const review = observation.review
+  // The latest recorded review is the only authority. A pass is delivery
+  // (`run.completed`), never findings, and no findings interrupt is added when
+  // a terminal already has its own notice.
+  const findings: FindingsReviewFact | undefined = review !== undefined
+    && review.verdict === 'findings'
+    && !expressed.completedExpressed
+    && !expressed.orchestratorFailureExpressed
+    ? review as FindingsReviewFact
+    : undefined
+  const findingsOnly = (): NotifyEvent[] => findings === undefined
+    ? []
+    : [findingsInterrupt(observation, findings)]
+
   const run = observation.run
-  if (run === undefined) return undefined
+  if (run === undefined) return findingsOnly()
   const status = typeof run.status === 'string' ? run.status.trim() : ''
-  if (status === '') return undefined
+  if (status === '') return findingsOnly()
   const grantId = typeof run.grantId === 'string' ? run.grantId.trim() : ''
   const startedAt = typeof run.startedAt === 'string' ? run.startedAt.trim() : ''
   const identity = grantId !== ''
     ? `grant:${grantId}`
     : (startedAt !== '' ? `started:${startedAt}` : '')
-  if (identity === '') return undefined
-  let phase: RunLifecyclePhase
-  if (status === 'running') {
-    phase = 'started'
-  } else if (RUN_LIFECYCLE_WAITING_STATUSES.includes(status)) {
-    return undefined
-  } else if (status === 'completed' || status === 'stopped' || status === 'needs-decision') {
-    if (expressed.completedExpressed || expressed.orchestratorFailureExpressed) return undefined
-    phase = status
-  } else {
-    return undefined
-  }
   const stopReason = typeof run.stopReason === 'string' ? run.stopReason.trim() : ''
   const detail = typeof run.stopMessage === 'string' ? run.stopMessage.trim() : ''
+
+  if (status === 'running') {
+    // Pure progress is not an interrupt: a recovered run still announces its
+    // start while a new findings cycle (if any) keeps its own interrupt slot.
+    return identity === ''
+      ? findingsOnly()
+      : [...findingsOnly(), runMilestone(observation, identity, 'started', stopReason, detail)]
+  }
+  if (RUN_LIFECYCLE_WAITING_STATUSES.includes(status)) return findingsOnly()
+  if (status !== 'completed' && status !== 'stopped' && status !== 'needs-decision') return findingsOnly()
+
+  if (expressed.completedExpressed || expressed.orchestratorFailureExpressed) return findingsOnly()
+
+  if (findings !== undefined) {
+    if (status === 'completed') {
+      // A terminal progress milestone is not the interrupt: keep both facts.
+      return identity === ''
+        ? [findingsInterrupt(observation, findings)]
+        : [
+          findingsInterrupt(observation, findings),
+          runMilestone(observation, identity, 'completed', stopReason, detail),
+        ]
+    }
+    if (stopReason === 'review-findings') {
+      // The run stopped because of these very findings: one findings notice
+      // carries the fact instead of also sending the generic stop milestone.
+      return [findingsInterrupt(observation, findings)]
+    }
+    // The run stopped for another reason in the same observation: still only
+    // one interrupt message, which names the findings conclusion plus that
+    // stop fact. Its version also names the run stop, so the findings cycle
+    // alone never swallows another stop's coverage.
+    return [findingsInterrupt(observation, findings, identity === ''
+      ? { stopReason, detail }
+      : { stopIdentity: `${identity}:${status}`, stopReason, detail })]
+  }
+
+  if (identity === '') return []
+  return [runMilestone(observation, identity, status, stopReason, detail)]
+}
+
+/** One plain `run.lifecycle` milestone of a run, with its stop facts when any. */
+function runMilestone(
+  observation: NotificationObservation,
+  identity: string,
+  phase: RunLifecyclePhase,
+  stopReason: string,
+  detail: string,
+): NotifyEvent {
+  // Every run milestone is its own dedupe item: a start notice and a terminal
+  // notice of the same run must never overwrite each other's sent version
+  // when the buffered progress notice leaves after the immediate interrupt.
+  const version = `run-lifecycle:${identity}:${phase}`
   return {
     kind: 'run.lifecycle',
     workspace: observation.workspace,
     feature: observation.feature,
-    // Every run milestone is its own dedupe item: a start notice and a terminal
-    // notice of the same run must never overwrite each other's sent version
-    // when the buffered progress notice leaves after the immediate interrupt.
-    stateVersion: `run-lifecycle:${identity}:${phase}`,
-    itemKey: `run-lifecycle:${identity}:${phase}`,
+    stateVersion: version,
+    itemKey: version,
     tickets: [],
     lifecycle: {
       phase,
+      ...(stopReason === '' ? {} : { stopReason }),
+      ...(detail === '' ? {} : { detail }),
+    },
+  }
+}
+
+/**
+ * The one interrupt for a recorded overall-review findings conclusion.
+ *
+ * Its stable identity is the review cycle, so repeating the observation, a
+ * Host restart or re-reading the same record keeps the same version while a
+ * new findings cycle gets a new one. When the same observation also stopped
+ * the run for a different reason, that stop fact travels in the same event
+ * and the version also names the run stop: one interrupt for this
+ * observation, and no other stop of 01 is ever folded away or deduped under
+ * the findings cycle alone.
+ */
+function findingsInterrupt(
+  observation: NotificationObservation,
+  review: FindingsReviewFact,
+  stop?: { stopIdentity?: string; stopReason: string; detail: string },
+): NotifyEvent {
+  const cycle = typeof review.cycle === 'number' && Number.isFinite(review.cycle)
+    ? review.cycle
+    : undefined
+  const base = `run-lifecycle:review:findings${cycle === undefined ? '' : `:cycle-${cycle}`}`
+  const version = stop?.stopIdentity === undefined ? base : `${base}:stop:${stop.stopIdentity}`
+  const stopReason = stop?.stopReason ?? ''
+  const detail = stop?.detail ?? ''
+  return {
+    kind: 'run.lifecycle',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion: version,
+    itemKey: version,
+    tickets: [],
+    lifecycle: {
+      phase: 'findings',
+      ...(cycle === undefined ? {} : { cycle }),
       ...(stopReason === '' ? {} : { stopReason }),
       ...(detail === '' ? {} : { detail }),
     },

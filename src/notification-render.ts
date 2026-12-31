@@ -28,7 +28,11 @@
  * progress notice for a started / completed run, or an interrupt notice for a
  * stopped / needs-decision run that says what happened, that the Domain Lead
  * is handling it and that a decision card follows when a human decision is
- * needed.
+ * needed. Its `findings` phase (feishu-human-loop/02) is the same plain,
+ * button-less interrupt for a new overall-review findings conclusion: what
+ * happened (the review recorded findings, with the cycle when known), that the
+ * Domain Lead is handling it first and that a context-rich decision card
+ * follows only when a person's decision is needed.
  *
  * A `run.needs-human` event is Feishu Markdown with a one-screen summary
  * (needs-human-notifications/04):
@@ -408,7 +412,8 @@ export function renderRunLifecycleNotification(event: NotifyEvent, language: Hos
     )
   }
   const phase = event.lifecycle?.phase
-  if (phase !== 'started' && phase !== 'completed' && phase !== 'stopped' && phase !== 'needs-decision') {
+  if (phase !== 'started' && phase !== 'completed' && phase !== 'stopped' && phase !== 'needs-decision'
+    && phase !== 'findings') {
     throw new TypeError(
       `superagent-workbench: cannot render the run.lifecycle phase ${JSON.stringify(phase)}.`,
     )
@@ -433,6 +438,26 @@ export function renderRunLifecycleNotification(event: NotifyEvent, language: Hos
     lines.push(zh
       ? '**DL 正在处理：** 领域主责（DL）会继续收尾并给出交付说明；需要你拍板时会另发带前因后果的决策卡。'
       : '**The Domain Lead is handling it:** the Domain Lead is wrapping up and will provide the delivery note; if your decision is needed, a separate decision card with the context will follow.')
+  } else if (phase === 'findings') {
+    // The overall-review findings interrupt (feishu-human-loop/02): what
+    // happened is the review conclusion (with the cycle when known), then the
+    // same promise as every interrupt — the Domain Lead handles it first and a
+    // context-rich decision card follows only when a person must decide.
+    const cycle = event.lifecycle?.cycle
+    const cycleLabel = cycle === undefined
+      ? ''
+      : (zh ? `（第 ${cycle} 轮）` : ` (cycle ${cycle})`)
+    const stopContext = stopReason === '' && detail === ''
+      ? ''
+      : (zh
+        ? `另外，这次 run 也已经停住${stopReason === '' ? '' : `（原因：\`${stopReason}\`）`}${detail === '' ? '。' : `：${detail}。`}`
+        : ` The run also stopped for another reason${stopReason === '' ? '' : ` (reason: \`${stopReason}\`)`}${detail === '' ? '.' : `: ${detail}.`}`)
+    lines.push(zh
+      ? `**发生了什么：** feature \`${feature}\` 的整体评审${cycleLabel}结论为 findings，还有问题需要处理，这次 run 还不能交付。${stopContext}`
+      : `**What happened:** the overall review${cycleLabel} for feature \`${feature}\` recorded findings: there are still issues to address, so this run cannot be delivered yet.${stopContext}`)
+    lines.push(zh
+      ? '**DL 正在处理：** 领域主责（DL）会先处理这些 findings（改票、补票或安排返工）；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
+      : '**The Domain Lead is handling it:** the Domain Lead is looking into these findings first (editing or adding tickets, or arranging the rework); if your decision is needed, a separate decision card with the context will follow.')
   } else {
     const label = phase === 'needs-decision'
       ? (zh ? '停在待决定状态（`needs-decision`）' : 'stopped at `needs-decision`')
@@ -1004,6 +1029,7 @@ function lifecycleKindLabel(phase: string | undefined, language: HostLanguage): 
     case 'completed': return zh ? 'run 完成' : 'run completed'
     case 'stopped': return zh ? 'run 停住' : 'run stopped'
     case 'needs-decision': return zh ? 'run 待决定' : 'run needs a decision'
+    case 'findings': return zh ? '整体评审 findings' : 'overall review findings'
     default: return zh ? 'run 进展' : 'run update'
   }
 }
@@ -1221,6 +1247,18 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
     if (phase === 'completed') {
       return zh ? '该 feature 的 run 已经完成。' : 'the run for this feature has completed.'
     }
+    if (phase === 'findings') {
+      const cycle = event.lifecycle?.cycle
+      const scope = cycle === undefined
+        ? (zh ? '整体评审' : 'the overall review')
+        : (zh ? `整体评审（第 ${cycle} 轮）` : `the overall review (cycle ${cycle})`)
+      const extra = stopReason === '' && detail === ''
+        ? ''
+        : (zh ? ` 另外 run 也已经停住${reason}${more}。` : ` The run also stopped for another reason${reason}${more}.`)
+      return zh
+        ? `该 feature 的${scope}结论为 findings，还有问题需要处理。${extra}`
+        : `${scope} for this feature recorded findings: there are still issues to address.${extra}`
+    }
     if (phase === 'needs-decision') {
       return zh
         ? `该 feature 的 run 停在待决定状态（\`needs-decision\`）${reason}${more}。`
@@ -1259,6 +1297,11 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
       return zh
         ? '无需处理；领域主责（DL）正在收尾并给出交付说明。'
         : 'nothing to do; the Domain Lead is wrapping up and will provide the delivery note.'
+    }
+    if (phase === 'findings') {
+      return zh
+        ? '领域主责（DL）正在处理这些 findings；需要你决定时会另发带前因后果的决策卡。'
+        : 'the Domain Lead is handling these findings; if your decision is needed, a separate decision card with the context will follow.'
     }
     return zh
       ? '领域主责（DL）正在处理这次停住；需要你决定时会另发带前因后果的决策卡。'

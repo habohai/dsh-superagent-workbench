@@ -1434,6 +1434,43 @@ test('all four event kinds are delivered as post JSON through the lark-cli trans
   assert.equal(lifecycleBody.includes('"behaviors"'), false, 'the milestone carries no button callbacks')
 })
 
+test('a findings interrupt is sent as a plain post through lark-cli with no interactive card or button callbacks', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const transport = createLarkCliNotifyTransport({
+    subprocess: fake,
+    command: 'lark-cli',
+    chatAllowlist: [CHAT],
+  })
+  const notifications = simpleSender(transport)
+  const workspace = '/workspace/demo'
+  const key = 'run-lifecycle:review:findings:cycle-3'
+  const findings: NotifyEvent = {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: 'demo',
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: { phase: 'findings', cycle: 3 },
+  }
+  const result = await notifications.send(findings, { chatId: CHAT })
+  assert.equal(result.outcome, 'sent')
+  assert.equal(result.eventKind, 'run.lifecycle')
+  assert.equal(fake.calls.length, 1)
+  const spec = fake.calls[0]!
+  assert.equal(spec.argv.includes('+messages-send'), true)
+  assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'never an interactive card')
+  const payload = larkPost(spec)
+  assert.equal(payload.zh_cn.title, '[Superagent overall review findings] demo')
+  const body = payload.zh_cn.content[0][0].text
+  assert.match(body, /^\*\*What happened:\*\* the overall review \(cycle 3\) for feature `demo` recorded findings/mu)
+  assert.match(body, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(body, /separate decision card with the context will follow/u)
+  assert.equal(body.includes('"tag"'), false, 'plain Markdown, never a Feishu card')
+  assert.equal(body.includes('"behaviors"'), false, 'the interrupt carries no button callbacks')
+  assert.ok(larkFlag(spec.argv, '--idempotency-key') !== undefined)
+})
+
 test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {
   const workspace = '/workspace/demo'
   const first = needsHumanEvent(workspace)

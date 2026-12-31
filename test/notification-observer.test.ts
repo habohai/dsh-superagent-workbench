@@ -833,7 +833,7 @@ test('a batch advance re-observes the passed feature and emits no batch notifica
   }
 })
 
-test('review findings and draft tickets produce no event and nothing pending', async () => {
+test('review findings send one immediate button-less interrupt and drafts still produce nothing', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -849,18 +849,29 @@ test('review findings and draft tickets produce no event and nothing pending', a
     })
     h.runs[workspaceRunStateKey(h.workspace, FEATURE)] = runRecord(h.workspace, {
       status: 'needs-decision',
+      grantId: 'grant-run-1',
       stopReason: 'review-findings',
       stopMessage: 'the overall review recorded findings; the Domain Lead re-works them',
     })
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
-      'review findings and drafts produce no ticket-level event; the run reaching needs-decision is the key milestone')
-    assert.equal(observed.events[0].lifecycle?.phase, 'needs-decision')
+      'the findings conclusion and the run reaching needs-decision are one interrupt, not two')
+    assert.equal(observed.events[0].lifecycle?.phase, 'findings')
+    assert.equal(observed.events[0].lifecycle?.cycle, 3)
+    assert.equal(observed.events[0].stateVersion, 'run-lifecycle:review:findings:cycle-3')
     assert.deepEqual(observed.events[0].tickets, [])
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).pending.length, 0)
+    const message = h.sent[0]!
+    assert.match(message.text, /overall review findings/u)
+    assert.match(message.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+    assert.match(message.text, /Domain Lead is handling it/u)
+    assert.match(message.text, /separate decision card with the context will follow/u)
+    assert.equal(message.text.includes('"tag"'), false, 'plain Markdown, never a card')
+    assert.equal(message.text.includes('"behaviors"'), false, 'no button callbacks')
+    assert.equal(message.card, undefined, 'the findings interrupt carries no interactive card')
+    assert.equal((await h.store.read()).pending.length, 0, 'an interrupt never enters the coalescing window')
 
     const ticked = await h.tick(NOW + 10 * MINUTE)
     assert.equal(ticked.sent.length, 0)
@@ -898,7 +909,7 @@ test('an escalated decision request now waits for the morning digest during quie
   }
 })
 
-test('a review-findings run never leaves a pending retractable snapshot', async () => {
+test('findings notify once per review cycle even without a run; restarts are silent, a new cycle notifies again and a pass is silent', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -906,16 +917,59 @@ test('a review-findings run never leaves a pending retractable snapshot', async 
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
     ]
-    h.reviews[finalReviewStateKey(h.workspace, FEATURE)] = reviewRecord(h.workspace, {
+    const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
       verdict: 'findings',
       cycle: 3,
       reviewedTaskIds: ['01-first'],
     })
-    // No run reached a terminal state in this fixture: only findings/drafts exist.
+    // No run record at all: the review conclusion itself is the authority.
     h.runs = {}
-    assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).events, [])
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
+    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
+    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.deepEqual(first.events[0]!.tickets, [])
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /overall review findings/u)
+    assert.match(h.sent[0]!.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+    assert.equal((await h.store.read()).pending.length, 0)
 
-    // Finalising the draft cannot resurrect a notification that was never queued.
+    // Repeated observations and a Host restart re-derive the same version and
+    // never send the same findings cycle again.
+    const repeated = await h.restart().observe(h.workspace, FEATURE)
+    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.deepEqual(repeated.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    // A new recorded findings cycle is a new interrupt.
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      cycle: 5,
+      reviewedTaskIds: ['01-first'],
+    })
+    const nextCycle = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(nextCycle.events[0]!.lifecycle?.phase, 'findings')
+    assert.equal(nextCycle.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-5')
+    assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1]!.text, /overall review \(cycle 5\) for feature `demo` recorded findings/u)
+
+    // A pass supersedes the findings conclusion: no findings interrupt, and
+    // with unfinished tickets there is no delivery either.
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'pass',
+      cycle: 6,
+      reviewedTaskIds: ['01-first'],
+    })
+    const passed = await h.restart().observe(h.workspace, FEATURE)
+    assert.deepEqual(passed.events, [], 'a pass never emits a findings interrupt')
+    assert.deepEqual(passed.results, [])
+    assert.equal(h.sent.length, 2)
+
+    // Finalising the draft cannot resurrect a findings notification or queue one.
     h.tickets = [
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
@@ -925,7 +979,7 @@ test('a review-findings run never leaves a pending retractable snapshot', async 
     assert.equal((await h.store.read()).pending.length, 0)
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
-    assert.equal(h.sent.length, 0)
+    assert.equal(h.sent.length, 2)
   } finally {
     await h.close()
   }
