@@ -17,6 +17,23 @@
  *   event: every scan compares its item set with the previous snapshot, and the
  *   Host's startup scan rebuilds the snapshot after a restart.
  *
+ * `draft` finalisation reminders ride the same card and the same Domain Lead
+ * delivery. The Domain Lead often writes ticket files directly, so a bounded
+ * periodic Host-side check (`PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS`, no model
+ * call) scans the real ticket files of active, unarchived features through
+ * `TaskOperations.scanDraftTickets`. When a draft ticket's content version has
+ * not been reminded yet, the check only marks that Workspace pending; the
+ * ordinary debounced reconcile then builds one card naming the draft tickets
+ * alongside any `need_you` / repair items. The card's `a.dr` items carry the
+ * ticket id and its next step is the existing finalisation question with
+ * `[DL-DECISION]`; the reminder never asks, finalises, edits a ticket, starts a
+ * run or grants authority. Reminded versions are persisted per
+ * `(workspace, feature, task, content version)` in the plugin data directory, so
+ * the same version is reminded once across other events and Host restarts, and
+ * a record is pruned once the ticket leaves `draft` or its content changes. The
+ * periodic check itself never delivers: an unchanged state marks nothing and
+ * sends nothing. `draft` still produces no user / controller notification.
+ *
  * Events do not deliver directly. They only mark the workspace pending; one
  * short-delay flush then scans once per workspace and delivers at most one
  * Host notification card for the whole batch. The card is the shared compact
@@ -61,9 +78,11 @@
  * message. The shared `SessionNotificationQueue` coalesces queued versions
  * per lane / feature / action and re-checks the version right before delivery.
  *
- * There is deliberately no periodic tick. The only unconditional scan is the
- * one-shot startup inventory, which re-delivers whatever the Host could not
- * deliver while it was down.
+ * There is deliberately no periodic `need_you` / repair scan: those stay event
+ * driven, and the only unconditional full inventory is the one-shot startup
+ * scan, which re-delivers whatever the Host could not deliver while it was down
+ * (and picks up draft tickets not reminded yet). The only periodic tick is the
+ * bounded, model-free draft-ticket check described above.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -83,6 +102,8 @@ import type { RepairRequestState } from './repair-requests.js'
 import { activeRepairFeatures } from './repair-command.js'
 import { findDeliverySummary } from './delivery-notes.js'
 import type { DeliverySummaryStore } from './delivery-notes.js'
+import { scanDraftTickets } from './task-operations.js'
+import type { DraftTicketSnapshot } from './task-operations.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -119,6 +140,14 @@ export const PLANNING_WAKEUP_LANE_PREFIX = 'dl-repair:'
  */
 export const PLANNING_WAKEUP_DEBOUNCE_MS = 250
 
+/**
+ * Default interval of the bounded Host-side draft ticket check. It only reads
+ * real ticket files and compares them with the durable reminder journal; it
+ * never calls a model and never delivers directly. Override it through
+ * `PlanningWakeupDeps.draftCheckIntervalMs` in tests.
+ */
+export const PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS = 5_000
+
 /** One `need_you` ticket the Domain Lead should look at. */
 export interface PlanningWakeupTicketItem {
   kind: 'ticket'
@@ -145,8 +174,19 @@ export interface PlanningWakeupRepairItem {
   status: string
 }
 
+/** One `draft` ticket that still needs the finalisation question from the Domain Lead. */
+export interface PlanningWakeupDraftItem {
+  kind: 'draft'
+  workspace: string
+  feature: string
+  /** Feature-qualified Task id (`<feature>/<NN>`). */
+  task: string
+  /** Content version of the real ticket file when the reminder was built. */
+  version: string
+}
+
 /** One item of the summarised planning wake-up inventory. */
-export type PlanningWakeupItem = PlanningWakeupTicketItem | PlanningWakeupRepairItem
+export type PlanningWakeupItem = PlanningWakeupTicketItem | PlanningWakeupRepairItem | PlanningWakeupDraftItem
 
 /**
  * Ticket executions that still need a person and may enter a wake.
@@ -269,6 +309,16 @@ export interface PlanningWakeupDeps {
    * inventory and produces the same items and compact card as before.
    */
   owner?: NeedYouOwner
+  /**
+   * Override the bounded periodic draft ticket check interval in milliseconds
+   * (tests use a short one). Defaults to `PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS`.
+   */
+  draftCheckIntervalMs?: number
+  /**
+   * Override the durable draft reminder journal (tests use a temporary file and
+   * a second store/instance on the same file models a Host restart).
+   */
+  draftReminderStore?: DraftFinalisationReminderStore
 }
 
 /** One delivered wake. */
@@ -328,8 +378,165 @@ export interface PlanningWakeup {
   flush(): Promise<PlanningWakeupScanResult>
   /** One-shot full inventory; rebuilds the snapshot and re-delivers what was missed. */
   scan(): Promise<PlanningWakeupScanResult>
-  /** Stop the debounce timer and ignore later events. */
+  /** Stop the debounce timer, the periodic draft check and ignore later events. */
   stop(): void
+}
+
+/**
+ * Absolute path of the durable draft finalisation reminder journal, in the
+ * plugin data directory.
+ */
+export function draftFinalisationReminderStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'draft-finalisation-reminders.json')
+}
+
+/**
+ * Stable key of one reminded draft content version:
+ * `(workspace, feature, task, content version)`.
+ */
+export function draftFinalisationReminderKey(
+  target: Pick<DraftTicketSnapshot, 'workspace' | 'feature' | 'task' | 'contentVersion'>,
+): string {
+  return `${target.workspace}\u0000${target.feature}\u0000${target.task}\u0000${target.contentVersion}`
+}
+
+/** One durable reminder that a draft content version was delivered. */
+export interface DraftFinalisationReminderRecord {
+  workspace: string
+  feature: string
+  task: string
+  /** SHA-256 hex digest of the ticket file content at reminder time. */
+  version: string
+  /** ISO instant the Host delivered the card naming this draft version. */
+  remindedAt: string
+}
+
+/** The plugin-owned draft finalisation reminder journal. */
+export interface DraftFinalisationReminderState {
+  version: 1
+  reminders: Record<string, DraftFinalisationReminderRecord>
+}
+
+function emptyDraftFinalisationReminderState(): DraftFinalisationReminderState {
+  return { version: 1, reminders: {} }
+}
+
+function assertDraftFinalisationReminderRecord(key: string, value: unknown, target: string): void {
+  if (!isPlainRecord(value)
+    || typeof value.workspace !== 'string'
+    || typeof value.feature !== 'string'
+    || typeof value.task !== 'string'
+    || typeof value.version !== 'string'
+    || typeof value.remindedAt !== 'string') {
+    throw new Error(
+      `superagent-workbench: draft finalisation reminder state at ${target} has an unsupported shape at ${key}`,
+    )
+  }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the draft finalisation
+ * reminder journal, in the same convention as the repair-request ledger. The
+ * file path is injectable so a unit test can use a temporary journal (and a
+ * second store instance on the same file models a Host restart).
+ */
+export class DraftFinalisationReminderStore {
+  /** Serializes this store's own read-modify-write cycles. */
+  private tail = Promise.resolve()
+
+  /**
+   * @param file - absolute journal path; defaults to the plugin data file.
+   */
+  constructor(private readonly file: string = draftFinalisationReminderStatePath()) {}
+
+  /** Absolute path this store reads and writes. */
+  path(): string {
+    return this.file
+  }
+
+  /** Read the journal without creating the file. */
+  async read(): Promise<DraftFinalisationReminderState> {
+    let raw
+    try {
+      raw = await readFile(this.file, 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyDraftFinalisationReminderState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch {
+      throw new Error(`superagent-workbench: draft finalisation reminder state at ${this.file} is not valid JSON`)
+    }
+    if (!isPlainRecord(parsed) || parsed.version !== 1 || !isPlainRecord(parsed.reminders)) {
+      throw new Error(
+        `superagent-workbench: draft finalisation reminder state at ${this.file} has an unsupported shape`,
+      )
+    }
+    for (const [key, record] of Object.entries(parsed.reminders)) {
+      assertDraftFinalisationReminderRecord(key, record, this.file)
+    }
+    return {
+      version: 1,
+      reminders: { ...parsed.reminders } as Record<string, DraftFinalisationReminderRecord>,
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it when the callback settles. */
+  run<T>(mutate: (state: DraftFinalisationReminderState) => Promise<T> | T): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: DraftFinalisationReminderState): Promise<void> {
+    const target = this.file
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+/**
+ * Drop every reminder of one Workspace that no longer matches a current draft
+ * ticket: a record is kept only while the exact `(feature, task, version)` is
+ * still a draft on disk. A ticket that left `draft`, was archived / deleted or
+ * changed content is therefore pruned; a changed version is not considered
+ * reminded and may be delivered once more.
+ * @param state - the journal state to prune in place.
+ * @param workspace - Workspace root the current snapshots belong to.
+ * @param drafts - the current real draft snapshots of that Workspace.
+ * @returns true when at least one record was removed.
+ */
+export function pruneDraftFinalisationReminders(
+  state: DraftFinalisationReminderState,
+  workspace: string,
+  drafts: readonly DraftTicketSnapshot[],
+): boolean {
+  const current = new Map(drafts.map(draft => [
+    `${draft.feature}\u0000${draft.task}`,
+    draft.contentVersion,
+  ]))
+  let changed = false
+  for (const [key, record] of Object.entries(state.reminders)) {
+    if (record.workspace !== workspace) continue
+    const currentVersion = current.get(`${record.feature}\u0000${record.task}`)
+    if (currentVersion !== record.version) {
+      delete state.reminders[key]
+      changed = true
+    }
+  }
+  return changed
 }
 
 const scanAgents = new WeakSet<object>()
@@ -417,8 +624,14 @@ function requestItemKey(item: PlanningWakeupRepairItem): string {
   return `request\u0000${item.requestId}\u0000${item.status}\u0000${item.risk}`
 }
 
+function draftItemKey(item: PlanningWakeupDraftItem): string {
+  return `draft\u0000${item.feature}\u0000${item.task}\u0000${item.version}`
+}
+
 function itemKey(item: PlanningWakeupItem): string {
-  return item.kind === 'ticket' ? ticketItemKey(item) : requestItemKey(item)
+  if (item.kind === 'ticket') return ticketItemKey(item)
+  if (item.kind === 'draft') return draftItemKey(item)
+  return requestItemKey(item)
 }
 
 function inventorySignature(items: readonly PlanningWakeupItem[]): string {
@@ -434,6 +647,15 @@ function stateValueKey(item: PlanningWakeupItem): unknown[] {
       item.task,
       item.execution,
       item.waitsFor ?? null,
+    ]
+  }
+  if (item.kind === 'draft') {
+    return [
+      'draft',
+      item.workspace,
+      item.feature,
+      item.task,
+      item.version,
     ]
   }
   return [
@@ -516,11 +738,15 @@ export function planningWakeupRunRowIsLive(
  *
  * The action fields and the preview are built from the state values passed in
  * (the live projection snapshot the caller just read), never from an event
- * payload. Only the necessary ticket / request fields are kept: long
+ * payload. Only the necessary ticket / request / draft fields are kept: long
  * phenomenon / evidence / suggestion text stays in Host state behind the
- * `superagent_repair` `read` pointer. The preview is truncated by the shared
- * card layer (never model-written) and the state version is carried as `ver`
- * so the recipient can tell whether the card is stale.
+ * `superagent_repair` `read` pointer. A `draft` item adds `a.dr` entries
+ * `{ i, f, v }` (ticket id / feature / ticket content version) and appends the
+ * existing finalisation-question next step (`[DL-DECISION]`) without changing
+ * the card shape, kind, lane, action, version formula or any other field for a
+ * card that has no drafts. The preview is truncated by the shared card layer
+ * (never model-written) and the state version is carried as `ver` so the
+ * recipient can tell whether the card is stale.
  * @param input - the workspace root, its non-empty live inventory and the
  *   optional time those state values were read.
  * @returns the notification facts for the shared Host notification card layer.
@@ -535,6 +761,7 @@ export function buildPlanningWakeupNotification(input: {
   }
   const tickets = input.items.filter((item): item is PlanningWakeupTicketItem => item.kind === 'ticket')
   const requests = input.items.filter((item): item is PlanningWakeupRepairItem => item.kind === 'request')
+  const drafts = input.items.filter((item): item is PlanningWakeupDraftItem => item.kind === 'draft')
   const major = requests.filter(item => item.risk === 'major').length
   const routine = requests.length - major
   const preview: string[] = [
@@ -555,6 +782,12 @@ export function buildPlanningWakeupNotification(input: {
         + `${requests.map(request => `${request.task} ${request.requestKind} (${request.risk})`).join('; ')}.`,
     )
   }
+  if (drafts.length > 0) {
+    preview.push(
+      `Draft tickets awaiting finalisation: ${drafts.map(draft => draft.task).join('; ')} `
+        + '(ask the user with a [DL-DECISION] finalisation question).',
+    )
+  }
   preview.push(`Workspace: ${input.workspace}.`)
   preview.push('Use superagent_repair read for the full Host state before acting.')
   const actions: Record<string, SessionNotificationValue> = {
@@ -572,6 +805,13 @@ export function buildPlanningWakeupNotification(input: {
       k: request.requestKind,
       r: request.risk,
     })),
+    ...(drafts.length === 0 ? {} : {
+      dr: drafts.map(draft => ({
+        i: draft.task,
+        f: draft.feature,
+        v: draft.version,
+      })),
+    }),
   }
   return {
     kind: PLANNING_WAKEUP_NOTIFICATION_KIND,
@@ -582,7 +822,15 @@ export function buildPlanningWakeupNotification(input: {
     version: planningWakeupStateVersion(input.items),
     preview: preview.join(' '),
     next: 'Call superagent_repair with action "read" for this workspace, then act on the named '
-      + 'tickets or settle the open repair requests. This card grants no new authority.',
+      + 'tickets or settle the open repair requests.'
+      + (drafts.length === 0
+        ? ''
+        : ' For each draft ticket in a.dr, follow the existing finalisation flow: ask the user the '
+          + 'finalisation question with the native ask_user_question tool, carrying [DL-DECISION] in '
+          + 'its header, listing the pending draft tickets and offering at least a finalise option '
+          + 'and a leave-for-now option. Do not finalise, edit any ticket or start a run from this '
+          + 'reminder.')
+      + ' This card grants no new authority.',
     actions,
     read: { t: 'superagent_repair', a: 'read', w: input.workspace },
     ...(input.capturedAt === undefined ? {} : { at: input.capturedAt }),
@@ -604,6 +852,13 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
   let stopped = false
   let tail: Promise<unknown> = Promise.resolve()
   const notifications = new SessionNotificationQueue(deps.runtime.deliver, deps.now)
+  const draftIntervalMs = typeof deps.draftCheckIntervalMs === 'number'
+    && Number.isFinite(deps.draftCheckIntervalMs)
+    && deps.draftCheckIntervalMs > 0
+    ? Math.max(1, Math.trunc(deps.draftCheckIntervalMs))
+    : PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS
+  const draftReminders = deps.draftReminderStore ?? new DraftFinalisationReminderStore()
+  let draftTimer: ReturnType<typeof setInterval> | undefined
 
   function schedule(): void {
     if (stopped || timer !== undefined) return
@@ -760,6 +1015,68 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     return [...ticketItems, ...requestItems]
   }
 
+  function draftItem(draft: DraftTicketSnapshot): PlanningWakeupDraftItem {
+    return {
+      kind: 'draft',
+      workspace: draft.workspace,
+      feature: draft.feature,
+      task: draft.task,
+      version: draft.contentVersion,
+    }
+  }
+
+  /**
+   * Read the durable draft reminder journal and prune records for tickets
+   * that left `draft` or changed content. Pruning is persisted only when it
+   * actually removed a record, so an unchanged check performs no write.
+   */
+  async function currentDraftReminderState(
+    workspace: string,
+    drafts: readonly DraftTicketSnapshot[],
+  ): Promise<DraftFinalisationReminderState> {
+    const state = await draftReminders.read()
+    if (pruneDraftFinalisationReminders(state, workspace, drafts)) {
+      await draftReminders.run(async (live) => {
+        pruneDraftFinalisationReminders(live, workspace, drafts)
+      })
+    }
+    return state
+  }
+
+  /**
+   * The periodic Host-side draft check. It reads real ticket files through
+   * the read-only scan and compares them with the durable reminder journal;
+   * it calls no model and delivers nothing directly. Only a draft content
+   * version that was never reminded marks its Workspace pending so the normal
+   * debounced reconcile builds and delivers the card. An unchanged state marks
+   * nothing, so the check itself never produces another reminder.
+   */
+  async function checkDraftTickets(): Promise<void> {
+    if (stopped) return
+    const listing = await deps.workspaces.list()
+    for (const record of listing.workspaces) {
+      if (stopped) return
+      if (record.planningSessionId === undefined || record.planningSessionId.trim() === '') continue
+      let drafts: DraftTicketSnapshot[]
+      try {
+        drafts = await scanDraftTickets(record.root)
+      } catch (error) {
+        deps.runtime.warn(`superagent: checking draft tickets for ${record.root} failed`, error)
+        continue
+      }
+      let state: DraftFinalisationReminderState
+      try {
+        state = await currentDraftReminderState(record.root, drafts)
+      } catch (error) {
+        deps.runtime.warn(`superagent: reading the draft reminder state for ${record.root} failed`, error)
+        continue
+      }
+      if (drafts.some(draft => state.reminders[draftFinalisationReminderKey(draft)] === undefined)) {
+        markPending(record.root)
+      }
+    }
+  }
+
   async function reconcile(
     workspace: string,
     planningSessionId: string,
@@ -789,7 +1106,25 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     const scanned = deps.owner === undefined
       ? needYou.tasks
       : needYou.tasks.filter(row => (row.owner ?? 'human') === deps.owner)
-    const items = await liveItems(scanned, state, workspace, agent)
+    const liveInventory = await liveItems(scanned, state, workspace, agent)
+    // Draft finalisation reminders come from the real ticket files, never from
+    // a `superagent_task` write signal. The durable journal is consulted in
+    // this same reconcile pass; a read failure skips only the draft todo so the
+    // existing need_you / repair wake still works.
+    let drafts: DraftTicketSnapshot[] = []
+    let reminderState: DraftFinalisationReminderState = emptyDraftFinalisationReminderState()
+    let draftRemindersAvailable = true
+    try {
+      drafts = await scanDraftTickets(workspace)
+      reminderState = await currentDraftReminderState(workspace, drafts)
+    } catch (error) {
+      draftRemindersAvailable = false
+      deps.runtime.warn(`superagent: scanning draft tickets for ${workspace} failed`, error)
+    }
+    const unremindedDrafts = draftRemindersAvailable
+      ? drafts.filter(draft => reminderState.reminders[draftFinalisationReminderKey(draft)] === undefined)
+      : []
+    const items: PlanningWakeupItem[] = [...liveInventory, ...unremindedDrafts.map(draftItem)]
     if (items.length === 0) {
       // No empty wake, and no "everything became stale" wake either: clear the
       // snapshot so the next genuinely new inventory counts as a change again.
@@ -831,7 +1166,40 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     // Record the delivered inventory only after a successful delivery: a
     // failed delivery is retried by the next event or startup scan instead of
     // being silently treated as delivered.
-    snapshots.set(workspace, signature)
+    const deliveredDrafts = items.filter((item): item is PlanningWakeupDraftItem => item.kind === 'draft')
+    let remindersPersisted = true
+    if (deliveredDrafts.length > 0) {
+      try {
+        await draftReminders.run(async (journal) => {
+          for (const draft of deliveredDrafts) {
+            journal.reminders[draftFinalisationReminderKey({
+              workspace: draft.workspace,
+              feature: draft.feature,
+              task: draft.task,
+              contentVersion: draft.version,
+            })] = {
+              workspace: draft.workspace,
+              feature: draft.feature,
+              task: draft.task,
+              version: draft.version,
+              remindedAt: capturedAt,
+            }
+          }
+        })
+      } catch (error) {
+        remindersPersisted = false
+        deps.runtime.warn(`superagent: recording the draft reminder for ${workspace} failed`, error)
+      }
+    }
+    // A delivered draft item is now durably reminded and filtered out of every
+    // later inventory. Remember the post-reminder signature (not the one that
+    // still contains the draft) so the next unchanged scan is suppressed and
+    // finalising the draft does not re-wake the ticket / request items that
+    // shared this card. Without a persisted record keep the delivered signature
+    // so a journal write failure does not spin the check into repeat cards.
+    const remaining = remindersPersisted ? items.filter(item => item.kind !== 'draft') : items
+    if (remaining.length === 0) snapshots.delete(workspace)
+    else snapshots.set(workspace, inventorySignature(remaining))
     result.delivered.push({
       workspace,
       planningSessionId,
@@ -909,6 +1277,16 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     return serialize(scanAll)
   }
 
+  if (draftIntervalMs > 0) {
+    draftTimer = setInterval(() => {
+      if (stopped) return
+      void serialize(checkDraftTickets).catch((error: unknown) => {
+        deps.runtime.warn('superagent: the planning wake-up draft check failed', error)
+      })
+    }, draftIntervalMs)
+    draftTimer.unref?.()
+  }
+
   return {
     taskStateChanged(input) {
       // Events only mark the Workspace pending. The `execution` / `task` /
@@ -930,6 +1308,10 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
       if (timer !== undefined) {
         clearTimeout(timer)
         timer = undefined
+      }
+      if (draftTimer !== undefined) {
+        clearInterval(draftTimer)
+        draftTimer = undefined
       }
       pending.clear()
     },

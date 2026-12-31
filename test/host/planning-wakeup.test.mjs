@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -354,4 +355,80 @@ test('the same wake inventory is not delivered twice after the state returns to 
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
   assert.equal(wakes.length - before, 1, 'the same unchanged wake is delivered exactly once')
+})
+
+test('a directly written draft ticket is reminded once to the Domain Lead within the default bounded interval', async () => {
+  const { workspace, agent } = await createBoundWorkspace('draft-wake')
+  const feature = 'demo'
+  const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
+  await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
+  const ticket = ticketBody('01', 'Build the widget').replace('**Execution:** pending', '**Execution:** draft')
+  await writeFile(ticketPath, ticket, 'utf8')
+  const contentVersion = createHash('sha256').update(ticket, 'utf8').digest('hex')
+
+  // No superagent_task call and no signal: only the real file on disk exists.
+  // The Host-side periodic draft check uses its default bounded interval.
+  const before = wakes.length
+  await waitFor(() => wakes.length > before, 'the draft finalisation reminder', 15000)
+  await new Promise(resolve => setTimeout(resolve, 700))
+  await waitIdle(agent)
+
+  assert.equal(wakes.length - before, 1, 'the directly written draft produces exactly one reminder')
+  const card = wakeCard(wakes[before])
+  assert.equal(card.l, `dl-repair:${workspace}`)
+  assert.equal(card.f, '*')
+  assert.equal(card.a.ws, workspace)
+  assert.deepEqual(card.a.tx, [], 'a draft is not a need_you ticket item')
+  assert.deepEqual(card.a.rq, [])
+  assert.deepEqual(card.a.dr, [{ i: 'demo/01', f: 'demo', v: contentVersion }])
+  assert.match(card.n, /\[DL-DECISION\]/u)
+  assert.match(card.n, /ask_user_question/u)
+  assert.match(card.n, /finalisation question/u)
+  assert.match(card.p, /demo\/01/u)
+  assert.ok(card.p.length <= 160)
+  assert.ok(card.c >= card.p.length)
+  assert.match(card.ver, /^[0-9a-f]{64}$/u)
+  assert.ok(Number.isFinite(Date.parse(card.at)))
+  assert.equal(card.r.t, REPAIR_TOOL)
+  assert.equal(card.r.a, 'read')
+  assert.equal(card.r.w, workspace)
+
+  // Only the Workspace's planningSessionId receives it, through the existing
+  // non-user Host notification card path.
+  const notifications = await notificationCards(agent.id)
+  assert.equal(notifications.length, 1, 'one Host notification card event in the Domain Lead Session log')
+  assert.equal(notifications[0].source.kind, NOTIFICATION_SOURCE_KIND)
+  assert.notEqual(notifications[0].source.kind, 'user')
+  assert.equal(notifications[0].source.form, 'notice')
+  assert.equal(notifications[0].source.notification, NOTIFICATION_KIND)
+  assert.equal(notifications[0].source.lane, card.l)
+  assert.equal(notifications[0].source.version, card.ver)
+  assert.deepEqual(notifications[0].card, card)
+
+  // The reminder changes nothing: the draft stays draft, is not a need_you
+  // row, and no run or user / controller needs-human notification is created.
+  assert.equal(await readFile(ticketPath, 'utf8'), ticket)
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.doesNotMatch(needYou.text, /demo\/01/u, 'the draft never becomes a need_you row')
+
+  // The durable dedupe record lives in the plugin data directory.
+  const reminderPath = join(host.home, 'data', 'dsh-superagent-workbench', 'draft-finalisation-reminders.json')
+  const journal = JSON.parse(await readFile(reminderPath, 'utf8'))
+  assert.equal(journal.version, 1)
+  const records = Object.values(journal.reminders)
+  assert.equal(records.length, 1)
+  assert.equal(records[0].workspace, workspace)
+  assert.equal(records[0].feature, feature)
+  assert.equal(records[0].task, 'demo/01')
+  assert.equal(records[0].version, contentVersion)
+  assert.ok(Number.isFinite(Date.parse(records[0].remindedAt)))
+
+  // The periodic check itself never sends another reminder for the same
+  // version: wait past one more default interval and count durable events.
+  await new Promise(resolve => setTimeout(resolve, 5600))
+  await waitIdle(agent)
+  assert.equal(wakes.length - before, 1, 'repeated periodic checks do not wake again')
+  assert.equal((await notificationCards(agent.id)).length, 1, 'no second Host notification card was delivered')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'the reminder never edits the ticket')
 })

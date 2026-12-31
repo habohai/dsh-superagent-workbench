@@ -6,12 +6,15 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
+  DraftFinalisationReminderStore,
   PLANNING_WAKEUP_ACTION,
+  PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS,
   PLANNING_WAKEUP_FEATURE,
   PLANNING_WAKEUP_LANE_PREFIX,
   PLANNING_WAKEUP_NOTIFICATION_KIND,
   buildPlanningWakeupNotification,
   createPlanningWakeup,
+  draftFinalisationReminderKey,
   planningWakeupScanAgent,
   planningWakeupStateVersion,
   withPlanningWakeupScanBinding,
@@ -25,7 +28,11 @@ import type {
 } from '../src/planning-wakeup.js'
 import { buildSessionNotificationCard } from '../src/session-notifications.js'
 import type { SessionNotificationCard, SessionNotificationDelivery } from '../src/session-notifications.js'
-import { createTaskOperations } from '../src/task-operations.js'
+import {
+  createTaskOperations,
+  draftTicketContentVersion,
+  scanDraftTickets,
+} from '../src/task-operations.js'
 import type { TaskPlanningSignal } from '../src/task-operations.js'
 import type { NeedYouOwner } from '../src/task-stage.js'
 import type { RepairRequest } from '../src/repair-requests.js'
@@ -121,6 +128,10 @@ interface HarnessOptions {
   /** Optional owner filter handed to createPlanningWakeup. */
   owner?: NeedYouOwner
   now?: () => Date
+  /** Injectable draft check interval; existing tests keep it long by default. */
+  draftCheckIntervalMs?: number
+  /** Durable draft reminder journal; defaults to a unique temp file per harness. */
+  draftReminderFile?: string
 }
 
 interface Harness {
@@ -135,6 +146,16 @@ interface Harness {
   liveRunReads: { workspace: string; feature: string }[]
   /** The owner filter passed to every tasks.needYou scan. */
   needYouOwners: (NeedYouOwner | undefined)[]
+  /** Durable draft reminder journal this harness reads and writes. */
+  draftReminderFile: string
+}
+
+let reminderFileCounter = 0
+
+/** Unique temp journal path for tests that do not model a shared restart file. */
+function tempReminderFile(): string {
+  reminderFileCounter += 1
+  return join(tmpdir(), `planning-wakeup-reminders-${String(process.pid)}-${String(reminderFileCounter)}.json`)
 }
 
 function harness(options: HarnessOptions = {}): Harness {
@@ -146,6 +167,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const liveRunReads: Harness['liveRunReads'] = []
   const needYouOwners: (NeedYouOwner | undefined)[] = []
   const records = options.records ?? [{ root: WORKSPACE, planningSessionId: SESSION }]
+  const draftReminderFile = options.draftReminderFile ?? tempReminderFile()
   const agent = { id: SESSION, status: options.busy === true ? 'running' : 'idle' } as unknown as Agent
   const deps: PlanningWakeupDeps = {
     workspaces: {
@@ -207,6 +229,9 @@ function harness(options: HarnessOptions = {}): Harness {
     debounceMs: options.debounceMs ?? 20,
     now: options.now ?? (() => NOW),
     ...(options.owner === undefined ? {} : { owner: options.owner }),
+    // Existing tests are not about the periodic check: keep it out of their way.
+    draftCheckIntervalMs: options.draftCheckIntervalMs ?? 60_000,
+    draftReminderStore: new DraftFinalisationReminderStore(draftReminderFile),
   }
   return {
     wakeup: createPlanningWakeup(deps),
@@ -217,6 +242,7 @@ function harness(options: HarnessOptions = {}): Harness {
     liveTicketReads,
     liveRunReads,
     needYouOwners,
+    draftReminderFile,
   }
 }
 
@@ -247,6 +273,48 @@ async function writeTicket(root: string, number = '01'): Promise<string> {
   const path = join(directory, `${number}-build-widget.md`)
   await writeFile(path, TICKET.replace('# 01:', `# ${number}:`), 'utf8')
   return path
+}
+
+/** Real ticket file content in an explicit execution state (null omits the field). */
+function draftTicketBody(
+  number = '01',
+  title = 'Build the widget',
+  execution: 'draft' | 'pending' | null = 'draft',
+): string {
+  const executionLine = execution === null ? '' : `**Execution:** ${execution}\n\n`
+  return `# ${number}: ${title}
+
+**What to build:** ${title}.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+${executionLine}- [ ] Build it
+`
+}
+
+/** Write one real ticket file directly to disk (no superagent_task call). */
+async function writeDraftTicket(
+  root: string,
+  number = '01',
+  options: { feature?: string; title?: string; execution?: 'draft' | 'pending' | null } = {},
+): Promise<string> {
+  const feature = options.feature ?? 'demo'
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, `${number}-build-widget.md`)
+  const execution = options.execution === undefined ? 'draft' : options.execution
+  await writeFile(path, draftTicketBody(number, options.title ?? 'Build the widget', execution), 'utf8')
+  return path
+}
+
+async function waitForAsync(predicate: () => Promise<boolean>, label: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
 }
 
 function fakeTaskOperations(root: string, signal: TaskPlanningSignal) {
@@ -968,4 +1036,425 @@ test('an optional owner filter narrows the wake and the unfiltered card shape st
   const empty = await none.wakeup.flush()
   assert.deepEqual(empty.delivered, [])
   assert.deepEqual(none.deliveries, [])
+})
+
+test('scanDraftTickets reads only real draft ticket files of active unarchived features and never writes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'planning-wakeup-scan-'))
+  const scratch = join(root, '.scratch')
+  await mkdir(join(scratch, 'alpha', 'issues'), { recursive: true })
+  const explicitDraft = join(scratch, 'alpha', 'issues', '01-explicit-draft.md')
+  const implicitDraft = join(scratch, 'alpha', 'issues', '02-implicit-draft.md')
+  const pending = join(scratch, 'alpha', 'issues', '03-ready.md')
+  const other = join(scratch, 'alpha', 'issues', 'notes.md')
+  const explicitContent = draftTicketBody('01', 'Explicit draft', 'draft')
+  const implicitContent = draftTicketBody('02', 'Implicit draft', null)
+  await writeFile(explicitDraft, explicitContent, 'utf8')
+  await writeFile(implicitDraft, implicitContent, 'utf8')
+  await writeFile(pending, draftTicketBody('03', 'Ready ticket', 'pending'), 'utf8')
+  await writeFile(other, draftTicketBody('04', 'Not a numbered ticket', 'draft'), 'utf8')
+
+  // Cold-stored archive: marker stays in the live directory, content moved to
+  // `.scratch/archive/<feature>/issues/`. Legacy marker-only archive keeps its
+  // readable ticket beside the marker. Neither may enter the draft scan.
+  const coldDraft = draftTicketBody('01', 'Cold draft', 'draft')
+  await mkdir(join(scratch, 'cold'), { recursive: true })
+  await writeFile(join(scratch, 'cold', '.archive.json'), JSON.stringify({
+    archivedAt: '2026-12-30T00:00:00.000Z',
+    archivedBy: 'planning-session',
+    feature: 'cold',
+    workspace: root,
+  }), 'utf8')
+  await mkdir(join(scratch, 'archive', 'cold', 'issues'), { recursive: true })
+  const coldTicket = join(scratch, 'archive', 'cold', 'issues', '01-cold.md')
+  await writeFile(coldTicket, coldDraft, 'utf8')
+  const legacyDraft = draftTicketBody('01', 'Legacy draft', 'draft')
+  await mkdir(join(scratch, 'legacy', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'legacy', '.archive.json'), JSON.stringify({ feature: 'legacy' }), 'utf8')
+  const legacyTicket = join(scratch, 'legacy', 'issues', '01-legacy.md')
+  await writeFile(legacyTicket, legacyDraft, 'utf8')
+  // A feature directory without an issues directory is a normal empty feature.
+  await mkdir(join(scratch, 'empty'), { recursive: true })
+
+  const drafts = await scanDraftTickets(root)
+  assert.deepEqual(drafts.map(draft => ({
+    workspace: draft.workspace,
+    feature: draft.feature,
+    task: draft.task,
+  })), [
+    { workspace: root, feature: 'alpha', task: 'alpha/01' },
+    { workspace: root, feature: 'alpha', task: 'alpha/02' },
+  ], 'only real draft tickets of active unarchived features are returned')
+  assert.equal(drafts[0]?.contentVersion, draftTicketContentVersion(explicitContent))
+  assert.equal(drafts[1]?.contentVersion, draftTicketContentVersion(implicitContent))
+  assert.match(drafts[0]?.contentVersion ?? '', /^[0-9a-f]{64}$/u)
+
+  // Read-only: every ticket file is byte-identical after the scan, including
+  // the archived ones the scan must not touch.
+  assert.equal(await readFile(explicitDraft, 'utf8'), explicitContent)
+  assert.equal(await readFile(implicitDraft, 'utf8'), implicitContent)
+  assert.equal(await readFile(pending, 'utf8'), draftTicketBody('03', 'Ready ticket', 'pending'))
+  assert.equal(await readFile(coldTicket, 'utf8'), coldDraft)
+  assert.equal(await readFile(legacyTicket, 'utf8'), legacyDraft)
+
+  // A content change yields another version for that ticket only.
+  const changedContent = `${explicitContent}\nExtra acceptance line.\n`
+  await writeFile(explicitDraft, changedContent, 'utf8')
+  const changed = await scanDraftTickets(root)
+  assert.equal(changed[0]?.contentVersion, draftTicketContentVersion(changedContent))
+  assert.notEqual(changed[0]?.contentVersion, drafts[0]?.contentVersion)
+  assert.equal(changed[1]?.contentVersion, drafts[1]?.contentVersion)
+
+  // A Workspace without `.scratch` is an empty result, not an error and not a
+  // reason to create any directory.
+  const bare = await mkdtemp(join(tmpdir(), 'planning-wakeup-scan-bare-'))
+  assert.deepEqual(await scanDraftTickets(bare), [])
+  await assert.rejects(readFile(join(bare, '.scratch', 'missing'), 'utf8'), /ENOENT/u)
+})
+
+test('the wake card adds draft todo items with the [DL-DECISION] next step and versions them over the snapshot', () => {
+  const draft: PlanningWakeupItem = {
+    kind: 'draft',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    task: 'demo/01',
+    version: 'a'.repeat(64),
+  }
+  const notification = buildPlanningWakeupNotification({
+    workspace: WORKSPACE,
+    items: [draft],
+    capturedAt: NOW.toISOString(),
+  })
+  assert.equal(notification.kind, PLANNING_WAKEUP_NOTIFICATION_KIND)
+  assert.equal(notification.action, PLANNING_WAKEUP_ACTION)
+  assert.equal(notification.version, planningWakeupStateVersion([draft]))
+  assert.deepEqual(notification.actions?.tx, [], 'a draft is not a need_you ticket')
+  assert.deepEqual(notification.actions?.rq, [])
+  assert.deepEqual(notification.actions?.dr, [{ i: 'demo/01', f: 'demo', v: 'a'.repeat(64) }])
+  assert.match(notification.preview, /demo\/01/u)
+  assert.match(notification.preview, /\[DL-DECISION\]/u)
+  assert.match(notification.next, /\[DL-DECISION\]/u)
+  assert.match(notification.next, /ask_user_question/u)
+  assert.match(notification.next, /finalisation question/u)
+  assert.match(notification.next, /Do not finalise/u)
+  assert.notEqual(
+    planningWakeupStateVersion([{ ...draft, version: 'b'.repeat(64) }]),
+    notification.version,
+    'a changed draft content version yields another card version',
+  )
+
+  // Without a draft the card keeps the exact pre-existing action keys and
+  // next-step text: no `dr` field and no finalisation instruction appear.
+  const plain = buildPlanningWakeupNotification({
+    workspace: WORKSPACE,
+    items: [{
+      kind: 'ticket',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      task: 'demo/01',
+      execution: 'blocked',
+      waitsFor: 'blocked',
+    }],
+    capturedAt: NOW.toISOString(),
+  })
+  assert.equal(Object.prototype.hasOwnProperty.call(plain.actions, 'dr'), false)
+  assert.doesNotMatch(plain.next, /DL-DECISION/u)
+  assert.doesNotMatch(plain.preview, /Draft tickets/u)
+  assert.equal(PLANNING_WAKEUP_DRAFT_CHECK_INTERVAL_MS, 5000, 'the default draft check interval is bounded')
+})
+
+test('a directly written draft ticket is reminded once by the periodic Host check without any Task signal', async () => {
+  const root = await activeWorkspace('demo')
+  const path = await writeDraftTicket(root, '01')
+  const content = await readFile(path, 'utf8')
+  const h = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+  })
+  try {
+    await waitFor(() => h.deliveries.length === 1, 'the draft finalisation reminder')
+    const delivery = h.deliveries[0]!
+    const card = deliveryCard(delivery)
+    assert.equal(delivery.target.kind, 'agent')
+    assert.equal(delivery.target.sessionId, SESSION, 'the reminder only targets this Workspace planningSessionId')
+    assert.equal(card.k, PLANNING_WAKEUP_NOTIFICATION_KIND)
+    assert.equal(card.l, `${PLANNING_WAKEUP_LANE_PREFIX}${root}`)
+    assert.deepEqual(cardTickets(card), [], 'a draft never becomes a need_you ticket item')
+    assert.deepEqual(cardRequests(card), [])
+    assert.deepEqual(card.a.dr, [{
+      i: 'demo/01',
+      f: 'demo',
+      v: draftTicketContentVersion(content),
+    }])
+    assert.match(card.n, /\[DL-DECISION\]/u)
+    assert.match(card.n, /ask_user_question/u)
+    assert.match(card.n, /finalisation question/u)
+    assert.match(card.p, /demo\/01/u)
+    assert.equal(card.ver, delivery.notification.version)
+    assert.equal(card.ver, planningWakeupStateVersion(delivery.notification.actions === undefined ? [] : [{
+      kind: 'draft',
+      workspace: root,
+      feature: 'demo',
+      task: 'demo/01',
+      version: draftTicketContentVersion(content),
+    }]))
+    assert.equal(await readFile(path, 'utf8'), content, 'the reminder never edits the ticket file')
+    assert.deepEqual(h.warnings, [])
+
+    // The check itself is not a reminder event: many more checks stay silent.
+    await sleep(130)
+    assert.equal(h.deliveries.length, 1, 'an unchanged draft is reminded once across periodic checks')
+    const journal = await new DraftFinalisationReminderStore(h.draftReminderFile).read()
+    const key = draftFinalisationReminderKey({
+      workspace: root,
+      feature: 'demo',
+      task: 'demo/01',
+      contentVersion: draftTicketContentVersion(content),
+    })
+    assert.deepEqual(journal.reminders[key], {
+      workspace: root,
+      feature: 'demo',
+      task: 'demo/01',
+      version: draftTicketContentVersion(content),
+      remindedAt: NOW.toISOString(),
+    })
+    assert.equal(Object.keys(journal.reminders).length, 1)
+  } finally {
+    h.wakeup.stop()
+  }
+})
+
+test('a reminded draft is not repeated by other ticket or repair request wakes', async () => {
+  const root = await activeWorkspace('demo')
+  await writeDraftTicket(root, '01')
+  const h = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+  })
+  try {
+    await waitFor(() => h.deliveries.length === 1, 'the first draft reminder')
+    assert.equal((deliveryCard(h.deliveries[0]!).a.dr as unknown[]).length, 1)
+
+    // Another ticket turning blocked wakes the planner again, but the already
+    // reminded draft version is filtered out of the new inventory and card.
+    h.rows.push(ticketRow('demo/09', 'blocked'))
+    h.wakeup.taskStateChanged({ workspace: root, feature: 'demo', task: 'demo/09', execution: 'blocked' })
+    await waitFor(() => h.deliveries.length === 2, 'the blocked ticket wake')
+    const blocked = deliveryCard(h.deliveries[1]!)
+    assert.deepEqual(cardTickets(blocked).map(ticket => ticket.i), ['demo/09'])
+    assert.equal(Object.prototype.hasOwnProperty.call(blocked.a, 'dr'), false)
+    assert.doesNotMatch(blocked.n, /DL-DECISION/u)
+
+    // A new open repair request wakes the planner too, still without the draft.
+    h.requests.push(requestRecord({ id: 'request-1', workspace: root, task: 'demo/01' }))
+    h.wakeup.repairRequestRecorded({ workspace: root, requestId: 'request-1' })
+    await waitFor(() => h.deliveries.length === 3, 'the repair request wake')
+    const repaired = deliveryCard(h.deliveries[2]!)
+    assert.deepEqual(cardRequests(repaired).map(request => request.i), ['request-1'])
+    assert.equal(Object.prototype.hasOwnProperty.call(repaired.a, 'dr'), false)
+    assert.doesNotMatch(repaired.n, /DL-DECISION/u)
+
+    await sleep(100)
+    assert.equal(h.deliveries.length, 3, 'later periodic checks add no reminder')
+  } finally {
+    h.wakeup.stop()
+  }
+})
+
+test('draft reminders are deduplicated across restarts and a new or changed draft reminds once more', async () => {
+  const root = await activeWorkspace('demo')
+  const firstPath = await writeDraftTicket(root, '01')
+  const firstContent = await readFile(firstPath, 'utf8')
+  const reminderFile = tempReminderFile()
+
+  const first = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+    draftReminderFile: reminderFile,
+  })
+  try {
+    await waitFor(() => first.deliveries.length === 1, 'the first-process draft reminder')
+    // The journal is written right after the delivery settles; wait for the
+    // durable record before modelling the restart.
+    await waitForAsync(
+      async () => Object.keys((await new DraftFinalisationReminderStore(reminderFile).read()).reminders).length === 1,
+      'the draft reminder to be persisted',
+    )
+  } finally {
+    first.wakeup.stop()
+  }
+
+  // A new service instance on the same journal models a Host restart: both the
+  // startup full inventory and periodic checks stay silent for the same version.
+  const restarted = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+    draftReminderFile: reminderFile,
+  })
+  try {
+    const scanned = await restarted.wakeup.scan()
+    assert.deepEqual(scanned.delivered, [], 'the startup inventory does not repeat the reminded draft')
+    await sleep(110)
+    assert.deepEqual(restarted.deliveries, [], 'periodic checks after the restart do not repeat it either')
+  } finally {
+    restarted.wakeup.stop()
+  }
+
+  // A later process sees a new draft: only the new ticket is reminded once.
+  const secondPath = await writeDraftTicket(root, '02', { title: 'Second draft' })
+  const secondContent = await readFile(secondPath, 'utf8')
+  const third = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+    draftReminderFile: reminderFile,
+  })
+  try {
+    await waitFor(() => third.deliveries.length === 1, 'the new draft reminder')
+    assert.deepEqual(deliveryCard(third.deliveries[0]!).a.dr, [{
+      i: 'demo/02',
+      f: 'demo',
+      v: draftTicketContentVersion(secondContent),
+    }], 'the already reminded demo/01 does not reappear beside the new draft')
+
+    // Changing the first ticket content is a new version: it is reminded once
+    // more, alone, and its superseded journal record is replaced.
+    const changedContent = `${firstContent}\nExtra scope line.\n`
+    await writeFile(firstPath, changedContent, 'utf8')
+    await waitFor(() => third.deliveries.length === 2, 'the changed draft reminder')
+    assert.deepEqual(deliveryCard(third.deliveries[1]!).a.dr, [{
+      i: 'demo/01',
+      f: 'demo',
+      v: draftTicketContentVersion(changedContent),
+    }])
+    await sleep(110)
+    assert.equal(third.deliveries.length, 2, 'further checks of the changed draft stay silent')
+
+    const journal = await new DraftFinalisationReminderStore(reminderFile).read()
+    assert.equal(Object.keys(journal.reminders).length, 2, 'only the current version of each draft is kept')
+    assert.ok(journal.reminders[draftFinalisationReminderKey({
+      workspace: root,
+      feature: 'demo',
+      task: 'demo/01',
+      contentVersion: draftTicketContentVersion(changedContent),
+    })])
+    assert.ok(journal.reminders[draftFinalisationReminderKey({
+      workspace: root,
+      feature: 'demo',
+      task: 'demo/02',
+      contentVersion: draftTicketContentVersion(secondContent),
+    })])
+  } finally {
+    third.wakeup.stop()
+  }
+})
+
+test('a ticket leaving draft clears its reminder and returning to draft or a new draft reminds again', async () => {
+  const root = await activeWorkspace('demo')
+  const path = await writeDraftTicket(root, '01')
+  const original = await readFile(path, 'utf8')
+  const h = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+  })
+  try {
+    await waitFor(() => h.deliveries.length === 1, 'the first draft reminder')
+    const journal = new DraftFinalisationReminderStore(h.draftReminderFile)
+    await waitForAsync(
+      async () => Object.keys((await journal.read()).reminders).length === 1,
+      'the draft reminder to be persisted',
+    )
+
+    // Leave draft directly on disk: the periodic check prunes the record and
+    // sends nothing at all.
+    await writeFile(path, original.replace('**Execution:** draft', '**Execution:** pending'), 'utf8')
+    await waitForAsync(
+      async () => Object.keys((await journal.read()).reminders).length === 0,
+      'the reminder record to be pruned after leaving draft',
+    )
+    await sleep(70)
+    assert.equal(h.deliveries.length, 1, 'leaving draft never sends a reminder')
+
+    // Returning to draft with the original content is a new draft version for
+    // the host because the old record was cleaned: it is reminded once again.
+    await writeFile(path, original, 'utf8')
+    await waitFor(() => h.deliveries.length === 2, 'the renewed draft reminder')
+    assert.deepEqual(deliveryCard(h.deliveries[1]!).a.dr, [{
+      i: 'demo/01',
+      f: 'demo',
+      v: draftTicketContentVersion(original),
+    }])
+
+    // A brand-new draft alongside the reminded one names only the new ticket.
+    await writeDraftTicket(root, '02', { title: 'Fresh draft' })
+    await waitFor(() => h.deliveries.length === 3, 'the new draft reminder')
+    assert.deepEqual(
+      (deliveryCard(h.deliveries[2]!).a.dr as { i: string }[]).map(draft => draft.i),
+      ['demo/02'],
+    )
+    await sleep(110)
+    assert.equal(h.deliveries.length, 3)
+  } finally {
+    h.wakeup.stop()
+  }
+})
+
+test('draft tickets of archived or deleted features never remind', async () => {
+  const root = await activeWorkspace()
+  const scratch = join(root, '.scratch')
+  // Cold-stored archive.
+  await mkdir(join(scratch, 'cold'), { recursive: true })
+  await writeFile(join(scratch, 'cold', '.archive.json'), JSON.stringify({
+    archivedAt: '2026-12-30T00:00:00.000Z',
+    archivedBy: 'planning-session',
+    feature: 'cold',
+    workspace: root,
+  }), 'utf8')
+  await mkdir(join(scratch, 'archive', 'cold', 'issues'), { recursive: true })
+  await writeFile(
+    join(scratch, 'archive', 'cold', 'issues', '01-cold.md'),
+    draftTicketBody('01', 'Cold draft'),
+    'utf8',
+  )
+  // Legacy marker-only archive beside a readable draft ticket.
+  await mkdir(join(scratch, 'legacy', 'issues'), { recursive: true })
+  await writeFile(join(scratch, 'legacy', '.archive.json'), JSON.stringify({ feature: 'legacy' }), 'utf8')
+  await writeFile(
+    join(scratch, 'legacy', 'issues', '01-legacy.md'),
+    draftTicketBody('01', 'Legacy draft'),
+    'utf8',
+  )
+  // Deleted feature: no live directory, only a stale cold-store copy.
+  await mkdir(join(scratch, 'archive', 'smoke', 'issues'), { recursive: true })
+  await writeFile(
+    join(scratch, 'archive', 'smoke', 'issues', '01-smoke.md'),
+    draftTicketBody('01', 'Deleted draft'),
+    'utf8',
+  )
+
+  const h = harness({
+    records: [{ root, planningSessionId: SESSION }],
+    draftCheckIntervalMs: 20,
+    debounceMs: 10,
+  })
+  try {
+    await sleep(110)
+    assert.deepEqual(h.deliveries, [], 'archived and deleted feature drafts never trigger a reminder')
+
+    // Only a genuinely active feature draft reminds, naming only itself.
+    await writeDraftTicket(root, '01', { feature: 'live', title: 'Live draft' })
+    await waitFor(() => h.deliveries.length === 1, 'the live draft reminder')
+    assert.deepEqual(
+      (deliveryCard(h.deliveries[0]!).a.dr as { i: string }[]).map(draft => draft.i),
+      ['live/01'],
+    )
+    await sleep(90)
+    assert.equal(h.deliveries.length, 1)
+  } finally {
+    h.wakeup.stop()
+  }
 })

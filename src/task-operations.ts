@@ -10,6 +10,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -258,6 +259,90 @@ export interface TaskView {
  */
 export function isDraftTask(task: Pick<TaskView, 'execution'>): boolean {
   return task.execution === 'draft'
+}
+
+/**
+ * One live, unfinalised (`draft`) ticket found by {@link scanDraftTickets}.
+ *
+ * This is a read-only observation of the real ticket file, never a ticket
+ * view or a stored record: the Domain Lead reminder derives its todo list
+ * from these snapshots on every check.
+ */
+export interface DraftTicketSnapshot {
+  /** Workspace root the ticket belongs to, as passed to the scan. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Feature-qualified Task id (`<feature>/<NN>`). */
+  task: string
+  /** SHA-256 hex digest of the real ticket file content. */
+  contentVersion: string
+}
+
+/**
+ * Content version of one draft ticket: a deterministic fingerprint of the
+ * exact ticket file bytes read from disk.
+ *
+ * Any content change (title, body, checklist, execution fields, reports)
+ * yields a different version, so the Domain Lead reminder can treat a changed
+ * ticket as a new todo while the same content stays deduplicated.
+ * @param content - the ticket file content as read from disk.
+ * @returns a SHA-256 hex digest of the content.
+ */
+export function draftTicketContentVersion(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex')
+}
+
+/**
+ * Read-only scan of every `draft` ticket in the active, unarchived features of
+ * one Workspace.
+ *
+ * It reads the real ticket files under `.scratch/<feature>/issues/*.md` and
+ * uses the same draft rule as every Task view (`**Execution:** draft` or the
+ * absent field, which defaults to `draft`). Features are limited to the live
+ * directories returned by `featureDirectories`, so `.scratch/archive/` is
+ * never entered; a feature carrying an `.archive.json` marker (cold-stored or
+ * legacy marker-only) is excluded as archived and a deleted feature has no
+ * live directory to scan. It never opens the cold store, never creates a
+ * missing `.scratch`, never writes or repairs any file, and never changes
+ * `needYou` rows, owners or hints.
+ * @param workspaceRoot - canonical Workspace root.
+ * @returns the current draft snapshots sorted by Task id, or an empty list
+ *   when the Workspace has no `.scratch` directory.
+ */
+export async function scanDraftTickets(workspaceRoot: string): Promise<DraftTicketSnapshot[]> {
+  const workspace = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : ''
+  if (workspace === '') return []
+  const drafts: DraftTicketSnapshot[] = []
+  for (const name of await featureDirectories(workspace)) {
+    let feature: string
+    try {
+      feature = normalizeFeature(name)
+    } catch {
+      continue
+    }
+    if (await isFeatureArchived(workspace, feature)) continue
+    let tickets: LoadedTicket[]
+    try {
+      tickets = await loadTickets(workspace, feature)
+    } catch (error) {
+      // A feature directory without an issues directory is not an error for a
+      // read-only draft scan: it simply has no draft tickets.
+      if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
+      throw error
+    }
+    for (const ticket of tickets) {
+      const execution = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+      if (!isDraftTask({ execution })) continue
+      drafts.push({
+        workspace,
+        feature,
+        task: `${feature}/${ticket.number}`,
+        contentVersion: draftTicketContentVersion(ticket.content),
+      })
+    }
+  }
+  return drafts.sort((left, right) => left.task.localeCompare(right.task))
 }
 
 /**
