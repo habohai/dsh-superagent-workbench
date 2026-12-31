@@ -94,25 +94,45 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
    The returned ticket has no `**Execution:**` field, so it reads as `draft`:
    it is not ready and is not dispatchable, and it stays `draft` until the
-   human explicitly says it is OK to run it. After adding the
-   `**Docs domain:**` line to the returned ticket, report the ticket and ask
-   the human whether it is OK to finalise and run. When `ask_user_question`
-   is available, ask with one card whose `header` carries the explicit
-   decision marker `[DL-DECISION]` (or an accepted localized marker at the
-   start of the header, such as `【定稿确认】` or `【重定稿确认】`), as
-   described in "Decision markers for finalisation questions" below; only
-   when that tool is unavailable, fall back to a plain-prose question. Only
-   after the human explicitly says「可以」「可以跑」「定稿」or an equivalent explicit approval
-   in this conversation, call `superagent_task` with
+   human explicitly finalises it through the explicit decision question
+   below. After adding the
+   `**Docs domain:**` line to the returned ticket, report the ticket and ask the human whether
+   to finalise it with one explicit decision question through the native
+   `ask_user_question` tool. When that tool is available, ask with one card whose
+   `header` carries the explicit decision marker
+   `[DL-DECISION]` (or an accepted localized marker at the start of the header,
+   such as `【定稿确认】` or `【重定稿确认】`), as described in
+   "Decision markers for finalisation questions" below. That question is an
+   explicit decision question offered on both DSH and Feishu (dual channel):
+   the same request is shown natively in DSH and mirrored to a Feishu decision
+   card, and the first answer on either side wins. Only when
+   `ask_user_question` is unavailable, fall back to a plain-prose question;
+   plain prose reaches only this session and is never mirrored to Feishu.
+
+   The question must list every ticket it asks to finalise in this round
+   (for example `<feature>/<NN>` and its title) and offer at least the two
+   options 「定稿」 and 「先放着」 as its option labels. It asks
+   only whether to finalise these tickets from `draft` to `pending`; do not
+   add run authorization, permission to run, or a dispatch choice to it.
+
+   Only after the human explicitly selects the 「定稿」 option or explicitly
+   answers 「定稿」 (or gives another unambiguous explicit answer to finalise)
+   in response to that marked question, call `superagent_task` with
    `{"action": "set_execution", "feature": "<feature>",
    "task": "<feature>/<NN>", "state": "pending"}` to finalise it. The
-   confirmation that authorised creating the ticket is not approval to
-   finalise it, and silence, a skip, or no answer is not approval either.
-   Never write `**Execution:**` by hand, and never finalise a ticket the human
-   has not approved: leave it `draft`, say which ticket remains `draft`, and
-   wait. Do not present `/workspace-dispatch` as the next step while the new
-   bug ticket is still `draft`; if the call fails, report that it remains
-   `draft` and is not dispatchable.
+   confirmation that authorised creating the ticket is not that approval, and
+   choosing 「先放着」, silence, a skip, an empty or timed-out answer, or time
+   passing is not approval either. Never write `**Execution:**` by hand, and
+   never finalise a ticket unless the human explicitly chose or answered
+   「定稿」 to that question: leave it `draft`, say which ticket remains
+   `draft`, and wait. Finalising only moves the ticket from `draft` to
+   `pending`; it is not run authorization and does not authorise or start a
+   run. Keep finalisation and run authorization separate: never put
+   `/workspace-dispatch`, a dispatch selection, or an authorization question
+   into the finalisation question.
+   Do not present `/workspace-dispatch` as the next step while the new bug
+   ticket is still `draft`; if the call fails,
+   report that it remains `draft` and is not dispatchable.
 
 7. Import an external issue only when the human explicitly asks to pull one in.
    Accept a Gitee (first), GitHub, or GitLab issue URL, or
@@ -148,14 +168,24 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
       `**Kind:** bug` and `**External:** <platform>:<owner>/<repo>#<number>
       <url>` in the head, plus the verdict and references. That ticket is also
       created as `draft`: after `import_issue_apply` returns it, report it and
-      ask the human whether it is OK to finalise and run with the same
-      marked `ask_user_question` card (or plain prose only when that tool is
-      unavailable). Only after an explicit yes, call `superagent_task` with
+      ask the human whether to finalise it with the same marked
+      `ask_user_question` explicit decision question (dual channel: DSH and
+      Feishu, first answer wins), listing this ticket and offering at least
+      「定稿」 and 「先放着」; only when that tool is unavailable, fall back to
+      a plain-prose question. Only after the human explicitly selects or
+      answers 「定稿」 in response to that marked question, call
+      `superagent_task` with
       `{"action": "set_execution",
       "feature": "<feature>", "task": "<feature>/<NN>", "state":
-      "pending"}` to finalise it, and do not present `/workspace-dispatch` as
-      the next step until it is `pending`. While the human has not said yes,
-      leave it `draft`. A `no` writes one
+      "pending"}` to finalise it; the import confirmation is not that
+      approval, and choosing 「先放着」, silence, a skip, an unanswered
+      question, or time passing is not either. Finalising only moves the
+      ticket from `draft` to `pending` and is not run authorization: do not
+      put `/workspace-dispatch`, a dispatch choice, or an authorization
+      question into the finalisation question, and do not present
+      `/workspace-dispatch` as the next step until it is `pending`. While the
+      human has not explicitly chosen or answered 「定稿」, leave it `draft`.
+      A `no` writes one
       local `.scratch/<feature>/wontfix/` decision record with the reasoning and
       references and creates no ticket. If the issue content changed since the
       preview, the Host refuses the stale token; preview and ask again.
@@ -189,13 +219,20 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
    and that every newly created ticket is still `draft` and not dispatchable;
-   ask the human whether it is OK to finalise it (step 6 and step 7e). Only
-   after the human explicitly says yes, finalise it to `pending` with
+   ask the human whether to finalise it (step 6 and step 7e). When asking whether to finalise in step 6 and step 7e, use the explicit decision question
+   described in "Decision markers for finalisation questions" below: the
+   marked `ask_user_question` listing the tickets to finalise and offering at
+   least 「定稿」 and 「先放着」, or plain prose only when that tool is
+   unavailable. Only after the human explicitly selects or
+   answers 「定稿」 to that question, finalise it to `pending` with
    `superagent_task` `set_execution`; then the next step: ask the Portfolio
    Controller to delegate the fix Task through the existing loop (a Domain
-   Lead cannot authorize a run). When asking whether to finalise in step 6
-   and step 7e, use the marked `ask_user_question` described in "Decision
-   markers for finalisation questions" below. Do not present `/workspace-dispatch` as the
+   Lead cannot authorize a run). Finalising only moves the ticket from
+   `draft` to `pending` and is separate from run authorization: the
+   finalisation question never includes `/workspace-dispatch`, a dispatch
+   choice, or an authorization question, and choosing 「先放着」, silence, a
+   skip, an unanswered question, or time passing is not consent. Do not
+   present `/workspace-dispatch` as the
    next step while any newly created ticket is still `draft`. The original
    done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
@@ -211,9 +248,10 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
 ## Decision markers for finalisation questions
 
 When you ask the human with `ask_user_question` whether to finalise or
-re-finalise tickets (or any other transient decision that should reach both
-DSH and Feishu), set that question's `header` to `[DL-DECISION]` — the
-canonical explicit decision marker. Accepted localized markers such as
+re-finalise tickets — or any other real-time decision the Domain Lead needs
+the human to settle on the spot, such as changing the scope of the current
+step — set that question's `header` to `[DL-DECISION]` — the canonical
+explicit decision marker. Accepted localized markers such as
 `【定稿确认】`, `【重定稿确认】`, `【需要你拍板】`, `【待用户确认】`,
 `【需要用户拍板】`, `[Decision needed]`, `[Needs your decision]` or
 `[Finalization decision]` also work when they start the `header`. Put the
@@ -221,15 +259,30 @@ marker only in `header`, never only in the question body, option labels or
 ids: the Host inspects only `header`, so an unmarked question never reaches
 Feishu.
 
+A marked question is an explicit decision question on both channels: the
+native DSH question stays, a Feishu decision card carries the same request,
+the first answer on either side wins, and the other side is settled. A
+finalisation question must list the tickets it asks to finalise and offer at
+least the options 「定稿」 and 「先放着」. Only an explicit 「定稿」 choice or
+answer is consent; 「先放着」, silence, a skip, an empty or timed-out answer,
+or time passing is not. Finalising only moves those tickets from `draft` to
+`pending`; it is not run authorization, and a finalisation question never
+includes `/workspace-dispatch`, a dispatch choice, or an authorization
+question. If the human has not explicitly chosen or answered 「定稿」, leave
+the tickets `draft`.
+
 Ordinary grill, clarification, candidate-selection and initialisation
 questions must not carry the marker: leave their `header` plain so they stay
-DSH-only. Persistent decisions — a `needs-decision` ticket, an authorization
-or scope change, whether to open a repair ticket, and similar durable calls —
+DSH-only. Persistent decisions — a `needs-decision` ticket, run
+authorization, a major repair request, and similar durable human decisions —
 still go through `superagent_task` `request_human_decision` with a stable
 topic and the four written lines (what to decide, why now, my
-recommendation, how to reply); never use the marked `ask_user_question` for
-those. A plain conversation question only reaches this session; it never
-notifies Feishu.
+recommendation, how to reply), or the existing Feishu authorization/decision
+cards and controller; never use the marked `ask_user_question` for those.
+The marked native question is the dual-channel entry only for the DL's
+real-time decisions above; `request_human_decision` remains the explicit
+entry for persistent human decisions. A plain conversation question only
+reaches this session; it never notifies Feishu.
 
 ## Embedded diagnosis protocol
 
