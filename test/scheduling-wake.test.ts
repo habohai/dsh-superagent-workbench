@@ -20,6 +20,7 @@ import {
   ticketSectionItems,
   ticketWriteScopePaths,
 } from '../src/scheduling-wake.js'
+import { normalizeTaskPacketTools } from '../src/task-packet-operations.js'
 import type { SchedulingGraphSnapshot, SchedulingWakeClock } from '../src/scheduling-wake.js'
 import type { TaskView } from '../src/task-operations.js'
 
@@ -327,9 +328,51 @@ test('deriveTaskPlanFromTicket builds goal, acceptance and per-repository writes
       + 'scripts) and record the exact commands and results in the Report.',
     'without a setup the derived testEnvironment is byte-for-byte the old default',
   )
-  assert.ok(derived.plan.permissions.tools.includes('write'))
+  assert.deepEqual(
+    derived.plan.permissions.tools,
+    ['read', 'write', 'bash', 'glob', 'grep', 'edit'],
+    'the derived write plan keeps the existing tools and includes edit by default',
+  )
   assert.ok(derived.plan.permissions.writeBoundary.length > 0)
   assert.ok(derived.plan.nonGoals.length > 0)
+})
+
+test('normalizeTaskPacketTools adds only edit to non-read-only plans that already grant file writes', () => {
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'write', 'bash'], false),
+    ['read', 'write', 'bash', 'edit'],
+    'a write Task plan carrying write/bash gains edit and no other tool',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'write'], false),
+    ['read', 'write', 'edit'],
+    'write alone already grants file writes',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'bash'], false),
+    ['read', 'bash', 'edit'],
+    'bash alone already grants file writes',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'edit', 'write', 'bash'], false),
+    ['read', 'edit', 'write', 'bash'],
+    'an existing edit is never duplicated or moved',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'glob', 'grep'], false),
+    ['read', 'glob', 'grep'],
+    'a non-read-only plan without any file-write tool is not widened',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'glob', 'grep'], true),
+    ['read', 'glob', 'grep'],
+    'a read-only plan never gains edit or bash',
+  )
+  assert.deepEqual(
+    normalizeTaskPacketTools(['read', 'write', 'bash'], true),
+    ['read', 'write', 'bash'],
+    'the read-only rule only declines to add tools; it never rewrites submitted permissions',
+  )
 })
 
 test('a repo slot setup becomes the default testEnvironment with a task-worktree hint', () => {

@@ -501,11 +501,11 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(runningTask.worker, child.id, 'the ticket points at the active Worker while running')
 
     const visible = ctx.tools.getAll(childAgent).map(entry => entry.name)
-    for (const allowed of ['read', 'write', 'bash', 'skill']) {
+    for (const allowed of ['read', 'write', 'bash', 'edit', 'skill']) {
       assert.ok(visible.includes(allowed), `Worker tool list includes ${allowed}: ${visible.join(', ')}`)
     }
     for (const denied of [
-      'edit', 'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
+      'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
       'superagent_run', 'superagent_review',
@@ -583,10 +583,10 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   const workerCall = calls.find(call => String(call.sessionId) === child.id)
   assert.ok(workerCall, 'the Worker made a model request')
   const requestTools = workerCall.tools.map(tool => tool.name)
-  for (const allowed of ['read', 'write', 'bash', 'skill']) {
+  for (const allowed of ['read', 'write', 'bash', 'edit', 'skill']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
-  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
+  for (const denied of ['apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
     assert.equal(requestTools.includes(denied), false, `Worker model request excludes ${denied}`)
   }
   const messageText = workerCall.messages.flatMap(message => (

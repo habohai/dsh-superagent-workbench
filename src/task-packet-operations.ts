@@ -686,7 +686,38 @@ function normalizeModelRoute(raw: unknown): TaskPacketModelRoute | undefined {
   }
 }
 
-function normalizePermissions(raw: unknown): TaskPacketPermissions {
+/**
+ * Tool names that already grant a Worker file-write capability. A write Task
+ * whose plan carries one of these may edit files on its task worktree, so the
+ * structured `edit` tool is part of that same write capability. Read-only
+ * Tasks never receive it, and a plan with none of these tools is not widened.
+ */
+const FILE_WRITE_CAPABLE_TOOLS: readonly string[] = ['write', 'bash']
+
+/**
+ * Normalize the Task Packet tool list without widening permissions.
+ *
+ * A non-read-only plan that already grants file-write capability (`write` or
+ * `bash`) but omits `edit` gets `edit` appended, so the Worker can make local
+ * replacements without falling back to shell heredocs. No other tool is added
+ * or removed: read-only plans stay untouched, plans without a write-capable
+ * tool stay untouched, and unassigned tools are still refused by the
+ * `worker-policy` guard.
+ * @param tools - validated `permissions.tools` from the submitted plan.
+ * @param readOnly - whether the Task Packet is a read-only Task.
+ * @returns a new normalized tool list in the submitted order, with `edit`
+ * appended only when the rule applies.
+ */
+export function normalizeTaskPacketTools(tools: readonly string[], readOnly: boolean): string[] {
+  const normalized = [...tools]
+  if (readOnly) return normalized
+  if (normalized.includes('edit')) return normalized
+  if (!FILE_WRITE_CAPABLE_TOOLS.some(tool => normalized.includes(tool))) return normalized
+  normalized.push('edit')
+  return normalized
+}
+
+function normalizePermissions(raw: unknown, readOnly: boolean): TaskPacketPermissions {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     fail('invalid-permissions', 'Task Packet permissions must be an object.')
   }
@@ -731,7 +762,7 @@ function normalizePermissions(raw: unknown): TaskPacketPermissions {
   }
   const modelRoute = normalizeModelRoute(candidate.modelRoute)
   return {
-    tools,
+    tools: normalizeTaskPacketTools(tools, readOnly),
     skills,
     readBoundary,
     writeBoundary,
@@ -1262,7 +1293,7 @@ export function createTaskPacketOperations(deps: {
       }
 
       const factsInput = normalizeFactInputs(input.facts)
-      const permissions = normalizePermissions(input.permissions)
+      const permissions = normalizePermissions(input.permissions, readOnly)
 
       let cwd = root
       const resolvedRepos: TaskPacketRepoResource[] = []

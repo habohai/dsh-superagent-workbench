@@ -129,7 +129,7 @@ test('the orchestrator performs the overall review after the run, refusing findi
   const director = {
     worker: async function* (options) {
       const visible = [...new Set((options.tools ?? []).map(tool => tool.name))].sort()
-      assert.deepEqual(visible, ['bash', 'read', 'write'],
+      assert.deepEqual(visible, ['bash', 'edit', 'read', 'write'],
         'the Worker model-visible tools are exactly its Task Packet allowlist')
       assert.equal(visible.includes('cua_run_code'), false, 'the Worker never sees cua_run_code')
       assert.equal(visible.includes('cua'), false, 'the Worker never sees cua')
@@ -154,11 +154,11 @@ test('the orchestrator performs the overall review after the run, refusing findi
         const afterLate = ctx.tools.getAll(workerAgent).map(tool => tool.name)
         assert.equal(afterLate.includes('cua_run_code'), false,
           'a cua_run_code registered after composition is still filtered by the preset allow list')
-        assert.deepEqual([...new Set(afterLate)].sort(), ['bash', 'read', 'write'])
+        assert.deepEqual([...new Set(afterLate)].sort(), ['bash', 'edit', 'read', 'write'])
       } finally {
         disposeLateTool()
       }
-      const deniedTool = ctx.tools.checkGuards({ name: 'edit', arguments: {}, agent: workerAgent })
+      const deniedTool = ctx.tools.checkGuards({ name: 'apply_patch', arguments: {}, agent: workerAgent })
       assert.equal(deniedTool?.info?.code, 'WORKER_TOOL_NOT_ALLOWED',
         'a Task Packet-unassigned tool is still refused by the Worker policy guard')
       const deniedSkill = ctx.tools.checkGuards({
