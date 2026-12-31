@@ -569,7 +569,7 @@ interface MappedWriteScope {
   paths: string[]
 }
 
-const WORKER_TOOLS = ['read', 'write', 'bash', 'glob', 'grep']
+const WORKER_TOOLS = ['read', 'write', 'bash', 'glob', 'grep', 'edit']
 
 /**
  * Normalize one section label for matching: trim, drop a trailing colon and
