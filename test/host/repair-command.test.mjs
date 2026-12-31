@@ -484,6 +484,9 @@ test('the bound Domain Lead settles a request and reads it back; the controller 
 
 test('the panel approve / reject command settles a major request through the shared write and its need-you row disappears', async () => {
   const { workspace, agent } = await createBoundWorkspace('repair-panel')
+  // Only a request naming an existing, unarchived feature enters need-you:
+  // create the live `demo` directory without an archive marker.
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
   const ledgerFile = await writeRepairLedger({
     'panel-major-accept': repairRequest({
       id: 'panel-major-accept',
