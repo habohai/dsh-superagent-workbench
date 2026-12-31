@@ -88,17 +88,29 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /只在对话里说一遍不会发飞书/u)
 })
 
-test('the DL skill copy requires the explicit entry for a conversation decision', () => {
-  for (const text of [
-    WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH,
-    WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH,
-    WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH,
-  ]) {
-    assert.match(text, /request_human_decision/u, 'the skill copy names the explicit entry')
+test('the DL skill copy marks transient finalisation questions and keeps persistent decisions on request_human_decision', () => {
+  for (const [name, text] of [
+    ['workspace-dispatch', WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH],
+    ['workspace-to-tickets', WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH],
+    ['workspace-report-bug', WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH],
+  ] as const) {
+    assert.match(text, /\[DL-DECISION\]/u, `${name} names the canonical explicit decision marker`)
+    assert.match(text, /header/u, `${name} puts the marker in the ask_user_question header`)
+    assert.match(text, /ask_user_question/u, `${name} uses the native question for finalisation`)
+    assert.match(text, /(?:定稿|重定稿)/u, `${name} applies the marker to finalisation questions`)
+    assert.match(text, /普通 grill、澄清、选候选与初始化提问不得带该标记/u,
+      `${name} forbids the marker on ordinary grill/clarification/init questions`)
+    assert.match(text, /request_human_decision/u, `${name} names the explicit persistent entry`)
+    assert.match(text, /持久拍板[^。]*request_human_decision/u,
+      `${name} keeps persistent needs-decision/authorization decisions on request_human_decision`)
     assert.match(text, /只在对话里(问|说一遍)不会(发飞书|产生飞书通知)/u,
-      'the skill copy says a prose question alone never reaches Feishu')
+      `${name} says a prose question alone never reaches Feishu`)
+    assert.doesNotMatch(text, /(?:定稿|重定稿)[^。]{0,100}request_human_decision|request_human_decision[^。]{0,100}(?:定稿|重定稿)/u,
+      `${name} no longer routes transient finalisation through request_human_decision`)
   }
   assert.match(WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH, /四行/u)
+  assert.match(WORKSPACE_DISPATCH_SKILL_DESCRIPTION_ZH, /短暂的定稿\/重定稿提问不同/u,
+    'workspace-dispatch distinguishes transient finalisation questions from persistent decisions')
 })
 
 test('the Chinese superagent_workspace description documents the delivery-summary entry', () => {

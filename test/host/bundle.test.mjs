@@ -69,6 +69,14 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.match(dispatchSkillDetail.content, /\{workspaceTitle\}\.\{feature\}/, 'the dispatch skill parses title-based short ids')
   assert.match(dispatchSkillDetail.content, /ambiguous/i, 'the dispatch skill describes ambiguous candidates')
   assert.match(dispatchSkillDetail.content, /superagent_review/, 'the dispatch skill keeps the overall review contract')
+  assert.match(dispatchSkillDetail.content, /\[DL-DECISION\]/, 'the dispatch skill teaches the explicit decision marker')
+  assert.match(dispatchSkillDetail.content, /Ordinary grill, clarification, candidate-selection and initialisation/, 'the dispatch skill keeps ordinary questions unmarked')
+  assert.match(dispatchSkillDetail.content, /request_human_decision/, 'the dispatch skill keeps persistent decisions on request_human_decision')
+  assert.match(dispatchSkill.description, /\[DL-DECISION\]/, 'the registered dispatch description names the explicit decision marker')
+  assert.match(dispatchSkill.description, /ask_user_question/, 'the registered dispatch description points transient decisions at the native question')
+  assert.match(dispatchSkill.description, /request_human_decision/, 'the registered dispatch description keeps the persistent decision entry')
+  assert.doesNotMatch(dispatchSkill.description, /(?:finalis\w*)[^.]{0,160}request_human_decision|request_human_decision[^.]{0,160}(?:finalis\w*)/i,
+    'the registered dispatch description no longer routes finalisation through request_human_decision')
 
   const grillSkill = skills.find(skill => skill.name === 'workspace-grill-with-docs')
   assert.ok(grillSkill, 'the plugin registers the workspace-grill-with-docs skill')
@@ -104,6 +112,16 @@ test('the official profile bundle patch loads the plugin and its validated confi
     assert.match(detail.content, semantics, `${name} carries its key workflow semantics`)
     assert.match(skill.description, /plugin-local/i, `${name} description is plugin-local`)
     assert.match(skill.description, /Gitee/, `${name} description says external Gitee work is not part of the flow`)
+    if (name === 'workspace-to-tickets' || name === 'workspace-report-bug') {
+      assert.match(detail.content, /\[DL-DECISION\]/, `${name} teaches the explicit decision marker`)
+      assert.match(detail.content, /Ordinary grill, clarification, candidate-selection and initialisation/, `${name} keeps ordinary questions unmarked`)
+      assert.match(detail.content, /request_human_decision/, `${name} keeps persistent decisions on request_human_decision`)
+      assert.match(skill.description, /\[DL-DECISION\]/, `${name} registered description names the explicit decision marker`)
+      assert.match(skill.description, /ask_user_question/, `${name} registered description uses the native question for finalisation`)
+      assert.match(skill.description, /request_human_decision/, `${name} registered description keeps the persistent decision entry`)
+      assert.doesNotMatch(skill.description, /(?:finalis\w*)[^.]{0,200}request_human_decision|request_human_decision[^.]{0,200}(?:finalis\w*)/i,
+        `${name} registered description no longer routes finalisation through request_human_decision`)
+    }
   }
   for (const shortName of ['to-spec', 'to-tickets', 'implement-spec']) {
     assert.equal(
