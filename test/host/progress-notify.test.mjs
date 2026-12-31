@@ -1803,9 +1803,11 @@ test('an open major repair request with the written lines is one delivered messa
 
 /**
  * The system-written authorization request event
- * (human-friendly-notifications/05): the second human-decision source. Its
- * body is the title plus four lines, and its buttons only ever reply — sending
- * it must not create or change any authorization record.
+ * (human-friendly-notifications/05 as clarified by authorization-card-clarity/01):
+ * the second human-decision source. Its body is the contextual title plus four
+ * lines generated from the feature and the ready ticket titles, and its buttons
+ * only ever reply — sending it must not create or change any authorization
+ * record.
  */
 function authorizationEvent(workspace, version) {
   return {
@@ -1820,16 +1822,16 @@ function authorizationEvent(workspace, version) {
       version: Number(version.split('@v').at(-1) ?? 1),
       source: 'authorization',
       task: 'authorization',
-      title: '需要你授权一次运行',
-      decide: '要不要现在给这项工作授权一次运行？',
-      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
-      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
-      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+      title: '「修复登录超时」需要运行，是否授权？',
+      decide: '需求「demo」有 2 项就绪工作，需要你授权这一次运行：「修复登录超时」、「补齐回归测试」。现在授权吗？',
+      whyNow: '需求「demo」还没有运行授权，所以我不能开始。',
+      recommendation: '我的建议：授权这一次运行，让列出的就绪工作开始。',
+      howToReply: '点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
     },
   }
 }
 
-test('a real lark-cli sends the authorization four lines once and never grants anything', async () => {
+test('a real lark-cli sends the contextual authorization four lines once and never grants anything', async () => {
   const { workspace, ticketPath, ticket } = await createFeatureWorkspace('authorization-request')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -1841,17 +1843,22 @@ test('a real lark-cli sends the authorization four lines once and never grants a
     assert.deepEqual(first.results.map(entry => entry.outcome), ['sent'])
     assert.equal(calls.length, 1, 'the fake lark-cli delivered exactly one message')
     assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post')
-    assert.equal(calls[0].title, '需要你授权一次运行', 'the system-written title is the post title')
+    assert.equal(calls[0].title, '「修复登录超时」需要运行，是否授权？', 'the system-written title is the post title and names the first work')
     // This runtime renders in English, so the labels are English; the record's
     // own four lines are shown verbatim (a real Host writes them in its own
     // language, so text and labels always match).
     assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
-      '**What you need to decide:** 要不要现在给这项工作授权一次运行？',
-      '**Why this needs you now:** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
-      '**My recommendation:** 我的建议：授权一次，让已经准备好的工作开始跑。',
-      '**How you can reply:** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+      '**What you need to decide:** 需求「demo」有 2 项就绪工作，需要你授权这一次运行：「修复登录超时」、「补齐回归测试」。现在授权吗？',
+      '**Why this needs you now:** 需求「demo」还没有运行授权，所以我不能开始。',
+      '**My recommendation:** 我的建议：授权这一次运行，让列出的就绪工作开始。',
+      '**How you can reply:** 点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
     ], 'exactly the system-written four lines make up the body')
-    for (const technical of [FEATURE, '01-first', '.scratch/', '/Users/', 'superagent', 'worker']) {
+    // The card names the feature and both ready ticket titles by design; ticket
+    // ids, paths, Worker and tool names still stay off it.
+    for (const visible of [FEATURE, '修复登录超时', '补齐回归测试', '2 项就绪工作']) {
+      assert.equal(calls[0].markdown.includes(visible), true, `${visible} is visible in the human body`)
+    }
+    for (const technical of ['01-first', '02-second', 'demo/01', '.scratch/', '/Users/', 'superagent', 'worker', 'feishu', 'lark']) {
       assert.equal(calls[0].markdown.includes(technical), false, `${technical} stays out of the human body`)
       assert.equal(String(calls[0].title).includes(technical), false, `${technical} stays out of the title`)
     }

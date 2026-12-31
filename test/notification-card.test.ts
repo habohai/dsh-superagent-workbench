@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import type { NotifyEvent, NotifyEventTicket } from '../src/notification-events.js'
+import { authorizationDecisionText } from '../src/human-decisions.js'
 import {
   humanDecisionLineLabels,
   needsHumanCardContent,
@@ -1096,6 +1097,15 @@ test('the interactive-card modules use only lark-cli / ctx.subprocess and never 
     'the default card transport is built over ctx.subprocess')
 })
 
+/** The system-written authorization text the fixture event carries: feature plus two ready ticket titles. */
+const AUTHORIZATION_COPY = authorizationDecisionText('zh', {
+  feature: FEATURE,
+  ready: [
+    { id: 'demo/01-first', title: '修复登录超时' },
+    { id: 'demo/02-second', title: '补齐回归测试' },
+  ],
+})
+
 /** The system-written authorization request, as a card event carries it. */
 function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
   return {
@@ -1110,29 +1120,44 @@ function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): Notif
       version: 1,
       source: 'authorization',
       task: 'authorization',
-      title: '需要你授权一次运行',
-      decide: '要不要现在给这项工作授权一次运行？',
-      whyNow: '这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。',
-      recommendation: '我的建议：授权一次，让已经准备好的工作开始跑。',
-      howToReply: '点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。',
+      ...AUTHORIZATION_COPY,
     },
     ...overrides,
   }
 }
 
-test('the authorization card is the written title, four lines and the same 2x2 buttons', () => {
+test('the authorization card names the concrete ready work and spells out every button consequence', () => {
   const source = authorizationDecisionEvent()
+  const written = source.humanDecision
+  assert.ok(written)
+  assert.equal(AUTHORIZATION_COPY.title, '「修复登录超时」需要运行，是否授权？')
+  assert.equal(
+    AUTHORIZATION_COPY.decide,
+    '需求「demo」有 2 项就绪工作，需要你授权这一次运行：「修复登录超时」、「补齐回归测试」。现在授权吗？',
+  )
+  assert.equal(AUTHORIZATION_COPY.whyNow, '需求「demo」还没有运行授权，所以我不能开始。')
+  assert.equal(AUTHORIZATION_COPY.recommendation, '我的建议：授权这一次运行，让列出的就绪工作开始。')
+  assert.match(AUTHORIZATION_COPY.howToReply, /「按建议办」= 授权这一次运行，并开始列出的就绪工作/u)
+  assert.match(AUTHORIZATION_COPY.howToReply, /「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整/u)
+  assert.match(AUTHORIZATION_COPY.howToReply, /「先放着」= 暂不运行，保持现状/u)
+  assert.match(AUTHORIZATION_COPY.howToReply, /看详情/u)
+
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
-    assert.equal(headerTitle(rendered.card), '需要你授权一次运行')
+    assert.equal(headerTitle(rendered.card), '「修复登录超时」需要运行，是否授权？')
     assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
     const labels = humanDecisionLineLabels(language)
     assert.deepEqual(markdownText(rendered.card).split('\n'), [
-      `**${labels.decide}** 要不要现在给这项工作授权一次运行？`,
-      `**${labels.whyNow}** 这项工作已经准备好，但还没有覆盖它的运行授权，所以我还不能开工。`,
-      `**${labels.recommendation}** 我的建议：授权一次，让已经准备好的工作开始跑。`,
-      `**${labels.howToReply}** 点「按建议办」表示同意（授予动作仍由你在面板确认）；想改范围点「我有其他想法」；想先放着就点「先放着」。`,
-    ], `${language}: exactly the four written lines`)
+      `**${labels.decide}** ${written.decide}`,
+      `**${labels.whyNow}** ${written.whyNow}`,
+      `**${labels.recommendation}** ${written.recommendation}`,
+      `**${labels.howToReply}** ${written.howToReply}`,
+    ], `${language}: exactly the four written lines, with the context intact`)
+    const body = markdownText(rendered.card)
+    for (const visible of [FEATURE, '修复登录超时', '补齐回归测试', '2 项就绪工作', '授权这一次运行']) {
+      assert.equal(body.includes(visible), true, `${language}: ${visible} is visible without opening see-details`)
+    }
+    assert.equal(body.includes('先改范围'), false, 'the old misleading "change the scope first" wording is gone')
 
     assertDecisionGrid(rendered.card, language)
     const buttonsList = buttons(rendered.card)
@@ -1142,10 +1167,11 @@ test('the authorization card is the written title, four lines and the same 2x2 b
     assert.equal(buttonsList[0].type, 'primary')
     for (const button of buttonsList) assert.notEqual(button.type, 'danger')
 
-    // The card body, header and buttons never name the feature, the synthetic
-    // task id or an internal path.
+    // By product decision the authorization card names the feature and the
+    // ready ticket titles; ticket ids, the synthetic task id, paths, Worker and
+    // other internal names stay off it.
     const serialized = JSON.stringify(rendered.card)
-    for (const technical of [FEATURE, 'authorization', '.scratch/', '/Users/', 'worker', 'superagent_', 'feishu']) {
+    for (const technical of ['demo/01-first', 'demo/02-second', '01-first', '02-second', 'authorization', '.scratch/', '/Users/', 'workspace', 'worker', 'superagent_', 'feishu']) {
       assert.equal(serialized.includes(technical), false, `${language}: ${technical} stays off the card`)
     }
   }
@@ -1160,7 +1186,8 @@ test('the authorization card records one action with its request id, version and
   const [action] = rendered.actions
   assert.equal(action.itemKind, 'human-decision')
   assert.equal(action.itemKey, 'decision:hd-auth')
-  assert.equal(action.itemLabel, '需要你授权一次运行')
+  assert.equal(action.itemLabel, '「修复登录超时」需要运行，是否授权？')
+  assert.equal(action.title, '「修复登录超时」需要运行，是否授权？')
   assert.equal(action.stateVersion, 'needs-human:hd-auth@v1')
   assert.equal(action.detail?.requestId, 'hd-auth')
   assert.equal(action.detail?.version, 1)

@@ -1137,9 +1137,12 @@ export interface TaskOperations {
    * `spec.md` check, the three coverage records and the explicit revoke), so the
    * row and the notification can never disagree. When the feature needs the
    * authorization it writes the system-authored title + four lines into the
-   * human-decision ledger and returns it; it never grants, revokes, starts a run
-   * or touches a ticket. It takes an explicit Workspace root because the
-   * observer has no calling Session to bind to.
+   * human-decision ledger and returns it; the title and lines are generated
+   * from the feature and each ready ticket's title, while `details.scope`
+   * records only the ticket ids for the complete list in "see details". It
+   * never grants, revokes, starts a run or touches a ticket. It takes an
+   * explicit Workspace root because the observer has no calling Session to bind
+   * to.
    */
   authorizationDecision(input: {
     workspace: string
@@ -2466,7 +2469,9 @@ export function createTaskOperations(
       if (authorizationCoversPair({ ...facts, grants })) {
         return { workspace, feature, needed: false, reason: 'covered' }
       }
-      const ready = readyViews.map(view => view.id)
+      // The card names each ready ticket by its title; `details.scope` keeps
+      // only the ids, so the full list stays in "see details".
+      const ready = readyViews.map(view => ({ id: view.id, title: view.title }))
       const outcome = await decisions.run(state => upsertAuthorizationDecision(state, {
         workspace,
         feature,
