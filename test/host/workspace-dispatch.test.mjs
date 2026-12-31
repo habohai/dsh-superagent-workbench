@@ -29,6 +29,8 @@ const disposers = []
 let scenario = null
 let step = 0
 let controllerToolNames = []
+/** Every tool-name list the real Host sent to the controller adapter. */
+const controllerToolCalls = []
 /** Domain Lead Session that scripts a /workspace-dispatch handoff; null outside that test. */
 let domainLeadDispatch = null
 let domainLeadToolNames = []
@@ -126,6 +128,7 @@ function createDispatchAdapter() {
       return
     }
     controllerToolNames = toolNames
+    controllerToolCalls.push(toolNames)
     const messages = options.messages ?? []
     const last = messages.at(-1)
 
@@ -436,6 +439,65 @@ test('the controller whitelist includes ask_user_question and the dispatch skill
   assert.match(unauthorized.text, /workspace-dispatch/u)
   assert.deepEqual(Object.keys((await readBatchState()).batches), [],
     'a model-invented authorization writes no batch')
+})
+
+test('every controller model request stays inside its role allowlist after late tool registrations', async () => {
+  const controller = await ensureController()
+  const { PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'portfolio-controller.js')).href
+  )
+  const allowlist = new Set(PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST)
+  const baseline = [...(controllerToolCalls.at(-1) ?? [])].sort()
+  assert.ok(baseline.length > 0, 'the controller adapter recorded its model request tool list')
+  assert.ok(baseline.includes('read') && baseline.includes('glob') && baseline.includes('grep'))
+  assert.ok(baseline.includes(PORTFOLIO_TOOL) && baseline.includes('ask_user_question'))
+  for (const name of baseline) {
+    assert.ok(allowlist.has(name), `the controller baseline request exposes only allowlisted tools: ${name}`)
+  }
+
+  // Register whitelist-external tools after the controller Agent was composed.
+  // Their names were absent from the initial deny snapshot, so a static
+  // restriction would let both into the next model request.
+  const lateTool = name => ({
+    name,
+    description: `Late whitelist-external registration probe: ${name}.`,
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute() { return 'late' },
+  })
+  const disposeLate = [
+    ctx.tools.register(lateTool('probe_late_tool')),
+    ctx.tools.register(lateTool('cua_run_code')),
+  ]
+  try {
+    // The registry change is real: the unscoped view now offers both tools.
+    const globalNames = ctx.tools.getAll().map(tool => tool.name)
+    assert.ok(globalNames.includes('probe_late_tool'), 'the late probe tool is registered')
+    assert.ok(globalNames.includes('cua_run_code'), 'the late cua_run_code probe is registered')
+    const before = controllerToolCalls.length
+    controller.followup({
+      id: `late-tools-${Math.random().toString(36).slice(2)}`,
+      role: 'user',
+      content: [{ type: 'text', text: 'report status after the tool registry changed' }],
+      source: { kind: 'user' },
+    })
+    await waitIdle(controller)
+    await waitUntil(() => controllerToolCalls.length > before, 'the controller model request after late registration')
+    for (const tools of controllerToolCalls) {
+      for (const name of tools) {
+        assert.ok(allowlist.has(name), `no controller request may expose ${name}: ${[...tools].sort().join(', ')}`)
+      }
+    }
+    assert.deepEqual(
+      [...controllerToolCalls.at(-1)].sort(),
+      baseline,
+      'late whitelist-external registrations do not change the controller model-visible tool set',
+    )
+  } finally {
+    for (const dispose of disposeLate.reverse()) {
+      try { dispose() } catch { /* Host may already have disposed it */ }
+    }
+  }
 })
 
 test('the no-argument multi-select card: one chosen requirement is a single-item batch and several are a multi-item batch', async () => {

@@ -106,16 +106,24 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   const pendingRoots = new Map<string, WorkerToolPolicy>()
   const pendingReviewers = new Map<string, WorkerToolPolicy>()
   const reviewerAgents = new Set<string>()
-  const restrictions = new Map<string, () => void>()
+  interface InstalledRestriction {
+    readonly agent: Agent
+    readonly policy: WorkerToolPolicy
+    readonly release: () => void
+    readonly deny: ReadonlySet<string>
+  }
+  const restrictions = new Map<string, InstalledRestriction>()
+  /** Re-entrancy latch: our own restrict/release calls emit `tools/change`. */
+  let updatingRestrictions = false
   const skillShadows = new Map<string, (() => void)[]>()
   const shadowNames = new Map<string, Set<string>>()
 
   function cleanupAgent(agentId: string): void {
-    const release = restrictions.get(agentId)
-    if (release !== undefined) {
+    const restriction = restrictions.get(agentId)
+    if (restriction !== undefined) {
       restrictions.delete(agentId)
       try {
-        release()
+        restriction.release()
       } catch (error) {
         ctx.logger.warn('superagent: releasing Worker tool restriction failed: %o', error)
       }
@@ -199,27 +207,53 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   }
 
   function applyToolPolicy(agent: Agent, agentId: string, policy: WorkerToolPolicy): void {
-    if (restrictions.has(agentId)) return
-    const names = new Set<string>()
+    if (updatingRestrictions) return
+    updatingRestrictions = true
     try {
-      for (const definition of ctx.tools.getAll()) names.add(definition.name)
-    } catch (error) {
-      ctx.logger.warn('superagent: reading global tools for Worker restriction failed: %o', error)
-    }
-    try {
-      for (const definition of ctx.tools.getAll(agent)) names.add(definition.name)
-    } catch (error) {
-      ctx.logger.warn('superagent: reading Worker tools for restriction failed: %o', error)
-    }
-    const deny = [...names].filter(name => (
-      name !== 'run_code'
-      && !policy.allowedTools.has(name)
-    ))
-    if (deny.length === 0) return
-    try {
-      restrictions.set(agentId, agent.ctx.tools.restrict({ deny }))
-    } catch (error) {
-      ctx.logger.warn('superagent: restricting Worker tools failed: %o', error)
+      // DSH tool providers can register (or finish mounting preset rows) after
+      // `agent/created`, and `tools.restrict({ deny })` only names the tools
+      // known when it is installed. Keep a cumulative deny set of every
+      // non-allowlisted tool this Agent has been seen to offer and reinstall
+      // the restriction on every registry change, so a late registration can
+      // never widen the model-visible list beyond the role allowlist. A deny
+      // keeps the restriction active even when it is still empty: tools
+      // arriving after this point are caught by the next `tools/change`.
+      const existing = restrictions.get(agentId)
+      const deny = new Set(existing?.deny ?? [])
+      const names = new Set<string>()
+      try {
+        for (const definition of ctx.tools.getAll()) names.add(definition.name)
+      } catch (error) {
+        ctx.logger.warn('superagent: reading global tools for Worker restriction failed: %o', error)
+      }
+      try {
+        for (const definition of ctx.tools.getAll(agent)) names.add(definition.name)
+      } catch (error) {
+        ctx.logger.warn('superagent: reading Worker tools for restriction failed: %o', error)
+      }
+      for (const name of names) {
+        if (name !== 'run_code' && !policy.allowedTools.has(name)) deny.add(name)
+      }
+      if (existing !== undefined && deny.size === existing.deny.size) return
+      let release: () => void
+      try {
+        // Install the stricter filter before lifting the previous one so the
+        // Agent is never unrestricted, even transiently.
+        release = agent.ctx.tools.restrict({ deny: [...deny] })
+      } catch (error) {
+        ctx.logger.warn('superagent: restricting Worker tools failed: %o', error)
+        return
+      }
+      if (existing !== undefined) {
+        try {
+          existing.release()
+        } catch (error) {
+          ctx.logger.warn('superagent: releasing superseded Worker tool restriction failed: %o', error)
+        }
+      }
+      restrictions.set(agentId, { agent, policy, release, deny })
+    } finally {
+      updatingRestrictions = false
     }
   }
 
@@ -299,6 +333,16 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   ctx.on('agent/disposed', ({ agent }) => {
     cleanupAgent(String(agent.id))
   }, { global: true })
+
+  // A registration, scope inclusion, preset-row activation or root selection
+  // anywhere can add a tool after a role restriction was installed. Re-derive
+  // every restricted Agent's deny set from the new registry state.
+  ctx.on('tools/change', () => {
+    for (const [agentId, restriction] of [...restrictions]) {
+      if (restrictions.get(agentId) !== restriction) continue
+      applyToolPolicy(restriction.agent, agentId, restriction.policy)
+    }
+  })
 
   // Tools may be restricted per Agent scope, but the guard is the monotonic
   // enforcement boundary for every subagent-origin Agent, including auxiliary
