@@ -41,6 +41,12 @@
  * count) as that same title and four lines. Like the major repair request, it
  * still must not show a ticket id, local path, UUID, Worker, raw error or tool
  * name.
+ *
+ * notification-readability/03 adds the opposite kind of card: a button-less
+ * display Card 2.0 for delivery, lifecycle interrupts and orchestrator
+ * failures (`renderDisplayOnlyCard`). It reuses the shared human content of
+ * `notification-render.ts`, carries no button / action value / action record
+ * and is independent of the callback consumer.
  */
 
 import { createHash } from 'node:crypto'
@@ -49,9 +55,11 @@ import type { NotifyEvent } from './notification-events.js'
 import { writtenHumanRequest } from './notification-events.js'
 import type { NotificationWrittenRequest } from './notification-events.js'
 import {
+  deriveNotificationContent,
   humanDecisionDetailParts,
   humanDecisionLineLabels,
   needsHumanCardContent,
+  notificationFieldLabels,
 } from './notification-render.js'
 import type { HumanDecisionDetailFacts } from './human-decisions.js'
 import type { NeedsHumanActionItem } from './notification-render.js'
@@ -592,6 +600,146 @@ export function renderHumanDecisionDetailCard(
       elements: [{ tag: 'markdown', content: parts.body }],
     },
   }
+}
+
+/** Semantic header colour of a button-less display Card 2.0. */
+export type DisplayCardHeaderTemplate = 'green' | 'orange' | 'red'
+
+/**
+ * Whether an event is delivered as a button-less display Card 2.0
+ * (notification-readability/03).
+ *
+ * Exactly four informational notifications become cards: a completed delivery,
+ * a run lifecycle interrupt (`stopped` / `needs-decision` / `findings`) and an
+ * orchestrator failure. Pure-progress lifecycle phases (`started` /
+ * `completed`), the actionable `run.needs-human` decision cards and grouped
+ * summaries keep their own paths.
+ * @param event - the detected notification event.
+ * @returns true when the event belongs on the display-only card path.
+ */
+export function isDisplayOnlyCardEvent(event: NotifyEvent): boolean {
+  switch (event.kind) {
+    case 'run.completed':
+    case 'run.orchestrator-failed':
+      return true
+    case 'run.lifecycle': {
+      const phase = event.lifecycle?.phase
+      return phase === 'stopped' || phase === 'needs-decision' || phase === 'findings'
+    }
+    default:
+      return false
+  }
+}
+
+/**
+ * The semantic header colour of a display-only card.
+ *
+ * A delivery is a success (`green`), a lifecycle interrupt is a reminder
+ * (`orange`) and an orchestrator failure is the strongest alert (`red`).
+ * @param event - an event accepted by {@link isDisplayOnlyCardEvent}.
+ * @returns the Card 2.0 header template name.
+ */
+export function displayCardHeaderTemplate(event: NotifyEvent): DisplayCardHeaderTemplate {
+  if (event.kind === 'run.completed') return 'green'
+  if (event.kind === 'run.orchestrator-failed') return 'red'
+  return 'orange'
+}
+
+/** The fixed delivery body labels shared with the readable post and fallback. */
+function displayDeliveryLabels(language: HostLanguage): {
+  delivered: string
+  result: string
+  action: string
+} {
+  return language === 'zh'
+    ? { delivered: '交付了什么：', result: '结果如何：', action: '是否需要人操作：' }
+    : { delivered: 'What was delivered:', result: 'The result:', action: 'Do you need to do anything:' }
+}
+
+/**
+ * Render one informational notice as a button-less Card 2.0
+ * (notification-readability/03).
+ *
+ * The renderer is pure and reuses {@link deriveNotificationContent}: the
+ * same human title, summary, next step and technical details as the readable
+ * texts, only laid out as a card with a semantic header colour and short
+ * labelled paragraphs. A delivery card is the Domain Lead's written delivery
+ * title plus the three fixed lines. An interrupt or failure card leads with
+ * "what happened", then "next" and "do you need to do anything". Raw stop
+ * reasons, Worker details, failure kinds and the feature slug appear only in
+ * an optional, default-collapsed technical-details panel.
+ *
+ * The card carries no buttons, no callback behaviors, no action values and no
+ * action records, so sending it never depends on the callback consumer.
+ * @param event - a delivery, lifecycle interrupt or orchestrator-failure event.
+ * @param language - Host output language.
+ * @returns the Card 2.0 JSON.
+ */
+export function renderDisplayOnlyCard(event: NotifyEvent, language: HostLanguage): FeishuCardJson {
+  if (!isDisplayOnlyCardEvent(event)) {
+    throw new TypeError(
+      `superagent-workbench: the ${event.kind} notification is not rendered as a display-only card.`,
+    )
+  }
+  const content = deriveNotificationContent(event, language)
+  const labels = notificationFieldLabels(language)
+  const delivery = content.delivery
+  let body: string
+  if (delivery !== undefined) {
+    const deliveryLabels = displayDeliveryLabels(language)
+    body = [
+      `**${deliveryLabels.delivered}** ${delivery.summary}`,
+      `**${deliveryLabels.result}** ${delivery.result}`,
+      `**${deliveryLabels.action}** ${delivery.action}`,
+    ].join('\n')
+  } else {
+    body = [
+      `**${labels.whatHappened}** ${content.summary}`,
+      `**${labels.next}** ${content.nextStep}`,
+      `**${labels.needYouAction}** ${content.action}`,
+    ].join('\n')
+  }
+  const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: body }]
+  if (content.technicalDetails.length > 0) {
+    elements.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: {
+          tag: 'plain_text',
+          content: labels.technicalDetails.replace(/[：:]\s*$/u, ''),
+        },
+        vertical_align: 'center',
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+        icon_position: 'right',
+        icon_expanded_angle: -180,
+      },
+      elements: [{ tag: 'markdown', content: content.technicalDetails.join('\n') }],
+    })
+  }
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      template: displayCardHeaderTemplate(event),
+      title: { tag: 'plain_text', content: content.title },
+    },
+    body: {
+      padding: '12px 12px 16px 12px',
+      elements,
+    },
+  }
+}
+
+/**
+ * Alias of {@link renderDisplayOnlyCard} for callers that name the card family
+ * simply "display card".
+ * @param event - a delivery, lifecycle interrupt or orchestrator-failure event.
+ * @param language - Host output language.
+ * @returns the Card 2.0 JSON.
+ */
+export function renderDisplayCard(event: NotifyEvent, language: HostLanguage): FeishuCardJson {
+  return renderDisplayOnlyCard(event, language)
 }
 
 /**

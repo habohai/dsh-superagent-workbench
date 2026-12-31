@@ -30,6 +30,14 @@
  * the text unchanged as a `--markdown -` post. `progress-notify/11` removed the
  * ticket-04 model summary after confirming that the production send path never
  * invoked it.
+ *
+ * notification-readability/03: a completed delivery, a lifecycle interrupt
+ * (`stopped` / `needs-decision` / `findings`) and an orchestrator failure are
+ * button-less display Card 2.0 messages. They are attached whenever the event
+ * qualifies, without waiting for the interactive-card callback consumer; only
+ * an actionable `run.needs-human` card needs that consumer. A transport without
+ * card support keeps sending the readable text, and a failed card send falls
+ * back to the same readable text. Display cards never record `cardActions`.
  */
 
 import { createHash } from 'node:crypto'
@@ -53,11 +61,13 @@ import type {
 import type { NotifyOperations } from './notify-operations.js'
 import type { NotifyTransport, NotifyTransportResult } from './notification-transport.js'
 import {
+  isDisplayOnlyCardEvent,
   NEEDS_HUMAN_CARD_ACTION_TTL_MS,
+  renderDisplayOnlyCard,
   renderNeedsHumanCard,
   renderNeedsHumanCardGroup,
 } from './notification-card.js'
-import type { RenderedNeedsHumanCard } from './notification-card.js'
+import type { FeishuCardJson, RenderedNeedsHumanCard } from './notification-card.js'
 
 export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
 
@@ -145,7 +155,9 @@ export type NotificationWarn = (message: string, detail?: unknown) => void
  *
  * `isReady()` is true only after `lark-cli event consume card.action.trigger
  * --as bot` printed its ready marker on stderr. Absent means card callbacks are
- * not enabled: the sender keeps the 04 Markdown text path without a warning.
+ * not enabled: an actionable needs-human notification keeps the 04 Markdown
+ * text path without a warning. Button-less display cards do not depend on this
+ * readiness at all.
  */
 export interface NotificationCardReadiness {
   isReady(): boolean
@@ -268,12 +280,20 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${event.kind} notification for feature ${event.feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
-    let card: RenderedNeedsHumanCard | undefined
+    // `card` is the payload handed to the transport; `actionable` is only set
+    // for a needs-human card whose buttons must be recorded after delivery.
+    // A display-only card is button-less: it is attached without any callback
+    // consumer and never produces an action record.
+    let card: FeishuCardJson | undefined
+    let actionable: RenderedNeedsHumanCard | undefined
     if (event.kind === 'run.needs-human' && deps.cards !== undefined) {
       if (cardsReady()) {
         try {
           const rendered = renderNeedsHumanCard(event, deps.language, key.chatId, key.threadId)
-          if (rendered.actions.length > 0) card = rendered
+          if (rendered.actions.length > 0) {
+            actionable = rendered
+            card = rendered.card
+          }
         } catch (error) {
           warn(
             `superagent-workbench: the interactive card for the ${event.kind} notification of feature ${event.feature} `
@@ -286,6 +306,15 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
             + `for feature ${event.feature} falls back to ${textFallbackShape(event)}.`,
         )
       }
+    } else if (isDisplayOnlyCardEvent(event)) {
+      try {
+        card = renderDisplayOnlyCard(event, deps.language)
+      } catch (error) {
+        warn(
+          `superagent-workbench: the display card for the ${event.kind} notification of feature ${event.feature} `
+            + `could not be rendered, falling back to readable text: ${errorText(error)}.`,
+        )
+      }
     }
     let receipt: NotifyTransportResult
     try {
@@ -293,7 +322,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         chatId: key.chatId,
         ...(key.threadId === undefined ? {} : { threadId: key.threadId }),
         text,
-        ...(card === undefined ? {} : { card: card.card }),
+        ...(card === undefined ? {} : { card }),
         idempotencyKey: notificationIdempotencyKey(event, target),
       })
     } catch (error) {
@@ -306,11 +335,15 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
       // A card that could not be delivered must never leave a message whose
       // buttons cannot be clicked: send the same four written lines as text.
-      warn(
-        `superagent-workbench: the interactive card for the ${event.kind} notification of feature `
+      // A button-less display card falls back to its readable text for the
+      // same reason the card channel is unavailable.
+      warn(actionable !== undefined
+        ? `superagent-workbench: the interactive card for the ${event.kind} notification of feature `
           + `${event.feature} could not be delivered (${receipt.code ?? 'unknown'}): `
-          + `${receipt.detail ?? 'no detail'}. Sending the four written lines as text instead.`,
-      )
+          + `${receipt.detail ?? 'no detail'}. Sending the four written lines as text instead.`
+        : `superagent-workbench: the display card for the ${event.kind} notification of feature `
+          + `${event.feature} could not be delivered (${receipt.code ?? 'unknown'}): `
+          + `${receipt.detail ?? 'no detail'}. Sending the readable text instead.`)
       try {
         receipt = await deps.transport.send({
           chatId: key.chatId,
@@ -325,7 +358,10 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         )
         return { ...base, outcome: 'failed', reason }
       }
-      if (receipt.delivered) card = undefined
+      if (receipt.delivered) {
+        card = undefined
+        actionable = undefined
+      }
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
@@ -337,8 +373,8 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
-    if (card !== undefined) {
-      await rememberCard(card, `the ${event.kind} interactive card for feature ${event.feature}`)
+    if (actionable !== undefined) {
+      await rememberCard(actionable, `the ${event.kind} interactive card for feature ${event.feature}`)
     }
     try {
       await deps.operations.markSent(key, stateVersion)
@@ -401,14 +437,20 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(`superagent-workbench: the ${needed[0].kind} notification for feature ${feature} was not sent: ${reason}.`)
       return { ...base, outcome: 'failed', reason }
     }
-    let card: RenderedNeedsHumanCard | undefined
+    // As in `deliver`, `card` is the transport payload and `actionable` only
+    // marks a needs-human card whose buttons have to be recorded after send.
+    let card: FeishuCardJson | undefined
+    let actionable: RenderedNeedsHumanCard | undefined
     const hasNeedsHuman = needed.some(event => event.kind === 'run.needs-human')
     if (hasNeedsHuman && deps.cards !== undefined) {
       if (needed.every(event => event.kind === 'run.needs-human')) {
         if (cardsReady()) {
           try {
             const rendered = renderNeedsHumanCardGroup(needed, deps.language, target.chatId, target.threadId)
-            if (rendered !== undefined && rendered.actions.length > 0) card = rendered
+            if (rendered !== undefined && rendered.actions.length > 0) {
+              actionable = rendered
+              card = rendered.card
+            }
           } catch (error) {
             warn(
               `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
@@ -423,6 +465,20 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
           )
         }
       }
+    } else if (!hasNeedsHuman && options.mode !== 'digest' && needed.length === 1
+      && isDisplayOnlyCardEvent(needed[0])) {
+      // A single informational event that left the pending buffer as its own
+      // message (for example a delivery sent by the quiet-hours morning tick)
+      // is still a display card. A digest or a genuinely merged group stays a
+      // `post` text message.
+      try {
+        card = renderDisplayOnlyCard(needed[0], deps.language)
+      } catch (error) {
+        warn(
+          `superagent-workbench: the display card for the ${needed[0].kind} notification of feature ${feature} `
+            + `could not be rendered, falling back to readable text: ${errorText(error)}.`,
+        )
+      }
     }
     let receipt: NotifyTransportResult
     try {
@@ -430,7 +486,7 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         chatId: target.chatId,
         ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
         text,
-        ...(card === undefined ? {} : { card: card.card }),
+        ...(card === undefined ? {} : { card }),
         idempotencyKey: notificationBatchIdempotencyKey(needed, target),
       })
     } catch (error) {
@@ -442,11 +498,13 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason }
     }
     if (!receipt.delivered && card !== undefined && textFallbackMakesSense(receipt)) {
-      warn(
-        `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
+      warn(actionable !== undefined
+        ? `superagent-workbench: the interactive card for the ${needed.length} notification(s) of feature ${feature} `
           + `could not be delivered (${receipt.code ?? 'unknown'}): ${receipt.detail ?? 'no detail'}. `
-          + 'Sending the grouped text instead.',
-      )
+          + 'Sending the grouped text instead.'
+        : `superagent-workbench: the display card for the ${needed[0].kind} notification of feature ${feature} `
+          + `could not be delivered (${receipt.code ?? 'unknown'}): ${receipt.detail ?? 'no detail'}. `
+          + 'Sending the readable text instead.')
       try {
         receipt = await deps.transport.send({
           chatId: target.chatId,
@@ -462,7 +520,10 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         )
         return { ...base, outcome: 'failed', reason }
       }
-      if (receipt.delivered) card = undefined
+      if (receipt.delivered) {
+        card = undefined
+        actionable = undefined
+      }
     }
     if (!receipt.delivered) {
       const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
@@ -474,8 +535,8 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
-    if (card !== undefined) {
-      await rememberCard(card, `the ${needed.length} notification(s) interactive card for feature ${feature}`)
+    if (actionable !== undefined) {
+      await rememberCard(actionable, `the ${needed.length} notification(s) interactive card for feature ${feature}`)
     }
     for (const event of needed) {
       try {
