@@ -35,6 +35,17 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `Status: draft`. Cover the sections that are missing: `Problem Statement`,
    `Solution`, `User Stories`, `Implementation Decisions`,
    `Testing Decisions`, `Out of Scope`, and `Further Notes`.
+   - The spec header may carry one optional, single-line display title,
+     `**Display title:** <text>`, at the top of the file (in the header before
+     the first `##` section). It gives the requirement a human-readable name
+     in the user's own language for notifications and is maintained by the
+     Domain Lead; without it notifications fall back to an event title with
+     the feature slug as a secondary identifier. It is display-only, not one
+     of the fixed fields above, and never affects `Status`, scheduling or
+     state versions. Keep an existing line as written. Write it only when the
+     human has already given or confirmed that readable name; never invent,
+     automatically generate or translate one, and never add it to a historical
+     spec just to backfill the convention. Omitting it is always valid.
    - Preserve the existing `## 决策 / 非目标`, `## 对既有文档的影响`, and
      `## 未决问题` sections. Never overwrite an existing confirmed decision,
      non-goal, document-impact note, or unresolved item.
