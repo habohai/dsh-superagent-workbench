@@ -479,6 +479,29 @@ test('an invalid message is rejected before spawning lark-cli', async () => {
   assert.equal(fake.calls.length, 0)
 })
 
+test('the text transport keeps its { delivered } result shape even when lark-cli prints a message_id', async () => {
+  const envelope = JSON.stringify({
+    ok: true,
+    identity: 'bot',
+    data: { message_id: 'om_text_sent', chat_id: CHAT, create_time: '1767170000000' },
+  })
+  const fake = new FakeSubprocess(threadResponder(LATEST, { exitCode: 0, stdout: envelope }))
+  const transport = transportWith(fake)
+  const chatResult = await transport.send({ chatId: CHAT, text: MARKDOWN, idempotencyKey: 'sa-text-id-chat' })
+  assert.deepEqual(chatResult, { delivered: true })
+  assert.equal('messageId' in chatResult, false, 'post text notifications do not expose a message id')
+  const threadResult = await transport.send({ chatId: CHAT, threadId: THREAD, text: MARKDOWN, idempotencyKey: 'sa-text-id-thread' })
+  assert.deepEqual(threadResult, { delivered: true })
+  assert.equal('messageId' in threadResult, false)
+  assert.equal(fake.calls.length, 3, 'chat send, thread lookup then threaded reply')
+
+  const failedFake = new FakeSubprocess(threadResponder(LATEST, { exitCode: 1, stdout: envelope, stderr: 'denied' }))
+  const failed = await transportWith(failedFake).send({ chatId: CHAT, text: MARKDOWN, idempotencyKey: 'sa-text-id-failed' })
+  assert.equal(failed.delivered, false)
+  assert.equal(failed.code, 'command-failed')
+  assert.equal('messageId' in failed, false, 'a failed text send keeps its failure shape')
+})
+
 test('latestThreadMessageId reads the CLI output shapes and falls back on garbage', () => {
   assert.equal(latestThreadMessageId(JSON.stringify({ items: [{ message_id: 'om_a' }, { message_id: 'om_b' }] })), 'om_a')
   assert.equal(latestThreadMessageId(JSON.stringify({ data: { items: [{ message_id: 'om_c' }] } })), 'om_c')

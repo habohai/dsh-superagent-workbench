@@ -315,6 +315,7 @@ interface RecordingTransport {
     code?: string
     detail?: string
     error?: Error
+    messageId?: string
   }
 }
 
@@ -333,7 +334,10 @@ function recordingTransport(state: RecordingTransport['state'] = {}): RecordingT
             ...(state.detail === undefined ? {} : { detail: state.detail }),
           }
         }
-        return { delivered: true }
+        return {
+          delivered: true,
+          ...(state.messageId === undefined ? {} : { messageId: state.messageId }),
+        }
       },
     },
     sent,
@@ -1538,6 +1542,39 @@ test('a ready card callback sends the needs-human card and records its action ma
     assert.match(record.choiceSemantics.hold, /不改票|no ticket change/u)
     assert.equal(record.choiceLabels.act, 'Act on the suggestion')
     assert.deepEqual(Object.keys(state.lastSent), [JSON.stringify([CHAT, event.workspace, event.feature, event.kind])])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a card receipt carrying message_id still settles the notification and records its action mapping', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_card_sent' })
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: () => undefined,
+    })
+    const event = needsHumanEvent(h.workspace)
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.deepEqual(Object.keys(result).sort(), ['chatId', 'eventKind', 'outcome', 'stateVersion', 'threadId'],
+      'the sender result shape is unchanged by the additive transport messageId')
+    assert.equal(transport.sent.length, 1)
+    assert.ok(transport.sent[0].card !== undefined, 'the interactive card was the delivered message')
+    const state = await h.store.read()
+    assert.equal(Object.values(state.cardActions).length, 1, 'the delivered card still records its buttons')
+    assert.equal(
+      await h.operations.needsSend(key(h, { eventKind: 'run.needs-human' }), event.stateVersion),
+      false,
+      'the delivered card still marks the state version as sent',
+    )
+    assert.equal(transport.state.messageId, 'om_card_sent')
   } finally {
     await h.close()
   }

@@ -736,6 +736,36 @@ export interface LarkCliInteractiveCardTransportOptions {
   env?: NodeJS.ProcessEnv
 }
 
+/** One request to replace the content of an already delivered interactive card. */
+export interface LarkCliCardUpdateInput {
+  /** Provider message id of the card to update (as returned by a card send result). */
+  messageId: string
+  /** The complete replacement card JSON. */
+  card: FeishuCardJson
+  /**
+   * Optional target chat id of the card. When present it must be in the
+   * configured `chatAllowlist`. When absent the update is still fail closed:
+   * an empty allowlist refuses every update, exactly like sending a card.
+   */
+  chatId?: string
+}
+
+/** Readable outcome of one by-message-id card update; it never throws. */
+export interface LarkCliCardUpdateResult {
+  updated: boolean
+  /** Stable failure code, mirroring the send result codes. */
+  code?: NotifyTransportFailureCode
+  /** Readable failure detail for logs and tests. */
+  detail?: string
+}
+
+/**
+ * Reusable by-message-id card updater. Success is `{ updated: true }`; every
+ * refusal, missing subprocess, failed command and timeout is a readable
+ * `{ updated: false, code?, detail? }` value rather than an exception.
+ */
+export type LarkCliCardMessageUpdater = (input: LarkCliCardUpdateInput) => Promise<LarkCliCardUpdateResult>
+
 export interface LarkCliInvocation {
   subprocess: NotifySubprocessRuntime
   argv: readonly string[]
@@ -962,6 +992,91 @@ export class LarkCliInteractiveCardTransport implements NotifyTransport {
     return larkCliResult(outcome)
   }
 
+  /**
+   * Update one already delivered interactive card by its message id.
+   *
+   * Runs `lark-cli [--profile <p>] im messages patch --as bot --message-id
+   * <id> --data -` with `{"content":"<serialized card JSON>"}` on stdin. This
+   * is the shape lark-cli 1.0.100 documents for `im messages patch`: the raw
+   * API subcommand takes the request body through `--data` (there is no
+   * `--content` flag there), and the body's `content` field is the card JSON
+   * compressed and escaped as a string. The same command / profile / cwd /
+   * env / timeout as `send` apply, and an empty allowlist still refuses to
+   * call lark-cli (fail closed). Every failure is a readable value, never an
+   * exception; this is independent of the existing callback-token card update
+   * path (`createLarkCliCardUpdater`), which is unchanged.
+   * @param input - message id, replacement card and optional chat guard.
+   * @returns the update outcome.
+   */
+  async updateCard(input: LarkCliCardUpdateInput): Promise<LarkCliCardUpdateResult> {
+    if (input === null || typeof input !== 'object') {
+      return { updated: false, code: 'invalid-message', detail: 'the card update must be an object' }
+    }
+    const messageId = typeof input.messageId === 'string' ? input.messageId.trim() : ''
+    if (messageId === '') {
+      return { updated: false, code: 'invalid-message', detail: 'messageId must be non-empty' }
+    }
+    if (!isRecord(input.card)) {
+      return { updated: false, code: 'invalid-message', detail: 'the card update requires a card payload object' }
+    }
+    if (input.chatId !== undefined) {
+      if (typeof input.chatId !== 'string' || input.chatId.trim() === '') {
+        return { updated: false, code: 'invalid-message', detail: 'chatId must be non-empty when present' }
+      }
+      const chatId = input.chatId.trim()
+      if (!this.chatAllowlist.has(chatId)) {
+        return {
+          updated: false,
+          code: 'chat-not-allowed',
+          detail: this.chatAllowlist.size === 0
+            ? 'notify.larkCli.chatAllowlist is empty; refusing to call lark-cli (fail closed)'
+            : `chat ${chatId} is not in notify.larkCli.chatAllowlist; refusing to call lark-cli (fail closed)`,
+        }
+      }
+    } else if (this.chatAllowlist.size === 0) {
+      return {
+        updated: false,
+        code: 'chat-not-allowed',
+        detail: 'notify.larkCli.chatAllowlist is empty; refusing to call lark-cli (fail closed)',
+      }
+    }
+    if (this.subprocess === undefined) {
+      return {
+        updated: false,
+        code: 'transport-unavailable',
+        detail: 'the Host has no subprocess service (ctx.subprocess), so lark-cli cannot be called',
+      }
+    }
+    const outcome = await invokeLarkCli({
+      subprocess: this.subprocess,
+      argv: this.commandArgs(
+        'im',
+        'messages',
+        'patch',
+        '--as',
+        'bot',
+        '--message-id',
+        messageId,
+        '--data',
+        '-',
+      ),
+      stdin: JSON.stringify({ content: JSON.stringify(input.card) }),
+      cwd: this.cwd,
+      env: this.env,
+      timeoutMs: this.timeoutMs,
+    })
+    if (outcome.ok) {
+      const failure = larkCliOutputFailure(outcome.stdout)
+      if (failure === undefined) return { updated: true }
+      return { updated: false, code: 'command-failed', detail: clip(failure) }
+    }
+    return {
+      updated: false,
+      ...(outcome.code === undefined ? {} : { code: outcome.code }),
+      detail: clip(outcome.detail ?? outcome.code ?? 'the card update call failed'),
+    }
+  }
+
   private commandArgs(...args: string[]): string[] {
     return [this.command, ...(this.profile === '' ? [] : ['--profile', this.profile]), ...args]
   }
@@ -1006,6 +1121,21 @@ export function createLarkCliInteractiveCardTransport(
 }
 
 /**
+ * Build a reusable "update a delivered card by message id" capability over
+ * the same lark-cli options as the interactive-card transport: same command,
+ * profile, cwd, env, timeout and fail-closed chat allowlist. It never throws;
+ * callers get `{ updated: true }` or a readable `{ updated: false, ... }`.
+ * @param options - subprocess service, command/profile, allowlist and timeout.
+ * @returns an updater accepting `{ messageId, card }` (and an optional `chatId`).
+ */
+export function createLarkCliCardMessageUpdater(
+  options: LarkCliInteractiveCardTransportOptions = {},
+): LarkCliCardMessageUpdater {
+  const transport = new LarkCliInteractiveCardTransport(options)
+  return input => transport.updateCard(input)
+}
+
+/**
  * Route a message with `card` to the interactive transport and every other
  * message to the unchanged 05 Markdown transport.
  */
@@ -1037,11 +1167,97 @@ export function createCardRoutingNotifyTransport(
 }
 
 function larkCliResult(outcome: LarkCliInvocationOutcome): NotifyTransportResult {
-  if (outcome.ok) return { delivered: true }
+  if (outcome.ok) {
+    const messageId = larkCliSentMessageId(outcome.stdout)
+    return { delivered: true, ...(messageId === undefined ? {} : { messageId }) }
+  }
   return {
     delivered: false,
     ...(outcome.code === undefined ? {} : { code: outcome.code }),
     ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+  }
+}
+
+/**
+ * Extract the delivered message id from lark-cli `im +messages-send` /
+ * `im +messages-reply` JSON output.
+ *
+ * The CLI prints an envelope like
+ * `{ "ok": true, "identity": "bot", "data": { "message_id": "om_…", "chat_id": "oc_…", "create_time": "…" } }`.
+ * The parser reads `message_id` (or `messageId`) from that `data` object and
+ * tolerates a top-level field, `result` / `response` / `payload` wrappers, a
+ * list of messages and log lines before the JSON document. It returns
+ * `undefined` when the output is unreadable, reports `ok: false`, or carries
+ * no non-empty id; the send result then keeps its original `{ delivered: true }`
+ * shape without a `messageId`.
+ * @param stdout - captured stdout of `lark-cli im +messages-send` or `+messages-reply`.
+ * @returns the delivered message id, when present.
+ */
+export function larkCliSentMessageId(stdout: string): string | undefined {
+  const parsed = parseLarkCliJson(stdout)
+  if (parsed === undefined) return undefined
+  if (isRecord(parsed) && parsed.ok === false) return undefined
+  return findSentMessageId(parsed, 0)
+}
+
+function findSentMessageId(value: unknown, depth: number): string | undefined {
+  if (depth > 5 || value === null || typeof value !== 'object') return undefined
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const id = findSentMessageId(item, depth + 1)
+      if (id !== undefined) return id
+    }
+    return undefined
+  }
+  const record = value as Record<string, unknown>
+  for (const key of ['message_id', 'messageId']) {
+    const candidate = record[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  for (const key of ['data', 'result', 'response', 'payload', 'message', 'items']) {
+    if (record[key] !== undefined) {
+      const id = findSentMessageId(record[key], depth + 1)
+      if (id !== undefined) return id
+    }
+  }
+  return undefined
+}
+
+/** Read an explicit `{ ok: false, error: { message } }` failure lark-cli printed with exit 0. */
+function larkCliOutputFailure(stdout: string): string | undefined {
+  const parsed = parseLarkCliJson(stdout)
+  if (!isRecord(parsed) || parsed.ok !== false) return undefined
+  const error = parsed.error
+  if (typeof error === 'string' && error.trim() !== '') return error.trim()
+  if (isRecord(error)) {
+    const parts = [
+      typeof error.type === 'string' ? error.type : '',
+      typeof error.subtype === 'string' ? error.subtype : '',
+    ].filter(part => part !== '')
+    const message = typeof error.message === 'string' ? error.message : ''
+    const detail = [parts.join('/'), message].filter(part => part !== '').join(': ')
+    if (detail !== '') return detail
+  }
+  return 'lark-cli reported ok=false'
+}
+
+function parseLarkCliJson(stdout: string): unknown {
+  const trimmed = stdout.trim()
+  if (trimmed === '') return undefined
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    // Some CLIs write a log line before the JSON document. Try the outermost
+    // object / array in the output instead of giving up.
+  }
+  const start = trimmed.search(/[{[]/u)
+  if (start < 0) return undefined
+  const end = Math.max(trimmed.lastIndexOf('}'), trimmed.lastIndexOf(']'))
+  if (end < start) return undefined
+  try {
+    return JSON.parse(trimmed.slice(start, end + 1))
+  } catch {
+    return undefined
   }
 }
 
