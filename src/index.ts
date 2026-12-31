@@ -56,6 +56,7 @@ import { createFeatureStateReader, registerFeatureStateTools } from './feature-s
 import { registerWorkspaceRetroSkill } from './skills.js'
 import { registerRetroTools } from './retro-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { NotificationQuietHoursStore, NotificationStore, notificationNeedsSend } from './notification-store.js'
 import { HumanDecisionStore } from './human-decisions.js'
 import { DeliverySummaryStore } from './delivery-notes.js'
@@ -86,6 +87,7 @@ import { createLarkCliNotifyTransport } from './notification-lark.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
 import {
   createCardRoutingNotifyTransport,
+  createLarkCliCardMessageUpdater,
   createLarkCliInteractiveCardTransport,
 } from './notification-card.js'
 import {
@@ -491,6 +493,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       binding: () => controllerFeishuChannel.binding(),
       isCardConsumerReady: () => cardCallbackConsumer?.isReady() === true,
       sendCard: message => notificationTransport.send(message),
+      // dl-human-questions/02: only a Session uniquely bound as a Workspace's
+      // Domain Lead (the same 1:1 binding the role policy uses) may mirror an
+      // explicitly marked decision question; ambiguous or absent bindings
+      // fail closed to DSH only.
+      isDomainLead: async (sessionId) => {
+        const state = await shared.store.read()
+        return uniqueBoundWorkspace(Object.values(state.workspaces), sessionId) !== undefined
+      },
+      // Ticket 01's by-message_id patch capability closes/marks the Feishu
+      // card when the same request is answered first in DSH.
+      updateCard: createLarkCliCardMessageUpdater({
+        subprocess: ctx.get('subprocess'),
+        command: larkCliConfig.command,
+        profile: larkCliConfig.profile,
+        chatAllowlist: larkCliConfig.chatAllowlist,
+      }),
       language,
       warn: cardWarn,
     })

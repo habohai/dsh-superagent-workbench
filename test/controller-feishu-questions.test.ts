@@ -13,9 +13,12 @@ import {
   controllerFeishuQuestionSubmitName,
   controllerFeishuQuestionUnsupportedReason,
   createControllerFeishuQuestionBridge,
+  domainLeadFeishuQuestionFallbackText,
+  isDomainLeadDecisionQuestion,
   isSupportedControllerFeishuQuestion,
   parseControllerFeishuQuestionCallback,
   renderControllerFeishuQuestionCard,
+  renderSettledDomainLeadFeishuQuestionCard,
 } from '../src/controller-feishu-questions.js'
 import type {
   ControllerFeishuQuestionCallbackOutcome,
@@ -1075,4 +1078,597 @@ test('dispose in the middle of a multi-question request rejects and sends no fur
   const late = await h.bridge.handleEvent(clickEvent(cardButtons(h.sent[1]!.card)[0]!, { event_id: 'evt-dispose-late' }))
   assert.equal(late?.outcome, 'ignored')
   assert.equal(h.sent.length, 2)
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* dl-human-questions/02: Domain Lead explicit decision dual-channel           */
+/* -------------------------------------------------------------------------- */
+
+const DL_SESSION = 'domain-lead-session-1'
+
+function dlRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> & { questions: Question[] } {
+  return {
+    questions: [question({
+      header: '[DL-DECISION] Finalise the plan?',
+      question: 'Finalise this requirement and start the run?',
+      options: [{ label: 'Finalise' }, { label: 'Revise' }],
+    })],
+    agent: { session: { id: DL_SESSION } },
+    ...overrides,
+  } as Record<string, unknown> & { questions: Question[] }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+interface DualHarness {
+  bridge: ControllerFeishuQuestionBridge
+  sent: ControllerFeishuQuestionCardMessage[]
+  updates: { messageId: string; card: Record<string, unknown>; chatId?: string }[]
+  warnings: string[]
+  nextCalls: () => number
+  next: () => Promise<AskUserQuestionAnswer>
+  dsh: ReturnType<typeof deferred<AskUserQuestionAnswer>>
+}
+
+function dlHarness(overrides: Partial<ControllerFeishuQuestionsDeps> = {}): DualHarness {
+  const sent: ControllerFeishuQuestionCardMessage[] = []
+  const updates: { messageId: string; card: Record<string, unknown>; chatId?: string }[] = []
+  const warnings: string[] = []
+  const dsh = deferred<AskUserQuestionAnswer>()
+  let nextCalls = 0
+  const deps: ControllerFeishuQuestionsDeps = {
+    isFeishuTurn: () => false,
+    controllerSessionId: () => SESSION,
+    binding: () => BINDING,
+    isCardConsumerReady: () => true,
+    sendCard: async (message) => {
+      sent.push(message)
+      return { delivered: true, messageId: 'om_dl_question_1' }
+    },
+    isDomainLead: sessionId => sessionId === DL_SESSION,
+    updateCard: async (input) => {
+      updates.push(input as { messageId: string; card: Record<string, unknown>; chatId?: string })
+      return { updated: true }
+    },
+    language: 'en',
+    warn: (message) => { warnings.push(message) },
+    ...overrides,
+  }
+  const next = async (): Promise<AskUserQuestionAnswer> => {
+    nextCalls += 1
+    return dsh.promise
+  }
+  return {
+    bridge: createControllerFeishuQuestionBridge(deps),
+    sent,
+    updates,
+    warnings,
+    nextCalls: () => nextCalls,
+    next,
+    dsh,
+  }
+}
+
+async function startDual(h: DualHarness, req: ReturnType<typeof dlRequest> = dlRequest()) {
+  const answer = h.bridge.handleRequest(req as never, h.next as never)
+  await tick()
+  const send = h.sent.at(-1)
+  assert.ok(send, 'a Domain Lead question card was sent')
+  return { answer, send, buttons: cardButtons(send.card), req }
+}
+
+function formCheckers(card: Record<string, unknown>): Record<string, unknown>[] {
+  const body = card.body as { elements?: Record<string, unknown>[] }
+  const form = (body.elements ?? []).find(element => element.tag === 'form') as
+    | { elements?: Record<string, unknown>[] }
+    | undefined
+  return (form?.elements ?? []).filter(element => element.tag === 'checker')
+}
+
+function markdownTexts(card: Record<string, unknown>): string[] {
+  const body = card.body as { elements?: Record<string, unknown>[] }
+  return (body.elements ?? [])
+    .filter(element => element.tag === 'markdown')
+    .map(element => String(element.content))
+}
+
+test('only explicit Domain Lead decision headers are recognized; ordinary headers and body text are not', () => {
+  const marked = [
+    '[DL-DECISION] Finalise the plan?',
+    'Finalise [dl-decision]',
+    '【需要用户拍板】是否定稿？',
+    '[需要你拍板] 重定稿确认',
+    '【待用户确认】范围调整',
+    '【定稿确认】',
+    '[Decision needed] Start the run?',
+    '[NEEDS YOUR DECISION] Revise scope',
+    '[Domain Lead decision]'.replace('[Domain Lead decision]', '【DL决策】'),
+  ]
+  for (const header of marked) {
+    assert.equal(isDomainLeadDecisionQuestion(question({ header }) as never), true, header)
+  }
+  const ordinary = [
+    undefined,
+    '',
+    'Clarification',
+    '定稿说明',
+    'Need more information?',
+    '【澄清】为什么要定稿',
+    '[question] Is this final?',
+  ]
+  for (const header of ordinary) {
+    assert.equal(isDomainLeadDecisionQuestion(question({ header }) as never), false, String(header))
+  }
+  // A marker in the question body is not an explicit header marker.
+  assert.equal(isDomainLeadDecisionQuestion(question({
+    header: 'Clarification',
+    question: 'I mention [DL-DECISION] only in the body, is this final?',
+  }) as never), false)
+  assert.equal(isDomainLeadDecisionQuestion(question({
+    options: [{ label: '[DL-DECISION]' }],
+  }) as never), false)
+})
+
+test('the Domain Lead card names DL as its source, keeps Card 2.0 default width and never claims to be the controller', () => {
+  const actionId = 'cq_dl_source'
+  const q = question({
+    header: '[DL-DECISION] Finalise the plan?',
+    question: 'Finalise this requirement?',
+    detail: 'Tickets are ready.',
+    options: [{ label: 'Finalise' }, { label: 'Revise' }],
+  })
+  const rendered = renderControllerFeishuQuestionCard({
+    question: q as never, actionId, language: 'en', source: 'domain-lead',
+  })
+  assert.equal(rendered.card.schema, '2.0')
+  assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
+  const texts = markdownTexts(rendered.card as Record<string, unknown>)
+  assert.equal(texts[0], '**From: Domain Lead (DL)**')
+  assert.equal(JSON.stringify(rendered.card).includes('controller is waiting'), false)
+  assert.equal(JSON.stringify(rendered.card).includes('The controller'), false)
+  const buttons = cardButtons(rendered.card as Record<string, unknown>)
+  assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+  assert.equal(new Set(buttons.map(button => button.value.actionId)).size, 1, 'one actionId for the one request')
+  assert.equal(buttons.every(button => button.value.actionId === actionId), true)
+
+  const zh = renderControllerFeishuQuestionCard({
+    question: question({ question: '要定稿吗？', header: undefined }) as never,
+    actionId, language: 'zh', source: 'domain-lead',
+  })
+  const zhJson = JSON.stringify(zh.card)
+  assert.match(zhJson, /领域主责在等你拍板/u)
+  assert.match(zhJson, /来自：领域主责（DL）/u)
+  assert.equal(zhJson.includes('总控'), false)
+  assert.match(domainLeadFeishuQuestionFallbackText(question({ question: '要定稿吗？' }) as never, 'zh'), /领域主责（DL）/u)
+  // Controller rendering stays untouched (including its default title copy).
+  const controller = renderControllerFeishuQuestionCard({
+    question: question({ question: '要定稿吗？', header: undefined }) as never, actionId, language: 'zh',
+  })
+  assert.equal(JSON.stringify(controller.card).includes('总控在等你回答'), true)
+  assert.equal(JSON.stringify(controller.card).includes('来自：领域主责'), false)
+  assert.equal(JSON.stringify(controller.card).includes('领域主责在等你拍板'), false)
+})
+
+test('settled Domain Lead cards disable option buttons and multi-select controls, marking the recorded answer', () => {
+  const q = question({ header: '[DL-DECISION] Pick', options: [{ label: 'One' }, { label: 'Two' }] })
+  const answered = renderSettledDomainLeadFeishuQuestionCard({
+    question: q as never,
+    actionId: 'cq_settled',
+    language: 'en',
+    status: 'answered',
+    answer: { id: 'q-choice', selected: ['Two'] },
+    answeredVia: 'dsh',
+  })
+  assert.equal(answered.schema, '2.0')
+  const buttons = cardButtons(answered as Record<string, unknown>)
+  assert.equal(buttons.length, 2)
+  assert.equal(buttons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(buttons[0]!.text.content, 'One')
+  assert.equal(buttons[1]!.text.content, '✓ Two')
+  assert.equal((buttons[1] as unknown as { type: string }).type, 'primary')
+  assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* Two/u)
+  assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered in DSH/u)
+
+  const multi = question({ header: '[DL-DECISION] Pick many', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })
+  const settledMulti = renderSettledDomainLeadFeishuQuestionCard({
+    question: multi as never,
+    actionId: 'cq_settled_multi',
+    language: 'en',
+    status: 'answered',
+    answer: { id: 'q-choice', selected: ['B'] },
+    answeredVia: 'feishu',
+  })
+  const checkers = formCheckers(settledMulti as Record<string, unknown>)
+  assert.deepEqual(checkers.map(checker => ({ checked: checker.checked, disabled: checker.disabled })), [
+    { checked: false, disabled: true },
+    { checked: true, disabled: true },
+  ])
+  const body = multi && (settledMulti as { body: { elements: Record<string, unknown>[] } }).body.elements
+  const form = body.find(element => element.tag === 'form') as { elements: Record<string, unknown>[] }
+  const submit = form.elements.find(element => element.tag === 'button')!
+  assert.equal(submit.disabled, true)
+  assert.match(markdownTexts(settledMulti as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* B/u)
+
+  const expired = renderSettledDomainLeadFeishuQuestionCard({
+    question: q as never, actionId: 'cq_expired', language: 'zh', status: 'expired',
+  })
+  assert.equal(JSON.stringify(expired).includes('已失效'), true)
+  assert.equal(cardButtons(expired as Record<string, unknown>).every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+
+  const custom = renderSettledDomainLeadFeishuQuestionCard({
+    question: question({ header: '[DL-DECISION] Why?', options: undefined }) as never,
+    actionId: 'cq_custom', language: 'en', status: 'answered',
+    answer: { id: 'q-choice', selected: [], custom: 'Because it is ready.' }, answeredVia: 'feishu',
+  })
+  assert.match(markdownTexts(custom as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* Because it is ready\./u)
+  assert.equal(cardButtons(custom as Record<string, unknown>).length, 0)
+})
+
+test('unmarked questions and non-Domain-Lead sessions never produce a Feishu card or replace next()', async () => {
+  for (const [label, reqOverrides, depsOverrides] of [
+    ['ordinary unmarked DL question', { questions: [question({ header: 'Clarification', question: 'Which tone?' })] }, {}],
+    ['unmarked with marker only in body', { questions: [question({ header: undefined, question: 'Mention [DL-DECISION] here?' })] }, {}],
+    ['no real DL binding', { questions: dlRequest().questions }, { isDomainLead: () => false }],
+    ['not a DL session', { agent: { session: { id: OTHER_SESSION } } }, {}],
+    ['ambiguous or failed binding read', { questions: dlRequest().questions }, { isDomainLead: async () => { throw new Error('store failed') } }],
+    ['no by-message-id updater', { questions: dlRequest().questions }, { updateCard: undefined }],
+    ['card consumer not ready', { questions: dlRequest().questions }, { isCardConsumerReady: () => false }],
+    ['binding is not p2p', { questions: dlRequest().questions }, { binding: () => ({ ...BINDING, kind: 'group' as never }) }],
+    ['multi-question batch with a marker', {
+      questions: [dlRequest().questions[0], question({ id: 'q-2', header: '[DL-DECISION] Second?' })],
+    }, {}],
+  ] as [string, Record<string, unknown>, Partial<ControllerFeishuQuestionsDeps>][]) {
+    const h = dlHarness(depsOverrides)
+    const req = dlRequest(reqOverrides)
+    const answerPromise = h.bridge.handleRequest(req as never, h.next as never)
+    await tick()
+    assert.equal(h.nextCalls(), 1, `${label}: next() called once`)
+    assert.equal(h.sent.length, 0, `${label}: no Feishu card`)
+    assert.equal(h.bridge.pendingCount(), 0, `${label}: no pending action`)
+    assert.equal(req.signal, undefined, `${label}: signal left untouched`)
+    h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['DSH answer'] }] })
+    assert.deepEqual(await answerPromise, { answers: [{ id: 'q-choice', selected: ['DSH answer'] }] }, label)
+  }
+})
+
+test('a marked DL question shows in DSH and Feishu; a Feishu click wins, cancels the DSH wait and disables the card', async () => {
+  let nextCallsWhenSending = -1
+  const h = dlHarness({
+    sendCard: async (message) => {
+      nextCallsWhenSending = h.nextCalls()
+      h.sent.push(message)
+      return { delivered: true, messageId: 'om_dl_question_1' }
+    },
+  })
+  const { answer, send, buttons, req } = await startDual(h)
+  assert.equal(h.nextCalls(), 1, 'the ordinary DSH answerer was started with next()')
+  assert.equal(nextCallsWhenSending, 1, 'DSH already shows the native question when the Feishu card is sent')
+  assert.equal(h.bridge.pendingCount(), 1)
+  assert.notEqual(req.signal, undefined, 'downstream received a bridge-extended signal')
+  const downstreamSignal = req.signal as AbortSignal
+  assert.equal(downstreamSignal.aborted, false)
+  assert.equal(send.chatId, CHAT)
+  assert.equal(send.card.schema, '2.0')
+  assert.equal((send.card.config as { width_mode: string }).width_mode, 'default')
+  assert.match(markdownTexts(send.card as Record<string, unknown>)[0] ?? '', /Domain Lead/u)
+  assert.equal(JSON.stringify(send.card).includes('Domain Lead (DL)'), true)
+  assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+  assert.equal(buttons.every(button => button.value.actionId === buttons[0]!.value.actionId), true)
+  assert.equal(send.idempotencyKey.startsWith('sa-cq-'), true)
+
+  const clicked = await h.bridge.handleEvent(clickEvent(buttons[0]!, {
+    event_id: 'evt-dl-click-1', message_id: 'om_dl_question_1',
+  }))
+  assert.equal(clicked && 'outcome' in clicked ? clicked.outcome : undefined, 'answered')
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Finalise'] }] })
+  assert.equal(downstreamSignal.aborted, true, 'the live DSH native question was cancelled after Feishu answered')
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(h.updates.length, 1)
+  assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
+  assert.equal(h.updates[0]!.chatId, CHAT)
+  const settledButtons = cardButtons(h.updates[0]!.card)
+  assert.equal(settledButtons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(settledButtons[0]!.text.content, '✓ Finalise')
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Finalise/u)
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in Feishu/u)
+
+  // Duplicate / replayed clicks and a late DSH answer cannot take effect again.
+  const duplicate = await h.bridge.handleEvent(clickEvent(buttons[1]!, { event_id: 'evt-dl-click-2' }))
+  assert.equal(duplicate && 'outcome' in duplicate ? duplicate.outcome : undefined, 'ignored')
+  const replay = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-click-1' }))
+  assert.equal(replay && 'outcome' in replay ? replay.outcome : undefined, 'ignored')
+  h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Revise'] }] })
+  await tick()
+  assert.equal(h.updates.length, 1, 'the card was patched exactly once')
+  assert.equal(h.bridge.pendingCount(), 0)
+})
+
+test('a DSH-first answer wins, is returned to DL, and patches the Feishu card by message_id to a disabled settled state', async () => {
+  const h = dlHarness()
+  const { answer, buttons, req } = await startDual(h)
+  const downstreamSignal = req.signal as AbortSignal
+  const dshAnswer = { answers: [{ id: 'q-choice', selected: ['Revise'] }] }
+  h.dsh.resolve(dshAnswer)
+  assert.deepEqual(await answer, dshAnswer)
+  await tick()
+  assert.equal(downstreamSignal.aborted, false, 'the winning DSH answer is not cancelled')
+  assert.equal(h.updates.length, 1)
+  assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
+  const settledButtons = cardButtons(h.updates[0]!.card)
+  assert.equal(settledButtons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(settledButtons[1]!.text.content, '✓ Revise')
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Revise/u)
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in DSH/u)
+  assert.equal(h.bridge.pendingCount(), 0)
+
+  // A click after DSH settled is ignored; the DL answer and the card stay as-is.
+  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-late' }))
+  assert.equal(late && 'outcome' in late ? late.outcome : undefined, 'ignored')
+  assert.equal(h.updates.length, 1)
+  assert.equal(JSON.stringify(h.updates[0]!.card).includes('Finalise'), true)
+  assert.equal(markdownTexts(h.updates[0]!.card).at(-1)?.includes('Answered:** Revise'), true)
+})
+
+test('multi-select DL questions submit through the existing form callback and settle the card with disabled checkers', async () => {
+  const h = dlHarness()
+  const req = dlRequest({
+    questions: [question({
+      header: '[DL-DECISION] Which tickets are ready?',
+      question: 'Select the tickets to finalise.',
+      multiSelect: true,
+      options: [{ label: 'T1' }, { label: 'T2' }, { label: 'T3' }],
+    })],
+  })
+  const { answer, send } = await startDual(h, req)
+  assert.equal((send.card.body as { elements: Record<string, unknown>[] }).elements.some(element => element.tag === 'form'), true)
+  const checkers = formCheckers(send.card as Record<string, unknown>)
+  assert.deepEqual(checkers.map(checker => checker.name), ['qopt_0', 'qopt_1', 'qopt_2'])
+  const actionId = controllerFeishuQuestionActionIdFromCard(send.card)
+  const submit = await h.bridge.handleEvent({
+    type: 'card.action.trigger',
+    event_id: 'evt-dl-form-1',
+    chat_id: CHAT,
+    action_tag: 'button',
+    action_name: controllerFeishuQuestionSubmitName(actionId),
+    form_value: JSON.stringify({ qopt_0: true, qopt_2: 'true' }),
+  })
+  assert.equal(submit && 'outcome' in submit ? submit.outcome : undefined, 'answered')
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['T1', 'T3'] }] })
+  await tick()
+  assert.equal(h.updates.length, 1)
+  const settledCheckers = formCheckers(h.updates[0]!.card)
+  assert.deepEqual(settledCheckers.map(checker => ({ checked: checker.checked, disabled: checker.disabled })), [
+    { checked: true, disabled: true },
+    { checked: false, disabled: true },
+    { checked: true, disabled: true },
+  ])
+  const elements = (h.updates[0]!.card.body as { elements: Record<string, unknown>[] }).elements
+  const form = elements.find(element => element.tag === 'form') as { elements: Record<string, unknown>[] }
+  assert.equal(form.elements.find(element => element.tag === 'button')!.disabled, true)
+})
+
+/** The one actionId encoded by a DL card's submit name/buttons. */
+function controllerFeishuQuestionActionIdFromCard(card: Record<string, unknown>): string {
+  const body = card.body as { elements: Record<string, unknown>[] }
+  const form = body.elements.find(element => element.tag === 'form') as { elements: Record<string, unknown>[] } | undefined
+  if (form !== undefined) {
+    const submit = form.elements.find(element => element.tag === 'button') as { name: string }
+    assert.equal(submit.name.startsWith(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX), true)
+    return submit.name.slice(CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX.length)
+  }
+  return cardButtons(card)[0]!.value.actionId
+}
+
+test('an optionless DL decision accepts custom text only for the waiting DL question, then disables the card', async () => {
+  const h = dlHarness()
+  const req = dlRequest({
+    questions: [question({
+      header: '[DL-DECISION] Why this scope?',
+      question: 'Explain the scope you want.',
+      options: undefined,
+    })],
+  })
+  const { answer, send } = await startDual(h, req)
+  assert.equal(cardButtons(send.card).length, 0)
+  assert.equal(markdownTexts(send.card as Record<string, unknown>).at(-1)?.includes('Feishu chat'), true)
+  const baseInbound = { chatId: CHAT, messageId: 'om_text_1', text: 'Keep the API stable.', sessionId: SESSION, senderId: 'ou_owner' }
+  assert.equal(await h.bridge.handleInboundText({ ...baseInbound, chatId: OTHER_CHAT }), false)
+  assert.equal(await h.bridge.handleInboundText({ ...baseInbound, text: '   ' }), false)
+  assert.equal(h.bridge.pendingCount(), 1)
+  // The real inbound channel stamps the controller Session id (the ordinary
+  // prompt target), not the Domain Lead Session that owns the question.
+  assert.equal(await h.bridge.handleInboundText(baseInbound), true)
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: [], custom: 'Keep the API stable.' }] })
+  await tick()
+  assert.equal(h.updates.length, 1)
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Keep the API stable\./u)
+  assert.equal(h.bridge.pendingCount(), 0)
+  // A replay of the claimed message stays owned instead of becoming a new human turn.
+  assert.equal(await h.bridge.handleInboundText(baseInbound), true)
+  // A different ordinary message now flows through to the ordinary inbound path.
+  assert.equal(await h.bridge.handleInboundText({ ...baseInbound, messageId: 'om_text_2', text: 'Ordinary chat' }), false)
+  assert.equal(h.sent.length, 1)
+})
+
+test('text is not consumed for a DL question that does not accept custom (approval intent); its card still answers', async () => {
+  const h = dlHarness()
+  const req = dlRequest({
+    questions: [question({
+      header: '[DL-DECISION] Allow this run?',
+      question: 'Allow the authorised run?',
+      options: [{ label: 'Allow' }, { label: 'Deny' }],
+      intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+    })],
+  })
+  const { answer, buttons } = await startDual(h, req)
+  assert.equal(await h.bridge.handleInboundText({
+    chatId: CHAT, messageId: 'om_approval_text', text: 'yes', sessionId: SESSION,
+  }), false, 'custom text falls through to the ordinary inbound path')
+  assert.equal(h.bridge.pendingCount(), 1)
+  const clicked = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-approval-1' }))
+  assert.equal(clicked && 'outcome' in clicked ? clicked.outcome : undefined, 'answered')
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Allow'] }] })
+})
+
+test('timeout or cancellation of the DL question disables the Feishu card, rejects the wait and ignores late answers', async () => {
+  const controller = new AbortController()
+  const h = dlHarness()
+  const req = dlRequest({ signal: controller.signal })
+  const { answer, send, buttons, req: started } = await startDual(h, req)
+  assert.notEqual(started.signal, controller.signal, 'downstream sees an extended signal that still follows the original')
+  const downstreamSignal = started.signal as AbortSignal
+  const reason = new Error('question timed out')
+  const rejected = answer.catch((error: unknown) => error)
+  controller.abort(reason)
+  assert.equal(await rejected, reason)
+  await tick()
+  assert.equal(downstreamSignal.aborted, true)
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(h.updates.length, 1)
+  assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Expired/u)
+  assert.equal(cardButtons(h.updates[0]!.card).every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(cardButtons(send.card).length, buttons.length)
+  const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-after-abort' }))
+  assert.equal(late && 'outcome' in late ? late.outcome : undefined, 'ignored')
+  assert.equal(h.updates.length, 1)
+})
+
+test('disposing the bridge closes a waiting DL Feishu card and rejects its pending wait', async () => {
+  const h = dlHarness()
+  const { answer, req } = await startDual(h)
+  const downstreamSignal = req.signal as AbortSignal
+  const outcome = answer.catch((error: unknown) => error)
+  h.bridge.dispose()
+  const error = await outcome
+  assert.ok(error instanceof Error)
+  assert.match(error.message, /disposed/u)
+  await tick()
+  assert.equal(downstreamSignal.aborted, true)
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(h.updates.length, 1)
+  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Expired/u)
+})
+
+test('a failed card send or missing message_id leaves the DL question entirely to DSH without waiting on Feishu', async () => {
+  for (const [label, sendCard, expectedWarning] of [
+    ['send failed', async (message: ControllerFeishuQuestionCardMessage) => {
+      dlSendSeen.push(message)
+      return { delivered: false, code: 'command-failed', detail: 'lark-cli failed' }
+    }, /sending the Domain Lead Feishu question card failed/u],
+    ['delivered without message_id', async (message: ControllerFeishuQuestionCardMessage) => {
+      dlSendSeen.push(message)
+      return { delivered: true }
+    }, /without a message_id/u],
+  ] as [string, ControllerFeishuQuestionsDeps['sendCard'], RegExp][]) {
+    dlSendSeen.length = 0
+    const h = dlHarness({ sendCard })
+    const req = dlRequest()
+    const answerPromise = h.bridge.handleRequest(req as never, h.next as never)
+    await tick()
+    assert.equal(h.nextCalls(), 1, label)
+    assert.equal(dlSendSeen.length, 1, label)
+    assert.equal(h.bridge.pendingCount(), 0, label)
+    assert.equal(h.updates.length, 0, label)
+    assert.equal(h.warnings.some(warning => expectedWarning.test(warning)), true, `${label}: ${h.warnings.join(' | ')}`)
+    h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Finalise'] }] })
+    assert.deepEqual(await answerPromise, { answers: [{ id: 'q-choice', selected: ['Finalise'] }] }, label)
+    assert.equal(req.signal, undefined, label)
+  }
+})
+const dlSendSeen: ControllerFeishuQuestionCardMessage[] = []
+
+test('a card update failure is reported as a warning but never discards the winning DL answer', async () => {
+  const h = dlHarness({
+    updateCard: async () => ({ updated: false, code: 'command-failed', detail: 'patch rejected' }),
+  })
+  const { answer, buttons } = await startDual(h)
+  const clicked = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-update-fail' }))
+  assert.equal(clicked && 'outcome' in clicked ? clicked.outcome : undefined, 'answered')
+  assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Finalise'] }] })
+  await tick()
+  assert.equal(h.warnings.some(warning => /updating the Domain Lead Feishu question card om_dl_question_1 failed: patch rejected/u.test(warning)), true)
+})
+
+test('same-tick DSH and Feishu answers settle once: only the side that claims first wins and patches', async () => {
+  // DSH resolution and a click are both initiated in the same tick: whichever
+  // claim wins, only that side is returned, patched and recorded.
+  {
+    const h = dlHarness()
+    const { answer, buttons } = await startDual(h)
+    h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Revise'] }] })
+    const clicked = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-race-dsh' }))
+    const result = await answer
+    const feishuWon = clicked && 'outcome' in clicked && clicked.outcome === 'answered'
+    assert.deepEqual(result, {
+      answers: [{ id: 'q-choice', selected: [feishuWon ? 'Finalise' : 'Revise'] }],
+    })
+    await tick()
+    assert.equal(h.updates.length, 1)
+    assert.match(
+      markdownTexts(h.updates[0]!.card).at(-1) ?? '',
+      feishuWon ? /Answered in Feishu/u : /Answered in DSH/u,
+    )
+    assert.equal(
+      cardButtons(h.updates[0]!.card)[feishuWon ? 0 : 1]!.text.content,
+      feishuWon ? '✓ Finalise' : '✓ Revise',
+    )
+    assert.equal(h.bridge.pendingCount(), 0)
+  }
+  // A click starts, then DSH resolves before the callback finishes its async checks: Feishu wins.
+  {
+    const h = dlHarness()
+    const { answer, buttons } = await startDual(h)
+    const clickPromise = h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-race-feishu' }))
+    h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Revise'] }] })
+    const clicked = await clickPromise
+    assert.equal(clicked && 'outcome' in clicked ? clicked.outcome : undefined, 'answered')
+    assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Finalise'] }] })
+    await tick()
+    assert.equal(h.updates.length, 1)
+    assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in Feishu/u)
+    assert.equal(cardButtons(h.updates[0]!.card)[0]!.text.content, '✓ Finalise')
+    assert.equal(h.bridge.pendingCount(), 0)
+    // The losing DSH answer resolving later changed nothing.
+    h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Revise'] }] })
+    await tick()
+    assert.equal(h.updates.length, 1)
+  }
+})
+
+test('a waiting controller question keeps matching its own inbound text first when a DL question also waits in the same chat', async () => {
+  const h = dlHarness({ isFeishuTurn: sessionId => sessionId === SESSION })
+  const controllerAnswer = h.bridge.handleRequest(request() as never, h.next as never)
+  await tick()
+  assert.equal(h.sent.length, 1)
+  const dlAnswer = h.bridge.handleRequest(dlRequest({
+    questions: [question({
+      header: '[DL-DECISION] Explain the scope',
+      question: 'What scope should the DL keep?',
+      options: undefined,
+    })],
+  }) as never, h.next as never)
+  await tick()
+  assert.equal(h.nextCalls(), 1, 'only the DL question delegated to the ordinary DSH answerer')
+  assert.equal(h.sent.length, 2)
+  assert.equal(h.bridge.pendingCount(), 2)
+  const base = { chatId: CHAT, text: 'controller custom first', sessionId: SESSION, senderId: 'ou_owner' }
+  assert.equal(await h.bridge.handleInboundText({ ...base, messageId: 'om_both_1' }), true)
+  assert.deepEqual(await controllerAnswer, {
+    answers: [{ id: 'q-choice', selected: [], custom: 'controller custom first' }],
+  })
+  assert.equal(h.bridge.pendingCount(), 1)
+  assert.equal(await h.bridge.handleInboundText({
+    ...base, messageId: 'om_both_2', text: 'DL custom second',
+  }), true)
+  assert.deepEqual(await dlAnswer, {
+    answers: [{ id: 'q-choice', selected: [], custom: 'DL custom second' }],
+  })
+  assert.equal(h.bridge.pendingCount(), 0)
 })

@@ -201,6 +201,66 @@ const QUESTION_CARD_COPY: Record<HostLanguage, {
   },
 }
 
+/**
+ * Canonical machine marker in a question's `header` for a Domain Lead decision
+ * that must be offered on both DSH and Feishu. Localized explicit markers
+ * below are accepted as well; the question text itself is never inspected, so
+ * an ordinary grill/clarification question cannot be mirrored by accident.
+ */
+export const DOMAIN_LEAD_DECISION_MARKER = '[DL-DECISION]'
+
+/** Explicit localized header prefixes accepted beside the canonical marker. */
+export const DOMAIN_LEAD_DECISION_LOCALIZED_MARKERS = [
+  '【需要用户拍板】',
+  '[需要用户拍板]',
+  '【需要你拍板】',
+  '[需要你拍板]',
+  '【待你拍板】',
+  '[待你拍板]',
+  '【需要用户确认】',
+  '[需要用户确认]',
+  '【待用户确认】',
+  '[待用户确认]',
+  '【定稿确认】',
+  '[定稿确认]',
+  '【重定稿确认】',
+  '[重定稿确认]',
+  '【DL决策】',
+  '[DL决策]',
+  '[Decision needed]',
+  '[Needs your decision]',
+  '[Decision required]',
+  '[Needs user confirmation]',
+  '[Finalization decision]',
+  '[Finalisation decision]',
+] as const
+
+/** Copy used only by the Domain Lead dual-channel card; controller copy stays untouched. */
+const DOMAIN_LEAD_CARD_COPY: typeof QUESTION_CARD_COPY = {
+  zh: {
+    ...QUESTION_CARD_COPY.zh,
+    title: '领域主责在等你拍板',
+    fallback: '领域主责（DL）有一个决定需要你拍板。',
+    hint: '点一个选项即可作答；也可在 DSH 的原生问题里回答，先答生效。',
+    multiHint: '勾选要选的项目后点“提交”；也可在 DSH 的原生问题里回答，先答生效。',
+    customOnlyHint: '请直接在飞书里发一条文字消息作答，或在 DSH 的原生问题里回答；先答生效。',
+  },
+  en: {
+    ...QUESTION_CARD_COPY.en,
+    title: 'Your Domain Lead needs your decision',
+    fallback: 'Your Domain Lead (DL) has a decision for you.',
+    hint: 'Click one option to answer, or answer the native question in DSH; the first answer wins.',
+    multiHint: 'Tick the options you want, then press Submit, or answer the native question in DSH; the first answer wins.',
+    customOnlyHint: 'Reply in this Feishu chat with a text message, or answer the native question in DSH; the first answer wins.',
+  },
+}
+
+/** The visible source line on every Domain Lead card. */
+const DOMAIN_LEAD_SOURCE_LINE: Record<HostLanguage, string> = {
+  zh: '**来自：领域主责（DL）**',
+  en: '**From: Domain Lead (DL)**',
+}
+
 /** The approve/reject meaning of one option button. */
 export type ControllerFeishuQuestionIntentRole =
   | 'option'
@@ -281,6 +341,21 @@ export interface ControllerFeishuQuestionsDeps {
   isCardConsumerReady: () => boolean
   /** Sends the question card into the bound p2p chat. */
   sendCard: ControllerFeishuQuestionCardSender
+  /**
+   * True when the Session is the uniquely bound Domain Lead of a Workspace.
+   * Absent keeps the bridge controller-only (the pre-existing behaviour).
+   */
+  isDomainLead?: (sessionId: string) => Promise<boolean> | boolean
+  /**
+   * Patch a delivered interactive card by its message_id (ticket 01). Required
+   * for the Domain Lead dual-channel path: without it a DSH-first answer could
+   * not close the Feishu card, so that path stays DSH-only.
+   */
+  updateCard?: (input: {
+    messageId: string
+    card: FeishuCardJson
+    chatId?: string
+  }) => Promise<{ updated: boolean; code?: string; detail?: string }>
   language?: HostLanguage
   now?: () => number
   newActionId?: () => string
@@ -402,6 +477,13 @@ interface PendingControllerQuestion {
   mode: 'single' | 'multi'
   /** Whether an inbound text may answer this question as its `custom` value. */
   acceptsCustom: boolean
+  /**
+   * The session id the inbound channel stamps on a validated p2p text. A
+   * controller question matches that target session; a Domain Lead question
+   * leaves this undefined because the channel still targets the controller
+   * Session while the waiting question belongs to the bound DL Session.
+   */
+  inboundSessionId?: string
   /** The checkers of a multi-select form, in option order. */
   formFields: readonly ControllerFeishuQuestionCardField[]
   resolve: (item: AskUserQuestionAnswerItem) => void
@@ -518,6 +600,33 @@ export function controllerFeishuQuestionFallbackText(
   return `${QUESTION_CARD_COPY[language].fallback}\n${question.question}`
 }
 
+/**
+ * Whether one question explicitly carries a Domain Lead decision marker in its
+ * `header`. The canonical `[DL-DECISION]` tag may appear anywhere in the
+ * header; localized explicit markers must start it. Question body, option
+ * labels and ids are deliberately not inspected: ordinary grill, clarification
+ * and initialization questions never carry these headers and stay DSH-only.
+ * @param question - one validated `ask_user_question` item.
+ * @returns true only for an explicitly marked decision question.
+ */
+export function isDomainLeadDecisionQuestion(question: AskUserQuestionItem): boolean {
+  const header = typeof question.header === 'string' ? question.header.trim() : ''
+  if (header === '') return false
+  if (header.toUpperCase().includes(DOMAIN_LEAD_DECISION_MARKER)) return true
+  const folded = header.toLocaleLowerCase('en-US')
+  return DOMAIN_LEAD_DECISION_LOCALIZED_MARKERS.some(marker => (
+    folded.startsWith(marker.toLocaleLowerCase('en-US'))
+  ))
+}
+
+/** Plain-text fallback of a Domain Lead decision card. */
+export function domainLeadFeishuQuestionFallbackText(
+  question: AskUserQuestionItem,
+  language: HostLanguage,
+): string {
+  return `${DOMAIN_LEAD_CARD_COPY[language].fallback}\n${question.question}`
+}
+
 /** The approve/reject meaning of one option of a question (presentation only). */
 export function controllerFeishuQuestionIntentRole(
   question: AskUserQuestionItem,
@@ -568,9 +677,12 @@ export function renderControllerFeishuQuestionCard(input: {
   language: HostLanguage
   questionIndex?: number
   questionCount?: number
+  /** `controller` keeps the existing controller copy; `domain-lead` names DL as the source. */
+  source?: 'controller' | 'domain-lead'
 }): RenderedControllerFeishuQuestionCard {
   const { question, actionId, language } = input
-  const copy = QUESTION_CARD_COPY[language]
+  const domainLead = input.source === 'domain-lead'
+  const copy = domainLead ? DOMAIN_LEAD_CARD_COPY[language] : QUESTION_CARD_COPY[language]
   const questionIndex = input.questionIndex ?? 0
   const questionCount = input.questionCount ?? 1
   const intent = question.intent
@@ -602,7 +714,9 @@ export function renderControllerFeishuQuestionCard(input: {
     template: 'blue',
     title: { tag: 'plain_text', content: headerTitle },
   }
-  const intro: Record<string, unknown>[] = [{ tag: 'markdown', content: shownQuestion }]
+  const intro: Record<string, unknown>[] = domainLead
+    ? [{ tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] }, { tag: 'markdown', content: shownQuestion }]
+    : [{ tag: 'markdown', content: shownQuestion }]
   if (typeof shownDetail === 'string' && shownDetail.trim() !== '') {
     intro.push({ tag: 'markdown', content: shownDetail })
   }
@@ -702,6 +816,147 @@ export function renderControllerFeishuQuestionCard(input: {
     mode: buttons.length === 0 ? 'custom' : 'buttons',
     buttons,
     fields: [],
+  }
+}
+
+/**
+ * Render the closed state of one Domain Lead decision card after either channel
+ * settled the same request, or after it timed out / was cancelled. Controls
+ * stay in place but are disabled, and the recorded answer (or the expiry) is
+ * shown plainly. Pure: no Host or Feishu state is read.
+ */
+export function renderSettledDomainLeadFeishuQuestionCard(input: {
+  question: AskUserQuestionItem
+  actionId: string
+  language: HostLanguage
+  /** `answered` carries the winning answer item; `expired` means timeout/cancel/dispose/error. */
+  status: 'answered' | 'expired'
+  answer?: AskUserQuestionAnswerItem
+  /** Which entry supplied an answered result. */
+  answeredVia?: 'feishu' | 'dsh'
+}): FeishuCardJson {
+  const { question, actionId, language, status } = input
+  const copy = DOMAIN_LEAD_CARD_COPY[language]
+  const zh = language === 'zh'
+  const intent = question.intent
+  const approvalDisplay = intent?.kind === 'approval' ? intent.display : undefined
+  const shownQuestion = localizedIntentCopy(approvalDisplay?.question, language) ?? question.question
+  const shownDetail = localizedIntentCopy(approvalDisplay?.detail, language) ?? question.detail
+  const headerTitle = typeof question.header === 'string' && question.header.trim() !== ''
+    ? question.header.trim()
+    : intent?.kind === 'plan-review'
+      ? copy.planReviewTitle
+      : intent?.kind === 'approval'
+        ? copy.approvalTitle
+        : copy.title
+  const options = question.options ?? []
+  const described = options.filter(option => (
+    typeof option.description === 'string' && option.description.trim() !== ''
+  ))
+  const selected = new Set(status === 'answered' ? input.answer?.selected ?? [] : [])
+  const custom = status === 'answered' && typeof input.answer?.custom === 'string'
+    ? input.answer.custom.trim()
+    : ''
+  const intro: Record<string, unknown>[] = [
+    { tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] },
+    { tag: 'markdown', content: shownQuestion },
+  ]
+  if (typeof shownDetail === 'string' && shownDetail.trim() !== '') {
+    intro.push({ tag: 'markdown', content: shownDetail })
+  }
+  if (intent?.kind === 'approval' && intent.subject !== undefined && typeof intent.subject.name === 'string') {
+    intro.push({ tag: 'markdown', content: `**${copy.subject}**: ${intent.subject.name}` })
+  }
+  if (described.length > 0) {
+    intro.push({
+      tag: 'markdown',
+      content: described
+        .map(option => `**${option.label}** — ${(option.description as string).trim()}`)
+        .join('\n'),
+    })
+  }
+
+  let statusLine: string
+  if (status === 'expired') {
+    statusLine = zh
+      ? '**已失效：** 问题已取消或超时，这张卡片不再接受回答。'
+      : '**Expired:** The question was cancelled or timed out; this card no longer accepts answers.'
+  } else if (selected.size === 0 && custom === '') {
+    statusLine = zh ? '**已跳过：** 这个问题已结算，不再接受回答。' : '**Skipped:** This question is settled and no longer accepts answers.'
+  } else {
+    const parts = [...options.map(option => option.label).filter(label => selected.has(label)), ...(custom === '' ? [] : [custom])]
+    const answerLine = zh ? `**已回答：** ${parts.join('、')}` : `**Answered:** ${parts.join(', ')}`
+    const viaLine = input.answeredVia === 'feishu'
+      ? (zh ? '已在飞书回答，DSH 中的同一问题已结算。' : 'Answered in Feishu; the same question in DSH is settled.')
+      : (zh ? '已在 DSH 回答，这张飞书卡片不再接受回答。' : 'Answered in DSH; this Feishu card no longer accepts answers.')
+    statusLine = `${answerLine}\n${viaLine}`
+  }
+  const shownStatus = { tag: 'markdown', content: statusLine }
+  const header = { template: 'grey', title: { tag: 'plain_text', content: headerTitle } }
+
+  if (question.multiSelect === true && options.length > 0) {
+    const fields = options.map((option, index) => ({
+      name: controllerFeishuQuestionFormFieldName(index),
+      label: option.label,
+    }))
+    const submitName = controllerFeishuQuestionSubmitName(actionId)
+    const formElements: Record<string, unknown>[] = fields.map(field => ({
+      tag: 'checker',
+      name: field.name,
+      checked: selected.has(field.label),
+      disabled: true,
+      text: { tag: 'plain_text', content: field.label },
+    }))
+    formElements.push({
+      tag: 'button',
+      name: submitName,
+      text: { tag: 'plain_text', content: copy.submit },
+      type: 'primary_filled',
+      width: 'fill',
+      form_action_type: 'submit',
+      disabled: true,
+    })
+    return {
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
+      header,
+      body: {
+        elements: [
+          ...intro,
+          shownStatus,
+          { tag: 'form', name: 'domain-lead-question-form', elements: formElements },
+        ],
+      },
+    }
+  }
+
+  const elements: Record<string, unknown>[] = [...intro, shownStatus]
+  for (const option of options) {
+    const role = controllerFeishuQuestionIntentRole(question, option.label)
+    const chosen = selected.has(option.label)
+    const baseText = optionButtonContent(question, option.label, role, language, copy)
+    elements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: chosen ? `✓ ${baseText}` : baseText },
+      type: chosen ? 'primary' : optionButtonType(role),
+      width: 'fill',
+      disabled: true,
+      behaviors: [{
+        type: 'callback',
+        value: {
+          kind: CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
+          actionId,
+          questionId: question.id,
+          label: option.label,
+        },
+      }],
+    })
+  }
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header,
+    body: { elements },
   }
 }
 
@@ -975,6 +1230,7 @@ export function createControllerFeishuQuestionBridge(
       createdAt: now(),
       mode,
       acceptsCustom: question.intent?.kind !== 'approval',
+      inboundSessionId: state.sessionId,
       formFields: mode === 'multi'
         ? labels.map((label, index) => ({
           name: controllerFeishuQuestionFormFieldName(index),
@@ -1035,90 +1291,351 @@ export function createControllerFeishuQuestionBridge(
     const sessionId = agentSessionId(agent)
     if (sessionId === undefined) return next()
 
-    if (!deps.isFeishuTurn(sessionId)) return next()
+    // Portfolio Controller takeover stays exactly as before: only a
+    // Feishu-originated controller turn is exclusively taken over.
+    if (deps.isFeishuTurn(sessionId)) {
+      let controllerSessionId: string | undefined
+      try {
+        const value = await deps.controllerSessionId()
+        controllerSessionId = typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+      } catch (error) {
+        warn(`superagent-workbench: reading the Portfolio Controller Session for a question failed: ${errorText(error)}`)
+        return next()
+      }
+      if (controllerSessionId !== undefined && controllerSessionId === sessionId) {
+        if (!deps.isCardConsumerReady()) return next()
 
-    let controllerSessionId: string | undefined
+        const unsupported = controllerFeishuQuestionUnsupportedReason(request.questions)
+        if (unsupported !== undefined) return next()
+
+        if (request.signal?.aborted) return next()
+
+        let binding: ControllerFeishuBinding | undefined
+        try {
+          binding = await deps.binding()
+        } catch (error) {
+          warn(`superagent-workbench: reading the controller Feishu binding for a question failed: ${errorText(error)}`)
+          return next()
+        }
+        if (binding === undefined || binding.kind !== 'p2p') return next()
+        const chatId = typeof binding.conversation?.chatId === 'string' ? binding.conversation.chatId.trim() : ''
+        if (chatId === '') return next()
+        // The binding was awaited: the request may have been cancelled meanwhile.
+        if (request.signal?.aborted) return next()
+
+        const questions = request.questions as readonly AskUserQuestionItem[]
+        const signal = request.signal
+        const answers: AskUserQuestionAnswerItem[] = []
+        let current: PendingControllerQuestion | undefined
+        let aborted = false
+
+        const invalidateCurrent = (reason: unknown, why: string): void => {
+          const pending = current
+          if (pending === undefined) return
+          current = undefined
+          if (pendingByAction.get(pending.actionId) !== pending) return
+          failPending(pending, reason, why)
+        }
+        const onAbort = (): void => {
+          aborted = true
+          invalidateCurrent(
+            signal?.reason ?? new Error('the user question was aborted'),
+            'request-aborted',
+          )
+        }
+        if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+
+        try {
+          for (let index = 0; index < questions.length; index += 1) {
+            if (aborted || signal?.aborted) {
+              throw signal?.reason ?? new Error('the user question was aborted')
+            }
+            if (disposed) throw new Error('the controller Feishu question bridge was disposed')
+            const outcome = await askOneQuestion(
+              { sessionId, chatId, questionCount: questions.length, questionIndex: index },
+              questions[index] as AskUserQuestionItem,
+              pending => { current = pending },
+            )
+            if (outcome.kind === 'delegate') {
+              if (aborted || signal?.aborted) {
+                throw signal?.reason ?? new Error('the user question was aborted')
+              }
+              return next()
+            }
+            answers.push(outcome.item)
+            current = undefined
+          }
+          if (aborted || signal?.aborted) {
+            throw signal?.reason ?? new Error('the user question was aborted')
+          }
+          return { answers }
+        } finally {
+          if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+          if (current !== undefined) {
+            disposePending(current)
+            current = undefined
+          }
+        }
+      }
+    }
+
+    return handleDomainLeadOrNext(request, next, sessionId)
+  }
+
+  /**
+   * Domain Lead dual-channel admission: a uniquely bound Workspace Domain
+   * Lead, card consumer ready, a single valid question explicitly marked as a
+   * user decision, a usable p2p binding and a by-message-id card updater.
+   * Every failed condition leaves the request entirely to DSH.
+   */
+  async function handleDomainLeadOrNext(
+    request: ControllerFeishuQuestionRequest,
+    next: ControllerFeishuQuestionNext,
+    sessionId: string,
+  ): Promise<AskUserQuestionAnswer> {
+    if (deps.isDomainLead === undefined || deps.updateCard === undefined) return next()
+    let domainLead = false
     try {
-      const value = await deps.controllerSessionId()
-      controllerSessionId = typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+      domainLead = await deps.isDomainLead(sessionId)
     } catch (error) {
-      warn(`superagent-workbench: reading the Portfolio Controller Session for a question failed: ${errorText(error)}`)
+      warn(`superagent-workbench: resolving the Domain Lead binding for a question failed: ${errorText(error)}`)
       return next()
     }
-    if (controllerSessionId === undefined || controllerSessionId !== sessionId) return next()
-
+    if (!domainLead) return next()
     if (!deps.isCardConsumerReady()) return next()
 
-    const unsupported = controllerFeishuQuestionUnsupportedReason(request.questions)
-    if (unsupported !== undefined) return next()
-
+    // A dual question is one decision: a multi-question batch stays on DSH
+    // only, because one side could answer only part of the native batch.
+    const questions = request.questions
+    if (!Array.isArray(questions) || questions.length !== 1) return next()
+    const question = questions[0] as AskUserQuestionItem
+    if (!isDomainLeadDecisionQuestion(question)) return next()
+    if (controllerFeishuQuestionUnsupportedReason(questions) !== undefined) return next()
     if (request.signal?.aborted) return next()
 
     let binding: ControllerFeishuBinding | undefined
     try {
       binding = await deps.binding()
     } catch (error) {
-      warn(`superagent-workbench: reading the controller Feishu binding for a question failed: ${errorText(error)}`)
+      warn(`superagent-workbench: reading the controller Feishu binding for a Domain Lead question failed: ${errorText(error)}`)
       return next()
     }
     if (binding === undefined || binding.kind !== 'p2p') return next()
     const chatId = typeof binding.conversation?.chatId === 'string' ? binding.conversation.chatId.trim() : ''
     if (chatId === '') return next()
-    // The binding was awaited: the request may have been cancelled meanwhile.
     if (request.signal?.aborted) return next()
 
-    const questions = request.questions as readonly AskUserQuestionItem[]
-    const signal = request.signal
-    const answers: AskUserQuestionAnswerItem[] = []
-    let current: PendingControllerQuestion | undefined
-    let aborted = false
+    return handleDomainLeadDual(request, next, sessionId, chatId, question)
+  }
 
-    const invalidateCurrent = (reason: unknown, why: string): void => {
-      const pending = current
-      if (pending === undefined) return
-      current = undefined
-      if (pendingByAction.get(pending.actionId) !== pending) return
-      failPending(pending, reason, why)
+  /**
+   * Show the same Domain Lead decision in both entries. `next()` starts the
+   * ordinary DSH answerers first; the downstream request signal is extended
+   * with a bridge-owned cancellation signal so a Feishu-first answer cancels
+   * the live DSH client waterfall (the native card closes and the tool row
+   * shows the recorded answer). The first settlement wins and is idempotent;
+   * the Feishu card is patched by message_id to a disabled settled state.
+   */
+  async function handleDomainLeadDual(
+    request: ControllerFeishuQuestionRequest,
+    next: ControllerFeishuQuestionNext,
+    sessionId: string,
+    chatId: string,
+    question: AskUserQuestionItem,
+  ): Promise<AskUserQuestionAnswer> {
+    const labels = (question.options ?? []).map(option => option.label)
+    let actionId = newActionId()
+    if (typeof actionId !== 'string' || actionId.trim() === '') {
+      warn('superagent-workbench: the Domain Lead question bridge produced an empty actionId; leaving the question to DSH.')
+      return next()
     }
-    const onAbort = (): void => {
-      aborted = true
-      invalidateCurrent(
-        signal?.reason ?? new Error('the user question was aborted'),
-        'request-aborted',
+    let attempts = 0
+    while (pendingByAction.has(actionId) || consumedActions.has(actionId)) {
+      attempts += 1
+      if (attempts > 100) {
+        warn('superagent-workbench: the Domain Lead question bridge could not produce a fresh actionId; leaving the question to DSH.')
+        return next()
+      }
+      actionId = newActionId()
+    }
+
+    const originalSignal = request.signal
+    const dshCancel = new AbortController()
+    const downstreamSignal = originalSignal === undefined
+      ? dshCancel.signal
+      : AbortSignal.any([originalSignal, dshCancel.signal])
+    const mutableRequest = request as unknown as { signal?: AbortSignal }
+    mutableRequest.signal = downstreamSignal
+    const restoreSignal = (): void => {
+      if (mutableRequest.signal === downstreamSignal) mutableRequest.signal = originalSignal
+    }
+    if (mutableRequest.signal !== downstreamSignal) {
+      warn('superagent-workbench: the Domain Lead question request signal is not replaceable; leaving the question to DSH.')
+      return next()
+    }
+
+    let dshPromise: Promise<AskUserQuestionAnswer>
+    try {
+      dshPromise = Promise.resolve(next())
+    } catch (error) {
+      restoreSignal()
+      throw error
+    }
+
+    type DualOutcome =
+      | { kind: 'feishu'; item: AskUserQuestionAnswerItem }
+      | { kind: 'dsh'; answer: AskUserQuestionAnswer }
+      | { kind: 'dsh-error'; error: unknown }
+      | { kind: 'expired'; error: unknown }
+      | { kind: 'delegate' }
+    let outcome: DualOutcome | undefined
+    let resolveOutcome!: (value: DualOutcome) => void
+    const outcomePromise = new Promise<DualOutcome>((resolve) => { resolveOutcome = resolve })
+    let removeOriginalAbort = (): void => undefined
+    const mode = question.multiSelect === true && labels.length > 0 ? 'multi' : 'single'
+    const pending: PendingControllerQuestion = {
+      actionId,
+      sessionId,
+      questionId: question.id,
+      question,
+      labels,
+      chatId,
+      createdAt: now(),
+      mode,
+      acceptsCustom: question.intent?.kind !== 'approval',
+      formFields: mode === 'multi'
+        ? labels.map((label, index) => ({
+          name: controllerFeishuQuestionFormFieldName(index),
+          label,
+        }))
+        : [],
+      resolve: item => finish({ kind: 'feishu', item }),
+      reject: reason => finish({ kind: 'expired', error: reason }),
+      release: () => { removeOriginalAbort() },
+    }
+    let patched = false
+    let deliveredCardId: string | undefined
+
+    const maybePatch = (): void => {
+      if (patched || outcome === undefined || deliveredCardId === undefined) return
+      if (outcome.kind === 'delegate') return
+      patched = true
+      const update = deps.updateCard
+      if (update === undefined) return
+      let card: FeishuCardJson
+      if (outcome.kind === 'feishu') {
+        card = renderSettledDomainLeadFeishuQuestionCard({
+          question, actionId, language, status: 'answered', answer: outcome.item, answeredVia: 'feishu',
+        })
+      } else if (outcome.kind === 'dsh') {
+        const answer = outcome.answer.answers.find(item => item.id === question.id) ?? outcome.answer.answers[0]
+        card = renderSettledDomainLeadFeishuQuestionCard({
+          question, actionId, language, status: 'answered', ...(answer === undefined ? {} : { answer }), answeredVia: 'dsh',
+        })
+      } else {
+        card = renderSettledDomainLeadFeishuQuestionCard({
+          question, actionId, language, status: 'expired',
+        })
+      }
+      let updatePromise: Promise<{ updated: boolean; code?: string; detail?: string }>
+      try {
+        updatePromise = update({ messageId: deliveredCardId, card, chatId })
+      } catch (error) {
+        warn(`superagent-workbench: updating the Domain Lead Feishu question card ${deliveredCardId} failed: ${errorText(error)}`)
+        return
+      }
+      void Promise.resolve(updatePromise).then(
+        (result) => {
+          if (result?.updated !== true) {
+            warn(
+              `superagent-workbench: updating the Domain Lead Feishu question card ${deliveredCardId} failed: `
+                + `${result?.detail ?? result?.code ?? 'unknown error'}`,
+            )
+          }
+        },
+        (error) => {
+          warn(`superagent-workbench: updating the Domain Lead Feishu question card ${deliveredCardId} failed: ${errorText(error)}`)
+        },
       )
     }
-    if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+
+    function finish(nextOutcome: DualOutcome): void {
+      if (outcome !== undefined) return
+      outcome = nextOutcome
+      if (pendingByAction.get(actionId) === pending) pendingByAction.delete(actionId)
+      pending.release()
+      resolveOutcome(nextOutcome)
+      maybePatch()
+    }
+
+    pendingByAction.set(actionId, pending)
+
+    if (originalSignal !== undefined) {
+      const onOriginalAbort = (): void => {
+        finish({
+          kind: 'expired',
+          error: originalSignal.reason ?? new Error('the user question was aborted'),
+        })
+      }
+      originalSignal.addEventListener('abort', onOriginalAbort, { once: true })
+      removeOriginalAbort = () => { originalSignal.removeEventListener('abort', onOriginalAbort) }
+      if (originalSignal.aborted) onOriginalAbort()
+    }
+
+    void dshPromise.then(
+      answer => finish({ kind: 'dsh', answer }),
+      error => finish({ kind: 'dsh-error', error }),
+    )
 
     try {
-      for (let index = 0; index < questions.length; index += 1) {
-        if (aborted || signal?.aborted) {
-          throw signal?.reason ?? new Error('the user question was aborted')
-        }
-        if (disposed) throw new Error('the controller Feishu question bridge was disposed')
-        const outcome = await askOneQuestion(
-          { sessionId, chatId, questionCount: questions.length, questionIndex: index },
-          questions[index] as AskUserQuestionItem,
-          pending => { current = pending },
-        )
-        if (outcome.kind === 'delegate') {
-          if (aborted || signal?.aborted) {
-            throw signal?.reason ?? new Error('the user question was aborted')
-          }
-          return next()
-        }
-        answers.push(outcome.item)
-        current = undefined
+      let result: NotifyTransportResult | undefined
+      try {
+        result = await deps.sendCard({
+          chatId,
+          text: domainLeadFeishuQuestionFallbackText(question, language),
+          card: renderControllerFeishuQuestionCard({
+            question, actionId, language, source: 'domain-lead',
+          }).card,
+          idempotencyKey: controllerFeishuQuestionIdempotencyKey(actionId),
+        })
+      } catch (error) {
+        warn(`superagent-workbench: sending the Domain Lead Feishu question card failed: ${errorText(error)}. Leaving the question to DSH.`)
       }
-      if (aborted || signal?.aborted) {
-        throw signal?.reason ?? new Error('the user question was aborted')
+      const delivered = result?.delivered === true
+      if (delivered && typeof result?.messageId === 'string' && result.messageId.trim() !== '') {
+        deliveredCardId = result.messageId.trim()
       }
-      return { answers }
+      if (!delivered) {
+        if (result !== undefined) {
+          warn(
+            `superagent-workbench: sending the Domain Lead Feishu question card failed: `
+              + `${result.detail ?? result.code ?? 'unknown error'}. Leaving the question to DSH.`,
+          )
+        }
+        finish({ kind: 'delegate' })
+      } else if (deliveredCardId === undefined) {
+        warn('superagent-workbench: the Domain Lead Feishu question card was delivered without a message_id; leaving the question to DSH.')
+        finish({ kind: 'delegate' })
+      }
+      maybePatch()
+      const settled = await outcomePromise
+      if (settled.kind === 'delegate') return await dshPromise
+      if (settled.kind === 'feishu') {
+        dshCancel.abort(new Error('the question was answered through Feishu'))
+        return { answers: [settled.item] }
+      }
+      if (settled.kind === 'dsh') return settled.answer
+      if (settled.kind === 'expired' || settled.kind === 'dsh-error') {
+        // A disposed bridge or a cancelled/timed-out request also withdraws
+        // the live native question from any connected DSH client.
+        dshCancel.abort(settled.error)
+        throw settled.error
+      }
+      return await dshPromise
     } finally {
-      if (signal !== undefined) signal.removeEventListener('abort', onAbort)
-      if (current !== undefined) {
-        disposePending(current)
-        current = undefined
-      }
+      if (pendingByAction.get(actionId) === pending) pendingByAction.delete(actionId)
+      pending.release()
+      restoreSignal()
     }
   }
 
@@ -1206,11 +1723,20 @@ export function createControllerFeishuQuestionBridge(
     if (messageId !== '' && consumedInboundMessages.has(messageId)) return true
 
     const findCandidate = (): PendingControllerQuestion | undefined => {
+      let domainLeadCandidate: PendingControllerQuestion | undefined
       for (const pending of pendingByAction.values()) {
         if (!pending.acceptsCustom) continue
-        if (pending.chatId === chatId && pending.sessionId === sessionId) return pending
+        if (pending.chatId !== chatId) continue
+        if (pending.inboundSessionId !== undefined) {
+          if (pending.inboundSessionId === sessionId) return pending
+          continue
+        }
+        // Domain Lead pending questions are only reachable through this
+        // channel's already validated bound-p2p chat; the channel stamps the
+        // controller Session id, not the DL Session that owns the question.
+        if (domainLeadCandidate === undefined) domainLeadCandidate = pending
       }
-      return undefined
+      return domainLeadCandidate
     }
 
     if (findCandidate() === undefined) return false
