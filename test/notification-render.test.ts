@@ -892,10 +892,12 @@ test('the authorization detail names the scope and the ready Tasks, not a fake t
 // --- feishu-human-loop/01: run.lifecycle rendering ---
 
 function lifecycleEvent(
-  phase: 'started' | 'completed' | 'stopped' | 'needs-decision',
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
   overrides: Partial<NotifyEvent> = {},
 ): NotifyEvent {
-  const key = `run-lifecycle:grant:grant-run-1:${phase}`
+  const key = phase === 'findings'
+    ? 'run-lifecycle:review:findings:cycle-3'
+    : `run-lifecycle:grant:grant-run-1:${phase}`
   return {
     kind: 'run.lifecycle',
     workspace: '/workspace/demo',
@@ -905,6 +907,7 @@ function lifecycleEvent(
     tickets: [],
     lifecycle: {
       phase,
+      ...(phase === 'findings' ? { cycle: 3 } : {}),
       ...(phase === 'stopped' || phase === 'needs-decision'
         ? {
             stopReason: 'no-progressable-work',
@@ -921,6 +924,7 @@ for (const [phase, zhLabel, enLabel] of [
   ['completed', 'run 完成', 'run completed'],
   ['stopped', 'run 停住', 'run stopped'],
   ['needs-decision', 'run 待决定', 'run needs a decision'],
+  ['findings', '整体评审 findings', 'overall review findings'],
 ] as const) {
   test(`run.lifecycle ${phase} renders a plain button-less milestone in zh and en`, () => {
     const event = lifecycleEvent(phase)
@@ -992,24 +996,103 @@ test('the lifecycle pure-progress phases say what happened, that the DL is handl
   assert.match(completedEn, /delivery note/u)
 })
 
+test('the findings interrupt says what happened, that the DL is handling it and promises a separate context-rich decision card', () => {
+  const event = lifecycleEvent('findings')
+  const zh = renderNotification(event, 'zh')
+  assert.match(zh, /^## \[Superagent 整体评审 findings\] demo$/mu)
+  assert.match(zh, /^\*\*发生了什么：\*\* feature `demo` 的整体评审（第 3 轮）结论为 findings，还有问题需要处理，这次 run 还不能交付。$/mu)
+  assert.match(zh, /^\*\*DL 正在处理：\*\* 领域主责（DL）会先处理这些 findings/mu)
+  assert.match(zh, /需要你决定时会另发带前因后果的决策卡/u)
+  assert.match(zh, /请留意后续消息/u)
+  assert.equal(zh.includes('`review-findings`'), false, 'the generic stop copy is not repeated for the same fact')
+  assert.equal(zh.includes('原因：'), false)
+
+  const en = renderNotification(event, 'en')
+  assert.match(en, /^## \[Superagent overall review findings\] demo$/mu)
+  assert.match(en, /^\*\*What happened:\*\* the overall review \(cycle 3\) for feature `demo` recorded findings: there are still issues to address, so this run cannot be delivered yet\.$/mu)
+  assert.match(en, /^\*\*The Domain Lead is handling it:\*\* the Domain Lead is looking into these findings first/mu)
+  assert.match(en, /separate decision card with the context will follow/u)
+  for (const text of [zh, en]) {
+    assert.equal(text.includes('"tag"'), false)
+    assert.equal(text.includes('"behaviors"'), false)
+    assert.equal(text.includes('"type": "button"'), false)
+    assert.equal(text.includes('/workspace/'), false)
+    assert.equal(text.includes('.scratch/'), false)
+    assert.equal(text.includes('票号'), false)
+    assert.equal(text.includes('Ticket:'), false)
+    assert.equal(hasMarkdownTable(text), false)
+  }
+
+  const legacy = renderNotification({ ...event, lifecycle: { phase: 'findings' } }, 'zh')
+  assert.match(legacy, /整体评审结论为 findings/u, 'a missing cycle degrades gracefully without inventing a number')
+  const legacyEn = renderNotification({ ...event, lifecycle: { phase: 'findings' } }, 'en')
+  assert.match(legacyEn, /the overall review for feature `demo` recorded findings/u)
+})
+
+test('a findings interrupt that also carries another run stop names both facts on bounded lines', () => {
+  const event: NotifyEvent = {
+    ...lifecycleEvent('findings'),
+    stateVersion: 'run-lifecycle:review:findings:cycle-3:stop:grant:grant-run-1:stopped',
+    itemKey: 'run-lifecycle:review:findings:cycle-3:stop:grant:grant-run-1:stopped',
+    lifecycle: {
+      phase: 'findings',
+      cycle: 3,
+      stopReason: 'no-progressable-work',
+      detail: 'the change needs the Domain Lead\nbefore the run can continue.',
+    },
+  }
+  const zh = renderNotification(event, 'zh')
+  assert.match(zh, /结论为 findings/u)
+  assert.match(zh, /另外，这次 run 也已经停住（原因：`no-progressable-work`）：the change needs the Domain Lead before the run can continue\./u)
+  assert.match(zh, /决策卡/u)
+  const en = renderNotification(event, 'en')
+  assert.match(en, /recorded findings/u)
+  assert.match(en, /The run also stopped for another reason \(reason: `no-progressable-work`\): the change needs the Domain Lead before the run can continue\./u)
+
+  const minimal = renderNotification({
+    ...event,
+    lifecycle: { phase: 'findings', cycle: 3 },
+  }, 'en')
+  assert.equal(minimal.includes('another reason'), false)
+  const long = renderNotification({
+    ...event,
+    lifecycle: { phase: 'findings', cycle: 3, stopReason: 'soft-stop', detail: 'y'.repeat(400) },
+  }, 'en')
+  const whatLine = long.split('\n').find(line => line.startsWith('**What happened:**')) ?? ''
+  assert.ok(whatLine.length < 420, 'a long raw stop detail is truncated')
+  assert.match(whatLine, /…/u)
+})
+
 test('lifecycle interrupts survive coalesced and digest rendering without a button or ticket row', () => {
   const events = [
     lifecycleEvent('stopped', { stateVersion: 'run-lifecycle:grant:g1:stopped' }),
     lifecycleEvent('needs-decision', { stateVersion: 'run-lifecycle:grant:g1:needs-decision' }),
+    lifecycleEvent('findings'),
   ]
   for (const language of ['zh', 'en'] as const) {
     const coalesced = renderCoalescedNotification(events, language)
     assert.match(coalesced, /`stopped`/u)
     assert.match(coalesced, /`needs-decision`/u)
+    assert.match(coalesced, /整体评审 findings|overall review findings/u)
+    assert.match(coalesced, /cycle 3|第 3 轮/u)
     assert.match(coalesced, /决策卡|decision card/u)
     assert.equal(coalesced.includes('"tag"'), false)
     assert.equal(coalesced.includes('"type": "button"'), false)
 
-    const digest = renderDigestNotification(events, language)
+    const digest = renderDigestNotification(events.slice(0, 2), language)
     assert.match(digest, /`stopped`/u)
     assert.match(digest, /`needs-decision`/u)
     assert.match(digest, /决策卡|decision card/u)
     assert.equal(digest.includes('"tag"'), false)
     assert.equal(digest.includes('"type": "button"'), false)
+
+    // A digest shows at most two lines per feature, so the findings interrupt
+    // is rendered on its own digest here to check its compact wording.
+    const findingsDigest = renderDigestNotification([lifecycleEvent('findings')], language)
+    assert.match(findingsDigest, /整体评审 findings|overall review findings/u)
+    assert.match(findingsDigest, /cycle 3|第 3 轮/u)
+    assert.match(findingsDigest, /决策卡|decision card/u)
+    assert.equal(findingsDigest.includes('"tag"'), false)
+    assert.equal(findingsDigest.includes('"type": "button"'), false)
   }
 })
