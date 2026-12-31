@@ -1354,7 +1354,7 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post')
 })
 
-test('all three event kinds are delivered as post JSON through the lark-cli transport', async () => {
+test('all four event kinds are delivered as post JSON through the lark-cli transport', async () => {
   const fake = new RecordingLarkSubprocess()
   const transport = createLarkCliNotifyTransport({
     subprocess: fake,
@@ -1363,15 +1363,27 @@ test('all three event kinds are delivered as post JSON through the lark-cli tran
   })
   const notifications = simpleSender(transport)
   const workspace = '/workspace/demo'
+  const lifecycleKey = 'run-lifecycle:grant:grant-run-1:stopped'
+  const lifecycleEvent: NotifyEvent = {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: 'demo',
+    stateVersion: lifecycleKey,
+    itemKey: lifecycleKey,
+    tickets: [],
+    lifecycle: { phase: 'stopped', stopReason: 'no-progressable-work' },
+  }
   const events: NotifyEvent[] = [
     needsHumanEvent(workspace),
     completedEvent(workspace),
     orchestratorFailedEvent(workspace),
+    lifecycleEvent,
   ]
   assert.deepEqual(events.map(event => event.kind), [
     'run.needs-human',
     'run.completed',
     'run.orchestrator-failed',
+    'run.lifecycle',
   ])
 
   for (const event of events) {
@@ -1383,6 +1395,7 @@ test('all three event kinds are delivered as post JSON through the lark-cli tran
     '[Superagent needs a human] demo',
     '登录改造已完成',
     '[Superagent orchestrator failed]',
+    '[Superagent run stopped] demo',
   ]
   for (const [index, event] of events.entries()) {
     const spec = fake.calls[index]
@@ -1411,6 +1424,14 @@ test('all three event kinds are delivered as post JSON through the lark-cli tran
   assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
   assert.match(needsHumanBody, /`superagent_task`/u)
   assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
+
+  const lifecyclePost = larkPost(fake.calls[3])
+  const lifecycleBody = lifecyclePost.zh_cn.content[0][0].text
+  assert.match(lifecycleBody, /^\*\*What happened:\*\*/mu)
+  assert.match(lifecycleBody, /^\*\*The Domain Lead is handling it:\*\*/mu)
+  assert.match(lifecycleBody, /separate decision card with the context will follow/u)
+  assert.equal(lifecycleBody.includes('"tag"'), false, 'the milestone is plain Markdown, never a Feishu card')
+  assert.equal(lifecycleBody.includes('"behaviors"'), false, 'the milestone carries no button callbacks')
 })
 
 test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {

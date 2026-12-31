@@ -3,9 +3,9 @@
  *
  * The Host owns "when to tell a human"; the model never decides. This module
  * turns one observation of a feature's durable state into zero or more events
- * from exactly three kinds (`run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`). Everything the Domain Lead owns is process
- * noise and yields nothing (human-friendly-notifications/01):
+ * from exactly four kinds (`run.needs-human`, `run.completed`,
+ * `run.orchestrator-failed`, `run.lifecycle`). Everything the Domain Lead owns
+ * is process noise and yields nothing (human-friendly-notifications/01):
  *
  * - `blocked` / `failed` tickets (a failed Worker report is the Domain Lead's
  *   retry decision, not a human decision),
@@ -112,13 +112,18 @@ export interface NotificationTicketState {
 /**
  * The run record facts the observation carries.
  *
- * No current trigger reads them (a `dispatch-failed` run is Domain-Lead-owned),
- * but the observer keeps assembling them and the shared needs-human template
- * still renders a run fact when one is present.
+ * `run.lifecycle` versions its notices by `grantId` (preferred) or by
+ * `startedAt` for legacy records that predate grants; a record with neither is
+ * ignored rather than crashing or inventing an identity. The observer also
+ * keeps assembling these facts for the shared needs-human template.
  */
 export interface NotificationRunState {
   /** Persisted `WorkspaceRunStatus`, when a run record exists. */
   status?: string
+  /** Run grant that authorized this run; the preferred stable run identity. */
+  grantId?: string
+  /** ISO time the run started; the legacy run identity when `grantId` is absent. */
+  startedAt?: string
   /** Why a stopped run stopped (`dispatch-failed`, `verification-failed`, …). */
   stopReason?: string
   /** Readable stop message; rendered as the "what happened" detail. */
@@ -263,7 +268,7 @@ export interface NotificationObservation {
    * every routine request are absent here and never notify.
    */
   majorRepairRequests?: readonly NotificationRepairRequestState[]
-  /** The feature's run record, when one exists. No current trigger reads it. */
+  /** The feature's run record, when one exists. */
   run?: NotificationRunState
   /** The latest recorded overall review, when one exists. */
   review?: NotificationReviewState
@@ -341,9 +346,28 @@ export interface NotifyEventOrchestratorFailureFact {
   orchestrator?: string
 }
 
+/** The phases of the key run milestone carried by a `run.lifecycle` event. */
+export type RunLifecyclePhase = 'started' | 'completed' | 'stopped' | 'needs-decision'
+
+/**
+ * The run facts carried by a `run.lifecycle` event.
+ *
+ * `started` and `completed` are pure progress: they take the existing quiet
+ * hours / coalescing window / dedupe / rate-limit path. `stopped` and
+ * `needs-decision` are interrupt notices: they take the existing immediate
+ * path (still subject to quiet-hours `allow`) and carry no buttons.
+ */
+export interface NotifyEventRunLifecycleFact {
+  phase: RunLifecyclePhase
+  /** Why the run stopped or needs a decision, when the record recorded one. */
+  stopReason?: string
+  /** Readable stop detail, when the record recorded one. */
+  detail?: string
+}
+
 /** One detected notification event, ready for rendering and dedupe. */
 export interface NotifyEvent {
-  /** One of the three sendable kinds. */
+  /** One of the four sendable kinds. */
   kind: NotifyEventKind
   workspace: string
   feature: string
@@ -354,8 +378,10 @@ export interface NotifyEvent {
   stateVersion: string
   /** Ticket facts: the triggering tickets of a needs-human event. */
   tickets: readonly NotifyEventTicket[]
-  /** Present when the trigger came from the run record. No current trigger sets it. */
+  /** Present on the legacy `run.needs-human` template; no current trigger sets it. */
   run?: NotifyEventRunFact
+  /** Present on a `run.lifecycle` event: which run milestone this notice is for. */
+  lifecycle?: NotifyEventRunLifecycleFact
   /** Present on a `run.completed` event. */
   review?: NotifyEventReviewFact
   /**
@@ -452,9 +478,9 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
  * Detect the notification events one observation justifies.
  *
  * The fixed evaluation order is `run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`. An observation that matches no trigger returns an
- * empty array; process noise and every Domain-Lead-owned state never
- * synthesize an event.
+ * `run.orchestrator-failed`, `run.lifecycle`. An observation that matches no
+ * trigger returns an empty array; process noise and every Domain-Lead-owned
+ * state never synthesize an event.
  * @param observation - the feature state the Host just observed.
  * @returns the events to consider, possibly empty.
  */
@@ -490,6 +516,11 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   if (completed !== undefined) events.push(completed)
   const orchestratorFailed = detectOrchestratorFailed(normalized)
   if (orchestratorFailed !== undefined) events.push(orchestratorFailed)
+  const lifecycle = detectRunLifecycle(normalized, {
+    completedExpressed: completed !== undefined,
+    orchestratorFailureExpressed: orchestratorFailed !== undefined,
+  })
+  if (lifecycle !== undefined) events.push(lifecycle)
   return events
 }
 
@@ -694,6 +725,69 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     tickets: [],
     review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
     delivery: { title: delivery.title, summary: delivery.summary },
+  }
+}
+
+/**
+ * The suspended states a run moves through inside one started grant.
+ * A `running` / `waiting-integration` / `waiting-review` round-trip is still
+ * the same run and must never produce a second start notice.
+ */
+const RUN_LIFECYCLE_WAITING_STATUSES: readonly string[] = ['waiting-integration', 'waiting-review']
+
+/**
+ * Detect the key run milestone notification (feishu-human-loop/01).
+ *
+ * The state version is anchored to the run's stable identity, `grantId` first
+ * and `startedAt` for legacy records that only have the latter. A record with
+ * neither identity is ignored: a legacy record without enough fields must
+ * never crash detection or invent a run to notify about. The waiting states
+ * produce nothing, and a terminal already expressed by `run.completed` or
+ * `run.orchestrator-failed` is left to those notices instead of duplicating it
+ * with the generic end notice.
+ */
+function detectRunLifecycle(
+  observation: NotificationObservation,
+  expressed: { completedExpressed: boolean; orchestratorFailureExpressed: boolean },
+): NotifyEvent | undefined {
+  const run = observation.run
+  if (run === undefined) return undefined
+  const status = typeof run.status === 'string' ? run.status.trim() : ''
+  if (status === '') return undefined
+  const grantId = typeof run.grantId === 'string' ? run.grantId.trim() : ''
+  const startedAt = typeof run.startedAt === 'string' ? run.startedAt.trim() : ''
+  const identity = grantId !== ''
+    ? `grant:${grantId}`
+    : (startedAt !== '' ? `started:${startedAt}` : '')
+  if (identity === '') return undefined
+  let phase: RunLifecyclePhase
+  if (status === 'running') {
+    phase = 'started'
+  } else if (RUN_LIFECYCLE_WAITING_STATUSES.includes(status)) {
+    return undefined
+  } else if (status === 'completed' || status === 'stopped' || status === 'needs-decision') {
+    if (expressed.completedExpressed || expressed.orchestratorFailureExpressed) return undefined
+    phase = status
+  } else {
+    return undefined
+  }
+  const stopReason = typeof run.stopReason === 'string' ? run.stopReason.trim() : ''
+  const detail = typeof run.stopMessage === 'string' ? run.stopMessage.trim() : ''
+  return {
+    kind: 'run.lifecycle',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    // Every run milestone is its own dedupe item: a start notice and a terminal
+    // notice of the same run must never overwrite each other's sent version
+    // when the buffered progress notice leaves after the immediate interrupt.
+    stateVersion: `run-lifecycle:${identity}:${phase}`,
+    itemKey: `run-lifecycle:${identity}:${phase}`,
+    tickets: [],
+    lifecycle: {
+      phase,
+      ...(stopReason === '' ? {} : { stopReason }),
+      ...(detail === '' ? {} : { detail }),
+    },
   }
 }
 

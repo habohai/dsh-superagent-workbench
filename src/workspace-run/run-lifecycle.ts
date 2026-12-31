@@ -369,6 +369,10 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         } catch (error) {
           ctx.logger.warn('superagent: clearing the orchestrator failure record after a successful run start failed: %o', error)
         }
+        // The run record is durably `running` (new run or resumed run), with
+        // any stale orchestrator failure cleared first. Observe now so the one
+        // `run.lifecycle` start notice is produced (feishu-human-loop/01).
+        notifyFeatureChanged(root, feature)
 
         // The live run loop refreshes both the run record heartbeat and the
         // durable lease heartbeat. The timer is independent of loop progress so
@@ -980,9 +984,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           })
           // The run record just reached its terminal state (completed, stopped
           // or needs-decision). A `completed` run with a covering pass review is
-          // the `run.completed` event; a `dispatch-failed` stop is the
-          // `run.needs-human` one. Observe after the durable write succeeded.
-          notifyFeatureChanged(root, feature)
+          // the `run.completed` event; a stopped / needs-decision run is the
+          // `run.lifecycle` interrupt (or an existing orchestrator-failed
+          // alert). Observe after the durable write succeeded and after any
+          // stale failure row is cleared so the observation cannot emit two
+          // messages for the same terminal fact.
           await grants.run(async (grantState) => {
             revokeRunGrant(grantState, runGrantId, {
               at: now,
@@ -1006,6 +1012,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               ctx.logger.warn('superagent: clearing the orchestrator failure record after run completion failed: %o', error)
             }
           }
+          notifyFeatureChanged(root, feature)
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${stopState === undefined ? '' : ` (${stopState.reason})`}.`,

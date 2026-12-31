@@ -254,8 +254,18 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       ?? Object.values(state.runs).find(candidate => candidate.workspace === workspace
         && candidate.feature === feature)
     if (record === undefined) return undefined
+    // Legacy records may predate one or both identity fields; pass only usable
+    // strings through so detection falls back to `startedAt` or fails closed.
+    const grantId = typeof record.grantId === 'string' && record.grantId.trim() !== ''
+      ? record.grantId
+      : undefined
+    const startedAt = typeof record.startedAt === 'string' && record.startedAt.trim() !== ''
+      ? record.startedAt
+      : undefined
     return {
       ...(record.status === undefined ? {} : { status: record.status }),
+      ...(grantId === undefined ? {} : { grantId }),
+      ...(startedAt === undefined ? {} : { startedAt }),
       ...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
       ...(record.stopMessage === undefined ? {} : { stopMessage: record.stopMessage }),
       ...(record.updatedAt === undefined ? {} : { updatedAt: record.updatedAt }),

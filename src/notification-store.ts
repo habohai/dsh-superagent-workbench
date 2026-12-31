@@ -55,21 +55,28 @@ import {
 import type { NotificationQuietHoursSettings } from './notification-quiet-hours.js'
 
 /**
- * The three event kinds the notification feature may ever send.
+ * The four event kinds the notification feature may ever send.
  *
  * `batch.advanced` and `run.failed` were retired by
  * human-friendly-notifications/01: a batch advancing is progress the Domain
  * Lead owns, and a verification-failure streak is retried or requeued by the
  * Domain Lead, so neither is a human decision. Their vocabularies are gone
  * rather than switched off, so no caller can re-enable them by configuration.
+ *
+ * `run.lifecycle` (feishu-human-loop/01) carries the key run milestones: the
+ * single start notice, the generic terminal notice, and the interrupt notices
+ * for a run that stopped / needs a decision. Its progress phases reuse the
+ * quiet-hours / coalescing-window / dedupe / rate-limit path, while its
+ * interrupt phases take the existing immediate path.
  */
 export const NOTIFY_EVENT_KINDS = [
   'run.needs-human',
   'run.completed',
   'run.orchestrator-failed',
+  'run.lifecycle',
 ] as const
 
-/** One of the three sendable notification event kinds. */
+/** One of the four sendable notification event kinds. */
 export type NotifyEventKind = (typeof NOTIFY_EVENT_KINDS)[number]
 
 /**

@@ -47,6 +47,13 @@ const QUIET_HOURS_EVENT_ALIASES: Readonly<Record<string, NotifyEventKind>> = {
   'run.needs-human': 'run.needs-human',
   completed: 'run.completed',
   'run.completed': 'run.completed',
+  // feishu-human-loop/01: run start / end / stop milestones. The kind is the
+  // same for the pure-progress and interrupt phases; a chat that explicitly
+  // allows `lifecycle` lets interrupt notices through at night and keeps the
+  // progress phases on the coalescing-window path. The default allow stays
+  // empty, so nothing bypasses quiet hours by default.
+  lifecycle: 'run.lifecycle',
+  'run.lifecycle': 'run.lifecycle',
 }
 
 /** Effective quiet-hours settings after the per-chat override is applied. */

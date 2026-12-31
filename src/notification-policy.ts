@@ -12,7 +12,11 @@
  *    `run.orchestrator-failed` and `run.completed` bypass the window and are
  *    sent immediately: a person is waiting on the first two, and a delivery
  *    result is always one three-line message of its own
- *    (human-friendly-notifications/04). A `run.needs-human` event marked
+ *    (human-friendly-notifications/04). A `run.lifecycle` interrupt
+ *    (`stopped` / `needs-decision`) also bypasses the window; its pure-progress
+ *    phases (`started` / `completed`) stay on the coalescing-window /
+ *    quiet-hours pending path (feishu-human-loop/01). A `run.needs-human`
+ *    event marked
  *    `deferred` would still take the coalescing-window / quiet-hours pending
  *    path; no observation sets that flag since human-friendly-notifications/01
  *    retired the deferred triggers (drafts and overall-review findings).
@@ -221,7 +225,8 @@ export interface NotificationPolicyDeps {
  * `run.needs-human` / `run.orchestrator-failed` are sent immediately because a
  * person is waiting; `run.completed` because a delivery result is always one
  * three-line message of its own and must never be merged into a summary
- * (human-friendly-notifications/04).
+ * (human-friendly-notifications/04). `run.lifecycle` is handled by phase
+ * below: only its interrupt phases skip the window.
  */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
   'run.needs-human',
@@ -230,7 +235,20 @@ const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
 ]
 
 /**
- * Whether an event kind is in the immediate set.
+ * Whether a `run.lifecycle` phase is pure progress.
+ *
+ * `started` and `completed` reuse the coalescing-window / quiet-hours /
+ * rate-limit path. Every other lifecycle phase is an interrupt and takes the
+ * existing immediate path (still subject to quiet-hours `allow`); keeping this
+ * allow-list of progress phases means a future interrupt phase cannot silently
+ * fall into the coalescing window.
+ */
+export function isProgressRunLifecyclePhase(phase: string | undefined): boolean {
+  return phase === 'started' || phase === 'completed'
+}
+
+/**
+ * Whether one event skips the coalescing window.
  *
  * A `run.needs-human` event marked `deferred` stays on the coalescing-window /
  * quiet-hours pending path instead of bypassing the window. The flag is part of
@@ -238,8 +256,12 @@ const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
  * drafts and overall-review findings — were retired by
  * human-friendly-notifications/01).
  */
-function kindIsImmediate(kind: NotifyEventKind, deferred: boolean | undefined): boolean {
-  return deferred !== true && IMMEDIATE_KINDS.includes(kind)
+function eventIsImmediate(event: NotifyEvent): boolean {
+  if (event.deferred === true) return false
+  if (event.kind === 'run.lifecycle') {
+    return !isProgressRunLifecyclePhase(event.lifecycle?.phase)
+  }
+  return IMMEDIATE_KINDS.includes(event.kind)
 }
 
 /** Whether the chat's quiet-hours `allow` list lets this event through now. */
@@ -247,8 +269,14 @@ function quietHoursLetsEventThrough(
   allow: readonly string[],
   kind: NotifyEventKind,
   deferred: boolean | undefined,
+  lifecyclePhase?: string,
 ): boolean {
-  return deferred !== true && quietHoursAllowsKind(allow, kind)
+  if (deferred === true) return false
+  // An explicit `lifecycle` allow lets the interrupt phases through at night;
+  // the pure-progress phases (`started` / `completed`) always stay inside quiet
+  // hours and wait for the morning digest (feishu-human-loop/01).
+  if (kind === 'run.lifecycle' && isProgressRunLifecyclePhase(lifecyclePhase)) return false
+  return quietHoursAllowsKind(allow, kind)
 }
 
 /**
@@ -378,9 +406,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * Submit one event, splitting its target chats by their effective quiet
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
-   * `run.needs-human` / `run.orchestrator-failed`, a coalescing window
-   * otherwise). A `deferred` `run.needs-human` event is windowed even though
-   * its kind is normally immediate.
+   * `run.needs-human` / `run.orchestrator-failed` / a `run.lifecycle`
+   * interrupt, a coalescing window otherwise). A `deferred` `run.needs-human`
+   * event is windowed even though its kind is normally immediate.
    */
   async function submitOne(
     event: NotifyEvent,
@@ -403,10 +431,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     for (const target of needed) {
       const assessment = assessQuietHours(quietHours, nowMs, target.chatId)
       if (assessment.quiet
-        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred)) {
+        && !quietHoursLetsEventThrough(assessment.resolved.allow, event.kind, event.deferred, event.lifecycle?.phase)) {
         quietTargets.push(target)
         quietDueAt.set(target.chatId, assessment.digestAtMs)
-      } else if (kindIsImmediate(event.kind, event.deferred)) {
+      } else if (eventIsImmediate(event)) {
         immediateTargets.push(target)
       } else {
         windowTargets.push(target)
@@ -462,9 +490,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   }
 
   /**
-   * Send a needs-human / orchestrator-failed event immediately, subject to the
-   * same per-chat bucket. An empty bucket does not drop the event: it folds
-   * into the next digest so the person still learns about it.
+   * Send an immediate event (needs-human / orchestrator-failed / a
+   * run.lifecycle interrupt) at once, subject to the same per-chat bucket. An
+   * empty bucket does not drop the event: it folds into the next digest so the
+   * person still learns about it.
    */
   async function deliverImmediate(
     event: NotifyEvent,
@@ -672,11 +701,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       const rateLimitEntries = otherEntries.filter(entry => entry.reason === 'rate-limit')
       const allowedRateLimit = quietNow
         ? rateLimitEntries.filter(entry => quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : rateLimitEntries
       const deferredRateLimit = quietNow
         ? rateLimitEntries.filter(entry => !quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : []
       const digestEntries = otherEntries.filter(entry => allowedRateLimit.includes(entry)
         || (entry.reason === 'quiet-hours' && !quietNow))
@@ -685,11 +714,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
         && entry.reason !== 'quiet-hours')
       const quietWindows = quietNow
         ? windowEntries.filter(entry => !quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : []
       const sendableWindows = quietNow
         ? windowEntries.filter(entry => quietHoursLetsEventThrough(
-          assessment.resolved.allow, entry.eventKind, entry.event?.deferred))
+          assessment.resolved.allow, entry.eventKind, entry.event?.deferred, entry.event?.lifecycle?.phase))
         : windowEntries
       for (const entry of deferredQuiet) {
         reschedules.set(pendingKey(entry), {
@@ -1078,6 +1107,12 @@ function assertEvent(event: NotifyEvent): void {
   }
   if (!Array.isArray(event.tickets)) {
     throw new TypeError('superagent-workbench: a notification event must carry a tickets array.')
+  }
+  if (event.kind === 'run.lifecycle') {
+    const phase = event.lifecycle?.phase
+    if (typeof phase !== 'string' || phase.trim() === '') {
+      throw new TypeError('superagent-workbench: a run.lifecycle event requires a non-empty lifecycle phase.')
+    }
   }
 }
 

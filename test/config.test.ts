@@ -254,11 +254,11 @@ describe('Config', () => {
     assert.equal(normalizeQuietHoursConfig(quietHours).digestAt, '07:15')
   })
 
-  test('accepts full event-kind spellings in the quiet-hours allow list', () => {
+  test('accepts full event-kind spellings in the quiet-hours allow list, including lifecycle', () => {
     const quietHours = validate({
-      notify: { quietHours: { allow: ['run.needs-human', 'batch.advanced'] } },
+      notify: { quietHours: { allow: ['run.needs-human', 'batch.advanced', 'lifecycle', 'run.lifecycle'] } },
     }).notify.quietHours
-    assert.deepEqual(quietHours.allow, ['run.needs-human', 'batch.advanced'])
+    assert.deepEqual(quietHours.allow, ['run.needs-human', 'batch.advanced', 'lifecycle', 'run.lifecycle'])
   })
 
   test('rejects an invalid notification window, buffer cap or bucket capacity', () => {
