@@ -401,10 +401,17 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
   }
 
   /**
-   * Drop buffered deferred needs-human snapshots that a fresh observation no
-   * longer supports (a draft was finalised, or its state version changed).
-   * Only `run.needs-human` events marked `deferred` are retractable, so the
-   * existing event kinds keep their previous pending semantics.
+   * Drop buffered snapshots that the fresh observation no longer produces.
+   *
+   * Two retractable families travel with their own keep set: `deferred`
+   * `run.needs-human` snapshots (a draft was finalised, or its state version
+   * changed) and the overall-review `run.lifecycle` `findings` interrupt
+   * snapshots buffered by quiet hours or an empty token bucket. The findings
+   * keep set is exactly the versions detection produced for this observation:
+   * the still-current findings cycle stays, while a pass / `run.completed` /
+   * newer findings cycle leaves the old snapshot out so it is dropped before
+   * any later tick can send it. Every other pending kind keeps its previous
+   * semantics.
    */
   async function retractStaleDeferred(
     workspace: string,
@@ -414,10 +421,13 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     const keep = events
       .filter(event => event.kind === 'run.needs-human' && event.deferred === true)
       .map(event => event.stateVersion)
+    const keepFindings = events
+      .filter(event => event.kind === 'run.lifecycle' && event.lifecycle?.phase === 'findings')
+      .map(event => event.stateVersion)
     try {
-      await deps.policy.retractDeferred({ workspace, feature, keep })
+      await deps.policy.retractDeferred({ workspace, feature, keep, keepFindings })
     } catch (error) {
-      warn(`superagent-workbench: retracting stale deferred notifications for feature ${feature} failed: ${errorText(error)}`)
+      warn(`superagent-workbench: retracting stale notifications for feature ${feature} failed: ${errorText(error)}`)
     }
   }
 

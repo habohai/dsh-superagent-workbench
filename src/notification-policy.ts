@@ -177,17 +177,24 @@ export interface NotificationPolicy {
   /** Submit several events in order; each gets the same window / bucket rules. */
   submitAll(events: readonly NotifyEvent[]): Promise<NotificationPolicySubmitResult[]>
   /**
-   * Drop buffered `deferred` needs-human snapshots of one feature whose state
-   * version is no longer current. Called by the observer after a fresh
-   * observation: finalising the last draft (or changing its state) must stop
-   * the waiting event from being sent from an already-buffered snapshot.
-   * @param input - the feature and the deferred needs-human versions still current.
+   * Drop buffered snapshots of one feature that a fresh observation no longer
+   * produces: the `deferred` needs-human entries whose state version is not in
+   * `keep`, and the `run.lifecycle` `findings` interrupt snapshots (buffered by
+   * quiet hours or by an empty token bucket) whose state version is not in
+   * `keepFindings`. Every other pending kind keeps its existing semantics.
+   * Called by the observer after a fresh observation: finalising the last
+   * draft, recording a pass / `run.completed`, or a newer findings cycle must
+   * stop the waiting snapshot from being sent later.
+   * @param input - the feature, the deferred needs-human versions still current,
+   *   and the findings-interrupt versions the current observation still produces.
    * @returns how many pending entries were removed.
    */
   retractDeferred(input: {
     workspace: string
     feature: string
     keep: readonly string[]
+    /** `run.lifecycle` `findings` state versions still current; omitted means none. */
+    keepFindings?: readonly string[]
   }): Promise<number>
   /**
    * Evaluate due windows and refill buckets. It never starts a timer; the Host
@@ -844,15 +851,17 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   const retractDeferred: NotificationPolicy['retractDeferred'] = async (input) => {
     return await exclusive(async () => {
       const keep = new Set(input.keep)
+      const keepFindings = new Set(input.keepFindings ?? [])
       return await deps.store.run((state) => {
         const before = state.pending.length
-        state.pending = state.pending.filter(entry => !(
-          entry.workspace === input.workspace
-          && entry.feature === input.feature
-          && entry.eventKind === 'run.needs-human'
-          && entry.event?.deferred === true
-          && !keep.has(entry.stateVersion)
-        ))
+        state.pending = state.pending.filter((entry) => {
+          if (entry.workspace !== input.workspace || entry.feature !== input.feature) return true
+          if (entry.eventKind === 'run.needs-human'
+            && entry.event?.deferred === true
+            && !keep.has(entry.stateVersion)) return false
+          if (isFindingsLifecycleEntry(entry) && !keepFindings.has(entry.stateVersion)) return false
+          return true
+        })
         return before - state.pending.length
       })
     })
@@ -1023,6 +1032,21 @@ function pendingKey(entry: PendingNotification): string {
     entry.stateVersion,
     entry.createdAt,
   ].join('\u0000')
+}
+
+/**
+ * Whether one pending entry is an overall-review findings interrupt snapshot.
+ *
+ * Only `run.lifecycle` in its `findings` phase is retractable this way; the
+ * pure-progress milestones, generic stop / needs-decision interrupts and every
+ * other event kind keep their existing pending semantics. The phase on the
+ * captured event is authoritative; the stable version prefix is a fallback for
+ * an older snapshot whose event payload is incomplete.
+ */
+function isFindingsLifecycleEntry(entry: PendingNotification): boolean {
+  if (entry.eventKind !== 'run.lifecycle') return false
+  return entry.event?.lifecycle?.phase === 'findings'
+    || entry.stateVersion.startsWith('run-lifecycle:review:findings')
 }
 
 /** The captured event of one pending entry, when it is complete enough to render. */

@@ -91,6 +91,7 @@ interface Harness {
   workspace: string
   store: NotificationStore
   decisions: HumanDecisionStore
+  deliverySummaries: DeliverySummaryStore
   /** Write one escalated human decision request for the current ticket. */
   escalate: (overrides?: Partial<HumanDecisionRequest>) => Promise<HumanDecisionRequest>
   /** Write one conversation question; it belongs to no ticket. */
@@ -112,8 +113,8 @@ interface Harness {
   warnings: string[]
   /** Feature names whose tickets were read through listForProjection, in call order. */
   ticketReads: string[]
-  /** Deferred retract calls the observer made, in call order. */
-  retracts: Array<{ workspace: string; feature: string; keep: string[] }>
+  /** Retract calls the observer made, in call order, with both keep sets. */
+  retracts: Array<{ workspace: string; feature: string; keep: string[]; keepFindings?: string[] }>
   /** What `authorizationDecision` answers, and the language it writes the four lines in. */
   authorization: { needed: boolean; language: 'en' | 'zh' }
   setNow: (milliseconds: number) => void
@@ -162,7 +163,7 @@ async function harness(): Promise<Harness> {
     warn: message => warnings.push(message),
   })
   const ticketReads: string[] = []
-  const retracts: Array<{ workspace: string; feature: string; keep: string[] }> = []
+  const retracts: Array<{ workspace: string; feature: string; keep: string[]; keepFindings?: string[] }> = []
   const basePolicy = createNotificationPolicy({
     store,
     operations,
@@ -176,7 +177,12 @@ async function harness(): Promise<Harness> {
       return await basePolicy.submitAll(events)
     },
     async retractDeferred(input: Parameters<typeof basePolicy.retractDeferred>[0]) {
-      retracts.push({ workspace: input.workspace, feature: input.feature, keep: [...input.keep] })
+      retracts.push({
+        workspace: input.workspace,
+        feature: input.feature,
+        keep: [...input.keep],
+        ...(input.keepFindings === undefined ? {} : { keepFindings: [...input.keepFindings] }),
+      })
       return await basePolicy.retractDeferred(input)
     },
   }
@@ -186,6 +192,7 @@ async function harness(): Promise<Harness> {
     workspace,
     store,
     decisions,
+    deliverySummaries,
     escalate: async (overrides = {}) => {
       const task = overrides.task ?? '01-first'
       const outcome = await decisions.run(state => upsertHumanDecision(state, {
@@ -999,6 +1006,177 @@ test('findings notify once per review cycle even without a run; restarts are sil
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('observer keeps the current findings cycle buffered in quiet hours, retracts a superseded cycle and sends the current one once at dawn', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+    h.tickets = [
+      ticketView({ id: '01-first', execution: 'done' }),
+      ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
+    ]
+    h.runs = {}
+    const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      findings: ['the follow-up is still a draft'],
+      cycle: 3,
+      reviewedTaskIds: ['01-first'],
+    })
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
+    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
+    assert.equal(h.sent.length, 0, 'quiet hours buffer the findings interrupt')
+    assert.equal((await h.store.read()).pending[0]!.reason, 'quiet-hours')
+    assert.deepEqual(h.retracts.at(-1), {
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: ['run-lifecycle:review:findings:cycle-3'],
+    }, 'the current findings cycle is in the keep set')
+
+    // Replaying the same observation and cycle keeps the pending snapshot.
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(replay.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    const kept = (await h.store.read()).pending
+    assert.equal(kept.length, 1)
+    assert.equal(kept[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.equal(kept[0]!.reason, 'quiet-hours')
+
+    // A newer findings cycle supersedes the buffered snapshot of cycle 3.
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      cycle: 4,
+      reviewedTaskIds: ['01-first'],
+    })
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-4')
+    assert.deepEqual(h.retracts.at(-1)?.keepFindings, ['run-lifecycle:review:findings:cycle-4'])
+    const superseded = (await h.store.read()).pending
+    assert.deepEqual(superseded.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-4'],
+      'only the current findings cycle remains buffered')
+    assert.equal(h.sent.length, 0, 'nothing leaves during quiet hours')
+
+    const dawn = await h.tick(morning)
+    assert.equal(dawn.digests.length, 1, 'the still-current findings cycle leaves in the morning digest')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the superseded findings snapshot is never sent')
+    assert.deepEqual((await h.store.read()).pending, [])
+
+    // The same cycle replayed after the digest is already sent stays silent.
+    const afterDawn = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterDawn.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+    const later = await h.tick(morning + 60 * MINUTE)
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 1, 'the current findings cycle is sent exactly once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('observer retracts buffered findings snapshots after a pass and after a run.completed delivery', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
+    h.tickets = [ticketView({ id: '01-first', execution: 'done' })]
+    h.runs = {}
+    // No delivery text yet: a pass alone produces no run.completed delivery.
+    await writeFile(h.deliverySummaries.path(), JSON.stringify({ version: 1, summaries: {} }), 'utf8')
+
+    // Night: cycle 3 findings are buffered.
+    h.setNow(night)
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      cycle: 3,
+      reviewedTaskIds: ['01-first'],
+    })
+    await h.observer.observe(h.workspace, FEATURE)
+    let pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.equal(pending[0]!.reason, 'quiet-hours')
+
+    // A pass without a delivery summary produces no event at all; the old
+    // findings snapshot is retracted and the morning tick sends nothing.
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'pass',
+      cycle: 4,
+      reviewedTaskIds: ['01-first'],
+    })
+    const passed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
+    assert.deepEqual(h.retracts.at(-1), {
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: [],
+    }, 'the pass leaves no current findings version to keep')
+    pending = (await h.store.read()).pending
+    assert.equal(pending.length, 0, 'the buffered findings snapshot is retracted by the pass observation')
+    const quietDawn = await h.tick(morning)
+    assert.equal(quietDawn.sent.length + quietDawn.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+
+    // A fresh findings cycle is buffered again; the later pass with written
+    // delivery text produces run.completed and retracts that stale snapshot on
+    // the same observation.
+    h.setNow(night)
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'findings',
+      cycle: 5,
+      reviewedTaskIds: ['01-first'],
+    })
+    await h.observer.observe(h.workspace, FEATURE)
+    pending = (await h.store.read()).pending
+    assert.deepEqual(pending.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
+    await h.deliverySummaries.upsert({
+      workspace: h.workspace,
+      feature: FEATURE,
+      title: '交付完成',
+      summary: '把改动交付并验证通过。',
+      by: SESSION,
+      at: new Date(NOW).toISOString(),
+    })
+    h.reviews[reviewKey] = reviewRecord(h.workspace, {
+      verdict: 'pass',
+      cycle: 6,
+      reviewedTaskIds: ['01-first'],
+    })
+    const completed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
+    assert.deepEqual(h.retracts.at(-1), {
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: [],
+    })
+    pending = (await h.store.read()).pending
+    assert.deepEqual(pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
+      ['run.completed', 'completed:review-6', 'quiet-hours'],
+    ], 'only the current delivery waits; the old findings snapshot is gone')
+    assert.equal(h.sent.length, 0)
+
+    const dawn = await h.tick(morning)
+    assert.equal(dawn.sent.length, 1, 'the delivery leaves as its own three-line message')
+    assert.equal(dawn.digests.length, 0)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /交付完成/u)
+    assert.doesNotMatch(h.sent[0]!.text, /overall review findings|recorded findings/u,
+      'the superseded findings snapshot is never sent')
   } finally {
     await h.close()
   }
