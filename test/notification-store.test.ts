@@ -971,3 +971,37 @@ test('an authorization request gets its own dedupe slot and keeps no ticket id',
       'an authorization detail names the feature scope, not a fake ticket number')
   })
 })
+
+test('a pending run.lifecycle milestone with its captured event survives a store restart', async () => {
+  await withStateFile(async (file, store) => {
+    const event = {
+      kind: 'run.lifecycle' as const,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      stateVersion: 'run-lifecycle:grant:grant-run-1:started',
+      itemKey: 'run-lifecycle:grant:grant-run-1:started',
+      tickets: [],
+      lifecycle: { phase: 'started' as const },
+    }
+    await store.run((state) => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+      setWorkspaceSwitch(state, { workspace: WORKSPACE, enabled: true })
+      state.pending.push(pending('demo', {
+        eventKind: 'run.lifecycle',
+        stateVersion: event.stateVersion,
+        reason: 'coalesce-window',
+        event,
+      }))
+    })
+    const restarted = await new NotificationStore(file).read()
+    assert.equal(restarted.pending.length, 1)
+    assert.equal(restarted.pending[0].eventKind, 'run.lifecycle')
+    assert.deepEqual(restarted.pending[0].event, event)
+
+    // The new kind is part of the dedupe closed set and keeps its own slot.
+    await store.run(state => notificationMarkSent(state, key({ eventKind: 'run.lifecycle', itemKey: event.itemKey }), event.stateVersion))
+    const after = await new NotificationStore(file).read()
+    assert.equal(Object.values(after.lastSent)[0], event.stateVersion)
+    assert.equal(notificationNeedsSend(after, key({ eventKind: 'run.lifecycle', itemKey: event.itemKey }), event.stateVersion), false)
+  })
+})

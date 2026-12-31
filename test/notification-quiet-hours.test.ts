@@ -17,6 +17,7 @@ import {
   isQuietHoursMinute,
   nextDigestAtMs,
   normalizeClockTime,
+  normalizeQuietHoursAllow,
   normalizeQuietHoursConfig,
   parseClockTime,
   quietHoursAllowsKind,
@@ -1240,5 +1241,88 @@ test('an authorization request obeys quiet hours, carries its four lines into th
     assert.equal(h.sent.length, 1, 'nothing nags after the digest')
   } finally {
     await h.close()
+  }
+})
+
+
+// --- feishu-human-loop/01: run.lifecycle allow spellings and night handling ---
+
+function runLifecycleEvent(
+  workspace: string,
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision',
+  grantId = 'grant-run-1',
+): NotifyEvent {
+  const key = `run-lifecycle:grant:${grantId}:${phase}`
+  return {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: FEATURE,
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: {
+      phase,
+      ...(phase === 'stopped' || phase === 'needs-decision'
+        ? { stopReason: 'no-progressable-work', detail: 'the run stopped for the Domain Lead' }
+        : {}),
+    },
+  }
+}
+
+test('lifecycle and run.lifecycle are accepted allow spellings and resolve to the new kind', () => {
+  assert.deepEqual(normalizeQuietHoursAllow(['lifecycle']), ['lifecycle'])
+  assert.deepEqual(normalizeQuietHoursAllow(['run.lifecycle']), ['run.lifecycle'])
+  assert.equal(quietHoursAllowsKind(['lifecycle'], 'run.lifecycle'), true)
+  assert.equal(quietHoursAllowsKind(['run.lifecycle'], 'run.lifecycle'), true)
+  assert.equal(quietHoursAllowsKind(['needs-human'], 'run.lifecycle'), false)
+  assert.equal(quietHoursAllowsKind(['lifecycle'], 'run.needs-human'), false)
+  assert.deepEqual(normalizeQuietHoursAllow(['lifecycle', 'run.lifecycle']), ['lifecycle', 'run.lifecycle'])
+  assert.deepEqual(normalizeQuietHoursAllow(['bogus']), [])
+})
+
+test('the default allow list keeps run.lifecycle interrupts inside quiet hours until the morning digest', async () => {
+  const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
+  try {
+    await h.subscribe(CHAT)
+    const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
+    assert.equal(stopped.outcome, 'buffered')
+    const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
+    assert.equal(needsDecision.outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'no lifecycle interrupt bypasses the default empty allow list')
+
+    const pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_0800).toISOString()))
+  } finally {
+    await h.close()
+  }
+})
+
+test('an explicit lifecycle allow delivers interrupts immediately at night while progress still waits', async () => {
+  const allowLists: Array<Array<'lifecycle' | 'run.lifecycle'>> = [['lifecycle'], ['run.lifecycle']]
+  for (const allow of allowLists) {
+    const h = await harness({ clock: AT_2330, config: { quietHours: { allow } } })
+    try {
+      await h.subscribe(CHAT)
+      const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
+      assert.equal(stopped.outcome, 'sent', allow.join(','))
+      const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
+      assert.equal(needsDecision.outcome, 'sent', allow.join(','))
+      assert.equal(h.sent.length, 2)
+
+      const started = await h.policy.submit(runLifecycleEvent(h.workspace, 'started'))
+      assert.equal(started.outcome, 'buffered', 'progress stays quiet even when lifecycle is allowed')
+      assert.equal(h.sent.length, 2, 'no progress notice is delivered at night')
+      const pending = await h.pending()
+      assert.equal(pending.length, 1)
+      assert.equal(pending[0].reason, 'quiet-hours')
+      assert.equal(pending[0].eventKind, 'run.lifecycle')
+      assert.ok(pending[0].event?.lifecycle?.phase === 'started')
+      assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString(),
+        'progress waits for the digest time, not the ten-minute window')
+    } finally {
+      await h.close()
+    }
   }
 })

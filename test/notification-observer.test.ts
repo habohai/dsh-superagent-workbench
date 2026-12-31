@@ -571,6 +571,7 @@ test('an escalated needs-decision request is sent immediately, and the same vers
       executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
     })]
     h.reviews = {}
+    h.runs = {}
 
     // The Worker-reported needs-decision ticket alone is silent.
     const silent = await h.observer.observe(h.workspace, FEATURE)
@@ -648,6 +649,7 @@ test('an observer-built blocked ticket produces no notification', async () => {
   try {
     await h.subscribe()
     h.reviews = {}
+    h.runs = {}
     h.tickets = [ticketView({
       id: '44-blocked',
       execution: 'blocked',
@@ -664,7 +666,7 @@ test('an observer-built blocked ticket produces no notification', async () => {
   }
 })
 
-test('an observer-built failed Worker report produces no notification', async () => {
+test('an observer-built failed Worker report produces only the run-stop milestone, not a ticket alarm', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -683,14 +685,22 @@ test('an observer-built failed Worker report produces no notification', async ()
       executionEntries: [{ execution: 4, status: 'failed', summary: 'Invalid structured Report: Worker stopped with reason aborted.' }],
     })]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events, [], 'a failed Worker report is the Domain Lead retry decision')
-    assert.equal(h.sent.length, 0)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
+      'a failed Worker report is the Domain Lead retry decision; only the run stop is a key milestone')
+    assert.equal(observed.events[0].lifecycle?.phase, 'stopped')
+    assert.equal(observed.events[0].lifecycle?.stopReason, 'no-progressable-work')
+    assert.deepEqual(observed.events[0].tickets, [])
+    assert.equal(observed.results[0].outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /What happened:/u)
+    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/51/u,
+      'no ticket id leaks into the milestone')
   } finally {
     await h.close()
   }
 })
 
-test('an observer observation of 44 blocked plus 51 failed sends nothing', async () => {
+test('an observer observation of 44 blocked plus 51 failed sends one run-stop milestone, not ticket alarms', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -717,9 +727,11 @@ test('an observer observation of 44 blocked plus 51 failed sends nothing', async
       }),
     ]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events, [])
-    assert.deepEqual(observed.results, [])
-    assert.equal(h.sent.length, 0, 'the host stays silent for Domain-Lead-owned tickets')
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
+    assert.equal(observed.events.length, 1, 'one interrupt for the run, never one per ticket')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1, 'the host stays silent about the Domain-Lead-owned tickets themselves')
+    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/44|model-distillation-v2\/51/u)
   } finally {
     await h.close()
   }
@@ -730,6 +742,7 @@ test('a decision reminder is not re-sent when its draft set changes; a new versi
   try {
     await h.subscribe()
     h.reviews = {}
+    h.runs = {}
     const needsDecision = ticketView({
       id: '01-first',
       title: 'First ticket',
@@ -841,14 +854,17 @@ test('review findings and draft tickets produce no event and nothing pending', a
     })
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events, [], 'review findings and drafts are Domain-Lead-owned')
-    assert.deepEqual(observed.results, [])
-    assert.equal(h.sent.length, 0)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
+      'review findings and drafts produce no ticket-level event; the run reaching needs-decision is the key milestone')
+    assert.equal(observed.events[0].lifecycle?.phase, 'needs-decision')
+    assert.deepEqual(observed.events[0].tickets, [])
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
     assert.equal((await h.store.read()).pending.length, 0)
 
     const ticked = await h.tick(NOW + 10 * MINUTE)
     assert.equal(ticked.sent.length, 0)
-    assert.equal(h.sent.length, 0)
+    assert.equal(h.sent.length, 1)
   } finally {
     await h.close()
   }
@@ -861,6 +877,7 @@ test('an escalated decision request now waits for the morning digest during quie
     const night = Date.parse('2026-12-21T23:30:00+08:00')
     h.setNow(night)
     h.reviews = {}
+    h.runs = {}
     h.tickets = [ticketView({
       id: '01-first',
       execution: 'needs-decision',
@@ -894,6 +911,8 @@ test('a review-findings run never leaves a pending retractable snapshot', async 
       cycle: 3,
       reviewedTaskIds: ['01-first'],
     })
+    // No run reached a terminal state in this fixture: only findings/drafts exist.
+    h.runs = {}
     assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).events, [])
 
     // Finalising the draft cannot resurrect a notification that was never queued.
@@ -1236,6 +1255,207 @@ test('an authorization request waits for the morning digest during quiet hours a
     const later = await h.tick(morning + 30 * MINUTE)
     assert.equal(later.sent.length + later.digests.length, 0)
     assert.equal(h.sent.length, 1, 'nothing nags after the digest')
+  } finally {
+    await h.close()
+  }
+})
+
+// --- feishu-human-loop/01: run lifecycle through the real observer/policy/sender ---
+
+test('a run start is one windowed milestone; waiting states, repeats and a Host restart never resend it', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({ execution: 'pending' })]
+    const key = workspaceRunStateKey(h.workspace, FEATURE)
+    const startsAt = '2026-12-21T11:00:00.000Z'
+    h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
+    assert.equal(first.events[0]!.lifecycle?.phase, 'started')
+    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
+    assert.deepEqual(first.events[0]!.tickets, [])
+    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'],
+      'the start notice is pure progress on the coalescing-window path')
+    assert.equal(h.sent.length, 0)
+    let pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0]!.reason, 'coalesce-window')
+    assert.equal(pending[0]!.eventKind, 'run.lifecycle')
+    assert.equal(pending[0]!.dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+
+    const repeated = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 1, 'a repeated observation adds no second start')
+
+    const restartedWhileRunning = await h.restart().observe(h.workspace, FEATURE)
+    assert.equal(restartedWhileRunning.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
+    assert.equal((await h.store.read()).pending.length, 1, 'a Host restart while running adds no second start')
+    assert.equal(h.sent.length, 0)
+
+    for (const status of ['waiting-integration', 'waiting-review'] as const) {
+      h.runs[key] = runRecord(h.workspace, { status, grantId: 'grant-run-1', startedAt: startsAt })
+      const waiting = await h.observer.observe(h.workspace, FEATURE)
+      assert.deepEqual(waiting.events, [], `${status} is not a milestone`)
+      assert.deepEqual(waiting.results, [])
+      assert.equal(h.sent.length, 0)
+      assert.equal((await h.store.read()).pending.length, 1, 'the start stays buffered across wait transitions')
+    }
+
+    // Returning from waiting to running with the same run identity is the same
+    // start state version, not a second start.
+    h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
+    const resumed = await h.restart().observe(h.workspace, FEATURE)
+    assert.equal(resumed.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
+    assert.equal((await h.store.read()).pending.length, 1)
+    assert.equal(h.sent.length, 0)
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /run started/u)
+    assert.match(h.sent[0]!.text, /Domain Lead is handling it/u)
+    assert.deepEqual((await h.store.read()).pending, [])
+
+    const replayAfterSend = await h.restart().observe(h.workspace, FEATURE)
+    assert.deepEqual(replayAfterSend.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the delivered start version is never sent again')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a stopped run sends its interrupt at once while the buffered start of the same run still leaves once', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({ execution: 'failed' })]
+    const key = workspaceRunStateKey(h.workspace, FEATURE)
+    h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-2' })
+    await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(h.sent.length, 0)
+
+    h.runs[key] = runRecord(h.workspace, {
+      status: 'stopped',
+      grantId: 'grant-run-2',
+      stopReason: 'no-progressable-work',
+      stopMessage: 'ticket 01 failed and needs the Domain Lead',
+    })
+    const stopped = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(stopped.events.map(event => event.kind), ['run.lifecycle'])
+    assert.equal(stopped.events[0]!.lifecycle?.phase, 'stopped')
+    assert.equal(stopped.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:stopped')
+    assert.deepEqual(stopped.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /run stopped/u)
+    assert.match(h.sent[0]!.text, /no-progressable-work/u)
+    assert.match(h.sent[0]!.text, /Domain Lead is handling/u)
+    assert.match(h.sent[0]!.text, /decision card/u)
+    const pendingAfterStop = (await h.store.read()).pending
+    assert.equal(pendingAfterStop.length, 1, 'the earlier start remains buffered and is not overwritten')
+    assert.equal(pendingAfterStop[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:started')
+
+    const due = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 2, 'both the start and the stop are delivered, each once')
+    assert.equal(h.sent.some(message => /run started/u.test(message.text)), true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('needs-decision is an immediate run interrupt and legacy startedAt-only records still dedupe by identity', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({ execution: 'needs-decision' })]
+    const key = workspaceRunStateKey(h.workspace, FEATURE)
+    h.runs[key] = runRecord(h.workspace, {
+      status: 'needs-decision',
+      stopReason: 'ticket-needs-decision',
+      stopMessage: 'the Worker needs the Domain Lead to answer',
+    })
+    delete h.runs[key]!.grantId
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
+    assert.equal(observed.events[0]!.lifecycle?.phase, 'needs-decision')
+    assert.equal(observed.events[0]!.stateVersion,
+      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision',
+      'a legacy record without grantId falls back to startedAt')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /needs a decision/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    const replay = await h.restart().observe(h.workspace, FEATURE)
+    assert.equal(replay.events[0]!.stateVersion,
+      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision')
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the legacy-run milestone is not sent twice after a restart')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a legacy run record with no identity is observed safely and produces no milestone or false alarm', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({ execution: 'blocked' })]
+    const key = workspaceRunStateKey(h.workspace, FEATURE)
+    h.runs[key] = runRecord(h.workspace, {
+      status: 'stopped',
+      stopReason: 'soft-stop',
+      startedAt: '',
+    })
+    delete h.runs[key]!.grantId
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(observation.run?.startedAt, undefined, 'blank identity fields are sanitized away')
+    assert.equal(observation.run?.grantId, undefined)
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events, [])
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
+    assert.deepEqual(h.warnings, [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('an open orchestrator failure already expressing the stop suppresses the generic lifecycle interrupt', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.tickets = [ticketView({ execution: 'pending' })]
+    const key = workspaceRunStateKey(h.workspace, FEATURE)
+    h.runs[key] = runRecord(h.workspace, {
+      status: 'stopped',
+      grantId: 'grant-run-failed',
+      stopReason: 'orchestrator-failed',
+    })
+    h.failures = [{
+      workspace: h.workspace,
+      feature: FEATURE,
+      kind: 'model-error',
+      message: 'the orchestrator crashed',
+      at: '2026-12-21T11:40:00.000Z',
+      grantId: 'grant-run-failed',
+    }]
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(observed.events.map(event => event.kind), ['run.orchestrator-failed'],
+      'only the existing short alert is sent for the same terminal fact')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /orchestrator/u)
+    assert.doesNotMatch(h.sent[0]!.text, /run stopped/u)
   } finally {
     await h.close()
   }

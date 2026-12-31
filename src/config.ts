@@ -109,6 +109,8 @@ export const QUIET_HOURS_ALLOW_VALUES = [
   'run.needs-human',
   'completed',
   'run.completed',
+  'lifecycle',
+  'run.lifecycle',
   'batch-advanced',
   'batch.advanced',
   'failed',

@@ -845,3 +845,166 @@ test('an authorization request is one immediate message and is deduped by id and
     await h.close()
   }
 })
+
+
+// --- feishu-human-loop/01: run.lifecycle timing ---
+
+function lifecycleEvent(
+  workspace: string,
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision',
+  overrides: { grantId?: string; feature?: string } = {},
+): NotifyEvent {
+  const grantId = overrides.grantId ?? 'grant-run-1'
+  const key = `run-lifecycle:grant:${grantId}:${phase}`
+  return {
+    kind: 'run.lifecycle',
+    workspace,
+    feature: overrides.feature ?? FEATURE,
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: {
+      phase,
+      ...(phase === 'stopped' || phase === 'needs-decision'
+        ? { stopReason: 'no-progressable-work', detail: 'the last ticket needs the Domain Lead' }
+        : {}),
+    },
+  }
+}
+
+test('run.lifecycle start is pure progress: it waits in the coalescing window and leaves on the tick', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const submitted = await h.policy.submit(lifecycleEvent(h.workspace, 'started'))
+    assert.equal(submitted.outcome, 'buffered')
+    assert.equal(submitted.buffered, 1)
+    assert.equal(h.sent.length, 0, 'a start notice does not bypass the coalescing window')
+    const pending = (await h.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'coalesce-window')
+    assert.equal(pending[0].eventKind, 'run.lifecycle')
+    assert.equal(pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+
+    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
+    assert.equal(early.sent.length, 0)
+
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /run started/u)
+    assert.match(h.sent[0].text, /What happened:/u)
+    assert.match(h.sent[0].text, /Domain Lead is handling it/u)
+    assert.deepEqual((await h.store.read()).pending, [])
+    assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u,
+      'the milestone is plain Markdown without card buttons')
+  } finally {
+    await h.close()
+  }
+})
+
+test('run.lifecycle completed is pure progress: windowed daytime, and the same run version is not repeated', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const event = lifecycleEvent(h.workspace, 'completed')
+    const first = await h.policy.submit(event)
+    assert.equal(first.outcome, 'buffered')
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    const repeated = await h.policy.submit(event)
+    assert.equal(repeated.buffered, 0, 'a repeated observation does not add a second pending copy')
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].text.includes('run completed'), true)
+
+    const after = await h.policy.submit(event)
+    assert.equal(after.outcome, 'suppressed')
+    assert.equal(h.sent.length, 1, 'the sent state version is deduped')
+  } finally {
+    await h.close()
+  }
+})
+
+test('run.lifecycle stopped and needs-decision are interrupts sent immediately with no coalescing window', async () => {
+  for (const phase of ['stopped', 'needs-decision'] as const) {
+    const h = await harness()
+    try {
+      await h.subscribe()
+      const submitted = await h.policy.submit(lifecycleEvent(h.workspace, phase))
+      assert.equal(submitted.outcome, 'sent', phase)
+      assert.equal(h.sent.length, 1)
+      assert.deepEqual((await h.store.read()).pending, [], `${phase} never enters the pending window`)
+      assert.match(h.sent[0].text, /What happened:/u)
+      assert.match(h.sent[0].text, /Domain Lead is handling/u)
+      assert.match(h.sent[0].text, /decision card/u)
+      assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u)
+
+      const repeated = await h.policy.submit(lifecycleEvent(h.workspace, phase))
+      assert.equal(repeated.outcome, 'suppressed')
+      assert.equal(h.sent.length, 1, 'one interrupt per run terminal state version')
+    } finally {
+      await h.close()
+    }
+  }
+})
+
+test('a start notice and an interrupt of the same run coexist without overwriting each other', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    await h.policy.submit(lifecycleEvent(h.workspace, 'started'))
+    const stopped = await h.policy.submit(lifecycleEvent(h.workspace, 'stopped'))
+    assert.equal(stopped.outcome, 'sent', 'the interrupt leaves at once while the start is still pending')
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.store.read()).pending.length, 1, 'the buffered start is not clobbered by the interrupt')
+
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 2, 'both the start and the stop notices are delivered exactly once')
+    const kinds = (await h.store.read()).lastSent
+    assert.equal(Object.keys(kinds).filter(key => key.includes('run.lifecycle')).length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('quiet hours buffer lifecycle interrupts by default; an explicit lifecycle allow lets only interrupts through at night', async () => {
+  const night = Date.parse('2026-12-21T23:30:00+08:00')
+  const defaultHarness = await harness()
+  try {
+    await defaultHarness.subscribe()
+    defaultHarness.setNow(night)
+    const blocked = await defaultHarness.policy.submit(lifecycleEvent(defaultHarness.workspace, 'stopped'))
+    assert.equal(blocked.outcome, 'buffered')
+    assert.equal(defaultHarness.sent.length, 0)
+    const pending = (await defaultHarness.store.read()).pending
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+  } finally {
+    await defaultHarness.close()
+  }
+
+  const allowed = await harness({ config: { quietHours: { allow: ['lifecycle'] } } })
+  try {
+    await allowed.subscribe()
+    allowed.setNow(night)
+    const interrupt = await allowed.policy.submit(lifecycleEvent(allowed.workspace, 'needs-decision'))
+    assert.equal(interrupt.outcome, 'sent', 'an explicitly allowed lifecycle interrupt bypasses quiet hours')
+    assert.equal(allowed.sent.length, 1)
+
+    allowed.setNow(night + MINUTE)
+    const progress = await allowed.policy.submit(lifecycleEvent(allowed.workspace, 'started', { grantId: 'grant-run-2' }))
+    assert.equal(progress.outcome, 'buffered', 'pure progress still respects quiet hours even when lifecycle is allowed')
+    assert.equal(allowed.sent.length, 1, 'no progress notice leaks out at night')
+    const progressPending = (await allowed.store.read()).pending.filter(entry => entry.reason === 'quiet-hours')
+    assert.equal(progressPending.length, 1)
+    assert.equal(progressPending[0].stateVersion, 'run-lifecycle:grant:grant-run-2:started')
+  } finally {
+    await allowed.close()
+  }
+})

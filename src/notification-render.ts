@@ -23,7 +23,12 @@
  * ticket id, a status list, a count or an automatic summary, and it is always
  * its own message: the grouped renderers below reject it. A
  * `run.orchestrator-failed` event is a short alert (what happened / what you
- * need to do), not a four-line decision card.
+ * need to do), not a four-line decision card. A `run.lifecycle` event
+ * (feishu-human-loop/01) is a plain, button-less milestone message: a pure
+ * progress notice for a started / completed run, or an interrupt notice for a
+ * stopped / needs-decision run that says what happened, that the Domain Lead
+ * is handling it and that a decision card follows when a human decision is
+ * needed.
  *
  * A `run.needs-human` event is Feishu Markdown with a one-screen summary
  * (needs-human-notifications/04):
@@ -304,6 +309,8 @@ export function renderNotification(
       return renderDeliveryNotification(event, language)
     case 'run.orchestrator-failed':
       return renderOrchestratorFailureAlert(event, language)
+    case 'run.lifecycle':
+      return renderRunLifecycleNotification(event, language)
   }
 }
 
@@ -376,6 +383,75 @@ export function renderOrchestratorFailureAlert(event: NotifyEvent, language: Hos
     `**${zh ? '需要你做什么：' : 'What you need to do:'}** ${action}`,
     '',
   ].join('\n')
+}
+
+/**
+ * Render one `run.lifecycle` key milestone as a plain, button-less Feishu
+ * Markdown message (feishu-human-loop/01).
+ *
+ * `started` and `completed` are pure progress: what happened plus that the
+ * Domain Lead is carrying on. `stopped` and `needs-decision` are interrupt
+ * notices: they name what happened (the recorded stop reason and readable
+ * detail when present), say the Domain Lead is handling it, and promise a
+ * separate decision card with context only when a person's decision is needed.
+ * The message never carries buttons or a card action; the stop detail is
+ * collapsed to one trimmed line and bounded so a long raw error cannot flood
+ * the chat.
+ * @param event - a `run.lifecycle` event.
+ * @param language - Host output language.
+ * @returns the message body: a heading plus fixed-label lines.
+ */
+export function renderRunLifecycleNotification(event: NotifyEvent, language: HostLanguage): string {
+  if (event.kind !== 'run.lifecycle') {
+    throw new TypeError(
+      `superagent-workbench: a run milestone message requires a run.lifecycle event, got ${JSON.stringify(event.kind)}.`,
+    )
+  }
+  const phase = event.lifecycle?.phase
+  if (phase !== 'started' && phase !== 'completed' && phase !== 'stopped' && phase !== 'needs-decision') {
+    throw new TypeError(
+      `superagent-workbench: cannot render the run.lifecycle phase ${JSON.stringify(phase)}.`,
+    )
+  }
+  const zh = language === 'zh'
+  const feature = compactText(event.feature)
+  const heading = zh ? zhTitle(event) : enTitle(event)
+  const stopReason = compactText(event.lifecycle?.stopReason)
+  const detail = truncateText(compactText(event.lifecycle?.detail), NEEDS_HUMAN_DETAIL_LIMIT)
+  const lines: string[] = [`## ${heading}`, '']
+  if (phase === 'started') {
+    lines.push(zh
+      ? `**发生了什么：** feature \`${feature}\` 的 run 已经开始运行。`
+      : `**What happened:** the run for feature \`${feature}\` has started.`)
+    lines.push(zh
+      ? '**DL 正在处理：** 领域主责（DL）会继续推进这次 run；需要你拍板时会另发带前因后果的决策卡。'
+      : '**The Domain Lead is handling it:** the Domain Lead is carrying this run forward; if your decision is needed, a separate decision card with the context will follow.')
+  } else if (phase === 'completed') {
+    lines.push(zh
+      ? `**发生了什么：** feature \`${feature}\` 的 run 已经完成。`
+      : `**What happened:** the run for feature \`${feature}\` has completed.`)
+    lines.push(zh
+      ? '**DL 正在处理：** 领域主责（DL）会继续收尾并给出交付说明；需要你拍板时会另发带前因后果的决策卡。'
+      : '**The Domain Lead is handling it:** the Domain Lead is wrapping up and will provide the delivery note; if your decision is needed, a separate decision card with the context will follow.')
+  } else {
+    const label = phase === 'needs-decision'
+      ? (zh ? '停在待决定状态（`needs-decision`）' : 'stopped at `needs-decision`')
+      : (zh ? '已经停住（`stopped`）' : 'stopped (`stopped`)')
+    const reason = stopReason === ''
+      ? ''
+      : (zh ? `，原因：\`${stopReason}\`` : `, reason: \`${stopReason}\``)
+    const detailLine = detail === ''
+      ? ''
+      : (zh ? `：${detail}` : `: ${detail}`)
+    lines.push(zh
+      ? `**发生了什么：** feature \`${feature}\` 的 run ${label}${reason}${detailLine}。`
+      : `**What happened:** the run for feature \`${feature}\` ${label}${reason}${detailLine}.`)
+    lines.push(zh
+      ? '**DL 正在处理：** 领域主责（DL）会先处理这次停住；需要你决定时会另发带前因后果的决策卡，请留意后续消息。'
+      : '**The Domain Lead is handling it:** the Domain Lead is looking into this stop first; if your decision is needed, a separate decision card with the context will follow.')
+  }
+  lines.push('')
+  return lines.join('\n')
 }
 
 /**
@@ -800,9 +876,9 @@ function groupedEventLines(event: NotifyEvent, language: HostLanguage): string[]
   if (writtenHumanRequest(event) !== undefined) return decisionGroupedLines(event, language)
   const rows = needsHumanRows(event, language)
   if (rows.length === 0) {
-    return [`- [**${kindLabel(event.kind, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
+    return [`- [**${kindLabel(event, language)}**] ${language === 'zh' ? '这个 feature 需要人处理。' : 'this feature needs a human.'}`]
   }
-  const label = kindLabel(event.kind, language)
+  const label = kindLabel(event, language)
   return rows.map(row => `- [**${label}**] ${row}`)
 }
 
@@ -818,7 +894,7 @@ function decisionGroupedLines(event: NotifyEvent, language: HostLanguage): strin
   const decision = writtenHumanRequest(event)
   if (decision === undefined) return []
   const labels = humanDecisionLineLabels(language)
-  const label = kindLabel(event.kind, language)
+  const label = kindLabel(event, language)
   return [
     `- [**${label}**] ${decision.title}`,
     `  - **${labels.decide}** ${decision.decide}`,
@@ -902,7 +978,7 @@ function groupByFeature(events: readonly NotifyEvent[]): Map<string, NotifyEvent
  */
 function eventSummary(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
-  const kind = kindLabel(event.kind, language)
+  const kind = kindLabel(event, language)
   const tickets = event.tickets.map(ticketLabel).join(zh ? '、' : ', ')
   const suffix = tickets === ''
     ? ''
@@ -910,12 +986,25 @@ function eventSummary(event: NotifyEvent, language: HostLanguage): string {
   return `[**${kind}**] ${whatHappened(event, language)}${suffix}`
 }
 
-function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
+function kindLabel(event: NotifyEvent, language: HostLanguage): string {
   const zh = language === 'zh'
-  switch (kind) {
+  switch (event.kind) {
     case 'run.needs-human': return zh ? '需要人处理' : 'needs a human'
     case 'run.completed': return zh ? '交付完成' : 'delivery complete'
     case 'run.orchestrator-failed': return zh ? '编排者失败' : 'orchestrator failed'
+    case 'run.lifecycle': return lifecycleKindLabel(event.lifecycle?.phase, language)
+  }
+}
+
+/** The short label of one run milestone phase, shared by summaries and digests. */
+function lifecycleKindLabel(phase: string | undefined, language: HostLanguage): string {
+  const zh = language === 'zh'
+  switch (phase) {
+    case 'started': return zh ? 'run 开始' : 'run started'
+    case 'completed': return zh ? 'run 完成' : 'run completed'
+    case 'stopped': return zh ? 'run 停住' : 'run stopped'
+    case 'needs-decision': return zh ? 'run 待决定' : 'run needs a decision'
+    default: return zh ? 'run 进展' : 'run update'
   }
 }
 
@@ -924,6 +1013,7 @@ function zhTitle(event: NotifyEvent): string {
     case 'run.needs-human': return `[Superagent 需要人处理] ${event.feature}`
     case 'run.completed': return `[Superagent 交付完成] ${event.feature}`
     case 'run.orchestrator-failed': return `[Superagent 编排者失败] ${event.feature}`
+    case 'run.lifecycle': return `[Superagent ${lifecycleKindLabel(event.lifecycle?.phase, 'zh')}] ${event.feature}`
   }
 }
 
@@ -932,6 +1022,7 @@ function enTitle(event: NotifyEvent): string {
     case 'run.needs-human': return `[Superagent needs a human] ${event.feature}`
     case 'run.completed': return `[Superagent delivery complete] ${event.feature}`
     case 'run.orchestrator-failed': return `[Superagent orchestrator failed] ${event.feature}`
+    case 'run.lifecycle': return `[Superagent ${lifecycleKindLabel(event.lifecycle?.phase, 'en')}] ${event.feature}`
   }
 }
 
@@ -1116,6 +1207,29 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
       ? `编排者失败（\`${failureKind}\`）${detail === '' ? '' : `：${detail}`}。`
       : `the orchestrator failed (\`${failureKind}\`)${detail === '' ? '' : `: ${detail}`}.`
   }
+  if (event.kind === 'run.lifecycle') {
+    const phase = event.lifecycle?.phase
+    const stopReason = compactText(event.lifecycle?.stopReason)
+    const detail = truncateText(compactText(event.lifecycle?.detail), NEEDS_HUMAN_DETAIL_LIMIT)
+    const reason = stopReason === ''
+      ? ''
+      : (zh ? `（原因：\`${stopReason}\`）` : ` (reason: \`${stopReason}\`)`)
+    const more = detail === '' ? '' : (zh ? `：${detail}` : `: ${detail}`)
+    if (phase === 'started') {
+      return zh ? '该 feature 的 run 已经开始运行。' : 'the run for this feature has started.'
+    }
+    if (phase === 'completed') {
+      return zh ? '该 feature 的 run 已经完成。' : 'the run for this feature has completed.'
+    }
+    if (phase === 'needs-decision') {
+      return zh
+        ? `该 feature 的 run 停在待决定状态（\`needs-decision\`）${reason}${more}。`
+        : `the run for this feature stopped at \`needs-decision\`${reason}${more}.`
+    }
+    return zh
+      ? `该 feature 的 run 已经停住（\`stopped\`）${reason}${more}。`
+      : `the run for this feature stopped (\`stopped\`)${reason}${more}.`
+  }
   throw unknownKind(event.kind)
 }
 
@@ -1133,6 +1247,22 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
     return zh
       ? '请到「待你处理」查看这次失败，确认原因后重新授权或重试 run；也可以直接在这个对话里回一句你的决定。'
       : 'open "waiting for you" for this failure, then re-authorize or retry the run; you can also reply in this chat with your decision.'
+  }
+  if (event.kind === 'run.lifecycle') {
+    const phase = event.lifecycle?.phase
+    if (phase === 'started') {
+      return zh
+        ? '无需处理；领域主责（DL）正在推进这次 run。'
+        : 'nothing to do; the Domain Lead is carrying this run forward.'
+    }
+    if (phase === 'completed') {
+      return zh
+        ? '无需处理；领域主责（DL）正在收尾并给出交付说明。'
+        : 'nothing to do; the Domain Lead is wrapping up and will provide the delivery note.'
+    }
+    return zh
+      ? '领域主责（DL）正在处理这次停住；需要你决定时会另发带前因后果的决策卡。'
+      : 'the Domain Lead is handling this stop; if your decision is needed, a separate decision card with the context will follow.'
   }
   throw unknownKind(event.kind)
 }

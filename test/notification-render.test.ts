@@ -887,3 +887,129 @@ test('the authorization detail names the scope and the ready Tasks, not a fake t
   assert.equal(en.includes('Ticket:'), false)
   assert.equal(hasMarkdownTable(en), false)
 })
+
+
+// --- feishu-human-loop/01: run.lifecycle rendering ---
+
+function lifecycleEvent(
+  phase: 'started' | 'completed' | 'stopped' | 'needs-decision',
+  overrides: Partial<NotifyEvent> = {},
+): NotifyEvent {
+  const key = `run-lifecycle:grant:grant-run-1:${phase}`
+  return {
+    kind: 'run.lifecycle',
+    workspace: '/workspace/demo',
+    feature: 'demo',
+    stateVersion: key,
+    itemKey: key,
+    tickets: [],
+    lifecycle: {
+      phase,
+      ...(phase === 'stopped' || phase === 'needs-decision'
+        ? {
+            stopReason: 'no-progressable-work',
+            detail: 'the change needs the Domain Lead\nbefore the run can continue.',
+          }
+        : {}),
+    },
+    ...overrides,
+  }
+}
+
+for (const [phase, zhLabel, enLabel] of [
+  ['started', 'run 开始', 'run started'],
+  ['completed', 'run 完成', 'run completed'],
+  ['stopped', 'run 停住', 'run stopped'],
+  ['needs-decision', 'run 待决定', 'run needs a decision'],
+] as const) {
+  test(`run.lifecycle ${phase} renders a plain button-less milestone in zh and en`, () => {
+    const event = lifecycleEvent(phase)
+    const zh = renderNotification(event, 'zh')
+    assert.match(zh, new RegExp(`^## \\[Superagent ${zhLabel}\\] demo$`, 'mu'))
+    assert.match(zh, /^\*\*发生了什么：\*\*/mu)
+    assert.match(zh, /^\*\*DL 正在处理：\*\*/mu)
+    assert.match(zh, /决策卡/u)
+    const en = renderNotification(event, 'en')
+    assert.match(en, new RegExp(`^## \\[Superagent ${enLabel}\\] demo$`, 'mu'))
+    assert.match(en, /^\*\*What happened:\*\*/mu)
+    assert.match(en, /^\*\*The Domain Lead is handling it:\*\*/mu)
+    assert.match(en, /decision card/u)
+
+    for (const [language, text] of [['zh', zh], ['en', en]] as const) {
+      assert.equal(text.includes('"tag"'), false, `${language}: no card JSON`)
+      assert.equal(text.includes('"behaviors"'), false, `${language}: no card actions`)
+      assert.equal(text.includes('"type": "button"'), false, `${language}: no buttons`)
+      assert.equal(text.includes('/workspace/'), false, `${language}: no local path`)
+      assert.equal(text.includes('ticket 03'), false, `${language}: no ticket row is invented`)
+      assert.equal(hasMarkdownTable(text), false, `${language}: no Markdown table`)
+    }
+  })
+}
+
+test('the lifecycle stop phases name the reason and detail on one trimmed line and stay bounded', () => {
+  for (const phase of ['stopped', 'needs-decision'] as const) {
+    const zh = renderNotification(lifecycleEvent(phase), 'zh')
+    assert.match(zh, /`no-progressable-work`/u)
+    assert.match(zh, /the change needs the Domain Lead before the run can continue\./u)
+    assert.match(zh, /请留意后续消息/u)
+    const en = renderNotification(lifecycleEvent(phase), 'en')
+    assert.match(en, /`no-progressable-work`/u)
+    assert.match(en, /the change needs the Domain Lead before the run can continue\./u)
+    assert.match(en, /separate decision card with the context will follow/u)
+  }
+
+  const minimal = renderNotification({
+    ...lifecycleEvent('stopped'),
+    lifecycle: { phase: 'stopped' },
+  }, 'zh')
+  assert.match(minimal, /已经停住（`stopped`）/u)
+  assert.equal(minimal.includes('原因：'), false, 'a missing stop reason degrades gracefully')
+
+  const long = renderNotification({
+    ...lifecycleEvent('stopped'),
+    lifecycle: { phase: 'stopped', stopReason: 'task-failed', detail: 'x'.repeat(400) },
+  }, 'en')
+  const detailLine = long.split('\n').find(line => line.startsWith('**What happened:**')) ?? ''
+  assert.ok(detailLine.length < 260, 'a long raw stop detail is truncated')
+  assert.match(detailLine, /…/u)
+})
+
+test('the lifecycle pure-progress phases say what happened, that the DL is handling it and promise a separate card when needed', () => {
+  const startedZh = renderNotification(lifecycleEvent('started'), 'zh')
+  assert.match(startedZh, /已经开始运行/u)
+  assert.match(startedZh, /DL 正在处理/u)
+  assert.match(startedZh, /需要你拍板时会另发带前因后果的决策卡/u)
+  assert.equal(startedZh.includes('请留意后续消息'), false)
+  const startedEn = renderNotification(lifecycleEvent('started'), 'en')
+  assert.match(startedEn, /has started\./u)
+  assert.match(startedEn, /separate decision card with the context will follow/u)
+
+  const completedZh = renderNotification(lifecycleEvent('completed'), 'zh')
+  assert.match(completedZh, /已经完成/u)
+  assert.match(completedZh, /DL 正在处理/u)
+  const completedEn = renderNotification(lifecycleEvent('completed'), 'en')
+  assert.match(completedEn, /has completed\./u)
+  assert.match(completedEn, /delivery note/u)
+})
+
+test('lifecycle interrupts survive coalesced and digest rendering without a button or ticket row', () => {
+  const events = [
+    lifecycleEvent('stopped', { stateVersion: 'run-lifecycle:grant:g1:stopped' }),
+    lifecycleEvent('needs-decision', { stateVersion: 'run-lifecycle:grant:g1:needs-decision' }),
+  ]
+  for (const language of ['zh', 'en'] as const) {
+    const coalesced = renderCoalescedNotification(events, language)
+    assert.match(coalesced, /`stopped`/u)
+    assert.match(coalesced, /`needs-decision`/u)
+    assert.match(coalesced, /决策卡|decision card/u)
+    assert.equal(coalesced.includes('"tag"'), false)
+    assert.equal(coalesced.includes('"type": "button"'), false)
+
+    const digest = renderDigestNotification(events, language)
+    assert.match(digest, /`stopped`/u)
+    assert.match(digest, /`needs-decision`/u)
+    assert.match(digest, /决策卡|decision card/u)
+    assert.equal(digest.includes('"tag"'), false)
+    assert.equal(digest.includes('"type": "button"'), false)
+  }
+})
