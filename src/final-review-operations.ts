@@ -688,6 +688,25 @@ function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
   }
 }
 
+/**
+ * Guidance for finalising drafts, shared by every closeout `nextActions`
+ * branch (a leftover draft, every ticket still draft, and review-generated
+ * finding Tasks still draft) and the all-draft review refusal. A draft is
+ * finalised only through the Domain Lead's marked native `ask_user_question`
+ * explicit decision question; finalising moves `draft` to `pending` only and is
+ * never run authorization, and persistent human decisions keep their own entry.
+ */
+function finalisationDecisionGuidance(ticketIds: readonly string[]): string {
+  const listed = ticketIds.join(', ')
+  return 'use the native ask_user_question explicit decision question whose header carries [DL-DECISION] '
+    + '(or an accepted localized marker at the start of the header); the question lists the tickets to finalise this round '
+    + `(${listed}) and offers at least the options 「定稿」 and 「先放着」. `
+    + 'Only after the human explicitly selects or answers 「定稿」 may the Domain Lead call superagent_task action set_execution with state pending for each listed ticket; '
+    + 'choosing 「先放着」, silence, a skip, an unanswered or timed-out question, or time passing is not consent, and until then those tickets stay draft. '
+    + 'Finalising only moves draft to pending and is separate from run authorization: the finalisation question never includes /workspace-dispatch, a dispatch choice, or an authorization question, '
+    + 'and persistent human decisions still go through superagent_task action request_human_decision or the existing Feishu authorization/decision cards, never through the finalisation question.'
+}
+
 function requireReviewReady(tasks: readonly TaskView[], feature: string, readiness: TaskReadiness): void {
   if (tasks.length === 0) {
     throw new FinalReviewError(
@@ -705,8 +724,8 @@ function requireReviewReady(tasks: readonly TaskView[], feature: string, readine
       `Feature ${JSON.stringify(feature)} has no finalised Task tickets: all ${readiness.drafts.length} ticket(s) are still draft `
         + `(${readiness.drafts.map(task => `${task.id} (${task.execution})`).join(', ')}). `
         + 'A draft is not part of the current Task set and does not take part in the overall review. '
-        + 'Finalise a draft only after the human explicitly approves it (superagent_task action set_execution, state pending), '
-        + 'then complete and integrate it before requesting the review.',
+        + `Do not finalise a draft on your own: the Domain Lead must ${finalisationDecisionGuidance(readiness.drafts.map(task => task.id))} `
+        + 'Then complete and integrate the finalised Task before requesting the review.',
       { feature, draftTaskIds: readiness.drafts.map(task => task.id) },
     )
   }
@@ -1087,29 +1106,31 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
 
   const nextActions: string[] = []
   const draftTasks = readiness.drafts
+  const draftTaskIds = draftTasks.map(task => task.id)
   const draftAction = draftTasks.length === 0
     ? undefined
-    : `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) only after the human explicitly says they are OK to run: `
-      + 'the Domain Lead asks the human whether those tickets are OK to finalise, and only after an explicit yes calls '
-      + 'superagent_task action set_execution with state pending for each one; a draft is outside the current Task set, '
-      + 'so it does not take part in the overall review and /workspace-dispatch cannot pick it up until it is finalised.'
+    : `Finalise the draft Tasks (${draftTaskIds.join(', ')}) only through the marked explicit decision question: `
+      + `the Domain Lead must ${finalisationDecisionGuidance(draftTaskIds)} `
+      + 'A draft is outside the current Task set, so it does not take part in the overall review and cannot be dispatched until it is finalised.'
   if (tasks.length === 0) {
     nextActions.push('Create Task tickets and complete them before requesting the overall review.')
   } else if (!readiness.allReady) {
-    if (draftAction !== undefined) nextActions.push(draftAction)
-    const unfinished = readiness.nonDone.map(task => task.id)
-      .concat(readiness.notIntegrated.map(task => task.id))
-    if (unfinished.length > 0) {
-      nextActions.push(
-        `Finish or follow up the unfinished Tasks (${unfinished.join(', ')}); `
-          + 'the overall review cannot be recorded until every finalised Task is done and integrated.',
-      )
-    } else if (readiness.finalised.length === 0) {
+    if (readiness.finalised.length === 0) {
       nextActions.push(
         'The overall review is refused because there are no finalised Task tickets: every ticket is still draft. '
-          + 'Finalise at least one draft (after human approval) with superagent_task action set_execution and state pending, '
-          + 'then complete and integrate it before requesting the review.',
+          + `Finalise at least one draft through the marked explicit decision question: the Domain Lead must ${finalisationDecisionGuidance(draftTaskIds)} `
+          + 'Then complete and integrate the finalised Task before requesting the review.',
       )
+    } else {
+      if (draftAction !== undefined) nextActions.push(draftAction)
+      const unfinished = readiness.nonDone.map(task => task.id)
+        .concat(readiness.notIntegrated.map(task => task.id))
+      if (unfinished.length > 0) {
+        nextActions.push(
+          `Finish or follow up the unfinished Tasks (${unfinished.join(', ')}); `
+            + 'the overall review cannot be recorded until every finalised Task is done and integrated.',
+        )
+      }
     }
     if (review !== undefined && reviewStale) {
       nextActions.push('New Tasks exist since the last overall review; complete them and record a new review cycle.')
@@ -1124,7 +1145,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
       nextActions.push('Complete the new Tasks and record the next overall review cycle.')
     } else if (review.verdict === 'findings') {
       nextActions.push(review.findingTaskIds.length > 0
-        ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts and stay draft until the human explicitly approves them: ask the human whether they are OK to finalise, and only after an explicit yes finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
+        ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts and stay draft until the human explicitly selects or answers 「定稿」 to the marked explicit decision question: the Domain Lead must ${finalisationDecisionGuidance(review.findingTaskIds)} Then complete them and record the next overall review cycle before the final PR/merge.`
         : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
     } else {
       nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
