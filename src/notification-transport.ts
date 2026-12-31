@@ -80,6 +80,16 @@ export interface NotifyTransportResult {
   code?: NotifyTransportFailureCode
   /** Readable failure detail for logs and tests. */
   detail?: string
+  /**
+   * Provider message id of a delivered interactive card, when the transport
+   * can read it from the send result (the lark-cli interactive-card path).
+   *
+   * It is present only on success; text transports and failed results keep
+   * their existing shape without this field. Callers can use it to update the
+   * delivered card later (for example to disable its buttons after the person
+   * answered somewhere else).
+   */
+  messageId?: string
 }
 
 /**
