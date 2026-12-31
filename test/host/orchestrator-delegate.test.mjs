@@ -56,11 +56,43 @@ before(async () => {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   const yaml = await import(pathToFileURL(join(host.install, '..', '..', 'js-yaml', 'dist', 'js-yaml.mjs')).href)
-  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'))
+  // The profile loader evaluates `!!js` tags; this test only needs the raw
+  // expressions for static assertions and evaluates the platform conditionals
+  // before mounting the declaration below.
+  const jsTag = new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: data => data })
+  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'), {
+    schema: yaml.DEFAULT_SCHEMA.extend([jsTag]),
+  })
   const row = patch
     .flatMap(entry => Array.isArray(entry.insert) ? entry.insert : [])
     .find(entry => entry.id === 'preset-superagent-workbench-subagent')
   assert.ok(row, 'the bundle patch declares the workbench child preset')
+  // Web/Desktop disable the host-plane coding tool rows and mount them per
+  // preset. Each listed plugin owns both the tools and the prompt section that
+  // teaches the model to call them; without these rows a Worker sees only the
+  // Host's superagent_* tools and answers with raw DSML text instead of calls.
+  const providerNames = new Set(row.config.plugins.map(entry => entry.name))
+  for (const name of [
+    '@deepseek-ai/dsh-tool-bash',
+    '@deepseek-ai/dsh-tool-pwsh',
+    '@deepseek-ai/dsh-tool-fs',
+    '@deepseek-ai/dsh-tool-fs-search',
+    '@deepseek-ai/dsh-skill-filesystem',
+    '@deepseek-ai/dsh-tool-skill',
+  ]) {
+    assert.ok(providerNames.has(name), `the workbench preset mounts ${name} for its coding tools and prompt section`)
+  }
+  row.config.plugins = row.config.plugins.map(entry => {
+    const plugin = { ...entry }
+    if (typeof plugin.disabled === 'string') {
+      plugin.disabled = Boolean(new Function('process', `return (${plugin.disabled})`)(process))
+    }
+    if (plugin.name === '@deepseek-ai/dsh-skill-filesystem') {
+      const { customSkillDirs: _customSkillDirs, ...config } = plugin.config ?? {}
+      plugin.config = config
+    }
+    return plugin
+  })
   const { default: Registry } = await import(pathToFileURL(
     join(host.install, '..', 'dsh-agent-preset-registry', 'lib', 'index.js'),
   ).href)
