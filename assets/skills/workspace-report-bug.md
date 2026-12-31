@@ -96,8 +96,13 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    it is not ready and is not dispatchable, and it stays `draft` until the
    human explicitly says it is OK to run it. After adding the
    `**Docs domain:**` line to the returned ticket, report the ticket and ask
-   the human whether it is OK to finalise and run. Only after the human
-   explicitly says「可以」「可以跑」「定稿」or an equivalent explicit approval
+   the human whether it is OK to finalise and run. When `ask_user_question`
+   is available, ask with one card whose `header` carries the explicit
+   decision marker `[DL-DECISION]` (or an accepted localized marker at the
+   start of the header, such as `【定稿确认】` or `【重定稿确认】`), as
+   described in "Decision markers for finalisation questions" below; only
+   when that tool is unavailable, fall back to a plain-prose question. Only
+   after the human explicitly says「可以」「可以跑」「定稿」or an equivalent explicit approval
    in this conversation, call `superagent_task` with
    `{"action": "set_execution", "feature": "<feature>",
    "task": "<feature>/<NN>", "state": "pending"}` to finalise it. The
@@ -143,8 +148,10 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
       `**Kind:** bug` and `**External:** <platform>:<owner>/<repo>#<number>
       <url>` in the head, plus the verdict and references. That ticket is also
       created as `draft`: after `import_issue_apply` returns it, report it and
-      ask the human whether it is OK to finalise and run. Only after an
-      explicit yes, call `superagent_task` with `{"action": "set_execution",
+      ask the human whether it is OK to finalise and run with the same
+      marked `ask_user_question` card (or plain prose only when that tool is
+      unavailable). Only after an explicit yes, call `superagent_task` with
+      `{"action": "set_execution",
       "feature": "<feature>", "task": "<feature>/<NN>", "state":
       "pending"}` to finalise it, and do not present `/workspace-dispatch` as
       the next step until it is `pending`. While the human has not said yes,
@@ -186,7 +193,9 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    after the human explicitly says yes, finalise it to `pending` with
    `superagent_task` `set_execution`; then the next step: ask the Portfolio
    Controller to delegate the fix Task through the existing loop (a Domain
-   Lead cannot authorize a run). Do not present `/workspace-dispatch` as the
+   Lead cannot authorize a run). When asking whether to finalise in step 6
+   and step 7e, use the marked `ask_user_question` described in "Decision
+   markers for finalisation questions" below. Do not present `/workspace-dispatch` as the
    next step while any newly created ticket is still `draft`. The original
    done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
@@ -198,6 +207,29 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `superagent_review` action `close_issues`. Only the Domain Lead may call
    `close_issues`; the orchestrator is refused. Without that authorization,
    nothing external changes.
+
+## Decision markers for finalisation questions
+
+When you ask the human with `ask_user_question` whether to finalise or
+re-finalise tickets (or any other transient decision that should reach both
+DSH and Feishu), set that question's `header` to `[DL-DECISION]` — the
+canonical explicit decision marker. Accepted localized markers such as
+`【定稿确认】`, `【重定稿确认】`, `【需要你拍板】`, `【待用户确认】`,
+`【需要用户拍板】`, `[Decision needed]`, `[Needs your decision]` or
+`[Finalization decision]` also work when they start the `header`. Put the
+marker only in `header`, never only in the question body, option labels or
+ids: the Host inspects only `header`, so an unmarked question never reaches
+Feishu.
+
+Ordinary grill, clarification, candidate-selection and initialisation
+questions must not carry the marker: leave their `header` plain so they stay
+DSH-only. Persistent decisions — a `needs-decision` ticket, an authorization
+or scope change, whether to open a repair ticket, and similar durable calls —
+still go through `superagent_task` `request_human_decision` with a stable
+topic and the four written lines (what to decide, why now, my
+recommendation, how to reply); never use the marked `ask_user_question` for
+those. A plain conversation question only reaches this session; it never
+notifies Feishu.
 
 ## Embedded diagnosis protocol
 

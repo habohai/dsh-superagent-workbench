@@ -172,6 +172,52 @@ test('ticket-creation skills keep a new draft and ask the human before any set_e
   assert.match(reportBug, /after `import_issue_apply` returns it/)
 })
 
+test('DL-facing skills emit the explicit decision marker for finalisation questions and keep persistent decisions on request_human_decision', () => {
+  const markerHeading = '## Decision markers for finalisation questions'
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+    ['workspace-dispatch', workspaceDispatch],
+  ] as const) {
+    assert.match(body, /\[DL-DECISION\]/, `${name} names the canonical explicit decision marker`)
+    assert.match(body, /set that question's `header` to `\[DL-DECISION\]`/,
+      `${name} puts the canonical marker in the ask_user_question header`)
+    for (const localized of ['【定稿确认】', '【重定稿确认】', '【需要你拍板】', '【待用户确认】', '[Decision needed]', '[Needs your decision]']) {
+      assert.ok(body.includes(localized), `${name} lists the accepted localized marker ${localized}`)
+    }
+    assert.match(body, /Ordinary grill, clarification, candidate-selection and initialisation\s+questions must not carry the marker/,
+      `${name} forbids the marker on ordinary grill, clarification, selection and init questions`)
+    assert.match(body, /Persistent decisions[\s\S]{0,260}?still go through `superagent_task` `request_human_decision`/,
+      `${name} keeps persistent needs-decision/authorization decisions on request_human_decision`)
+    assert.match(body, /never use the marked `ask_user_question` for\s+those/,
+      `${name} keeps the marked native question for transient decisions only`)
+    assert.doesNotMatch(body, /(?:finalis\w*|定稿)[^.\n。]{0,120}request_human_decision|request_human_decision[^.\n。]{0,120}(?:finalis\w*|定稿)/i,
+      `${name} does not route finalisation through request_human_decision`)
+  }
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    const headingAt = body.indexOf(markerHeading)
+    assert.ok(headingAt > 0, `${name} carries the decision marker rule section`)
+    const flow = body.slice(0, headingAt)
+    assert.match(flow, /ask\s+the human\s+whether[\s\S]{0,260}?finalise and run\. When `ask_user_question`\s+is available/,
+      `${name} asks whether to finalise through ask_user_question`)
+    assert.match(flow, /\[DL-DECISION\]/,
+      `${name} tells the Domain Lead to mark the finalisation question header`)
+    assert.match(flow, /accepted localized marker at the\s+start of the header/,
+      `${name} mentions accepted localized marker alternatives`)
+  }
+  const toTicketsFlow = toTickets.slice(0, toTickets.indexOf(markerHeading))
+  assert.match(toTicketsFlow, /tickets are OK to finalise with the marked `ask_user_question` from step 7/,
+    'workspace-to-tickets keeps the finalisation question marked when restating the next step')
+  const reportBugFlow = reportBug.slice(0, reportBug.indexOf(markerHeading))
+  assert.match(reportBugFlow, /ask the human whether it is OK to finalise and run with the same\s+marked `ask_user_question` card/,
+    'workspace-report-bug keeps the imported bug ticket finalisation question marked')
+  assert.match(reportBugFlow, /When asking whether to finalise in step 6\s+and step 7e, use the marked `ask_user_question`/,
+    'workspace-report-bug points its closing report step at the marked finalisation question')
+})
+
 test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
   assert.match(toTickets, /never\s+require a full-suite command such as `pnpm check`/i)
   assert.match(toTickets, /old\s+template/i)

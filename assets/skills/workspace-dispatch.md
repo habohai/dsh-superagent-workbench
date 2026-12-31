@@ -69,6 +69,29 @@ flow below; the Domain Lead issues no grant.
   was authorized or started. A refusal is final: report its readable reason
   and do not retry through another tool.
 
+## Decision markers for finalisation questions
+
+When you ask the human with `ask_user_question` whether to finalise or
+re-finalise tickets (or any other transient decision that should reach both
+DSH and Feishu), set that question's `header` to `[DL-DECISION]` — the
+canonical explicit decision marker. Accepted localized markers such as
+`【定稿确认】`, `【重定稿确认】`, `【需要你拍板】`, `【待用户确认】`,
+`【需要用户拍板】`, `[Decision needed]`, `[Needs your decision]` or
+`[Finalization decision]` also work when they start the `header`. Put the
+marker only in `header`, never only in the question body, option labels or
+ids: the Host inspects only `header`, so an unmarked question never reaches
+Feishu.
+
+Ordinary grill, clarification, candidate-selection and initialisation
+questions must not carry the marker: leave their `header` plain so they stay
+DSH-only. Persistent decisions — a `needs-decision` ticket, an authorization
+or scope change, whether to open a repair ticket, and similar durable calls —
+still go through `superagent_task` `request_human_decision` with a stable
+topic and the four written lines (what to decide, why now, my
+recommendation, how to reply); never use the marked `ask_user_question` for
+those. A plain conversation question only reaches this session; it never
+notifies Feishu.
+
 ## Portfolio Controller Session: no arguments — the multi-select card
 
 In the Portfolio Controller Session, when the human invokes `/workspace-dispatch` with nothing after the command:

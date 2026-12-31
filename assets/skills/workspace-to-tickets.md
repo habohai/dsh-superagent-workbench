@@ -133,9 +133,13 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    new ticket has no `**Execution:**` field and therefore reads as `draft`: it
    is not ready and is not dispatchable. That is intended: a ticket you created
    yourself stays `draft` until the human explicitly says it is OK to run it.
-   Report the written paths, then ask the human in plain prose (or one
-   `ask_user_question` card when available) whether these tickets are OK to
-   finalise and run. Only after the human explicitly says「可以」「可以跑」
+   Report the written paths, then ask the human whether these tickets are OK
+   to finalise and run. When `ask_user_question` is available, ask with one
+   card whose `header` carries the explicit decision marker `[DL-DECISION]`
+   (or an accepted localized marker at the start of the header, such as
+   `【定稿确认】` or `【重定稿确认】`), as described in "Decision markers for
+   finalisation questions" below; only when that tool is unavailable, fall
+   back to a plain-prose question. Only after the human explicitly says「可以」「可以跑」
    「定稿」or an equivalent explicit approval in this conversation, call
    `superagent_task` once per new ticket with
    `{"action": "set_execution", "feature": "<feature>",
@@ -153,12 +157,37 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    that ticket as still `draft` and not dispatchable.
 8. Report the written ticket paths and that every new ticket is still `draft`
    and not dispatchable. The next step is a human decision: ask whether the
-   tickets are OK to finalise. Only after the human explicitly says yes, make
+   tickets are OK to finalise with the marked `ask_user_question` from step 7
+   (or plain prose only when that tool is unavailable). Only after the human
+   explicitly says yes, make
    the `set_execution` calls from step 7; and only after every newly created
    ticket is finalised to `pending`, the next step: the human opens the
    Portfolio Controller Session and issues `/workspace-dispatch` there. This
    skill does not create Task worktrees, dispatch Workers, or start a run; it
    does not change the spec.
+
+## Decision markers for finalisation questions
+
+When you ask the human with `ask_user_question` whether to finalise or
+re-finalise tickets (or any other transient decision that should reach both
+DSH and Feishu), set that question's `header` to `[DL-DECISION]` — the
+canonical explicit decision marker. Accepted localized markers such as
+`【定稿确认】`, `【重定稿确认】`, `【需要你拍板】`, `【待用户确认】`,
+`【需要用户拍板】`, `[Decision needed]`, `[Needs your decision]` or
+`[Finalization decision]` also work when they start the `header`. Put the
+marker only in `header`, never only in the question body, option labels or
+ids: the Host inspects only `header`, so an unmarked question never reaches
+Feishu.
+
+Ordinary grill, clarification, candidate-selection and initialisation
+questions must not carry the marker: leave their `header` plain so they stay
+DSH-only. Persistent decisions — a `needs-decision` ticket, an authorization
+or scope change, whether to open a repair ticket, and similar durable calls —
+still go through `superagent_task` `request_human_decision` with a stable
+topic and the four written lines (what to decide, why now, my
+recommendation, how to reply); never use the marked `ask_user_question` for
+those. A plain conversation question only reaches this session; it never
+notifies Feishu.
 
 Boundary: local `.scratch/<feature>/issues/NN-*.md` is the only ticket store.
 Never call Gitee APIs, never create Gitee work items or PRs, and never read or
