@@ -37,14 +37,55 @@ async function processIsolatedDshHome(workspace) {
 }
 
 /**
+ * The Web/desktop profiles that mount the workbench bundle also ship a default
+ * agent preset (`standard`). A base-only contract Host has only
+ * `@deepseek-ai/dsh-base` plus the workbench bundle: the bundle enables
+ * `agent-preset-registry` because the workbench children need it, but it
+ * declares no default. `ctx.sessionController.create` then fails with
+ * `agent-preset/no-default`, and that is the call a Workspace import binds a
+ * Domain Lead through.
+ *
+ * Give the bundle Host a contract-only default. It carries the prompt sections
+ * the standard profile gives its Domain Lead and mounts no tool registry of its
+ * own, so the Agent keeps the base Host's nearest native root and its tools.
+ * Only bundle Hosts get it: hosts that mount the plugin module directly manage
+ * their own preset registry.
+ */
+const BUNDLE_DEFAULT_PRESET_PATCH = `- id: agent-preset-registry
+  config:
+    default: contract-default
+- insert:
+    - id: preset-contract-default
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: contract-default
+        name: Contract Host default
+        description: Base-only Host default for Session-controller-created Domain Leads.
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+`
+
+/**
  * Boot a temporary profile based on the official base bundle plus the real
  * workspace registry/controller needed by the plugin's later tickets.
  * @param options - set `bundle` to load the local package as an official
- * profile bundle instead of mounting its module directly; set `home` to boot a
- * later Host on an existing DSH home, `keepHome` to leave a fresh temp home on
- * disk for such a restart, and `extraPatch` to append profile patch rows after
- * the required service inserts (used to exercise host settings such as the
- * subagent delegation depth).
+ * profile bundle instead of mounting its module directly (such a Host also gets
+ * a contract-only default agent preset, since the bundle enables the registry
+ * without one); set `home` to boot a later Host on an existing DSH home,
+ * `keepHome` to leave a fresh temp home on disk for such a restart, and
+ * `extraPatch` to append profile patch rows after the required service inserts
+ * (used to exercise host settings such as the subagent delegation depth).
  * @returns the live Host context, installation path, and a cleanup function.
  */
 export async function openRealHost(options = {}) {
@@ -101,7 +142,7 @@ export async function openRealHost(options = {}) {
   config:
     provider: harness-fake
     model: fake-model
-${typeof options.extraPatch === 'string' ? `${options.extraPatch.trimEnd()}\n` : ''}`)
+${options.bundle === true ? BUNDLE_DEFAULT_PRESET_PATCH : ''}${typeof options.extraPatch === 'string' ? `${options.extraPatch.trimEnd()}\n` : ''}`)
 
   const { runProfile } = await import(pathToFileURL(join(install, 'lib', 'profile-boot.js')).href)
   const { createLaunchEnvironmentSnapshot } = await import(
