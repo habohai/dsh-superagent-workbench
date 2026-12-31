@@ -37,6 +37,7 @@ import {
   measureSpecBudget,
   readFeatureSchedulability,
   readFeatureSpecBudget,
+  readFeatureSpecContent,
 } from '../src/feature-schedulability-read.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { VerificationConfig } from '../src/config.js'
@@ -726,9 +727,10 @@ test('an archived done feature is skipped by the Workspace full read yet still r
 
     const whole = await readWorkspace(reader, agent, root)
     assert.deepEqual(whole.features.map(feature => feature.feature), ['beta'])
-    assert.deepEqual(whole.archived.map(feature => feature.feature), ['alpha'])
-    assert.equal(whole.archived[0]?.stage, 'done')
-    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
+    assert.deepEqual(whole.archived, [{ feature: 'alpha' }],
+      'the shared projection keeps only the name of an archived feature: no stage, flags, counts or tasks')
+    assert.deepEqual(Object.keys(whole.archived[0] ?? {}), ['feature'],
+      'the archived reference is name-only, never a full FeatureState')
     assert.deepEqual(whole.sessions.orchestrators, [], 'an archived feature also drops out of the Workspace sessions section')
 
     const one = await reader.feature({ agent, workspace: root, feature: 'alpha' })
@@ -781,11 +783,8 @@ test('a compacted archived feature still projects done and its cold tickets stay
     const { agent, reader } = makeFixture(root)
     const whole = await readWorkspace(reader, agent, root)
     assert.deepEqual(whole.features.map(feature => feature.feature), ['beta'])
-    assert.deepEqual(whole.archived.map(feature => feature.feature), ['alpha'])
-    assert.equal(whole.archived[0]?.stage, 'done')
-    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
-    assert.deepEqual(whole.archived[0]?.counts, { total: 1, done: 1, blocked: 0, ready: 0 },
-      'the cold-stored ticket is still read')
+    assert.deepEqual(whole.archived, [{ feature: 'alpha' }],
+      'the full Workspace read keeps only the archived name; the cold copy is not read for it')
 
     const one = await reader.feature({ agent, workspace: root, feature: 'alpha' })
     assert.equal(one.stage, 'done')
@@ -794,6 +793,109 @@ test('a compacted archived feature still projects done and its cold tickets stay
     assert.equal((await stat(featureArchivedSpecPath(root, 'alpha'))).isFile(), true)
     assert.equal((await stat(join(featureArchivedIssuesPath(root, 'alpha'), '01-task.md'))).isFile(), true)
     await assert.rejects(() => stat(join(root, '.scratch', 'alpha', 'spec.md')))
+  })
+})
+
+test('Workspace full reads skip archived features before any ticket or spec read (modern cold and legacy marker-only)', async () => {
+  await withHome('feature-state-skip-archived-reads', async (root) => {
+    // A normal active feature still derives exactly as before.
+    await writeFeature(root, 'normal', [{ number: '01', execution: 'pending' }])
+    // Modern archive: spec and tickets live only in cold storage under
+    // `.scratch/archive/<feature>/`, with the marker last.
+    await writeFeature(root, 'cold-archived', [{ number: '01', execution: 'done' }])
+    const moved = await moveFeatureContentToArchive(root, 'cold-archived')
+    assert.deepEqual(moved, { spec: true, issues: true })
+    await writeFeatureArchiveMarker(root, 'cold-archived', {
+      archivedAt: '2026-12-19T10:00:00.000Z',
+      archivedBy: 'planning-session',
+    })
+    // Legacy archive: only the marker was added; spec and tickets stayed in
+    // the live feature directory and are still readable there.
+    await writeFeature(root, 'legacy-archived', [{ number: '01', execution: 'done' }])
+    await writeFeatureArchiveMarker(root, 'legacy-archived', {
+      archivedAt: '2026-12-19T10:00:00.000Z',
+      archivedBy: 'planning-session',
+    })
+    assert.equal((await stat(featureArchivedSpecPath(root, 'cold-archived'))).isFile(), true)
+    assert.equal((await stat(join(root, '.scratch', 'legacy-archived', 'spec.md'))).isFile(), true)
+    assert.equal((await stat(join(root, '.scratch', 'legacy-archived', 'issues', '01-task.md'))).isFile(), true)
+
+    const ctx = {
+      logger: { warn() {} },
+      agents: { get: () => undefined },
+    } as unknown as Context
+    const workspaceOperations = {
+      async requireBoundMain() {
+        return { workspace: { root } }
+      },
+    } as unknown as WorkspaceOperations
+    const tasks = createTaskOperations(ctx, workspaceOperations)
+    const agent = {
+      id: 'planning-session',
+      session: { header: { id: 'planning-session', origin: 'normal' } },
+    } as unknown as Agent
+    const ticketReads: string[] = []
+    const specReads: string[] = []
+    let forbidArchivedReads = true
+    const archivedNames = new Set(['cold-archived', 'legacy-archived'])
+    const reader = createFeatureStateOperations(ctx, {
+      tasks: {
+        async list(input) {
+          ticketReads.push(input.feature)
+          if (forbidArchivedReads && archivedNames.has(input.feature)) {
+            throw new Error(`archived tickets must not be read: ${input.feature}`)
+          }
+          return await tasks.list(input)
+        },
+      },
+      dependencyReaders: {
+        async readSpec(workspace, feature) {
+          specReads.push(feature)
+          if (forbidArchivedReads && archivedNames.has(feature)) {
+            throw new Error(`archived spec must not be read: ${feature}`)
+          }
+          return await readFeatureSpecContent(workspace, feature)
+        },
+      },
+    })
+
+    const whole = await reader.workspace({ agent, workspace: root })
+    assert.deepEqual(whole.features.map(feature => feature.feature), ['normal'])
+    assert.deepEqual(whole.archived, [{ feature: 'cold-archived' }, { feature: 'legacy-archived' }],
+      'both modern cold-stored and legacy marker-only archives stay in the shared projection as names only')
+    for (const entry of whole.archived) {
+      assert.deepEqual(Object.keys(entry), ['feature'],
+        'an archived reference carries no tasks, counts, flags or derived state')
+    }
+    assert.deepEqual(ticketReads, ['normal'],
+      'the full Workspace read never reads the tickets of a modern or legacy archived feature')
+    assert.deepEqual(specReads, ['normal'],
+      'the full Workspace read never reads the spec of a modern or legacy archived feature')
+
+    // superagent_hygiene / superagent_retro share this same derivation: the
+    // sweep and retro facts skip archived features before reading anything.
+    ticketReads.length = 0
+    specReads.length = 0
+    const detail = await reader.hygiene({ agent, workspace: root })
+    assert.deepEqual(ticketReads, ['normal'])
+    assert.deepEqual(specReads, ['normal'])
+    assert.equal(JSON.stringify(detail).includes('cold-archived'), false)
+    assert.equal(JSON.stringify(detail).includes('legacy-archived'), false)
+
+    // The explicit single-feature read keeps its existing archive-aware
+    // behavior for both kinds: cold storage and the legacy live directory are
+    // still read when the caller names the feature.
+    forbidArchivedReads = false
+    ticketReads.length = 0
+    const modern = await reader.feature({ agent, workspace: root, feature: 'cold-archived' })
+    assert.deepEqual(modern.flags, ['archived'])
+    assert.deepEqual(modern.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+    assert.ok(ticketReads.includes('cold-archived'), 'the explicit read still reads the cold tickets')
+
+    const legacy = await reader.feature({ agent, workspace: root, feature: 'legacy-archived' })
+    assert.deepEqual(legacy.flags, ['archived'])
+    assert.deepEqual(legacy.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+    assert.ok(ticketReads.includes('legacy-archived'), 'the explicit read still reads the legacy live tickets')
   })
 })
 

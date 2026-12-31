@@ -193,8 +193,9 @@ test('superagent_status and the read route state action return the same projecti
   const projected = viaTool.result.value
   assert.deepEqual(
     Object.keys(projected).sort(),
-    ['archived', 'features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'],
+    ['features', 'hygiene', 'retro', 'sessions', 'verify', 'workspace'],
   )
+  assert.equal('archived' in projected, false, 'the status tool Workspace output has no archived section')
   assert.deepEqual(projected.retro, { lastRetroAt: null, doneSince: 0 },
     'the status read carries the retro read model; no feature is done in this fixture')
   // The fixture has no .scratch/verify-config.json and the default profile
@@ -207,7 +208,6 @@ test('superagent_status and the read route state action return the same projecti
     { count: 1 },
     'the status read carries the hygiene count of the over-budget demo spec',
   )
-  assert.deepEqual(projected.archived, [])
   assert.equal(projected.workspace, canonical)
   assert.deepEqual(
     projected.features.map(feature => feature.feature),
@@ -268,8 +268,8 @@ test('superagent_status and the read route state action return the same projecti
   assert.equal(route.status, 200, route.text)
   assert.deepEqual(
     route.value,
-    projected,
-    'the read route returns exactly the same shape and values as the tool for the same Workspace',
+    { ...projected, archived: [] },
+    'the state route returns the shared Workspace projection: the tool values plus the internal name-only archived reference list',
   )
 
   // The tool also answers one feature's projection, exactly the entry the
@@ -291,7 +291,7 @@ test('superagent_status and the read route state action return the same projecti
   const viaToolAgain = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.deepEqual(viaToolAgain.result.value, projected, 'the tool read is stable across calls')
   const routeAgain = await readRoute({ sessionId: agent.id, action: 'state' })
-  assert.deepEqual(routeAgain.value, projected, 'the state route is stable across calls')
+  assert.deepEqual(routeAgain.value, route.value, 'the state route is stable across calls')
 
   assert.deepEqual(
     await snapshotDirectory(root),
@@ -407,7 +407,8 @@ test('a same-Workspace Depends on makes the dependent waiting until the provider
   assert.equal(waitingProvider.schedulability.reason, 'runnable')
   const route = await readRoute({ sessionId: agent.id, action: 'state' })
   assert.equal(route.status, 200, route.text)
-  assert.deepEqual(route.value, waiting.result.value, 'the route carries the same dependency verdict')
+  assert.deepEqual(route.value, { ...waiting.result.value, archived: [] },
+    'the route carries the same dependency verdict in the shared Workspace projection')
 
   // Finish the provider: its only ticket is done and a current pass review
   // covers it. The next projection reads the same files again, no cache.
@@ -539,7 +540,7 @@ test('superagent_workspace archive-feature / unarchive-feature write and remove 
   const before = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(before.isError, false, before.text)
   assert.deepEqual(before.result.value.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
-  assert.deepEqual(before.result.value.archived, [])
+  assert.equal('archived' in before.result.value, false, 'the status tool Workspace output has no archived section')
 
   // Only a stage=done feature may be archived; the refusal is readable.
   const refused = await callTool(ctx, agent, WORKSPACE_TOOL, {
@@ -564,22 +565,24 @@ test('superagent_workspace archive-feature / unarchive-feature write and remove 
   assert.equal(marker.archivedAt, archived.result.value.archivedAt)
   assert.equal(typeof marker.archivedAt, 'string')
 
-  // Full reads skip the archived feature; the explicit single-feature read
-  // still returns it with the archived flag, and the state route shares the
-  // same Workspace projection (including the archived list).
+  // Full reads skip the archived feature with no archived section in the
+  // status output; the explicit single-feature read still returns it with the
+  // archived flag and its cold-ticket projection. The state route returns the
+  // shared Workspace projection, which keeps only the archived feature names.
   const after = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(after.isError, false, after.text)
   assert.deepEqual(after.result.value.features.map(feature => feature.feature), ['ready-feature'])
-  assert.deepEqual(after.result.value.archived.map(feature => feature.feature), ['done-feature'])
-  assert.equal(after.result.value.archived[0].stage, 'done')
-  assert.deepEqual(after.result.value.archived[0].flags, ['archived'])
+  assert.equal('archived' in after.result.value, false, 'the status tool Workspace output has no archived section')
   const one = await callTool(ctx, agent, STATUS_TOOL, { feature: 'done-feature' })
   assert.equal(one.isError, false, one.text)
   assert.equal(one.result.value.stage, 'done')
   assert.deepEqual(one.result.value.flags, ['archived'])
   const route = await readRoute({ sessionId: agent.id, action: 'state' })
   assert.equal(route.status, 200, route.text)
-  assert.deepEqual(route.value, after.result.value)
+  assert.deepEqual(route.value, { ...after.result.value, archived: [{ feature: 'done-feature' }] },
+    'the state route returns the shared projection with name-only archived references')
+  assert.deepEqual(Object.keys(route.value.archived[0]), ['feature'],
+    'the shared archived reference carries no tasks, counts or flags and no cold content')
 
   const restored = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'unarchive-feature',
@@ -592,6 +595,64 @@ test('superagent_workspace archive-feature / unarchive-feature write and remove 
   assert.equal(restoredState.isError, false, restoredState.text)
   assert.equal(restoredState.result.value.stage, 'done')
   assert.deepEqual(restoredState.result.value.flags, [])
+})
+
+test('superagent_status skips a legacy marker-only archived feature while an explicit feature read still works', async () => {
+  const base = await freshDir('feature-state-legacy-archive')
+  const root = join(base, 'legacy-ws')
+  const agent = await createBoundLead(base, 'feature-state-legacy-agent', root, 'Legacy Archive Workspace')
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'legacy-done', [
+    { number: '01', title: 'Done legacy task', execution: 'done' },
+  ])
+  await writeFeature(root, 'ready-feature', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+  ])
+  // The legacy archived feature keeps an over-budget spec and its ticket in
+  // the live directory; only the marker was ever added. If a full read derived
+  // it, the sweep would report the over-budget spec.
+  await writeFile(
+    join(root, '.scratch', 'legacy-done', 'spec.md'),
+    `${Array.from({ length: 220 }, (_, index) => `- legacy spec line ${index + 1}`).join('\n')}\n`,
+    'utf8',
+  )
+  await writeFile(
+    join(root, '.scratch', 'legacy-done', '.archive.json'),
+    `${JSON.stringify({
+      archivedAt: '2026-12-19T10:00:00.000Z',
+      archivedBy: agent.id,
+      feature: 'legacy-done',
+      workspace: canonical,
+    })}\n`,
+    'utf8',
+  )
+  assert.equal((await stat(join(root, '.scratch', 'legacy-done', 'spec.md'))).isFile(), true,
+    'the legacy spec stays readable in the live directory')
+  assert.equal((await stat(join(root, '.scratch', 'legacy-done', 'issues', '01-task.md'))).isFile(), true,
+    'the legacy ticket stays readable in the live directory')
+
+  const whole = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(whole.isError, false, whole.text)
+  assert.equal('archived' in whole.result.value, false, 'the status tool Workspace output has no archived section')
+  assert.deepEqual(whole.result.value.features.map(feature => feature.feature), ['ready-feature'])
+  assert.deepEqual(whole.result.value.hygiene, { count: 0 },
+    'the legacy archived over-budget spec is skipped before the sweep derives anything')
+  assert.deepEqual(whole.result.value.retro, { lastRetroAt: null, doneSince: 0 })
+
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value, { ...whole.result.value, archived: [{ feature: 'legacy-done' }] },
+    'the state route shares the projection but keeps only the name of the legacy archived feature')
+
+  const one = await callTool(ctx, agent, STATUS_TOOL, { feature: 'legacy-done' })
+  assert.equal(one.isError, false, one.text)
+  assert.equal(one.result.value.stage, 'unreviewed')
+  assert.deepEqual(one.result.value.flags, ['archived'])
+  assert.equal(one.result.value.hasSpec, true)
+  assert.deepEqual(one.result.value.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+  assert.equal(one.result.value.specBudget?.lines, 220,
+    'the explicit read still reads the legacy live spec and its size')
 })
 
 test('the read route reports a dependency cycle with the full path, not "no ready ticket"', async () => {
