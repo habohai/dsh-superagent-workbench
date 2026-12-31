@@ -1458,15 +1458,27 @@ async function findingsWorkspace(label) {
   return { workspace, events: modules.events.detectNotificationEvents(observation) }
 }
 
-test('review findings and draft tickets produce no human notification on the real Host', async () => {
+test('review findings produce one run.lifecycle findings interrupt and draft tickets produce no human decision notification on the real Host', async () => {
   const { workspace, events } = await findingsWorkspace('findings-silent')
-  assert.deepEqual(events, [],
-    'the overall-review findings and the unfinalised draft are Domain-Lead-owned')
+  assert.equal(events.length, 1,
+    'the new overall-review findings cycle is the one interrupt; the unfinalised draft adds none')
+  const [findings] = events
+  assert.equal(findings.kind, 'run.lifecycle')
+  assert.deepEqual(findings.lifecycle, { phase: 'findings', cycle: 3 },
+    'the findings interrupt is the fifth run.lifecycle phase, anchored to review cycle 3')
+  assert.equal(findings.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+  assert.equal(findings.itemKey, findings.stateVersion)
+  assert.deepEqual(findings.tickets, [],
+    'the unfinalised draft is Domain-Lead-owned and produces no human decision notification')
 
   const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
   const observed = await observer.observe(workspace, FEATURE)
-  assert.deepEqual(observed.events, [])
-  assert.deepEqual(observed.results, [])
+  assert.deepEqual(observed.events, events,
+    'the observer exposes the same single findings event with the same stable version')
+  assert.equal(observed.results.length, 1)
+  assert.deepEqual(observed.results[0].event, findings)
+  assert.equal(observed.results[0].outcome, 'suppressed',
+    'nobody is subscribed to this feature, so the interrupt is not delivered here')
 })
 
 test('a blocked ticket and draft churn produce no human notification on the real Host', async () => {
@@ -2042,6 +2054,59 @@ async function waitForLarkInvocations(logPath, count, label) {
   }
 }
 
+/**
+ * Only the `run.completed` delivery records of `lastSent`. Since
+ * feishu-human-loop/01 the same state file also records pure-progress
+ * `run.lifecycle` milestones (for example the completed milestone of a
+ * historical run seeded on boot), which are not deliveries.
+ */
+function runCompletedLastSent(lastSent) {
+  return Object.fromEntries(Object.entries(lastSent).filter(([key]) => {
+    const parsed = JSON.parse(key)
+    return Array.isArray(parsed) && parsed[3] === 'run.completed'
+  }))
+}
+
+/** Only the pending `run.completed` delivery items, never lifecycle progress. */
+function pendingRunCompleted(pending) {
+  return (pending ?? []).filter(entry => entry.eventKind === 'run.completed')
+}
+
+/**
+ * lark-cli invocations that sent a `run.completed` delivery message. Progress
+ * `run.lifecycle` messages render with their fixed `[Superagent ...]` title and
+ * are left to their own rules; deliveries carry the Domain Lead's written title.
+ */
+function deliveryInvocations(invocations) {
+  return invocations.filter(invocation => {
+    if (!invocation.args.includes('--content')) return false
+    let payload
+    try {
+      payload = JSON.parse(invocation.stdin)
+    } catch {
+      return false
+    }
+    const title = payload?.zh_cn?.title
+    return typeof title === 'string' && !title.startsWith('[Superagent ')
+  })
+}
+
+async function readDeliveryInvocations(logPath) {
+  return deliveryInvocations(await readLarkInvocationLog(logPath))
+}
+
+async function waitForDeliveryInvocations(logPath, count, label) {
+  const deadline = Date.now() + 8000
+  for (;;) {
+    const invocations = await readDeliveryInvocations(logPath)
+    if (invocations.length === count) return invocations
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}: saw ${invocations.length} run.completed delivery message(s)`)
+    }
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
 const DELIVERY_TITLE = '登录改造已完成'
 const DELIVERY_SUMMARY = '新的登录流程已经上线，旧入口仍然可用。'
 
@@ -2075,9 +2140,12 @@ test('writing the delivery summary closes a historical run.completed gap once; a
   let dlHandle
   try {
     const gap = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
-    assert.deepEqual(gap.lastSent, {}, 'the historical feature has no run.completed record')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
-      'booting a Host from the gap sends nothing on its own')
+    assert.deepEqual(runCompletedLastSent(gap.lastSent), {},
+      'the historical feature has no run.completed delivery record')
+    assert.equal(pendingRunCompleted(gap.pending).length, 0,
+      'no run.completed delivery is pending before the summary is written')
+    assert.deepEqual(await readDeliveryInvocations(fakeLark.logPath), [],
+      'booting a Host from the gap sends no run.completed delivery message')
 
     dlHandle = await secondHost.ctx.agents.create({
       sessionId: seeded.sessionId,
@@ -2104,7 +2172,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.deepEqual(first.results.map(result => result.outcome), ['sent'],
       'the existing policy sends the first delivery')
 
-    const firstInvocations = await waitForLarkInvocations(fakeLark.logPath, 1, 'the one delivery message')
+    const firstInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the one delivery message')
     assert.equal(firstInvocations[0].args.includes('+messages-send'), true)
     const firstPayload = JSON.parse(firstInvocations[0].stdin)
     assert.equal(firstPayload.zh_cn.title, DELIVERY_TITLE)
@@ -2115,7 +2183,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     ], 'the written summary plus the two fixed lines: exactly three result lines')
     assert.doesNotMatch(firstPayload.zh_cn.content[0][0].text, /demo|01-first|\.scratch\//u)
     const afterFirst = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
-    assert.deepEqual(afterFirst.lastSent, {
+    assert.deepEqual(runCompletedLastSent(afterFirst.lastSent), {
       [JSON.stringify([CHAT, seeded.workspace, FEATURE, 'run.completed'])]: 'completed:review-1',
     }, 'the delivered state version is deduped by (chat, workspace, feature, kind)')
 
@@ -2127,7 +2195,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.deepEqual(repeated.events.map(event => event.kind), ['run.completed'])
     assert.deepEqual(repeated.results.map(result => result.outcome), ['suppressed'],
       'the same summary does not produce a second message')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 1)
 
     // A new summary still carries the same review-cycle stateVersion: existing
     // dedupe keeps it at most one message per version.
@@ -2137,7 +2205,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.equal(changedSummary.events[0].stateVersion, 'completed:review-1')
     assert.deepEqual(changedSummary.results.map(result => result.outcome), ['suppressed'],
       'a new summary within the same review cycle does not bypass the state-version dedupe')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 1)
 
     // A newer overall review (cycle 2) is a new stateVersion: the next summary
     // write sends that new version exactly once.
@@ -2147,7 +2215,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     const nextCycle = await observed[3]
     assert.equal(nextCycle.events[0].stateVersion, 'completed:review-2')
     assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
-    const twoInvocations = await waitForLarkInvocations(fakeLark.logPath, 2, 'the new review-cycle delivery')
+    const twoInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 2, 'the new review-cycle delivery')
     const secondPayload = JSON.parse(twoInvocations[1].stdin)
     assert.equal(secondPayload.zh_cn.title, '登录改造与回滚都已完成')
     assert.equal(secondPayload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
@@ -2155,7 +2223,7 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     await write('登录改造与回滚都已完成', '登录改造上线，旧入口仍可用，回滚路径也验证通过。')
     await waitFor(() => observed.length === 5, 'the repeated new-cycle summary write to observe once')
     assert.deepEqual((await observed[4]).results.map(result => result.outcome), ['suppressed'])
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 2,
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 2,
       'a repeated write of the new-cycle summary does not resend either')
   } finally {
     observer.observe = rawObserve
@@ -2222,33 +2290,34 @@ test('a delivery summary written inside quiet hours waits for the morning digest
       'the write is observed, but quiet hours hold the delivery')
 
     const held = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
-    assert.equal(held.pending.length, 1)
-    assert.equal(held.pending[0].reason, 'quiet-hours')
-    assert.equal(held.pending[0].eventKind, 'run.completed')
-    assert.equal(held.pending[0].stateVersion, 'completed:review-1')
-    assert.deepEqual(held.lastSent, {}, 'nothing is marked sent while the delivery waits')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
-      'quiet hours never invoke lark-cli')
+    const heldDeliveries = pendingRunCompleted(held.pending)
+    assert.equal(heldDeliveries.length, 1, 'exactly one run.completed delivery waits in quiet hours')
+    assert.equal(heldDeliveries[0].reason, 'quiet-hours')
+    assert.equal(heldDeliveries[0].stateVersion, 'completed:review-1')
+    assert.deepEqual(runCompletedLastSent(held.lastSent), {},
+      'no run.completed delivery is marked sent while it waits')
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0,
+      'quiet hours never send the run.completed delivery through lark-cli')
 
     const policy = secondHost.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
     assert.ok(policy)
-    const beforeDigest = await policy.tick({ now: Date.parse(held.pending[0].dueAt) - 60_000 })
+    const beforeDigest = await policy.tick({ now: Date.parse(heldDeliveries[0].dueAt) - 60_000 })
     assert.equal(beforeDigest.sent.length + beforeDigest.digests.length, 0)
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0,
       'the delivery still waits before its digest time')
 
-    const morning = await policy.tick({ now: Date.parse(held.pending[0].dueAt) + 1000 })
+    const morning = await policy.tick({ now: Date.parse(heldDeliveries[0].dueAt) + 1000 })
     assert.equal(morning.sent.length, 1, 'the morning tick sends the delivery as its own message')
     assert.equal(morning.digests.length, 0, 'the delivery is not folded into a digest')
-    const invocations = await waitForLarkInvocations(fakeLark.logPath, 1, 'the morning delivery')
+    const invocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the morning delivery')
     const payload = JSON.parse(invocations[0].stdin)
     assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
     assert.equal(payload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
     const delivered = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.equal(delivered.pending.length, 0)
-    assert.deepEqual(delivered.lastSent, {
+    assert.deepEqual(runCompletedLastSent(delivered.lastSent), {
       [JSON.stringify([CHAT, seeded.workspace, FEATURE, 'run.completed'])]: 'completed:review-1',
-    })
+    }, 'the morning tick records exactly one run.completed delivery')
 
     // The same summary again after the morning digest is still the same version.
     const again = await callTool(secondHost.ctx, dlHandle.agent, 'superagent_workspace', {
@@ -2260,7 +2329,7 @@ test('a delivery summary written inside quiet hours waits for the morning digest
     assert.equal(again.isError, false, again.text)
     await waitFor(() => observed.length === 2, 'the post-digest repeated write to observe once')
     assert.deepEqual((await observed[1]).results.map(result => result.outcome), ['suppressed'])
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 1)
   } finally {
     observer.observe = rawObserve
     await dlHandle?.dispose()
