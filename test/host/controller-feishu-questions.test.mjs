@@ -35,6 +35,7 @@ const OWNER = 'ou_question_host_owner'
 const CHAT = 'oc_question_host_p2p'
 const OTHER_CHAT = 'oc_question_host_other'
 const CONTROLLER_SESSION = 'controller-feishu-question-host-controller'
+const DOMAIN_LEAD_SESSION = 'controller-feishu-question-host-domain-lead'
 const FEATURE = 'demo'
 const NOW = '2026-12-30T00:00:00.000Z'
 const QUESTION_ID = 'release-channel'
@@ -63,6 +64,7 @@ let startsFile
 let controlDir
 let adapterDispose
 let controllerHandle
+let domainLeadHandle
 let gateCount = 0
 const waitingSteps = []
 
@@ -161,6 +163,22 @@ async function questionCardSends() {
   return (await cardSends()).filter(send => send.stdin.includes(QUESTION_TEXT))
 }
 
+/** Every `lark-cli im messages patch` card update. */
+async function cardPatches() {
+  return (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'patch')
+}
+
+/** Parse the replacement card a fake patch invocation received on stdin. */
+function patchedCard(entry) {
+  const outer = JSON.parse(entry.stdin)
+  return JSON.parse(outer.content)
+}
+
+/** Every DL decision card send (tagged by the Domain Lead source line). */
+async function dlDecisionCardSends(text) {
+  return (await cardSends()).filter(send => send.stdin.includes(text))
+}
+
 /** One card's option buttons: Card 2.0 body-level buttons in element order. */
 function cardButtons(card) {
   return (card.body?.elements ?? [])
@@ -238,7 +256,7 @@ function inboundTextEvent(messageId, content, overrides = {}) {
 }
 
 /** Drive the real model-facing ask_user_question tool. */
-async function callAskUserQuestion(questions) {
+async function callAskUserQuestion(questions, handle = controllerHandle) {
   const batch = await ctx.tools.execute({
     calls: [{
       type: 'tool-call',
@@ -247,7 +265,7 @@ async function callAskUserQuestion(questions) {
       arguments: JSON.stringify({ questions }),
     }],
     signal: new AbortController().signal,
-    agent: controllerHandle.agent,
+    agent: handle.agent,
   })
   const result = batch.results[0].result
   return {
@@ -255,6 +273,24 @@ async function callAskUserQuestion(questions) {
     isError: result.isError,
     text: result.content.map(block => block.text ?? '').join(''),
   }
+}
+
+/**
+ * Create the real Domain Lead Agent lazily, after the pre-existing controller
+ * tests have run. Agent creation may start an internal model step on the
+ * scripted adapter; drain any such step so later DL tests start cleanly.
+ */
+async function ensureDomainLeadHandle() {
+  if (domainLeadHandle === undefined) {
+    domainLeadHandle = await ctx.agents.create({
+      sessionId: DOMAIN_LEAD_SESSION,
+      meta: { cwd: workspace },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+    await pause(100)
+    while (waitingSteps.length > 0) waitingSteps.shift()?.()
+  }
+  return domainLeadHandle
 }
 
 function questionPayload() {
@@ -372,6 +408,9 @@ before(async () => {
     "} else if (args.includes('+messages-send') || args.includes('+messages-reply')) {",
     "  log({ kind: 'send', args, stdin: stdin() })",
     "  process.stdout.write(JSON.stringify({ code: 0, data: { message_id: 'om_question_card_sent' } }))",
+    "} else if (args.includes('im') && args.includes('messages') && args.includes('patch')) {",
+    "  log({ kind: 'patch', args, stdin: stdin() })",
+    "  process.stdout.write(JSON.stringify({ ok: true, identity: 'bot', data: {} }))",
     "} else if (args.includes('+threads-messages-list')) {",
     "  log({ kind: 'thread-lookup', args })",
     "  process.stdout.write(JSON.stringify({ items: [] }))",
@@ -411,6 +450,7 @@ before(async () => {
     agentOptions: { provider: 'harness-fake', model: 'fake-model' },
   })
 
+
   const pluginModule = await import(pathToFileURL(join(ROOT, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({
     notify: {
@@ -440,6 +480,11 @@ after(async () => {
   }
   try {
     await controllerHandle?.dispose()
+  } catch {
+    // The Host may already be closed.
+  }
+  try {
+    await domainLeadHandle?.dispose()
   } catch {
     // The Host may already be closed.
   }
@@ -876,4 +921,331 @@ test('plan-review and approval intents present approve/reject controls and retur
   })
 
   await finishFeishuTurn()
+})
+
+/* -------------------------------------------------------------------------- */
+/* dl-human-questions/02: Domain Lead explicit decision dual-channel           */
+/* -------------------------------------------------------------------------- */
+
+test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first answer patches the Feishu card disabled', async () => {
+  const id = 'dl-decision-dsh-first'
+  const text = 'Finalise the DL DSH-first requirement?'
+  const created = []
+  let releaseDsh
+  const dshResult = new Promise((resolve) => { releaseDsh = resolve })
+  const seen = []
+  // Registered after the plugin: this is the ordinary DSH answerer that must
+  // still receive the native question while Feishu also shows the card.
+  const off = ctx.on('user-questions/request', async (request) => {
+    created.push(request)
+    return dshResult
+  })
+  try {
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Finalise the plan?',
+      options: [{ label: 'Finalise' }, { label: 'Revise' }],
+    }], await ensureDomainLeadHandle())
+
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1, 'the DL Feishu decision card')
+    const send = (await dlDecisionCardSends(text)).at(-1)
+    assert.ok(send)
+    const card = JSON.parse(send.stdin)
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.header.title.content, '[DL-DECISION] Finalise the plan?')
+    const initialTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+    assert.equal(initialTexts[0], '**From: Domain Lead (DL)**')
+    assert.equal(JSON.stringify(card).includes('The controller is waiting'), false)
+    assert.equal(JSON.stringify(card).includes('总控在等你回答'), false)
+    const buttons = cardButtons(card)
+    assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+    assert.equal(buttons[0].value.actionId, buttons[1].value.actionId)
+    assert.match(buttons[0].value.actionId, /^cq_[0-9a-f]{32}$/u)
+
+    await waitFor(() => created.length === 1, 'the ordinary DSH answerer to receive the marked DL question')
+    const request = created[0]
+    assert.equal(request.agent.session.id, DOMAIN_LEAD_SESSION)
+    assert.ok(request.signal instanceof AbortSignal)
+    const observedSignal = request.signal
+    assert.equal(observedSignal.aborted, false, 'the DSH native question stays live while Feishu also waits')
+    assert.equal((await cardPatches()).length, patchesBefore, 'no patch is sent while the same request is pending')
+
+    releaseDsh({ answers: [{ id, selected: ['Revise'] }] })
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), {
+      answers: [{ id, selected: ['Revise'] }],
+    }, 'DL receives the DSH answer')
+
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the Feishu card patch after the DSH answer')
+    const patch = (await cardPatches()).at(-1)
+    assert.ok(patch.args.includes('im') && patch.args.includes('messages') && patch.args.includes('patch'))
+    assert.equal(hostFlagValue(patch.args, '--as'), 'bot')
+    assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
+    assert.equal(hostFlagValue(patch.args, '--data'), '-')
+    assert.equal(hostFlagValue(patch.args, '--profile'), PROFILE)
+    const patched = patchedCard(patch)
+    assert.equal(patched.schema, '2.0')
+    assert.deepEqual(patched.config, { update_multi: true, width_mode: 'default' })
+    const settledButtons = cardButtons(patched)
+    assert.equal(settledButtons.every(button => button.disabled === true), true, 'every Feishu option button is disabled')
+    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
+    const settledText = JSON.stringify(patched)
+    assert.match(settledText, /Answered:\*\* Revise/u)
+    assert.match(settledText, /Answered in DSH/u)
+    assert.equal(settledText.includes('The controller'), false)
+
+    // A late / replayed click after DSH settled never wins or sends another patch.
+    const patchesAfter = (await cardPatches()).length
+    const sendsAfter = (await dlDecisionCardSends(text)).length
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[0], 'evt-dl-host-dsh-first-late'))
+    await pause(300)
+    assert.equal((await cardPatches()).length, patchesAfter, 'no second patch for a late click')
+    assert.equal((await dlDecisionCardSends(text)).length, sendsAfter, 'no second card for a late click')
+  } finally {
+    off()
+  }
+})
+
+test('real Host: a Feishu-first DL answer ends the wait, cancels the DSH waterfall and patches the card disabled', async () => {
+  const id = 'dl-decision-feishu-first'
+  const text = 'Finalise the DL Feishu-first requirement?'
+  const created = []
+  let resolveDsh
+  const lateDsh = new Promise((resolve) => { resolveDsh = resolve })
+  const off = ctx.on('user-questions/request', async (request) => {
+    created.push(request)
+    return lateDsh
+  })
+  try {
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Finalise the plan?',
+      options: [{ label: 'Finalise' }, { label: 'Revise' }],
+    }], await ensureDomainLeadHandle())
+
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1, 'the DL Feishu-first card')
+    const send = (await dlDecisionCardSends(text)).at(-1)
+    const card = JSON.parse(send.stdin)
+    const buttons = cardButtons(card)
+    await waitFor(() => created.length === 1, 'the ordinary DSH answerer to receive the native question')
+    const observedSignal = created[0].signal
+    assert.ok(observedSignal instanceof AbortSignal)
+    assert.equal(observedSignal.aborted, false)
+
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[1], 'evt-dl-host-feishu-first'))
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), {
+      answers: [{ id, selected: ['Revise'] }],
+    }, 'DL receives the Feishu answer immediately')
+    await waitFor(() => observedSignal.aborted === true, 'the DSH remote question signal to be cancelled after Feishu answered')
+
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the Feishu card patch after the Feishu answer')
+    const patch = (await cardPatches()).at(-1)
+    assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
+    const patched = patchedCard(patch)
+    const settledButtons = cardButtons(patched)
+    assert.equal(settledButtons.every(button => button.disabled === true), true)
+    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
+    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+
+    // Duplicate and replayed callbacks, then a late losing DSH answer: only
+    // the first settlement is effective and only one patch is sent.
+    const patchesAfter = (await cardPatches()).length
+    const sendsAfter = (await dlDecisionCardSends(text)).length
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[0], 'evt-dl-host-feishu-first'))
+    await appendEvent(CARD_EVENT, optionClickEvent(buttons[0], 'evt-dl-host-feishu-first-dup'))
+    await pause(300)
+    assert.equal((await cardPatches()).length, patchesAfter, 'duplicate callbacks send no second patch')
+    assert.equal((await dlDecisionCardSends(text)).length, sendsAfter, 'duplicate callbacks send no second card')
+    resolveDsh({ answers: [{ id, selected: ['Finalise'] }] })
+    await pause(200)
+    assert.equal((await cardPatches()).length, patchesAfter, 'the late DSH answer does not patch the card again')
+    const settledAgain = patchedCard((await cardPatches()).at(-1))
+    assert.deepEqual(cardButtons(settledAgain).map(button => button.text.content), ['Finalise', '✓ Revise'],
+      'the first, Feishu answer remains the recorded one')
+  } finally {
+    off()
+  }
+})
+
+test('real Host: an unmarked DL clarification stays DSH-only and never sends a Feishu card', async () => {
+  const id = 'dl-clarification'
+  const text = 'Which clarification tone should the DL use?'
+  const observed = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    observed.push(request)
+    return { answers: [{ id, selected: ['Plain'] }] }
+  })
+  try {
+    const sendsBefore = (await cardSends()).length
+    const patchesBefore = (await cardPatches()).length
+    const result = await callAskUserQuestion([{
+      id,
+      question: text,
+      header: 'Clarification',
+      options: [{ label: 'Plain' }, { label: 'Detailed' }],
+    }], await ensureDomainLeadHandle())
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['Plain'] }] })
+    assert.equal(observed.length, 1, 'the ordinary DSH answerer handled the unmarked DL question')
+    assert.equal((await cardSends()).length, sendsBefore, 'no Feishu card was sent for an ordinary DL question')
+    assert.equal((await cardPatches()).length, patchesBefore, 'no card update was sent for an ordinary DL question')
+  } finally {
+    off()
+  }
+})
+
+test('real Host: a Feishu form submit answers a multi-select DL decision and disables the patched form', async () => {
+  const id = 'dl-multi-decision'
+  const text = 'Which DL tickets should be finalised?'
+  let releaseDsh
+  const dshResult = new Promise((resolve) => { releaseDsh = resolve })
+  const observed = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    observed.push(request)
+    return dshResult
+  })
+  try {
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Select tickets',
+      multi_select: true,
+      options: [{ label: 'T1' }, { label: 'T2' }, { label: 'T3' }],
+    }], await ensureDomainLeadHandle())
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1, 'the DL multi-select card')
+    const send = (await dlDecisionCardSends(text)).at(-1)
+    const card = JSON.parse(send.stdin)
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    const { fields, submit } = formOf(card)
+    assert.deepEqual(fields.map(field => field.text.content), ['T1', 'T2', 'T3'])
+    assert.match(submit.name, /^sa_cq_submit_cq_[0-9a-f]{32}$/u)
+    await waitFor(() => observed.length === 1, 'the ordinary DSH answerer for the DL multi-select question')
+
+    await appendEvent(CARD_EVENT, {
+      type: CARD_EVENT,
+      event_id: 'evt-dl-host-form-1',
+      operator_id: OWNER,
+      chat_id: CHAT,
+      message_id: 'om_question_card_sent',
+      action_tag: 'button',
+      action_name: submit.name,
+      form_value: JSON.stringify({ qopt_0: true, qopt_2: true }),
+    })
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['T1', 'T3'] }] })
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the patched multi-select card')
+    const patched = patchedCard((await cardPatches()).at(-1))
+    const settled = formOf(patched)
+    assert.deepEqual(settled.fields.map(field => ({ checked: field.checked, disabled: field.disabled })), [
+      { checked: true, disabled: true },
+      { checked: false, disabled: true },
+      { checked: true, disabled: true },
+    ])
+    assert.equal(settled.submit.disabled, true)
+    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+
+    // Duplicate submit replay changes nothing, and late DSH resolution loses.
+    const patchesAfter = (await cardPatches()).length
+    await appendEvent(CARD_EVENT, {
+      type: CARD_EVENT,
+      event_id: 'evt-dl-host-form-1',
+      operator_id: OWNER,
+      chat_id: CHAT,
+      message_id: 'om_question_card_sent',
+      action_tag: 'button',
+      action_name: submit.name,
+      form_value: JSON.stringify({ qopt_1: true }),
+    })
+    await pause(300)
+    assert.equal((await cardPatches()).length, patchesAfter)
+    releaseDsh({ answers: [{ id, selected: ['T2'] }] })
+    await pause(200)
+    assert.equal((await cardPatches()).length, patchesAfter)
+    assert.deepEqual(formOf(patchedCard((await cardPatches()).at(-1))).fields.map(field => field.checked), [true, false, true])
+  } finally {
+    off()
+  }
+})
+
+test('real Host: bound p2p text answers an optionless DL decision as custom, then is owned and never injected as a human message', async () => {
+  const id = 'dl-custom-decision'
+  const text = 'Why should the DL keep this scope?'
+  const customText = 'Keep the public API stable for the first release.'
+  let releaseDsh
+  const dshResult = new Promise((resolve) => { releaseDsh = resolve })
+  const observed = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    observed.push(request)
+    return dshResult
+  })
+  try {
+    const sendsBefore = (await dlDecisionCardSends(text)).length
+    const patchesBefore = (await cardPatches()).length
+    const messagesBefore = await controllerHumanMessageTexts()
+    const asked = callAskUserQuestion([{
+      id,
+      question: text,
+      header: '[DL-DECISION] Explain the scope',
+      options: [],
+    }], await ensureDomainLeadHandle())
+    await waitFor(async () => (await dlDecisionCardSends(text)).length === sendsBefore + 1, 'the optionless DL card')
+    const send = (await dlDecisionCardSends(text)).at(-1)
+    const card = JSON.parse(send.stdin)
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(cardButtons(card).length, 0, 'an optionless decision has no answer buttons')
+    assert.equal(JSON.stringify(card).includes('From: Domain Lead (DL)'), true)
+    await waitFor(() => observed.length === 1, 'the ordinary DSH answerer for the optionless DL question')
+    const observedSignal = observed[0].signal
+    assert.ok(observedSignal instanceof AbortSignal)
+
+    await appendEvent(INBOUND_EVENT, inboundTextEvent('om_dl_custom_answer_1', customText))
+    const result = await asked
+    assert.equal(result.isError, false, `ask_user_question failed: ${result.text}`)
+    assert.deepEqual(JSON.parse(result.text), {
+      answers: [{ id, selected: [], custom: customText }],
+    }, 'the DL tool receives the Feishu custom text')
+    await waitFor(() => observedSignal.aborted === true, 'the DSH native question to be cancelled after the Feishu text answer')
+    await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the patched custom-answer card')
+    const patched = patchedCard((await cardPatches()).at(-1))
+    assert.equal(cardButtons(patched).length, 0)
+    assert.match(JSON.stringify(patched), new RegExp(`Answered:\\*\\* ${customText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u'))
+    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+
+    const ledgerPath = join(dataDir, 'controller-feishu-inbound.json')
+    await waitFor(async () => {
+      try {
+        const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+        return ledger.messages?.om_dl_custom_answer_1?.state === 'handled'
+      } catch {
+        return false
+      }
+    }, 'the custom-answer message to settle as handled')
+    const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+    assert.equal(ledger.messages.om_dl_custom_answer_1.state, 'handled')
+    assert.equal(ledger.messages.om_dl_custom_answer_1.requestId, undefined,
+      'a handled DL custom answer gets no ordinary prompt request')
+    await pause(150)
+    assert.deepEqual(await controllerHumanMessageTexts(), messagesBefore,
+      'the DL custom answer is not injected as an ordinary human message')
+    releaseDsh({ answers: [{ id, selected: ['Too late'] }] })
+    await pause(200)
+    assert.equal((await cardPatches()).length, patchesBefore + 1, 'the late DSH answer does not patch again')
+  } finally {
+    off()
+  }
 })
