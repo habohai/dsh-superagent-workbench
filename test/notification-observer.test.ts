@@ -897,9 +897,50 @@ test('review findings send one immediate button-less interrupt and drafts still 
     assert.match(message.text, /separate decision card with the context will follow/u)
     assert.doesNotMatch(message.text, /\[Superagent|`review-findings`|`findings`/u,
       'no old prefix and no raw findings token appears in the human post')
-    assert.equal(message.text.includes('"tag"'), false, 'plain Markdown, never a card')
+    assert.equal(message.text.includes('"tag"'), false, 'the text fallback is plain Markdown, never card JSON')
     assert.equal(message.text.includes('"behaviors"'), false, 'no button callbacks')
-    assert.equal(message.card, undefined, 'the findings interrupt carries no interactive card')
+
+    const card = message.card as {
+      schema?: string
+      config?: Record<string, unknown>
+      header?: { template?: string; title?: { tag?: string; content?: string } }
+      body?: {
+        padding?: string
+        elements?: Array<{
+          tag?: string
+          content?: string
+          expanded?: boolean
+          elements?: Array<{ tag?: string; content?: string }>
+        }>
+      }
+    } | undefined
+    assert.notEqual(card, undefined, 'the findings interrupt travels as a button-less display card')
+    assert.equal(card?.schema, '2.0', 'the findings display card is Card 2.0')
+    assert.deepEqual(card?.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card?.header?.template, 'orange', 'interrupt cards use the reminder colour')
+    assert.deepEqual(card?.header?.title, {
+      tag: 'plain_text',
+      content: 'The overall review still has issues to address',
+    }, 'the card header uses the new human-readable findings title')
+    const elements = card?.body?.elements ?? []
+    const main = elements[0]
+    assert.equal(main?.tag, 'markdown')
+    assert.equal(main?.content, [
+      '**What happened:** The overall review (cycle 3) found issues that still need to be addressed, so this work cannot be delivered yet.',
+      '**Next:** The Domain Lead is looking into these review issues first (editing or adding tickets, or arranging the rework); if your decision is needed, a separate decision card with the context will follow.',
+      '**Do you need to do anything:** Nothing is needed from you right now; if your decision is needed, a separate decision card with the context will follow.',
+    ].join('\n'), 'the card body is the new human-readable What happened / Next / Do you need to do anything structure')
+    assert.doesNotMatch(main?.content ?? '', /overall review findings|recorded findings|`review-findings`|`findings`/u,
+      'the old wording and raw findings token never reach the card body')
+    const panel = elements[1]
+    assert.equal(panel?.tag, 'collapsible_panel', 'raw facts live only in the technical-details panel')
+    assert.equal(panel?.expanded, false, 'the technical details stay collapsed by default')
+    assert.match(JSON.stringify(panel), /Requirement identifier: `demo`/u)
+    const serialized = JSON.stringify(card)
+    for (const forbidden of ['"tag":"button"', '"type":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"value"']) {
+      assert.equal(serialized.includes(forbidden), false,
+        `the findings display card carries no button, action or action value: ${forbidden}`)
+    }
     assert.equal((await h.store.read()).pending.length, 0, 'an interrupt never enters the coalescing window')
 
     const ticked = await h.tick(NOW + 10 * MINUTE)

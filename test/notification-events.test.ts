@@ -349,10 +349,13 @@ test('a new overall-review findings conclusion is one immediate run.lifecycle in
   assert.equal(event.lifecycle?.detail, undefined)
 
   const text = renderNotification(event, 'en')
-  assert.match(text, /overall review findings/u)
-  assert.match(text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
-  assert.match(text, /Domain Lead is handling it/u)
-  assert.match(text, /separate decision card with the context will follow/u)
+  assert.match(text, /^## The overall review still has issues to address$/mu,
+    'the findings notice leads with its event-first human title')
+  assert.match(text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
+  assert.match(text, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
+  assert.match(text, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now; if your decision is needed, a separate decision card with the context will follow\.$/mu)
+  assert.doesNotMatch(text, /overall review findings|recorded findings|Domain Lead is handling it|`review-findings`|`findings`/u,
+    'the old findings wording and raw phase tokens never reach the human message')
   assert.equal(text.includes('"tag"'), false)
 })
 
@@ -459,11 +462,20 @@ test('findings and another run stop in one observation are one interrupt that na
       `run-lifecycle:review:findings:cycle-3:stop:grant:grant-run-1:${status}`,
       'the version also anchors the run stop so another stop is never deduped away by the findings cycle')
     const text = renderNotification(event, 'en')
-    assert.match(text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
-    assert.match(text, /run also stopped for another reason \(reason: `no-progressable-work`\)/u)
+    assert.match(text, /^## The overall review still has issues to address$/mu,
+      `${status}: one human findings title for the merged interrupt`)
+    assert.match(text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\. There is no work that can move forward right now; it is waiting for other work to finish or for a free slot\.$/mu,
+      `${status}: the same notice names both the findings and the run stop in plain sentences`)
+    assert.match(text, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
+    assert.match(text, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
+    assert.doesNotMatch(text, /overall review findings|recorded findings|run also stopped for another reason|`no-progressable-work`/u,
+      `${status}: no old wording or raw stop reason leaks into the human message`)
     const zh = renderNotification(event, 'zh')
-    assert.match(zh, /结论为 findings/u)
-    assert.match(zh, /run 也已经停住（原因：`no-progressable-work`）/u)
+    assert.match(zh, /^## 整体评审还有问题待处理$/mu)
+    assert.match(zh, /^\*\*发生了什么：\*\* 整体评审（第 3 轮）发现还有一些问题需要处理，所以这次工作还不能交付。另外，目前没有可以继续推进的工作，正在等待其他工作完成或资源空出来。$/mu)
+    assert.match(zh, /^\*\*接下来：\*\* 领域主责会先处理这些发现的问题/mu)
+    assert.match(zh, /^\*\*需要你操作吗：\*\* 暂时不需要你操作；/mu)
+    assert.doesNotMatch(zh, /结论为 findings|run 也已经停住|`no-progressable-work`/u)
   }
 })
 
@@ -1360,7 +1372,14 @@ test('a terminal stop with neither stopReason nor stopMessage still yields a rea
   assert.equal(events.length, 1)
   assert.deepEqual(events[0]!.lifecycle, { phase: 'stopped' })
   const text = renderNotification(events[0]!, 'en')
-  assert.match(text, /the run for feature `demo` stopped/u)
+  assert.match(text, /^## This work has paused for now$/mu,
+    'a generic human title, never the feature slug')
+  assert.match(text, /^\*\*What happened:\*\* This work has paused for now; the exact cause is still being checked\.$/mu,
+    'without a stop reason or message the notice uses the generic pause explanation')
+  assert.match(text, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
+  assert.match(text, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
+  assert.doesNotMatch(text, /the run for feature `demo` stopped|stopped for another reason/u,
+    'the old raw stop description never appears in the human message')
 })
 
 
