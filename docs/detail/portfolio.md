@@ -243,3 +243,14 @@
 
 1. **补声明。** `RUN_SCHEDULABILITY_SCHEMA` 新增可选 `dependency`：必填 `state`（枚举 `FEATURE_DEPENDENCY_STATES`），可选 `providers[]`（`feature` / `done` / `total` 必填，`archived` / `reviewed` 可选）、`path`（字符串数组）、`ref`（字符串）与 `waitingOn`（`kind` / `ref` 必填）；每层对象保持 `additionalProperties: false`，与 `PORTFOLIO_DEPENDENCY_STATUS_SCHEMA` 描述同一个 `FeatureDependencyStatus`。
 2. **回归。** `test/workspace-run-tools.test.ts` 捕获注册的 `superagent_run` 工具定义，把真实 `status` 输出交给其 output schema：覆盖 `dependency-waiting`、`satisfied`（含 archived / reviewed provider）、`cycle` 完整 `path`、`unresolved` / `cross-workspace` 的 `ref`、无依赖判定仍通过，以及未声明字段与缺必填字段被拒；修复前带 `dependency` 的真实载荷以 `schedulability.dependency is not a declared property` 校验失败。两处 status 输出 schema 至此都声明了可选的 `schedulability.dependency`。
+
+#### 决策记录：Portfolio 默认读取与修复请求视图只覆盖活跃 feature（archived-read-isolation/02）
+
+总控的默认全量读取现在先按归档 marker 判断：只有 `.scratch/<feature>` 目录仍存在且不带 `.archive.json` 的 feature 才参与这些读取，检查发生在任何票、spec、run 或修复投影之前。本次只改读取视图，归档数据、修复台账、批次与调度语义均不变。
+
+1. **默认 feature 枚举。** `listFeatureDirectories` 在查看 `issues/` 之前先调用 `isFeatureArchived`，因此默认 `superagent_portfolio status` 行、`runRequirement` 的规划需求行与 `allReady: true` 批次都不再为归档 feature 加载票或 run 状态。只在原目录留下 marker、spec 与票仍可读的 legacy 归档，和已冷存的现代归档一样跳过。显式 `status` 带 `feature=<name>` 仍绕过该枚举，两种归档都能按名读取；`runRequirement` 点名归档 feature 时不再把它列为可运行需求。
+2. **活跃 feature 判定。** `isActiveFeatureDirectory(workspaceRoot, feature)` 是共享的只读判定：feature 目录必须仍是目录且 `isFeatureArchived` 为 false。目录已删除的 feature 不活跃；该判定不写、不移、不删任何内容。
+3. **need_you 审批行。** `needYou` 只为 feature 通过 `isActiveFeatureDirectory` 的 open major 修复请求派生审批行。已归档或已删除 feature 的记录仍保留在台账中，但不再产生派生行；活跃 feature 的行保持原样。
+4. **`repair_requests` action。** 在原有 `workspace` / `requestStatus` 选择之后，`selectActiveRepairRequests` 过滤掉 feature 已归档或目录已删除的记录。两个过滤器的语义与最新优先顺序不变；台账文件不被改写或裁剪。
+5. **未变的 dispatch 读取。** `dispatch_options` 沿用同一 marker 检查，既有的归档跳过与无法解析短标识的拒绝行为不变；显式按名 status 读取、归档与恢复流程均未改动。
+6. **测试。** `test/portfolio-controller.test.ts` 覆盖活跃、legacy marker-only、冷存归档与已删除目录在默认 status、规划清单、`allReady`、显式 status 与 `need_you` 下的行为；`test/portfolio-controller-tools.test.ts` 覆盖 `repair_requests` action 与活跃过滤；`test/host/portfolio-repair.test.mjs` 与 `test/host/portfolio-batch.test.mjs` 在真实 Host 上覆盖读取、台账字节不变与 `allReady` 的归档形态。

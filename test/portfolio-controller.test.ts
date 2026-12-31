@@ -936,3 +936,325 @@ test('the authorization-card handoff entry reports not-delivered for an unknown 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+async function seedArchiveReadFixture(): Promise<{
+  root: string
+  realRoot: string
+  marker: string
+}> {
+  const root = await mkdtemp(join(tmpdir(), 'portfolio-controller-archive-reads-'))
+  const marker = `${JSON.stringify({ archivedAt: '2026-12-19T10:00:00.000Z', archivedBy: 'planning-session' })}\n`
+  // Active feature: live spec and tickets, no marker.
+  for (const feature of ['active', 'legacy-archived', 'cold-archived']) {
+    await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+    await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+    await writeFile(join(root, '.scratch', feature, 'issues', '01.md'), `# ${feature} ticket\n`, 'utf8')
+  }
+  // Legacy marker-only archive: the marker sits next to still-readable spec and tickets.
+  await writeFile(join(root, '.scratch', 'legacy-archived', '.archive.json'), marker, 'utf8')
+  // Modern compacted archive: spec and tickets moved to cold storage, marker stays live.
+  const coldArchive = join(root, '.scratch', 'archive', 'cold-archived')
+  await mkdir(coldArchive, { recursive: true })
+  const { rename } = await import('node:fs/promises')
+  await rename(
+    join(root, '.scratch', 'cold-archived', 'issues'),
+    join(coldArchive, 'issues'),
+  )
+  await rename(
+    join(root, '.scratch', 'cold-archived', 'spec.md'),
+    join(coldArchive, 'spec.md'),
+  )
+  await writeFile(join(root, '.scratch', 'cold-archived', '.archive.json'), marker, 'utf8')
+  return { root, realRoot: await realpath(root), marker }
+}
+
+test('default portfolio status skips archived features before run reads while explicit feature reads stay available', async () => {
+  const fixture = await seedArchiveReadFixture()
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    const controller = { id: 'archive-status-controller' } as unknown as Agent
+    portfolioControllerScopes.set(String(controller.id))
+    const statusCalls: string[] = []
+    const operations = createPortfolioControllerOperations({} as Context, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: fixture.realRoot,
+              title: 'Archive Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+            }],
+          }
+        },
+      } as never,
+      tasks: {} as never,
+      runs: {
+        async status(input: { workspace: string; feature: string }) {
+          statusCalls.push(input.feature)
+          return {
+            workspace: input.workspace,
+            feature: input.feature,
+            taskSummaries: [],
+            ready: [],
+            running: [],
+            review: [],
+            unfinished: [],
+            runTriggers: [],
+            schedulability: {
+              feature: input.feature,
+              schedulable: true,
+              reason: 'runnable',
+              nextStep: 'dispatch',
+            },
+            message: `Feature ${input.feature} status.`,
+          }
+        },
+      } as never,
+    })
+
+    const status = await operations.status({ agent: controller })
+    assert.deepEqual(status.runs.map(row => row.feature), ['active'])
+    assert.deepEqual(statusCalls, ['active'], 'archived features never reach run status')
+
+    statusCalls.length = 0
+    const legacy = await operations.status({ agent: controller, feature: 'legacy-archived' })
+    assert.deepEqual(legacy.runs.map(row => row.feature), ['legacy-archived'])
+    assert.deepEqual(statusCalls, ['legacy-archived'], 'explicit status reads keep covering a legacy archive')
+
+    statusCalls.length = 0
+    const cold = await operations.status({ agent: controller, feature: 'cold-archived' })
+    assert.deepEqual(cold.runs.map(row => row.feature), ['cold-archived'])
+    assert.deepEqual(statusCalls, ['cold-archived'], 'explicit status reads keep covering a compacted archive')
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('runRequirement planning skips archived features and refuses an explicit archived request', async () => {
+  const fixture = await seedArchiveReadFixture()
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    const domainLead = {
+      id: 'archive-planning-domain-lead',
+      session: { header: { id: 'archive-planning-domain-lead' } },
+    } as unknown as Agent
+    const readinessCalls: string[] = []
+    const stateCalls: string[] = []
+    const operations = createPortfolioControllerOperations({} as Context, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: fixture.realRoot,
+              title: 'Archive Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+              planningSessionId: String(domainLead.id),
+            }],
+          }
+        },
+      } as never,
+      tasks: {
+        async readiness(input: { workspace: string; feature: string }) {
+          readinessCalls.push(input.feature)
+          return {
+            workspace: input.workspace,
+            feature: input.feature,
+            tasks: [],
+            ready: [`${input.feature}/01`],
+            ineligible: [],
+          }
+        },
+      } as never,
+      runs: {} as never,
+      featureStates: {
+        async feature(input: { feature: string }) {
+          stateCalls.push(input.feature)
+          return {
+            feature: input.feature,
+            hasSpec: true,
+            stage: 'ready',
+            flags: [],
+            counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+          }
+        },
+      } as never,
+      // No controller Session can be created from this stub, so the active pair
+      // is only listed by the planning read: it fails later at handoff creation.
+      store: {
+        async read() { return {} },
+        async run() { throw new Error('no controller Session in this unit fixture') },
+      } as never,
+    })
+
+    for (const archived of ['legacy-archived', 'cold-archived']) {
+      await assert.rejects(
+        operations.runRequirement({ agent: domainLead, feature: archived }),
+        (error: { code?: string }) => error.code === 'requirement-not-found',
+        `${archived} is not listed as a runnable requirement`,
+      )
+    }
+    assert.deepEqual([...new Set(readinessCalls)], ['active'], 'archived features never load their tickets')
+    assert.deepEqual([...new Set(stateCalls)], ['active'], 'archived features never load a feature-state projection')
+    readinessCalls.length = 0
+    stateCalls.length = 0
+
+    await assert.rejects(
+      operations.runRequirement({ agent: domainLead, feature: 'active' }),
+      (error: { code?: string }) => error.code === 'requirement-handoff-failed',
+      'the active feature is listed and fails only when the controller Session cannot be created',
+    )
+    assert.deepEqual(readinessCalls, ['active'])
+    assert.deepEqual(stateCalls, ['active'])
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('allReady batches only active features and never archived ones', async () => {
+  const fixture = await seedArchiveReadFixture()
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    const controller = { id: 'archive-allready-controller' } as unknown as Agent
+    portfolioControllerScopes.set(String(controller.id))
+    const readinessCalls: string[] = []
+    let batchState = { version: 1 as const, batches: {}, sessions: {} }
+    const batches = {
+      async read() { return structuredClone(batchState) },
+      async run<T>(mutate: (state: typeof batchState) => Promise<T> | T): Promise<T> {
+        const draft = structuredClone(batchState)
+        const result = await mutate(draft)
+        batchState = draft
+        return result
+      },
+    }
+    const ctx = {
+      sessionQuery: {
+        async readSession() {
+          return {
+            events: [{
+              type: 'user/message',
+              seq: 7,
+              data: {
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: '/workspace-dispatch all ready' }],
+              },
+            }],
+          }
+        },
+      },
+    } as unknown as Context
+    const operations = createPortfolioControllerOperations(ctx, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: fixture.realRoot,
+              title: 'Archive Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+            }],
+          }
+        },
+      } as never,
+      tasks: {
+        async readiness(input: { workspace: string; feature: string }) {
+          readinessCalls.push(input.feature)
+          return {
+            workspace: input.workspace,
+            feature: input.feature,
+            tasks: [],
+            ready: [`${input.feature}/01`],
+            ineligible: [],
+          }
+        },
+      } as never,
+      runs: {} as never,
+      batches: batches as never,
+    })
+
+    const authorized = await operations.authorizeBatch({ agent: controller, allReady: true })
+    assert.equal(authorized.batch.allReady, true)
+    assert.deepEqual(
+      authorized.batch.items.map(item => item.feature),
+      ['active'],
+      'the allReady batch names neither a legacy nor a compacted archived feature',
+    )
+    assert.deepEqual(readinessCalls, ['active'], 'archived features never load their tickets for allReady')
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('need_you surfaces open major repair requests only for existing, unarchived features', async () => {
+  const fixture = await seedArchiveReadFixture()
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    const controller = { id: 'archive-need-you-controller' } as unknown as Agent
+    portfolioControllerScopes.set(String(controller.id))
+    const request = (feature: string, id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      workspace: fixture.realRoot,
+      feature,
+      task: `${feature}/01`,
+      kind: 'ticket',
+      risk: 'major',
+      status: 'open',
+      phenomenon: `Phenomenon for ${feature}`,
+      ...extra,
+    })
+    const majorRequests = [
+      request('active', 'repair-active'),
+      request('legacy-archived', 'repair-legacy'),
+      request('cold-archived', 'repair-cold'),
+      request('deleted-feature', 'repair-deleted'),
+      request('active', 'repair-active-routine', { task: 'active/02', risk: 'routine' }),
+      request('active', 'repair-active-settled', { task: 'active/03', status: 'accepted' }),
+    ]
+    const ledger = {
+      version: 1 as const,
+      requests: Object.fromEntries(majorRequests.map(row => [row.id, row])),
+    }
+    const ledgerBefore = JSON.stringify(ledger)
+    const operations = createPortfolioControllerOperations({} as Context, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: fixture.realRoot,
+              title: 'Archive Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+            }],
+          }
+        },
+      } as never,
+      tasks: {
+        async needYou() { return { tasks: [], warnings: [] } },
+      } as never,
+      runs: {} as never,
+      repairRequests: { async read() { return ledger } } as never,
+    })
+
+    const result = await operations.needYou({ agent: controller, workspace: fixture.realRoot })
+    const approvalRows = result.tasks.filter(row => row.source === 'repair-request')
+    assert.deepEqual(approvalRows.map(row => row.id), ['repair-active'])
+    assert.equal(approvalRows[0]?.execution, 'needs-approval')
+    assert.equal(approvalRows[0]?.approvalRequired, true)
+    assert.match(result.message, /1 open major repair request/u)
+    assert.equal(JSON.stringify(ledger), ledgerBefore, 'reading need_you never rewrites the ledger history')
+    assert.equal(Object.keys(ledger.requests).length, majorRequests.length,
+      'archived and deleted feature records remain in the ledger')
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})

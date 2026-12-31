@@ -14,6 +14,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
   PORTFOLIO_CONTROLLER_ACTIONS,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  isActiveFeatureDirectory,
   isPortfolioControllerSession,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
@@ -58,6 +59,26 @@ export function selectRepairLedgerRequests(
     .sort((left, right) => (
       right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id)
     ))
+}
+
+/**
+ * Narrow ledger rows to requests of existing, unarchived features.
+ *
+ * The repair-request ledger is durable history and is never rewritten here:
+ * this filters only the read view, so a request whose feature was archived or
+ * whose feature directory was deleted stays in the ledger but is no longer
+ * returned by the default `repair_requests` action.
+ * @param requests - already selected ledger rows.
+ * @returns the rows whose feature directory exists and carries no archive marker.
+ */
+export async function selectActiveRepairRequests(
+  requests: readonly RepairRequest[],
+): Promise<RepairRequest[]> {
+  const active: RepairRequest[] = []
+  for (const request of requests) {
+    if (await isActiveFeatureDirectory(request.workspace, request.feature)) active.push(request)
+  }
+  return active
 }
 
 /** Readable one-line summary of the ledger rows returned by the read action. */
@@ -812,10 +833,13 @@ export function registerPortfolioControllerTools(
           )
         }
         const state = await ledgerStore.read()
-        const requests = selectRepairLedgerRequests(Object.values(state.requests), {
+        const selected = selectRepairLedgerRequests(Object.values(state.requests), {
           ...(args.workspace === undefined ? {} : { workspace: args.workspace }),
           ...(args.requestStatus === undefined ? {} : { status: args.requestStatus }),
         })
+        // Only requests of existing, unarchived features enter the default
+        // read view; the ledger itself is left untouched.
+        const requests = await selectActiveRepairRequests(selected)
         return {
           action: PORTFOLIO_REPAIR_LEDGER_ACTION,
           message: repairRequestLedgerSummary(requests),
