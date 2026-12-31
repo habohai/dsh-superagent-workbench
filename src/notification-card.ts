@@ -753,8 +753,12 @@ export interface LarkCliCardUpdateInput {
   card: FeishuCardJson
   /**
    * Optional target chat id of the card. When present it must be in the
-   * configured `chatAllowlist`. When absent the update is still fail closed:
-   * an empty allowlist refuses every update, exactly like sending a card.
+   * configured `chatAllowlist`. When absent the updater first resolves the
+   * real chat of `messageId` through the read-only `lark-cli im
+   * +messages-mget` lookup and only patches when that chat is in the
+   * allowlist; a lookup that fails or is unreadable refuses with
+   * `chat-not-allowed`. An empty allowlist refuses every update before any
+   * lark-cli call, exactly like sending a card.
    */
   chatId?: string
 }
@@ -1014,6 +1018,14 @@ export class LarkCliInteractiveCardTransport implements NotifyTransport {
    * call lark-cli (fail closed). Every failure is a readable value, never an
    * exception; this is independent of the existing callback-token card update
    * path (`createLarkCliCardUpdater`), which is unchanged.
+   *
+   * The allowlist is enforced for the message being patched on every call.
+   * With an explicit `chatId` that chat is the guard; without one the updater
+   * resolves the message's real chat first through the read-only `im
+   * +messages-mget` lookup (same command / profile / cwd / env / timeout) and
+   * refuses with `chat-not-allowed` unless that chat is in the allowlist. A
+   * missing, failed, soft-failing or unreadable lookup proves nothing and
+   * never reaches `im messages patch`.
    * @param input - message id, replacement card and optional chat guard.
    * @returns the update outcome.
    */
@@ -1056,6 +1068,31 @@ export class LarkCliInteractiveCardTransport implements NotifyTransport {
         detail: 'the Host has no subprocess service (ctx.subprocess), so lark-cli cannot be called',
       }
     }
+    if (input.chatId === undefined) {
+      // No caller-supplied chat guard: prove the real chat of the target
+      // message from the read-only lookup before any patch can be spawned.
+      const resolved = await this.resolveMessageChatId(messageId)
+      if (!resolved.ok) {
+        return {
+          updated: false,
+          code: 'chat-not-allowed',
+          detail: clip(
+            `the chat of message ${messageId} could not be proven to be in notify.larkCli.chatAllowlist `
+            + `(${resolved.reason}); refusing to patch (fail closed)`,
+          ),
+        }
+      }
+      if (!this.chatAllowlist.has(resolved.chatId)) {
+        return {
+          updated: false,
+          code: 'chat-not-allowed',
+          detail: clip(
+            `message ${messageId} belongs to chat ${resolved.chatId}, which is not in notify.larkCli.chatAllowlist; `
+            + 'refusing to patch (fail closed)',
+          ),
+        }
+      }
+    }
     const outcome = await invokeLarkCli({
       subprocess: this.subprocess,
       argv: this.commandArgs(
@@ -1088,6 +1125,45 @@ export class LarkCliInteractiveCardTransport implements NotifyTransport {
 
   private commandArgs(...args: string[]): string[] {
     return [this.command, ...(this.profile === '' ? [] : ['--profile', this.profile]), ...args]
+  }
+
+  /**
+   * Resolve the real chat id of one message through the read-only `lark-cli
+   * im +messages-mget` lookup, with the same command / profile / cwd / env /
+   * timeout as `send` and `updateCard`. Every failure is a value: a missing
+   * subprocess, a failed or timed-out command, a soft `ok:false` envelope and
+   * output that names no matching message never throw and never yield a chat,
+   * so the caller stays fail closed.
+   */
+  private async resolveMessageChatId(
+    messageId: string,
+  ): Promise<{ ok: true; chatId: string } | { ok: false; reason: string }> {
+    if (this.subprocess === undefined) return { ok: false, reason: 'no subprocess service (ctx.subprocess)' }
+    const outcome = await invokeLarkCli({
+      subprocess: this.subprocess,
+      argv: this.commandArgs(
+        'im',
+        '+messages-mget',
+        '--as',
+        'bot',
+        '--message-ids',
+        messageId,
+        '--no-reactions',
+        '--format',
+        'json',
+      ),
+      cwd: this.cwd,
+      env: this.env,
+      timeoutMs: this.timeoutMs,
+    })
+    if (!outcome.ok) {
+      return { ok: false, reason: outcome.detail ?? outcome.code ?? 'the message lookup failed' }
+    }
+    const chatId = larkCliMessageChatId(outcome.stdout, messageId)
+    if (chatId === undefined) {
+      return { ok: false, reason: 'the message lookup named no readable chat for the target message' }
+    }
+    return { ok: true, chatId }
   }
 
   private async resolveThreadMessage(threadId: string): Promise<string | undefined> {
@@ -1134,6 +1210,9 @@ export function createLarkCliInteractiveCardTransport(
  * the same lark-cli options as the interactive-card transport: same command,
  * profile, cwd, env, timeout and fail-closed chat allowlist. It never throws;
  * callers get `{ updated: true }` or a readable `{ updated: false, ... }`.
+ * The allowlist is checked against the real target on every call: an explicit
+ * `chatId` is the guard, and without it the message's chat is resolved through
+ * the read-only `im +messages-mget` lookup before any patch is spawned.
  * @param options - subprocess service, command/profile, allowlist and timeout.
  * @returns an updater accepting `{ messageId, card }` (and an optional `chatId`).
  */
@@ -1228,6 +1307,65 @@ function findSentMessageId(value: unknown, depth: number): string | undefined {
       const id = findSentMessageId(record[key], depth + 1)
       if (id !== undefined) return id
     }
+  }
+  return undefined
+}
+
+/**
+ * Extract the real chat id of one message from lark-cli `im +messages-mget`
+ * JSON output.
+ *
+ * The CLI prints an envelope like
+ * `{ "ok": true, "identity": "bot", "data": { "messages": [{ "message_id": "om_…", "chat_id": "oc_…", … }] } }`.
+ * The parser tolerates a top-level array, `messages` / `items` lists (also
+ * under `data` / `result` / `response` / `payload`) and log lines before the
+ * JSON document. Only a record whose `message_id` (or `messageId`) equals the
+ * requested id proves anything: if no such record names a chat, or if matching
+ * records disagree on the chat, the result is `undefined` so the updater fails
+ * closed. An explicit `ok: false` envelope proves nothing either.
+ * @param stdout - captured stdout of `lark-cli im +messages-mget`.
+ * @param messageId - the exact message id whose chat is being resolved.
+ * @returns the trimmed chat id of that message, when uniquely readable.
+ */
+export function larkCliMessageChatId(stdout: string, messageId: string): string | undefined {
+  const target = messageId.trim()
+  if (target === '') return undefined
+  const parsed = parseLarkCliJson(stdout)
+  if (parsed === undefined) return undefined
+  if (isRecord(parsed) && parsed.ok === false) return undefined
+  const chatIds = new Set<string>()
+  for (const record of collectMessageRecords(parsed, 0)) {
+    const id = recordString(record, ['message_id', 'messageId'])
+    if (id !== target) continue
+    const chatId = recordString(record, ['chat_id', 'chatId'])
+    if (chatId !== undefined) chatIds.add(chatId)
+  }
+  if (chatIds.size !== 1) return undefined
+  return chatIds.values().next().value as string
+}
+
+function collectMessageRecords(value: unknown, depth: number): Record<string, unknown>[] {
+  if (depth > 6 || value === null || typeof value !== 'object') return []
+  if (Array.isArray(value)) {
+    const records: Record<string, unknown>[] = []
+    for (const item of value) {
+      if (isRecord(item)) records.push(item)
+      else records.push(...collectMessageRecords(item, depth + 1))
+    }
+    return records
+  }
+  const record = value as Record<string, unknown>
+  const records: Record<string, unknown>[] = []
+  for (const key of ['messages', 'items', 'data', 'result', 'response', 'payload', 'message']) {
+    if (record[key] !== undefined) records.push(...collectMessageRecords(record[key], depth + 1))
+  }
+  return records
+}
+
+function recordString(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const candidate = record[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
   }
   return undefined
 }
