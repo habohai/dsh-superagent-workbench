@@ -6,6 +6,9 @@ import { test } from 'node:test'
 import {
   AUTHORIZATION_DECISION_SOURCE_KIND,
   AUTHORIZATION_DECISION_TASK,
+  AUTHORIZATION_FEATURE_LIMIT,
+  AUTHORIZATION_LISTED_WORK_LIMIT,
+  AUTHORIZATION_WORK_TITLE_LIMIT,
   HUMAN_DECISION_CONVERSATION_KIND,
   HUMAN_DECISION_LINE_LIMIT,
   HUMAN_DECISION_TOPIC_LIMIT,
@@ -502,6 +505,17 @@ test('a mutation that changes nothing never rewrites the ledger', async () => {
 /* The authorization source (human-friendly-notifications/05)                  */
 /* -------------------------------------------------------------------------- */
 
+/** The concrete ready work of the fixture feature: id for scope, title for the card. */
+const READY_TWO = [
+  { id: 'demo/01-first', title: '修复登录超时' },
+  { id: 'demo/02-second', title: '补齐回归测试' },
+] as const
+
+const READY_TWO_EN = [
+  { id: 'demo/01-first', title: 'Fix the login timeout' },
+  { id: 'demo/02-second', title: 'Add the regression tests' },
+] as const
+
 /** Every character string a person would read in one request. */
 function readableLines(request: {
   title: string
@@ -514,13 +528,19 @@ function readableLines(request: {
     .join('\n')
 }
 
-test('the system-written authorization request is one title plus four lines and leaks no internal name', () => {
+/** A ready-work title as one display string cut to at most `limit` characters. */
+function clipTitle(value: string, limit: number): string {
+  const characters = Array.from(value)
+  return characters.length <= limit ? value : `${characters.slice(0, limit - 1).join('')}…`
+}
+
+test('the system-written authorization request names the concrete ready work and keeps internal names off the card', () => {
   const state = emptyHumanDecisionState()
   const outcome = upsertAuthorizationDecision(state, {
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first', 'demo/02-second'],
+    ready: READY_TWO_EN,
     at: AT,
   })
   const request = outcome.request
@@ -529,9 +549,10 @@ test('the system-written authorization request is one title plus four lines and 
   assert.equal(request.task, AUTHORIZATION_DECISION_TASK)
   assert.deepEqual(request.source, { kind: AUTHORIZATION_DECISION_SOURCE_KIND, task: AUTHORIZATION_DECISION_TASK })
   assert.equal(request.details?.execution, 'blocked', 'the synthetic row waits as blocked')
-  assert.deepEqual(request.details?.scope, ['demo/01-first', 'demo/02-second'])
+  assert.deepEqual(request.details?.scope, ['demo/01-first', 'demo/02-second'],
+    'details.scope keeps only the ticket ids, so the complete list stays in see-details')
 
-  const text = authorizationDecisionText('en')
+  const text = authorizationDecisionText('en', { feature: FEATURE, ready: READY_TWO_EN })
   assert.deepEqual(
     {
       title: request.title,
@@ -543,11 +564,28 @@ test('the system-written authorization request is one title plus four lines and 
     text,
     'the record carries exactly the system-written title and four lines',
   )
+  assert.equal(request.title, '“Fix the login timeout” needs a run — authorize?',
+    'the title names the first ready work item')
 
-  // The message is the written text only: no feature directory (the internal
-  // name), no ticket id, no Worker, no UUID, no stack trace and no tool name.
+  // The message names the feature and the ready ticket titles by design; the
+  // ticket ids, paths, Worker, UUID, stack trace and tool names stay off it.
   const message = readableLines(request)
-  for (const technical of [FEATURE, 'demo/', '.scratch', 'worker', 'session:', 'stack', 'superagent_', 'feishu', 'lark']) {
+  for (const wanted of [FEATURE, 'Fix the login timeout', 'Add the regression tests']) {
+    assert.equal(message.includes(wanted), true, `${wanted} is directly visible on the card`)
+  }
+  for (const technical of [
+    'demo/01-first',
+    'demo/02-second',
+    '.scratch',
+    '/workspace',
+    '/Users',
+    'worker',
+    'session:',
+    'stack',
+    'superagent_',
+    'feishu',
+    'lark',
+  ]) {
     assert.equal(message.toLowerCase().includes(technical.toLowerCase()), false, `${technical} stays off the card`)
   }
   assert.equal(request.title.includes('\n'), false)
@@ -556,99 +594,343 @@ test('the system-written authorization request is one title plus four lines and 
   }
 })
 
-test('the authorization text is written in the Host language and still names no internal id', () => {
-  const zh = authorizationDecisionText('zh')
-  const en = authorizationDecisionText('en')
-  assert.notDeepEqual(zh, en)
+test('a single ready ticket puts the first work in the title and the feature, title and count in the body', () => {
+  const ready = [{ id: 'demo/01-first', title: '修复登录超时' }] as const
+  const zh = authorizationDecisionText('zh', { feature: FEATURE, ready })
   assert.deepEqual(zh, {
-    title: '有一项需求需要运行，是否授权？',
-    decide: '有一项需求已经准备好，需要运行一次。现在授权吗？',
-    whyNow: '它还没有运行授权，所以我不能开始。',
-    recommendation: '我的建议：授权这一次运行，让已经准备好的工作开始。',
-    howToReply: '点「按建议办」= 授权这一次运行；点「我有其他想法」= 先改范围；点「先放着」= 暂不运行。',
+    title: '「修复登录超时」需要运行，是否授权？',
+    decide: '需求「demo」有 1 项就绪工作，需要你授权这一次运行：「修复登录超时」。现在授权吗？',
+    whyNow: '需求「demo」还没有运行授权，所以我不能开始。',
+    recommendation: '我的建议：授权这一次运行，让列出的就绪工作开始。',
+    howToReply: '点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
+  })
+
+  const en = authorizationDecisionText('en', {
+    feature: FEATURE,
+    ready: [{ id: 'demo/01-first', title: 'Fix the login timeout' }],
   })
   assert.deepEqual(en, {
-    title: 'A requirement needs a run — authorize?',
-    decide: 'A requirement is ready and needs one run. Authorize it now?',
-    whyNow: 'It has no run authorization yet, so I cannot start.',
-    recommendation: 'My recommendation: authorize this one run so the ready work starts.',
-    howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+    title: '“Fix the login timeout” needs a run — authorize?',
+    decide: 'Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “Fix the login timeout”. Authorize it now?',
+    whyNow: 'Requirement “demo” has no run authorization yet, so I cannot start.',
+    recommendation: 'My recommendation: authorize this one run so the listed ready work starts.',
+    howToReply: 'Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
   })
-  assert.match(zh.title, /需求需要运行/u)
-  assert.match(zh.decide, /需要运行一次/u)
-  assert.match(zh.howToReply, /按建议办.*授权这一次运行/u)
-  assert.doesNotMatch(zh.howToReply, /面板确认/u)
-  assert.match(en.title, /requirement needs a run/u)
-  assert.match(en.decide, /needs one run/u)
-  assert.match(en.howToReply, /Act on the suggestion.*authorize this one run/u)
+
+  // The record built from the input carries the same contextual text.
+  const record = upsertAuthorizationDecision(emptyHumanDecisionState(), {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'zh',
+    ready,
+    at: AT,
+  }).request
+  assert.equal(record.title, zh.title)
+  assert.equal(record.decide, zh.decide)
+  assert.equal(record.recommendation, zh.recommendation)
+  assert.equal(record.howToReply, zh.howToReply)
+  assert.deepEqual(record.details?.scope, ['demo/01-first'])
+})
+
+test('the authorization text is written in the Host language and names only the feature and human-readable titles', () => {
+  const zh = authorizationDecisionText('zh', { feature: FEATURE, ready: READY_TWO })
+  const en = authorizationDecisionText('en', { feature: FEATURE, ready: READY_TWO_EN })
+  assert.notDeepEqual(zh, en)
+
+  assert.equal(zh.title, '「修复登录超时」需要运行，是否授权？')
+  assert.match(zh.decide, /^需求「demo」有 2 项就绪工作，需要你授权这一次运行：「修复登录超时」、「补齐回归测试」。现在授权吗？$/u)
+  assert.equal(zh.whyNow, '需求「demo」还没有运行授权，所以我不能开始。')
+  assert.equal(zh.recommendation, '我的建议：授权这一次运行，让列出的就绪工作开始。')
+  assert.match(zh.howToReply, /「按建议办」= 授权这一次运行，并开始列出的就绪工作/u)
+  assert.match(zh.howToReply, /「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整/u)
+  assert.match(zh.howToReply, /「先放着」= 暂不运行，保持现状/u)
+  assert.match(zh.howToReply, /看详情/u)
+  assert.doesNotMatch(zh.howToReply, /面板确认|先改范围/u)
+
+  assert.equal(en.title, '“Fix the login timeout” needs a run — authorize?')
+  assert.equal(
+    en.decide,
+    'Requirement “demo” has 2 pieces of ready work that need your authorization for this one run: “Fix the login timeout”, “Add the regression tests”. Authorize it now?',
+  )
+  assert.equal(en.whyNow, 'Requirement “demo” has no run authorization yet, so I cannot start.')
+  assert.equal(en.recommendation, 'My recommendation: authorize this one run so the listed ready work starts.')
+  assert.match(en.howToReply, /"Act on the suggestion" to authorize this one run and start the listed ready work/u)
+  assert.match(en.howToReply, /"I have another idea" and nothing is authorized yet/u)
+  assert.match(en.howToReply, /"Leave it for now" and nothing runs yet, keeping the current state/u)
+  assert.match(en.howToReply, /"See details" for the full list/u)
   assert.doesNotMatch(en.howToReply, /confirm the grant|panel/u)
+
   for (const text of [zh, en]) {
     const message = readableLines(text)
-    assert.equal(message.includes(FEATURE), false, 'the feature directory never appears')
-    assert.equal(/demo\/\d/u.test(message), false, 'no ticket number appears')
-    for (const technical of ['worker', 'uuid', 'stack', 'superagent_', 'feishu', 'lark']) {
+    assert.equal(Array.from(text.title).length <= HUMAN_DECISION_TITLE_LIMIT, true, 'the title fits its limit')
+    for (const line of [text.decide, text.whyNow, text.recommendation, text.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true, 'each line fits its limit')
+    }
+    assert.equal(/demo\/\d/u.test(message), false, 'no ticket id appears')
+    for (const technical of ['.scratch', '/workspace', '/Users', 'worker', 'uuid', 'stack', 'superagent_', 'feishu', 'lark']) {
       assert.equal(message.toLowerCase().includes(technical), false, `${technical} stays off the card`)
     }
   }
 })
 
-test('an authorization record written with the old copy moves to the new copy once', () => {
+test('the recommendation and every button consequence are explicit and never promise a long-term permission', () => {
+  for (const language of ['zh', 'en'] as const) {
+    const text = authorizationDecisionText(language, {
+      feature: FEATURE,
+      ready: language === 'zh' ? READY_TWO : READY_TWO_EN,
+    })
+    if (language === 'zh') {
+      assert.match(text.recommendation, /我的建议：授权这一次运行，让列出的就绪工作开始。/u)
+      assert.match(text.recommendation, /列出的就绪工作/u)
+      assert.doesNotMatch(text.recommendation, /以后|今后|所有新|长期|永久|不再询问|不用再问|不会再问/u)
+      assert.doesNotMatch(text.howToReply, /长期|永久|不再询问|不用再问/u)
+      // "I have another idea" never claims to have authorized or changed scope.
+      const otherIdea = text.howToReply.split('；').find(part => part.includes('我有其他想法')) ?? ''
+      assert.match(otherIdea, /暂不授权/u)
+      assert.match(otherIdea, /说明想怎么调整/u)
+      assert.doesNotMatch(otherIdea, /授权这一次运行|已授权|已经授权|改了范围|已改范围|已调整/u)
+      const hold = text.howToReply.split('；').find(part => part.includes('先放着')) ?? ''
+      assert.match(hold, /暂不运行/u)
+      assert.match(hold, /保持现状/u)
+      assert.doesNotMatch(hold, /授权这一次运行|已授权/u)
+    } else {
+      assert.match(text.recommendation, /My recommendation: authorize this one run so the listed ready work starts\./u)
+      assert.doesNotMatch(text.recommendation, /future|forever|permanent|never ask|long-term|all new/iu)
+      assert.doesNotMatch(text.howToReply, /future|forever|permanent|never ask|long-term/iu)
+      const otherIdea = text.howToReply.split(';').find(part => part.includes('I have another idea')) ?? ''
+      assert.match(otherIdea, /nothing is authorized yet/u)
+      assert.match(otherIdea, /what you want adjusted/u)
+      assert.doesNotMatch(otherIdea, /authorize this one run|already authorized|has authorized|changed the scope|scope is changed/u)
+      const hold = text.howToReply.split(';').find(part => part.includes('Leave it for now')) ?? ''
+      assert.match(hold, /nothing runs yet/u)
+      assert.match(hold, /keeping the current state/u)
+      assert.doesNotMatch(hold, /authorize this one run|authorized/u)
+    }
+  }
+})
+
+test('multiple ready tickets list up to three titles with the total count; more point at see-details for the full list', () => {
+  const three = ['第一项工作', '第二项工作', '第三项工作'].map((title, index) => ({
+    id: `demo/0${index + 1}`,
+    title,
+  }))
+  const threeText = authorizationDecisionText('zh', { feature: FEATURE, ready: three })
+  assert.equal(AUTHORIZATION_LISTED_WORK_LIMIT, 3)
+  assert.equal(threeText.title, '「第一项工作」需要运行，是否授权？')
+  assert.match(threeText.decide, /需求「demo」有 3 项就绪工作/u)
+  for (const title of ['第一项工作', '第二项工作', '第三项工作']) {
+    assert.equal(threeText.decide.includes(`「${title}」`), true, `${title} is listed`)
+  }
+  assert.doesNotMatch(threeText.decide, /先列出前|看详情/u, 'all three fit, so nothing is left for see-details')
+
+  const five = ['第一项工作', '第二项工作', '第三项工作', '第四项工作', '第五项工作'].map((title, index) => ({
+    id: `demo/0${index + 1}`,
+    title,
+  }))
+  const state = emptyHumanDecisionState()
+  const request = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'zh',
+    ready: five,
+    at: AT,
+  }).request
+  assert.equal(request.title, '「第一项工作」需要运行，是否授权？')
+  assert.match(request.decide, /需求「demo」有 5 项就绪工作/u, 'the total count is the full count')
+  assert.match(request.decide, /先列出前 3 项/u)
+  for (const title of ['第一项工作', '第二项工作', '第三项工作']) {
+    assert.equal(request.decide.includes(`「${title}」`), true, `${title} is listed`)
+  }
+  for (const title of ['第四项工作', '第五项工作']) {
+    assert.equal(readableLines(request).includes(title), false, `${title} is left to see-details`)
+  }
+  assert.match(request.decide, /完整清单在「看详情」/u)
+  assert.deepEqual(request.details?.scope, [
+    'demo/01', 'demo/02', 'demo/03', 'demo/04', 'demo/05',
+  ], 'see-details keeps the complete list of ready ticket ids')
+
+  const fourEn = ['One', 'Two', 'Three', 'Four'].map((title, index) => ({
+    id: `demo/0${index + 1}`,
+    title,
+  }))
+  const en = authorizationDecisionText('en', { feature: FEATURE, ready: fourEn })
+  assert.equal(en.title, '“One” needs a run — authorize?')
+  assert.equal(
+    en.decide,
+    'Requirement “demo” has 4 pieces of ready work that need your authorization for this one run; here are the first 3: “One”, “Two”, “Three”. The full list is under “See details”. Authorize it now?',
+  )
+  assert.equal(readableLines(en).includes('“Four”'), false)
+})
+
+test('long work titles and feature identifiers are cut deterministically to the card limits without losing the ask or button consequences', () => {
+  const longTitles = [
+    '这是一个非常非常长的就绪票标题'.repeat(6) + '（带细节）',
+    'Another extremely long ready-ticket title that keeps going and going'.repeat(3),
+    '第三张票的标题也很长'.repeat(8),
+    '第四张票不应该出现在正文里'.repeat(5),
+  ]
+  const ready = longTitles.map((title, index) => ({ id: `demo/0${index + 1}`, title }))
+  const longFeature = `feature-${'x'.repeat(120)}`
+  for (const language of ['zh', 'en'] as const) {
+    const text = authorizationDecisionText(language, { feature: longFeature, ready })
+    const clipped = longTitles.map(title => clipTitle(title, AUTHORIZATION_WORK_TITLE_LIMIT))
+    const clippedFeature = clipTitle(longFeature, AUTHORIZATION_FEATURE_LIMIT)
+
+    assert.equal(Array.from(text.title).length <= HUMAN_DECISION_TITLE_LIMIT, true, `${language}: title within 120`)
+    assert.equal(text.title.includes(clipped[0]), true, `${language}: title names the clipped first work`)
+    assert.equal(text.title.includes(longTitles[0]), false, `${language}: the full long title is not emitted`)
+    for (const line of [text.decide, text.whyNow, text.recommendation, text.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true, `${language}: line within 600`)
+      assert.equal(line.includes('\n'), false, `${language}: one line`)
+    }
+    assert.equal(text.decide.includes(clippedFeature), true, `${language}: the feature is bounded and still visible`)
+    assert.equal(text.decide.includes(longFeature), false, `${language}: the full oversized feature identifier is not emitted`)
+    for (const title of clipped.slice(0, 3)) {
+      assert.equal(text.decide.includes(title), true, `${language}: the clipped title is listed`)
+    }
+    for (const raw of longTitles) {
+      assert.equal(readableLines(text).includes(raw), false, `${language}: no raw oversized title is emitted`)
+    }
+    assert.equal(readableLines(text).includes(longTitles[3]), false, `${language}: the fourth item stays off the card`)
+    assert.equal(Array.from(clipped[0] ?? '').length, AUTHORIZATION_WORK_TITLE_LIMIT)
+    assert.equal(clipped[0]?.endsWith('…'), true, `${language}: the cut is marked`)
+
+    if (language === 'zh') {
+      assert.match(text.title, /是否授权？$/u)
+      assert.match(text.decide, /^需求「/u)
+      assert.match(text.decide, /有 4 项就绪工作/u)
+      assert.match(text.decide, /先列出前 3 项/u)
+      assert.match(text.decide, /完整清单在「看详情」。现在授权吗？$/u)
+      assert.match(text.recommendation, /授权这一次运行，让列出的就绪工作开始。$/u)
+      assert.match(text.howToReply, /按建议办.*授权这一次运行.*开始列出的就绪工作/u)
+      assert.match(text.howToReply, /我有其他想法.*暂不授权.*说明想怎么调整/u)
+      assert.match(text.howToReply, /先放着.*暂不运行，保持现状/u)
+      assert.match(text.howToReply, /看详情/u)
+    } else {
+      assert.match(text.title, /authorize\?$/u)
+      assert.match(text.decide, /^Requirement “/u)
+      assert.match(text.decide, /has 4 pieces of ready work/u)
+      assert.match(text.decide, /here are the first 3:/u)
+      assert.match(text.decide, /Authorize it now\?$/u)
+      assert.match(text.recommendation, /authorize this one run so the listed ready work starts\.$/u)
+      assert.match(text.howToReply, /Act on the suggestion.*authorize this one run.*start the listed ready work/u)
+      assert.match(text.howToReply, /I have another idea.*nothing is authorized yet/u)
+      assert.match(text.howToReply, /Leave it for now.*nothing runs yet, keeping the current state/u)
+      assert.match(text.howToReply, /See details.*full list/u)
+    }
+  }
+
+  // Deterministic: the same inputs always produce the same bounded text.
+  assert.deepEqual(
+    authorizationDecisionText('zh', { feature: longFeature, ready }),
+    authorizationDecisionText('zh', { feature: longFeature, ready }),
+  )
+  // A title at the limit is kept whole; one character more is cut and marked.
+  const atLimit = 'A'.repeat(AUTHORIZATION_WORK_TITLE_LIMIT)
+  const atLimitText = authorizationDecisionText('en', {
+    feature: FEATURE,
+    ready: [{ id: 'demo/01', title: atLimit }],
+  })
+  assert.equal(atLimitText.title, `“${atLimit}” needs a run — authorize?`)
+  const overLimitText = authorizationDecisionText('en', {
+    feature: FEATURE,
+    ready: [{ id: 'demo/01', title: `${atLimit}B` }],
+  })
+  assert.equal(overLimitText.title, `“${clipTitle(`${atLimit}B`, AUTHORIZATION_WORK_TITLE_LIMIT)}” needs a run — authorize?`)
+  assert.equal(Array.from(overLimitText.title).length <= HUMAN_DECISION_TITLE_LIMIT, true)
+})
+
+test('a ready item without a usable title is shown as an untitled work item and never falls back to its ticket id', () => {
+  for (const language of ['zh', 'en'] as const) {
+    const text = authorizationDecisionText(language, {
+      feature: FEATURE,
+      ready: ['demo/01-first', { id: 'demo/02-second', title: '   ' }],
+    })
+    const message = readableLines(text)
+    assert.equal(message.includes('demo/01-first'), false, `${language}: the bare id stays off the card`)
+    assert.equal(message.includes('demo/02-second'), false, `${language}: the bare id stays off the card`)
+    assert.match(text.decide, language === 'zh' ? /2 项就绪工作/u : /2 pieces of ready work/u)
+    assert.match(text.decide, language === 'zh' ? /未命名工作项/u : /Untitled work item/u)
+  }
+})
+
+test('the generated text without listed ready work still asks for this one run and explains every button', () => {
+  const zh = authorizationDecisionText('zh', { feature: FEATURE, ready: [] })
+  assert.match(zh.title, /需求「demo」需要运行，是否授权？$/u)
+  assert.match(zh.decide, /授权这一次运行。现在授权吗？$/u)
+  assert.match(zh.recommendation, /授权这一次运行，让已经就绪的工作开始。/u)
+  assert.match(zh.howToReply, /授权这一次运行，并开始已经就绪的工作/u)
+  assert.match(zh.howToReply, /暂不授权/u)
+  assert.match(zh.howToReply, /暂不运行，保持现状/u)
+  const en = authorizationDecisionText('en', { feature: FEATURE })
+  assert.match(en.title, /^Requirement “demo” needs a run — authorize\?$/u)
+  assert.match(en.recommendation, /authorize this one run so the ready work starts\./u)
+  assert.match(en.howToReply, /start the ready work/u)
+})
+
+test('an authorization record written with the old fixed copy moves to the contextual copy once', () => {
   const state = emptyHumanDecisionState()
   const seed = authorizationDecisionInput({
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first'],
+    ready: [{ id: 'demo/01-first', title: 'First ready ticket' }],
     at: AT,
   })
-  const prior = upsertHumanDecision(state, {
-    ...seed,
-    title: 'Run authorization needed',
-    decide: 'Should I authorize one run for this work now?',
-    whyNow: 'The work is ready, but no run authorization covers it, so I cannot start yet.',
-    recommendation: 'My recommendation: authorize one run so the ready work can start.',
-    howToReply: 'Tap "Act on the suggestion" to agree (you still confirm the grant in the panel); '
-      + '"I have another idea" to change the scope; "Leave it for now" to hold.',
-  })
+  const legacy = {
+    title: 'A requirement needs a run — authorize?',
+    decide: 'A requirement is ready and needs one run. Authorize it now?',
+    whyNow: 'It has no run authorization yet, so I cannot start.',
+    recommendation: 'My recommendation: authorize this one run so the ready work starts.',
+    howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+  }
+  const prior = upsertHumanDecision(state, { ...seed, ...legacy })
   assert.equal(prior.request.version, 1)
+  assert.equal(prior.request.title, legacy.title, 'the prior record still carries the fixed generic copy')
 
   const rewritten = upsertAuthorizationDecision(state, {
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first'],
+    ready: [{ id: 'demo/01-first', title: 'First ready ticket' }],
     at: '2026-12-29T11:00:00.000Z',
   })
   assert.equal(rewritten.versionChanged, true)
-  assert.equal(rewritten.request.version, 2, 'the old text moves to the new copy exactly once')
+  assert.equal(rewritten.request.version, 2, 'the old text moves to the contextual copy exactly once')
   assert.equal(rewritten.request.id, prior.request.id)
-  assert.equal(rewritten.request.title, 'A requirement needs a run — authorize?')
-  assert.equal(rewritten.request.decide, 'A requirement is ready and needs one run. Authorize it now?')
-  assert.equal(rewritten.request.whyNow, 'It has no run authorization yet, so I cannot start.')
-  assert.equal(rewritten.request.recommendation, 'My recommendation: authorize this one run so the ready work starts.')
+  assert.equal(rewritten.request.title, '“First ready ticket” needs a run — authorize?')
+  assert.equal(
+    rewritten.request.decide,
+    'Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “First ready ticket”. Authorize it now?',
+  )
+  assert.equal(rewritten.request.whyNow, 'Requirement “demo” has no run authorization yet, so I cannot start.')
+  assert.equal(rewritten.request.recommendation, 'My recommendation: authorize this one run so the listed ready work starts.')
   assert.equal(
     rewritten.request.howToReply,
-    'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+    'Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
   )
+  assert.deepEqual(rewritten.request.details?.scope, ['demo/01-first'], 'the upgrade keeps the scope ids')
 
   const repeat = upsertAuthorizationDecision(state, {
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first'],
+    ready: [{ id: 'demo/01-first', title: 'First ready ticket' }],
     at: '2026-12-29T12:00:00.000Z',
   })
   assert.equal(repeat.versionChanged, false)
+  assert.equal(repeat.changed, false)
   assert.equal(repeat.request.version, 2, 're-observing the new copy does not bump the version again')
+  assert.equal(repeat.request.updatedAt, '2026-12-29T11:00:00.000Z')
 })
 
-test('one authorization need keeps its id and version, and a rewritten text moves the version once', () => {
+test('one authorization need keeps its id and version, and a changed title or language moves the version once', () => {
   const state = emptyHumanDecisionState()
   const first = upsertAuthorizationDecision(state, {
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first'],
+    ready: READY_TWO_EN,
     at: AT,
   })
   assert.equal(first.versionChanged, true)
@@ -660,7 +942,7 @@ test('one authorization need keeps its id and version, and a rewritten text move
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first'],
+    ready: READY_TWO_EN,
     at: '2026-12-29T11:00:00.000Z',
   })
   assert.equal(repeat.created, false)
@@ -677,7 +959,7 @@ test('one authorization need keeps its id and version, and a rewritten text move
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'zh',
-    ready: ['demo/01-first'],
+    ready: READY_TWO_EN,
     at: '2026-12-29T12:00:00.000Z',
   })
   assert.equal(zh.versionChanged, true)
@@ -687,11 +969,39 @@ test('one authorization need keeps its id and version, and a rewritten text move
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'zh',
-    ready: ['demo/01-first'],
+    ready: READY_TWO_EN,
     at: '2026-12-29T13:00:00.000Z',
   })
   assert.equal(zhAgain.versionChanged, false)
   assert.equal(zhAgain.request.version, 2)
+
+  // A real work change (a renamed ticket title) rewrites the card once more.
+  const renamed = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: [
+      { id: 'demo/01-first', title: 'Fix the login timeout (renamed)' },
+      READY_TWO_EN[1],
+    ],
+    at: '2026-12-29T14:00:00.000Z',
+  })
+  assert.equal(renamed.versionChanged, true)
+  assert.equal(renamed.request.version, 3)
+  assert.equal(renamed.request.id, id)
+  assert.equal(renamed.request.title, '“Fix the login timeout (renamed)” needs a run — authorize?')
+  const renamedAgain = upsertAuthorizationDecision(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    language: 'en',
+    ready: [
+      { id: 'demo/01-first', title: 'Fix the login timeout (renamed)' },
+      READY_TWO_EN[1],
+    ],
+    at: '2026-12-29T15:00:00.000Z',
+  })
+  assert.equal(renamedAgain.versionChanged, false)
+  assert.equal(renamedAgain.request.version, 3)
 })
 
 test('the authorization detail facts name the feature scope and the ready Tasks', () => {
@@ -699,7 +1009,7 @@ test('the authorization detail facts name the feature scope and the ready Tasks'
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['demo/01-first', 'demo/02-second'],
+    ready: READY_TWO_EN,
     at: AT,
   }).request
   const facts = humanDecisionDetailFacts(request)
@@ -722,7 +1032,7 @@ test('an authorization record round-trips through the ledger and sorts beside th
       workspace: WORKSPACE,
       feature: FEATURE,
       language: 'zh',
-      ready: ['demo/01-first'],
+      ready: [{ id: 'demo/01-first', title: '修复登录超时' }],
       at: AT,
     }))
     await store.run(state => upsertHumanDecision(state, input()))
@@ -771,14 +1081,21 @@ test('the authorization write input is the one shape the Task operations store',
     workspace: WORKSPACE,
     feature: FEATURE,
     language: 'en',
-    ready: ['  demo/01-first  ', ''],
+    ready: [
+      { id: '  demo/01-first  ', title: '  First   ready   ticket  ' },
+      { id: '   ', title: 'ignored because the id is blank' },
+    ],
     at: AT,
   })
   assert.equal(writeInput.task, AUTHORIZATION_DECISION_TASK)
   assert.deepEqual(writeInput.source, { kind: 'authorization', task: AUTHORIZATION_DECISION_TASK })
-  assert.deepEqual(writeInput.details, { execution: 'blocked', scope: ['demo/01-first'] })
+  assert.deepEqual(writeInput.details, { execution: 'blocked', scope: ['demo/01-first'] },
+    'details.scope keeps only the trimmed ticket id, never the title')
   assert.equal(writeInput.at, AT)
-  const enText = authorizationDecisionText('en')
+  const enText = authorizationDecisionText('en', {
+    feature: FEATURE,
+    ready: [{ id: 'demo/01-first', title: 'First ready ticket' }],
+  })
   assert.deepEqual(
     {
       title: writeInput.title,
@@ -788,7 +1105,7 @@ test('the authorization write input is the one shape the Task operations store',
       howToReply: writeInput.howToReply,
     },
     enText,
-    'the written request carries the new title and four lines',
+    'the written request carries the contextual title and four lines',
   )
   const noScope = authorizationDecisionInput({
     workspace: WORKSPACE,

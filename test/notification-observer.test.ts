@@ -9,6 +9,7 @@ import type { FinalReviewRecord } from '../src/final-review.js'
 import { DeliverySummaryStore } from '../src/delivery-notes.js'
 import {
   HumanDecisionStore,
+  authorizationDecisionInput,
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from '../src/human-decisions.js'
@@ -276,7 +277,9 @@ async function harness(): Promise<Harness> {
           workspace: input.workspace,
           feature: input.feature,
           language: h.authorization.language,
-          ready: h.tickets.map(ticket => ticket.id),
+          // The real TaskOperations passes each ready TaskView's id and title;
+          // `details.scope` keeps only the id while the card names the title.
+          ready: h.tickets.map(ticket => ({ id: ticket.id, title: ticket.title })),
           at: new Date(clock).toISOString(),
         }))
         return { needed: true, request: outcome.request }
@@ -1065,23 +1068,26 @@ test('an unauthorized feature that needs a run sends one authorization decision 
     assert.equal(h.sent.length, 1, 'one message, not a window or a digest')
 
     const text = h.sent[0].text
-    assert.match(text, /^## A requirement needs a run — authorize\?$/mu)
-    assert.match(text, /\*\*What you need to decide:\*\* A requirement is ready and needs one run\. Authorize it now\?/u)
-    assert.match(text, /\*\*Why this needs you now:\*\* /u)
-    assert.match(text, /\*\*My recommendation:\*\* /u)
-    assert.match(text, /\*\*How you can reply:\*\* /u)
+    assert.match(text, /^## “First ticket” needs a run — authorize\?$/mu, 'the heading names the first work')
+    assert.match(text, /\*\*What you need to decide:\*\* Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “First ticket”\. Authorize it now\?/u,
+      'the feature, ticket title and count are directly on the card')
+    assert.match(text, /\*\*Why this needs you now:\*\* Requirement “demo” has no run authorization yet, so I cannot start\./u)
+    assert.match(text, /\*\*My recommendation:\*\* My recommendation: authorize this one run so the listed ready work starts\./u)
+    assert.match(text, /\*\*How you can reply:\*\* Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list\./u)
     assert.equal(text.split('**Why this needs you now:**').length, 2, 'the body is written once')
-    for (const technical of [FEATURE, '01-first', '.scratch/', '/tmp/', 'needs-decision', 'Worker', 'feishu']) {
+    for (const technical of ['01-first', '.scratch/', '/tmp/', 'needs-decision', 'Worker', 'feishu', 'superagent_']) {
       assert.equal(text.includes(technical), false, `${technical} stays off the message`)
     }
 
-    // The system wrote the request into the 02 ledger; the row's ready Task is
-    // detail data only, never part of the message.
+    // The system wrote the request into the 02 ledger. The body names the
+    // feature and the ready ticket's title; the row's ticket id stays detail
+    // data only, listed in "see details".
     const stored = await h.decisions.read()
     const record = Object.values(stored.requests)[0]
     assert.ok(record, 'the authorization request is a durable human decision record')
     assert.equal(record.source.kind, 'authorization')
     assert.deepEqual(record.details?.scope, ['01-first'])
+    assert.equal(record.title, '“First ticket” needs a run — authorize?')
 
     // Re-observing the same need is suppressed, and observing an authorized
     // feature produces no event at all.
@@ -1114,7 +1120,8 @@ test('a rewritten authorization request is one more message and then stays quiet
     assert.deepEqual(bumped.events.map(event => event.humanDecision?.version), [2])
     assert.deepEqual(bumped.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1].text, /有一项需求需要运行，是否授权？/u)
+    assert.match(h.sent[1].text, /^## 「First ticket」需要运行，是否授权？$/mu)
+    assert.match(h.sent[1].text, /需求「demo」有 1 项就绪工作，需要你授权这一次运行：「First ticket」/u)
 
     const replay = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
@@ -1125,6 +1132,71 @@ test('a rewritten authorization request is one more message and then stays quiet
     h.authorization.needed = false
     assert.deepEqual((await h.observer.observe(h.workspace, FEATURE)).events, [])
     assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an authorization request stored with the fixed generic copy is upgraded once and resent once on the next observation', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    unauthorizedHarness(h)
+
+    // Seed the ledger exactly as the previous Host wrote it: same id, version 1
+    // and the context-free fixed copy.
+    const seed = authorizationDecisionInput({
+      workspace: h.workspace,
+      feature: FEATURE,
+      language: 'en',
+      ready: [{ id: '01-first', title: 'First ticket' }],
+      at: new Date(NOW).toISOString(),
+    })
+    const legacy = await h.decisions.run(state => upsertHumanDecision(state, {
+      ...seed,
+      title: 'A requirement needs a run — authorize?',
+      decide: 'A requirement is ready and needs one run. Authorize it now?',
+      whyNow: 'It has no run authorization yet, so I cannot start.',
+      recommendation: 'My recommendation: authorize this one run so the ready work starts.',
+      howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+    }))
+    assert.equal(legacy.request.version, 1)
+    assert.equal(h.sent.length, 0, 'the old record alone never sends without an observation')
+
+    // The next observation rewrites the contextual text: one version bump, one
+    // new message carrying the concrete work and consequences.
+    const upgraded = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(upgraded.events.map(event => event.humanDecision?.version), [2])
+    assert.deepEqual(upgraded.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1, 'the upgraded copy is sent once')
+    const text = h.sent[0].text
+    assert.match(text, /^## “First ticket” needs a run — authorize\?$/mu)
+    assert.match(text, /Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “First ticket”\. Authorize it now\?/u)
+    assert.match(text, /My recommendation: authorize this one run so the listed ready work starts\./u)
+    assert.equal(text.includes('A requirement needs a run'), false, 'the fixed generic heading is gone')
+    assert.equal(text.includes('to change the scope first'), false, 'the old misleading consequence is gone')
+    const stored = Object.values((await h.decisions.read()).requests)[0]
+    assert.ok(stored)
+    assert.equal(stored.version, 2)
+    assert.equal(stored.id, legacy.request.id, 'the id and therefore the detail link stay stable')
+    assert.equal(stored.title, '“First ticket” needs a run — authorize?')
+
+    // The next observation with unchanged work is silent and keeps version 2.
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'the upgraded version is never repeated')
+    assert.equal(Object.values((await h.decisions.read()).requests)[0]?.version, 2)
+
+    // Once the request is no longer needed it disappears as before.
+    h.authorization.needed = false
+    const noLongerNeeded = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(noLongerNeeded.events, [])
+    assert.equal(h.sent.length, 1, 'an unneeded request sends nothing new')
+    h.authorization.needed = true
+    const back = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(back.results.map(result => result.outcome), ['suppressed'],
+      'coming back with the same contextual copy still matches the stored version 2')
+    assert.equal(h.sent.length, 1)
   } finally {
     await h.close()
   }
@@ -1159,7 +1231,7 @@ test('an authorization request waits for the morning digest during quiet hours a
     const digest = await h.tick(morning)
     assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning digest carries it once')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /A requirement needs a run — authorize\?|有一项需求需要运行，是否授权？/u)
+    assert.match(h.sent[0].text, /“First ticket” needs a run — authorize\?|「First ticket」需要运行，是否授权？/u)
 
     const later = await h.tick(morning + 30 * MINUTE)
     assert.equal(later.sent.length + later.digests.length, 0)

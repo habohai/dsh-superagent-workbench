@@ -29,6 +29,9 @@
  *
  * The notification is rendered from this record alone: the ticket id, the
  * Worker, UUIDs, stack traces and tool names are never part of the message.
+ * A system-written authorization request names the feature and the titles of
+ * its ready tickets (never their ids or paths) so a person can decide without
+ * opening the details; the other sources carry only the written text.
  * Writing or updating the record never changes a ticket's `**Execution:**`
  * state, a run or an authorization.
  *
@@ -207,9 +210,11 @@ export interface HumanDecisionState {
  * The facts the "see details" message of a decision card is rendered from
  * (human-friendly-notifications/03).
  *
- * The main card deliberately carries only the written title and the four
- * lines; the detail view is the one place that names the ticket and repeats
- * the escalation's handling record.
+ * The main card carries only the written title and the four lines; the detail
+ * view is the one place that names the ticket number, repeats the escalation's
+ * handling record and, for an authorization request, lists the complete
+ * `details.scope`. The written text of an authorization request already names
+ * the feature and ready ticket titles, but never a ticket number or path.
  */
 export interface HumanDecisionDetailFacts {
   /** Human-readable title; the detail heading. */
@@ -236,7 +241,8 @@ export interface HumanDecisionDetailFacts {
  * Adapt one stored request to the detail-message facts.
  *
  * The ticket number is the feature-qualified one (`<feature>/<task>`), which is
- * what the detail view may name; the notification body never does.
+ * what the detail view names; the notification body never carries a ticket
+ * number (an authorization body names the feature and ticket titles instead).
  * @param request - the durable request.
  * @returns the facts `renderHumanDecisionDetail` renders.
  */
@@ -272,54 +278,191 @@ export interface AuthorizationDecisionText {
 }
 
 /**
- * The fixed copy of one authorization decision, in the Host language.
+ * One ready Task the authorization card may name: its stable id and its
+ * human-readable ticket title.
+ *
+ * The id stays in `details.scope` for the complete list in "see details"; the
+ * title (never the id) is what the card body shows for this work item.
+ */
+export interface AuthorizationReadyWork {
+  /** Ready Task id (`<feature>/<number>`), kept only in `details.scope`. */
+  id: string
+  /** Human-readable ticket title shown on the card. */
+  title?: string
+}
+
+/** The concrete work one authorization request is about. */
+export interface AuthorizationDecisionContext {
+  /** Feature directory name under `.scratch/`; the card names it as the requirement. */
+  feature: string
+  /**
+   * Ready Tasks that need this run. A bare id string stays accepted for older
+   * callers and renders as an untitled work item; the title is optional so a
+   * task without a readable heading still produces a bounded card.
+   */
+  ready?: readonly (string | AuthorizationReadyWork)[]
+}
+
+/** Most ready-work titles the authorization card lists directly. */
+export const AUTHORIZATION_LISTED_WORK_LIMIT = 3
+
+/** Longest one ready-work title shown on the authorization card, in characters. */
+export const AUTHORIZATION_WORK_TITLE_LIMIT = 40
+
+/** Longest feature identifier shown on the authorization card, in characters. */
+export const AUTHORIZATION_FEATURE_LIMIT = 60
+
+/** One normalized ready-work entry: a non-empty id and a one-line title. */
+interface AuthorizationReadyWorkEntry {
+  id: string
+  title: string
+}
+
+/** Trim, collapse whitespace and drop entries without an id. */
+function normalizeAuthorizationReadyWork(
+  items: readonly (string | AuthorizationReadyWork)[] | undefined,
+): AuthorizationReadyWorkEntry[] {
+  return (items ?? [])
+    .map((item): AuthorizationReadyWorkEntry => {
+      if (typeof item === 'string') return { id: item.trim(), title: '' }
+      const id = typeof item.id === 'string' ? item.id.trim() : ''
+      const title = typeof item.title === 'string'
+        ? item.title.replace(/\s+/gu, ' ').trim()
+        : ''
+      return { id, title }
+    })
+    .filter(item => item.id !== '')
+}
+
+/** Cut one display string to `limit` characters, marking the cut with an ellipsis. */
+function clipAuthorizationText(value: string, limit: number): string {
+  const characters = Array.from(value)
+  if (characters.length <= limit) return value
+  return `${characters.slice(0, limit - 1).join('')}…`
+}
+
+/** The feature identifier as the card shows it, bounded to its own limit. */
+function authorizationFeatureText(feature: string, language: HostLanguage): string {
+  const normalized = typeof feature === 'string' ? feature.replace(/\s+/gu, ' ').trim() : ''
+  const fallback = language === 'zh' ? '这项需求' : 'this requirement'
+  return clipAuthorizationText(normalized === '' ? fallback : normalized, AUTHORIZATION_FEATURE_LIMIT)
+}
+
+/** One ready-work title as the card shows it: one line, bounded, never the id. */
+function authorizationWorkTitle(work: AuthorizationReadyWorkEntry, language: HostLanguage): string {
+  const fallback = language === 'zh' ? '未命名工作项' : 'Untitled work item'
+  return clipAuthorizationText(work.title === '' ? fallback : work.title, AUTHORIZATION_WORK_TITLE_LIMIT)
+}
+
+function authorizationDecideZh(feature: string, listed: readonly string[], total: number): string {
+  if (total === 0) {
+    return `需求「${feature}」已有可以开始的工作，需要你授权这一次运行。现在授权吗？`
+  }
+  const items = listed.map(title => `「${title}」`).join('、')
+  if (total <= listed.length) {
+    return `需求「${feature}」有 ${total} 项就绪工作，需要你授权这一次运行：${items}。现在授权吗？`
+  }
+  return `需求「${feature}」有 ${total} 项就绪工作，需要你授权这一次运行；这里先列出前 ${listed.length} 项：${items}。完整清单在「看详情」。现在授权吗？`
+}
+
+function authorizationDecideEn(feature: string, listed: readonly string[], total: number): string {
+  if (total === 0) {
+    return `Requirement “${feature}” already has work ready to start and needs your authorization for this one run. Authorize it now?`
+  }
+  const items = listed.map(title => `“${title}”`).join(', ')
+  if (total <= listed.length) {
+    return `Requirement “${feature}” has ${total} ${total === 1 ? 'piece' : 'pieces'} of ready work that ${total === 1 ? 'needs' : 'need'} your authorization for this one run: ${items}. Authorize it now?`
+  }
+  return `Requirement “${feature}” has ${total} pieces of ready work that need your authorization for this one run; here are the first ${listed.length}: ${items}. The full list is under “See details”. Authorize it now?`
+}
+
+/**
+ * The system-written title and four lines of one authorization decision, in
+ * the Host language, generated from the feature and its ready Tasks.
+ *
+ * The title names the first ready work item. The decide line names the feature,
+ * the total count and at most {@link AUTHORIZATION_LISTED_WORK_LIMIT} ticket
+ * titles (each cut deterministically to {@link AUTHORIZATION_WORK_TITLE_LIMIT}
+ * characters), and points at "see details" when more work exists. The
+ * recommendation asks for this one run only and says it starts the listed ready
+ * work; the reply line spells out what each button does. Only the feature
+ * identifier and human-readable ticket titles enter the text: no local path,
+ * ticket id, Worker, UUID, raw error or tool name is generated here.
  *
  * "Act on the suggestion" of an authorization card is relayed by the callback
  * as one run-authorization handoff to the Portfolio Controller, which still
  * performs the actual grant.
+ * @param language - Host output language.
+ * @param context - the feature and its ready Tasks (id plus optional title).
+ * @returns the title and four lines, all within the human-decision limits.
  */
-export function authorizationDecisionText(language: HostLanguage): AuthorizationDecisionText {
+export function authorizationDecisionText(
+  language: HostLanguage,
+  context: AuthorizationDecisionContext,
+): AuthorizationDecisionText {
+  const ready = normalizeAuthorizationReadyWork(context.ready)
+  const feature = authorizationFeatureText(context.feature, language)
+  const titles = ready.map(work => authorizationWorkTitle(work, language))
+  const listed = titles.slice(0, AUTHORIZATION_LISTED_WORK_LIMIT)
+  const total = titles.length
   if (language === 'zh') {
+    const title = listed.length === 0
+      ? `需求「${feature}」需要运行，是否授权？`
+      : `「${listed[0]}」需要运行，是否授权？`
     return {
-      title: '有一项需求需要运行，是否授权？',
-      decide: '有一项需求已经准备好，需要运行一次。现在授权吗？',
-      whyNow: '它还没有运行授权，所以我不能开始。',
-      recommendation: '我的建议：授权这一次运行，让已经准备好的工作开始。',
-      howToReply: '点「按建议办」= 授权这一次运行；点「我有其他想法」= 先改范围；点「先放着」= 暂不运行。',
+      title: clipAuthorizationText(title, HUMAN_DECISION_TITLE_LIMIT),
+      decide: authorizationDecideZh(feature, listed, total),
+      whyNow: `需求「${feature}」还没有运行授权，所以我不能开始。`,
+      recommendation: listed.length === 0
+        ? '我的建议：授权这一次运行，让已经就绪的工作开始。'
+        : '我的建议：授权这一次运行，让列出的就绪工作开始。',
+      howToReply: listed.length === 0
+        ? '点「按建议办」= 授权这一次运行，并开始已经就绪的工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。'
+        : '点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
     }
   }
+  const title = listed.length === 0
+    ? `Requirement “${feature}” needs a run — authorize?`
+    : `“${listed[0]}” needs a run — authorize?`
   return {
-    title: 'A requirement needs a run — authorize?',
-    decide: 'A requirement is ready and needs one run. Authorize it now?',
-    whyNow: 'It has no run authorization yet, so I cannot start.',
-    recommendation: 'My recommendation: authorize this one run so the ready work starts.',
-    howToReply: 'Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
+    title: clipAuthorizationText(title, HUMAN_DECISION_TITLE_LIMIT),
+    decide: authorizationDecideEn(feature, listed, total),
+    whyNow: `Requirement “${feature}” has no run authorization yet, so I cannot start.`,
+    recommendation: listed.length === 0
+      ? 'My recommendation: authorize this one run so the ready work starts.'
+      : 'My recommendation: authorize this one run so the listed ready work starts.',
+    howToReply: listed.length === 0
+      ? 'Tap "Act on the suggestion" to authorize this one run and start the ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.'
+      : 'Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
   }
 }
 
 /** Input for the system-written authorization request. */
-export interface AuthorizationDecisionInput {
+export interface AuthorizationDecisionInput extends AuthorizationDecisionContext {
   workspace: string
-  feature: string
   language: HostLanguage
-  ready?: readonly string[]
   at?: string
 }
 
 /**
  * Build the write input of the authorization request for one feature.
  *
- * The id is derived from `(workspace, feature, 'authorization')`, so the same
- * need keeps its id across observations and a repeat write with identical text
- * keeps its version.
+ * The title and four lines are generated from the feature and the ready
+ * tickets' titles; `details.scope` still records only the ready ticket ids for
+ * the complete list in "see details". The id is derived from
+ * `(workspace, feature, 'authorization')`, so the same need keeps its id across
+ * observations and a repeat write with identical text keeps its version.
+ * @param input - workspace, feature, language, ready Tasks and optional clock.
+ * @returns the write input for the authorization request.
  */
 export function authorizationDecisionInput(
   input: AuthorizationDecisionInput,
 ): HumanDecisionWriteInput {
-  const text = authorizationDecisionText(input.language)
-  const ready = (input.ready ?? [])
-    .map(id => id.trim())
-    .filter(id => id !== '')
+  const ready = normalizeAuthorizationReadyWork(input.ready)
+  const text = authorizationDecisionText(input.language, {
+    feature: input.feature,
+    ready: ready.map(work => ({ id: work.id, title: work.title })),
+  })
   return {
     workspace: input.workspace,
     feature: input.feature,
@@ -328,7 +471,7 @@ export function authorizationDecisionInput(
     source: { kind: AUTHORIZATION_DECISION_SOURCE_KIND, task: AUTHORIZATION_DECISION_TASK },
     details: {
       execution: 'blocked',
-      ...(ready.length === 0 ? {} : { scope: ready }),
+      ...(ready.length === 0 ? {} : { scope: ready.map(work => work.id) }),
     },
     ...(input.at === undefined ? {} : { at: input.at }),
   }

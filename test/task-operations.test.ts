@@ -17,7 +17,12 @@ import {
   schedulabilityFromTasks,
   schedulabilityTickets,
 } from '../src/feature-schedulability-read.js'
-import { HumanDecisionStore } from '../src/human-decisions.js'
+import {
+  AUTHORIZATION_WORK_TITLE_LIMIT,
+  HUMAN_DECISION_LINE_LIMIT,
+  HUMAN_DECISION_TITLE_LIMIT,
+  HumanDecisionStore,
+} from '../src/human-decisions.js'
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
@@ -1755,13 +1760,31 @@ test('a ready feature without authorization yields the system-written decision a
       [true, 1],
     )
 
-    // The message is the written title plus four lines: no feature directory,
-    // no ticket id, no Worker, no UUID, no stack trace and no tool name.
+    // The card is generated from the real feature and the TaskView title: the
+    // first work is in the heading, and the feature, ticket title and count are
+    // directly visible without opening "see details". Ticket ids, paths, Worker
+    // and other internal names still stay off it.
+    assert.equal(request.title, '“Ready ticket” needs a run — authorize?')
+    assert.equal(
+      request.decide,
+      'Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “Ready ticket”. Authorize it now?',
+    )
+    assert.equal(request.whyNow, 'Requirement “demo” has no run authorization yet, so I cannot start.')
+    assert.equal(request.recommendation, 'My recommendation: authorize this one run so the listed ready work starts.')
+    assert.match(request.howToReply, /"Act on the suggestion" to authorize this one run and start the listed ready work/u)
+    assert.match(request.howToReply, /"I have another idea" and nothing is authorized yet/u)
+    assert.match(request.howToReply, /"Leave it for now" and nothing runs yet, keeping the current state/u)
+    assert.match(request.howToReply, /"See details" for the full list/u)
     const message = authorizationMessage(request)
-    for (const technical of ['demo', '.scratch', '01-task', 'worker', 'feishu', 'lark', 'superagent_', 'session:']) {
+    assert.equal(message.includes('demo'), true, 'the feature is directly visible on the card')
+    assert.equal(message.includes('Ready ticket'), true, 'the ready ticket title is directly visible on the card')
+    for (const technical of ['demo/01', '.scratch', '01-task', 'worker', 'feishu', 'lark', 'superagent_', 'session:', '/issues']) {
       assert.equal(message.toLowerCase().includes(technical.toLowerCase()), false, `${technical} stays off the card`)
     }
-    assert.equal(request.decide.length > 0, true)
+    assert.equal(Array.from(request.title).length <= HUMAN_DECISION_TITLE_LIMIT, true)
+    for (const line of [request.decide, request.whyNow, request.recommendation, request.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true)
+    }
 
     // The record is durable; the second read keeps the id and version, so the
     // notification dedupe suppresses a repeat.
@@ -1774,6 +1797,74 @@ test('a ready feature without authorization yields the system-written decision a
 
     // Reading or writing the decision never changes the ticket.
     assert.equal(await readFile(ticketFile, 'utf8'), before)
+  })
+})
+
+test('the authorization decision names several ready tickets, lists at most three and keeps every id in the detail scope', async () => {
+  await withHome('task-authorization-multiple', async (root, tasks) => {
+    const titles = ['First ready work', 'Second ready work', 'Third ready work', 'Fourth ready work', 'Fifth ready work']
+    await writeFeature(root, 'demo', titles.map((title, index) => ({
+      number: String(index + 1).padStart(2, '0'),
+      title,
+    })))
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    const request = decision.request
+    assert.ok(request)
+    assert.equal(request.title, '“First ready work” needs a run — authorize?')
+    assert.match(request.decide, /Requirement “demo” has 5 pieces of ready work/u, 'the total count is visible')
+    assert.match(request.decide, /here are the first 3:/u)
+    for (const title of titles.slice(0, 3)) {
+      assert.equal(request.decide.includes(`“${title}”`), true, `${title} is listed`)
+    }
+    for (const title of titles.slice(3)) {
+      assert.equal(authorizationMessage(request).includes(title), false, `${title} stays in see-details`)
+    }
+    assert.match(request.decide, /The full list is under “See details”/u)
+    assert.deepEqual(request.details?.scope, ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'demo/05'],
+      'the detail scope still carries every ready ticket id')
+    for (const title of titles) {
+      assert.equal(authorizationMessage(request).includes(`demo/${title}`), false)
+    }
+    assert.equal(request.version, 1)
+    const again = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    assert.equal(again.request?.version, 1, 'the same titles produce the same text and keep the version')
+  })
+})
+
+test('the authorization decision truncates long TaskView titles to the card limits without losing the ask or the button consequences', async () => {
+  await withHome('task-authorization-long-title', async (root, tasks) => {
+    const longTitle = `A very long ready-ticket title about ${'concrete work '.repeat(8)}`.trim()
+    const longSecond = `Another oversized title ${'that keeps going '.repeat(8)}`.trim()
+    await writeFeature(root, 'demo', [
+      { number: '01', title: longTitle },
+      { number: '02', title: longSecond },
+    ])
+
+    const decision = await tasks.authorizationDecision({ workspace: root, feature: 'demo' })
+    const request = decision.request
+    assert.ok(request)
+    const clip = (value: string): string => `${Array.from(value).slice(0, AUTHORIZATION_WORK_TITLE_LIMIT - 1).join('')}…`
+    const clippedFirst = clip(longTitle)
+    const clippedSecond = clip(longSecond)
+    assert.equal(request.title, `“${clippedFirst}” needs a run — authorize?`)
+    assert.equal(Array.from(request.title).length <= HUMAN_DECISION_TITLE_LIMIT, true)
+    assert.match(request.title, /authorize\?$/u, 'the title still asks whether to authorize')
+    assert.equal(request.decide.includes(clippedFirst), true)
+    assert.equal(request.decide.includes(clippedSecond), true)
+    for (const line of [request.decide, request.whyNow, request.recommendation, request.howToReply]) {
+      assert.equal(Array.from(line).length <= HUMAN_DECISION_LINE_LIMIT, true, 'every line fits its limit')
+      assert.equal(line.includes('\n'), false)
+    }
+    const message = authorizationMessage(request)
+    assert.equal(message.includes(longTitle), false, 'the raw oversized title is not emitted')
+    assert.equal(message.includes(longSecond), false, 'the raw oversized title is not emitted')
+    assert.match(request.recommendation, /authorize this one run so the listed ready work starts/u)
+    assert.match(request.howToReply, /"Act on the suggestion" to authorize this one run and start the listed ready work/u)
+    assert.match(request.howToReply, /"I have another idea" and nothing is authorized yet/u)
+    assert.match(request.howToReply, /"Leave it for now" and nothing runs yet, keeping the current state/u)
+    assert.match(request.howToReply, /"See details" for the full list/u)
+    assert.deepEqual(request.details?.scope, ['demo/01', 'demo/02'])
   })
 })
 

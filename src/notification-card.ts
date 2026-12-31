@@ -35,6 +35,12 @@
  * so the header and body are the controller's text and no feature name, ticket
  * id, Worker, UUID, raw error or tool name reaches the card. Its buttons are a
  * conversation reply only; they never approve or settle the request.
+ *
+ * The system-written authorization card now uses `authorizationDecisionText`
+ * to provide the feature identifier and the ready tickets' titles (and their
+ * count) as that same title and four lines. Like the major repair request, it
+ * still must not show a ticket id, local path, UUID, Worker, raw error or tool
+ * name.
  */
 
 import { createHash } from 'node:crypto'
@@ -329,11 +335,14 @@ export function renderNeedsHumanCard(
  * Render one human decision request as its Card 2.0 default-width card
  * (human-friendly-notifications/03).
  *
- * The header is the written title and the body is exactly the four written
- * lines, so no ticket number, feature name, Worker, UUID, stack trace or tool
- * name can appear. The buttons are two rows of two: the recommendation is the
- * only solid button, "see details" opens the detail message and the other two
- * choices stay neutral (nothing is red).
+ * The renderer only writes out the title and four lines it is passed: the
+ * header is that title and the body is exactly those lines. A system
+ * authorization card contains the feature identifier and the ready tickets'
+ * titles (and their count) because `authorizationDecisionText` generates its
+ * title and lines; even there no ticket number, local path, UUID, Worker, raw
+ * error or tool name may appear. The buttons are two rows of two: the
+ * recommendation is the only solid button, "see details" opens the detail
+ * message and the other two choices stay neutral (nothing is red).
  * @param source - workspace / feature / stateVersion and the written request.
  * @param language - Host output language.
  * @param chatId - target chat (also part of the actionId).

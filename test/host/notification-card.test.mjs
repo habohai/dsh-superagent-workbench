@@ -740,26 +740,34 @@ test('the real observer turns an unauthorized feature into one authorization car
   const sends = await cardSends()
   assert.equal(sends.length, cardsBefore + 1, 'the real lark-cli delivered one authorization card')
   const card = JSON.parse(sends.at(-1).stdin)
-  assert.equal(card.header.title.content, 'A requirement needs a run — authorize?', 'the system-written title is the header')
+  assert.equal(card.header.title.content, '“First ready ticket” needs a run — authorize?',
+    'the system-generated title names the first ready work in the header')
   const body = card.body.elements[0].content.split('\n')
   assert.equal(body.length, 4, 'exactly four Markdown lines, one per written line')
   assert.deepEqual(body.filter(line => line.startsWith('**')), [
-    '**What you need to decide:** A requirement is ready and needs one run. Authorize it now?',
-    '**Why this needs you now:** It has no run authorization yet, so I cannot start.',
-    '**My recommendation:** My recommendation: authorize this one run so the ready work starts.',
-    '**How you can reply:** Tap "Act on the suggestion" to authorize this one run; "I have another idea" to change the scope first; "Leave it for now" to hold.',
-  ], 'exactly the four written lines make up the body')
+    '**What you need to decide:** Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “First ready ticket”. Authorize it now?',
+    '**Why this needs you now:** Requirement “demo” has no run authorization yet, so I cannot start.',
+    '**My recommendation:** My recommendation: authorize this one run so the listed ready work starts.',
+    '**How you can reply:** Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
+  ], 'exactly the four written lines make up the body, naming the feature, the ready work and each button consequence')
+  const serializedBody = body.join('\n')
+  for (const visible of [FEATURE, 'First ready ticket', '1 piece of ready work', 'authorize this one run']) {
+    assert.equal(serializedBody.includes(visible), true, `${visible} is visible without opening see-details`)
+  }
+  assert.equal(serializedBody.includes('change the scope first'), false, 'the old misleading button consequence is gone')
   const buttons = decisionCardButtons(card, 'authorization card')
   assert.deepEqual(buttons.map(button => button.text.content), [
     'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
   ])
   const serialized = JSON.stringify(card)
-  for (const technical of [FEATURE, '01-first', '.scratch/', '/Users/', 'worker', 'superagent_']) {
+  // By product decision the authorization card names the feature and the ready
+  // ticket title; the ticket id, path, Worker and tool names stay off it.
+  for (const technical of ['demo/01', '01-first', '.scratch/', '/Users/', 'worker', 'superagent_']) {
     assert.equal(serialized.includes(technical), false, `${technical} stays off the card`)
   }
 
-  // The system wrote the request into the 02 ledger; the ready ticket is detail
-  // data only.
+  // The system wrote the request into the 02 ledger; the ready ticket id is
+  // detail data only while its title and the feature are on the card.
   const decisions = JSON.parse(await readFile(decisionFile, 'utf8'))
   const authorization = Object.values(decisions.requests)
     .find(record => record.source.kind === 'authorization')
@@ -853,7 +861,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.equal(detailCard.schema, '2.0')
   assert.deepEqual(detailCard.config, { update_multi: true, width_mode: 'default' })
   const detailText = detailCard.body.elements[0].content
-  assert.equal(detailCard.header.title.content, 'A requirement needs a run — authorize? · details')
+  assert.equal(detailCard.header.title.content, '“First ready ticket” needs a run — authorize? · details')
   assert.equal((await postSends()).length, postsBefore, 'the detail never falls back to the post text path')
   assert.match(detailText, /^- \*\*Scope:\*\* `/mu, 'the detail names the feature scope')
   assert.ok(detailText.includes(`- **Scope:** \`${FEATURE}\``), 'the scope line names the feature')
