@@ -7,6 +7,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { FEATURE_DEPENDENCY_STATES } from './feature-schedulability.js'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { taskPacketInputParameters } from './task-packet-tools.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -91,6 +92,52 @@ const RUN_SCHEDULABILITY_PROBLEM_SCHEMA = {
   },
 } as const
 
+/**
+ * One provider behind a feature dependency verdict (`FeatureDependencyProvider`).
+ * `archived` / `reviewed` are present only when true; the progress counters are
+ * always present.
+ */
+const RUN_DEPENDENCY_PROVIDER_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    feature: { type: 'string', required: true },
+    archived: { type: 'boolean' },
+    done: { type: 'number', required: true },
+    total: { type: 'number', required: true },
+    reviewed: { type: 'boolean' },
+  },
+} as const
+
+/** The one structured wait condition, present exactly for a waiting verdict. */
+const RUN_DEPENDENCY_WAITING_ON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    ref: { type: 'string', required: true },
+  },
+} as const
+
+/**
+ * The derived same-Workspace feature dependency behind a run status
+ * schedulability verdict (`FeatureDependencyStatus`). `state` is always
+ * present; `providers` accompanies `satisfied` / `waiting`, `path` a `cycle`,
+ * `ref` an `unresolved` or `cross-workspace` declaration, and `waitingOn` a
+ * `waiting` verdict.
+ */
+const RUN_DEPENDENCY_STATUS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    state: { type: 'string', required: true, enum: FEATURE_DEPENDENCY_STATES },
+    providers: { type: 'array', items: RUN_DEPENDENCY_PROVIDER_SCHEMA },
+    path: { type: 'array', items: { type: 'string' } },
+    ref: { type: 'string' },
+    waitingOn: RUN_DEPENDENCY_WAITING_ON_SCHEMA,
+  },
+} as const
+
 const RUN_SCHEDULABILITY_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -100,6 +147,7 @@ const RUN_SCHEDULABILITY_SCHEMA = {
     reason: { type: 'string', required: true },
     nextStep: { type: 'string', required: true },
     problems: { type: 'array', items: RUN_SCHEDULABILITY_PROBLEM_SCHEMA },
+    dependency: RUN_DEPENDENCY_STATUS_SCHEMA,
   },
 } as const
 
