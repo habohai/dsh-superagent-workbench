@@ -376,13 +376,65 @@ before(async () => {
   ;({ LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   ))
-  // The base bundle mounts the user-questions service but not the model-facing
-  // ask_user_question tool. The desktop profile mounts it; mount the same tool
-  // here so the real controller can actually show the multi-select card.
-  const askUserTool = await import(
-    pathToFileURL(join(host.install, '..', 'dsh-tool-ask-user', 'lib', 'index.js')).href
+  // The shared fixture mounts the plugin module directly instead of loading
+  // the package bundle, so its `cordis.patch.yml` rows are not applied.
+  // Install the real preset registry and the real Portfolio Controller
+  // declaration from that patch exactly as the profile loader would; the
+  // controller `ensure` path then creates its Session under the dedicated
+  // preset instead of inheriting the deployment default.
+  const yaml = await import(pathToFileURL(join(host.install, '..', '..', 'js-yaml', 'dist', 'js-yaml.mjs')).href)
+  const jsTag = new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: data => data })
+  const patch = yaml.load(await readFile(join(host.workspace, 'cordis.patch.yml'), 'utf8'), {
+    schema: yaml.DEFAULT_SCHEMA.extend([jsTag]),
+  })
+  const presetRow = patch
+    .flatMap(entry => Array.isArray(entry.insert) ? entry.insert : [])
+    .find(entry => entry.id === 'preset-superagent-portfolio-controller')
+  assert.ok(presetRow, 'the bundle patch declares the Portfolio Controller preset')
+  const { default: Registry } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset-registry', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(Registry, {})
+  const { default: AgentPreset } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-agent-preset', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(AgentPreset, presetRow.config)
+  // The real Host may provide the Feishu gateway's send tool. It is the one
+  // non-read-only name in the allowlist; register a fake so the exact request
+  // tool set can be compared with PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST.
+  const disposeFeishuSend = ctx.tools.register({
+    name: 'feishu_send_to_chat',
+    description: 'Fake Feishu gateway send tool for the controller tool-set assertion.',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute() { return 'sent' },
+  })
+  disposers.push(disposeFeishuSend)
+
+  // Mount the real installed Computer Use provider in this real Host, exactly
+  // as the desktop profile does. It registers `cua_run_code` as an Agent
+  // own-scope tool; the controller preset's native root allow list must still
+  // keep every controller model request equal to the role allowlist.
+  const computerUse = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-computer-use', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(computerUse.default, {})
+  const cuaMacos = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-cua-macos', 'lib', 'index.js'),
+  ).href)
+  await ctx.plugin(cuaMacos.default ?? cuaMacos, cuaMacos.Config({ agentPreset: 'ptc', progressiveDisclosure: false }))
+  // A plain Agent outside the controller preset proves the provider is
+  // active: its own scope really carries cua_run_code in this Host.
+  const cuaProbe = await ctx.agents.create({
+    sessionId: 'cua-provider-probe',
+    meta: { cwd: host.home },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  handles.push(cuaProbe)
+  await waitUntil(
+    () => ctx.tools.getAll(cuaProbe.agent).some(tool => tool.name === 'cua_run_code'),
+    'the real CUA provider registered cua_run_code own-scope on a live Agent',
   )
-  await ctx.plugin(askUserTool)
   const dispose = ctx.llm.registerAdapter(['harness-fake'], new (createDispatchAdapter())())
   disposers.push(dispose)
 })
@@ -405,13 +457,26 @@ test('the controller whitelist includes ask_user_question and the dispatch skill
     'the real controller model request carries the ask_user_question tool after the whitelist change')
   assert.ok(controllerToolNames.includes(PORTFOLIO_TOOL))
 
-  const { PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST } = await import(
+  const { PORTFOLIO_CONTROLLER_AGENT_PRESET, PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST } = await import(
     pathToFileURL(join(host.workspace, 'lib', 'portfolio-controller.js')).href
   )
   assert.deepEqual(
     [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST],
     ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_TOOL, 'feishu_send_to_chat'],
   )
+  // The freshly minted persistent controller recorded the dedicated preset,
+  // not the deployment default; that preset's native allow list is the exact
+  // model-visible ceiling asserted below.
+  assert.equal(PORTFOLIO_CONTROLLER_AGENT_PRESET, 'superagent-portfolio-controller')
+  assert.equal(controller.session.header.agentPreset, PORTFOLIO_CONTROLLER_AGENT_PRESET,
+    'the new controller Session recorded the dedicated controller preset')
+  const registry = ctx.get('agentPresets')
+  assert.equal(registry.composedPreset(controller.ctx), PORTFOLIO_CONTROLLER_AGENT_PRESET,
+    'the live controller Agent is composed under the dedicated preset')
+  assert.equal(registry.presetForSession(controller.session), PORTFOLIO_CONTROLLER_AGENT_PRESET,
+    'the first turn did not fall back to the deployment default preset')
+  const presetRow = (await registry.list()).find(row => row.id === PORTFOLIO_CONTROLLER_AGENT_PRESET)
+  assert.equal(presetRow?.broken, undefined, 'the dedicated controller preset activates without a diagnostic')
 
   for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {
     assert.equal(await ctx.skills.get(removed), undefined, `the removed /${removed} skill is not registered`)
@@ -441,39 +506,57 @@ test('the controller whitelist includes ask_user_question and the dispatch skill
     'a model-invented authorization writes no batch')
 })
 
-test('every controller model request stays inside its role allowlist after late tool registrations', async () => {
+test('every controller model request equals the exact role allowlist even with CUA own-scope cua_run_code and late registrations', async () => {
   const controller = await ensureController()
   const { PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST } = await import(
     pathToFileURL(join(host.workspace, 'lib', 'portfolio-controller.js')).href
   )
-  const allowlist = new Set(PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST)
-  const baseline = [...(controllerToolCalls.at(-1) ?? [])].sort()
-  assert.ok(baseline.length > 0, 'the controller adapter recorded its model request tool list')
-  assert.ok(baseline.includes('read') && baseline.includes('glob') && baseline.includes('grep'))
-  assert.ok(baseline.includes(PORTFOLIO_TOOL) && baseline.includes('ask_user_question'))
-  for (const name of baseline) {
-    assert.ok(allowlist.has(name), `the controller baseline request exposes only allowlisted tools: ${name}`)
+  const expected = [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST].sort()
+  assert.deepEqual(expected, [
+    'ask_user_question', 'feishu_send_to_chat', 'glob', 'grep', 'read', PORTFOLIO_TOOL,
+  ])
+  assert.ok(expected.includes('cua_run_code') === false, 'cua_run_code is never part of the controller allowlist')
+  assert.ok(controllerToolCalls.length > 0, 'the controller adapter recorded its model request tool lists')
+  for (const tools of controllerToolCalls) {
+    assert.deepEqual([...tools].sort(), expected,
+      `a controller model request carries exactly the allowlist: ${[...tools].sort().join(', ')}`)
   }
+  const baseline = [...controllerToolCalls.at(-1)].sort()
 
-  // Register whitelist-external tools after the controller Agent was composed.
-  // Their names were absent from the initial deny snapshot, so a static
-  // restriction would let both into the next model request.
+  // The real CUA provider mounted in this Host already registers
+  // `cua_run_code` as an Agent own-scope tool (its plain probe Agent sees it).
+  // Also mint the same child-scope registration shape for a late own-scope
+  // probe tool and register late inherited tools after the controller Agent
+  // was composed. `tools.restrict` cannot filter own-scope registrations or
+  // late names; only the preset's native root allow list can.
+  const { createScope } = await import(pathToFileURL(
+    join(host.install, '..', 'dsh-scope', 'lib', 'index.js'),
+  ).href)
+  const ownScope = createScope(controller.ctx, controller)
   const lateTool = name => ({
     name,
-    description: `Late whitelist-external registration probe: ${name}.`,
+    description: `Own-scope / late registration probe: ${name}.`,
     parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
     async execute() { return 'late' },
   })
+  const disposeOwnScopeProbe = ownScope.ctx.tools.register(lateTool('probe_own_scope_tool'))
   const disposeLate = [
     ctx.tools.register(lateTool('probe_late_tool')),
-    ctx.tools.register(lateTool('cua_run_code')),
+    ctx.tools.register(lateTool('probe_second_late_tool')),
   ]
   try {
-    // The registry change is real: the unscoped view now offers both tools.
+    // The own-scope probe is real but invisible to the unscoped registry, and
+    // the late inherited registrations are real in the global view. Only the
+    // preset ceiling keeps them out of the controller request.
+    assert.equal(ctx.tools.get('probe_own_scope_tool'), undefined,
+      'the probe tool was registered in the Agent own scope, not as an inherited tool')
     const globalNames = ctx.tools.getAll().map(tool => tool.name)
-    assert.ok(globalNames.includes('probe_late_tool'), 'the late probe tool is registered')
-    assert.ok(globalNames.includes('cua_run_code'), 'the late cua_run_code probe is registered')
+    for (const name of ['probe_late_tool', 'probe_second_late_tool']) {
+      assert.ok(globalNames.includes(name), `the late inherited tool ${name} is registered`)
+    }
+    assert.ok(ctx.tools.getAll().some(tool => tool.name === 'bash'),
+      'the Host global view still carries bash, which the controller must not see')
     const before = controllerToolCalls.length
     controller.followup({
       id: `late-tools-${Math.random().toString(36).slice(2)}`,
@@ -484,19 +567,24 @@ test('every controller model request stays inside its role allowlist after late 
     await waitIdle(controller)
     await waitUntil(() => controllerToolCalls.length > before, 'the controller model request after late registration')
     for (const tools of controllerToolCalls) {
-      for (const name of tools) {
-        assert.ok(allowlist.has(name), `no controller request may expose ${name}: ${[...tools].sort().join(', ')}`)
-      }
+      assert.deepEqual([...tools].sort(), expected,
+        `every controller request, with CUA mounted and after own-scope and late registrations, equals the allowlist: ${[...tools].sort().join(', ')}`)
     }
-    assert.deepEqual(
-      [...controllerToolCalls.at(-1)].sort(),
-      baseline,
-      'late whitelist-external registrations do not change the controller model-visible tool set',
-    )
+    assert.deepEqual([...controllerToolCalls.at(-1)].sort(), baseline,
+      'CUA own-scope cua_run_code, the own-scope probe and late inherited tools do not change the controller model-visible tool set')
+    // The guard remains defence in depth and still refuses CUA's own-scope tool.
+    const denied = ctx.tools.checkGuards({ name: 'cua_run_code', arguments: {}, agent: controller })
+    assert.equal(denied?.info?.code, 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED')
+    for (const name of ['cua_run_code', 'probe_own_scope_tool']) {
+      assert.equal(ctx.tools.get(name, controller), undefined,
+        `the controller native root exposes no ${name} entry even on its own scope`)
+    }
   } finally {
+    disposeOwnScopeProbe()
     for (const dispose of disposeLate.reverse()) {
       try { dispose() } catch { /* Host may already have disposed it */ }
     }
+    await ownScope.dispose()
   }
 })
 
