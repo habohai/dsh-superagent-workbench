@@ -505,3 +505,9 @@ notify-ui/03 的 `QuietHoursSection` 已在发 `notify-quiet-hours` / `notify-qu
 2. **回退与真实错误。** 路由未注册 / 不可用（404、405、503）、非 JSON 的 SPA 响应或传输失败时，回退同一个 `superagent-workspace` 的 `controller-feishu-binding-status` 命令（base-only Host 行为不变）；认证失败、无效请求、Session 不在线、非当前总控（`not-main-session`）等真实路由错误直接交给面板显示，不静默回退成命令。
 3. **写入与展示不变。** `controller-feishu-binding-bind`（绑定 / 重新绑定）与 `controller-feishu-binding-unbind` 仍只走 `superagent-workspace` 会话命令并保留命令记录；`notify-*` 等其它读写行为不变。绑定区展示的当前绑定、候选、加载 / 空 / 错误态与写后重读顺序都不变，非总控会话仍不渲染、不读取。
 4. **测试。** `test/client-remote-read.test.ts` 覆盖路由优先（挂载与「重新读取」都不调用 `commands.execute`，只发 `sessionId` + `action`）、404 回退命令、真实路由错误（`not-main-session`）直接显示不回退、以及路由 payload 仍经 `readControllerFeishuBindingStatus` 校验；`test/client-panel.test.ts` 的控制器绑定区用例改为状态读取走只读路由（挂载、重新读取与每次写后刷新都是 read-route 读取，且没有任何 `controller-feishu-binding-status` 命令），绑定 / 解绑仍断言 `controller-feishu-binding-bind` / `-unbind` 命令与拒绝原文，非总控角色既不渲染也不发该读取（命令与只读路由都没有）。
+
+#### 决策记录：面板 need-you 的 major 修复请求只来自存在且未归档的 feature（archived-read-isolation/04）
+
+1. **过滤位置。** `src/workspace-read-route.ts` 的 `readPanelNeedYou` 是 HTTP 只读 route 与 `superagent-workspace` 的 `need-you` 命令回退共用的入口。领域主责分支从修复台账生成 open major 修复请求的审批行之前、总控分支从 `controller.needYou` 聚合透传 `source: 'repair-request'` 的派生行之前，都逐个检查请求所属的 `(workspace, feature)`：`.scratch/<feature>` 必须仍是一个目录，且 `.scratch/<feature>/.archive.json` 归档标记不存在（`isFeatureArchived`）。因此 modern 冷存归档、仍保留 live 票的 legacy marker-only 归档以及已删除 feature 的旧 open major 请求都不再出现在「待你处理」；活跃 feature 的 major 请求（及其余行元数据、批准 / 驳回控件的数据来源）与活跃票行照常显示。
+2. **只读且不改其它语义。** 过滤只发生在面板读取视图：修复台账是持久历史，不删除、不结算、不改写请求；显式归档列表、归档 / 恢复操作、归档通知清理与通知订阅写语义都不变，`TaskOperations.needYou` 的票行 / 派生行过滤也保持原样。不新增状态、工具或定时器。
+3. **测试。** `test/host/workspace-read-route.test.mjs` 用真实 Host 断言领域主责与总控两条需要读取：活跃 feature 的 major 请求与 blocked 票行仍在，modern 归档、legacy marker-only 归档与 deleted feature 的 major 请求都不返回，routine 请求仍不出现，命令回退与只读 route 结果一致，且台账文件字节不变；既有「领域主责的 open major 修复请求作为审批行」用例继续通过。

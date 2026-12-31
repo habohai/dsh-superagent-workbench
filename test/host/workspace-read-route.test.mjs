@@ -1072,6 +1072,9 @@ test('the read route and command fallback return a Domain Lead its open major re
   const lead = await boundLead(created, 'route-repair-approval-agent')
   const canonical = await realpath(root)
 
+  // The active feature exists on disk: the panel only surfaces repair
+  // requests whose feature is still live and unarchived.
+  await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
   const ledgerDir = join(host.home, 'data', 'dsh-superagent-workbench')
   await mkdir(ledgerDir, { recursive: true })
   const request = (id, risk, task, phenomenon) => ({
@@ -1130,6 +1133,125 @@ test('the read route and command fallback return a Domain Lead its open major re
   const viaCommand = await callPanel(ctx, lead, { action: 'need-you' })
   assert.equal(viaCommand.ok, true, viaCommand.text)
   assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same approval rows')
+})
+
+test('the panel need-you read hides archived and deleted feature repair requests while active todos remain', async () => {
+  const base = await freshDir('read-repair-active-scope')
+  const root = join(base, 'feat-repair-active-scope')
+  const initiator = await newAgent('route-repair-scope-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Repair Scope Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const lead = await boundLead(created, 'route-repair-scope-agent')
+  const canonical = await realpath(root)
+  const scratch = join(canonical, '.scratch')
+
+  // Active feature: a person-stage ticket and a major repair request both show.
+  const activeIssues = join(scratch, 'active', 'issues')
+  await mkdir(activeIssues, { recursive: true })
+  await writeFile(join(activeIssues, '01-blocked.md'), needYouTicket('01', 'Active blocked ticket', 'blocked'), 'utf8')
+
+  const marker = feature => JSON.stringify({
+    archivedAt: '2026-12-22T08:00:00.000Z',
+    archivedBy: 'controller-session',
+    feature,
+    workspace: canonical,
+  })
+
+  // Modern archive: marker plus cold-stored spec / tickets, no live content.
+  const modernCold = join(scratch, 'archive', 'archived-modern')
+  await mkdir(join(modernCold, 'issues'), { recursive: true })
+  await writeFile(join(modernCold, 'spec.md'), '# Archived modern\n', 'utf8')
+  await writeFile(join(modernCold, 'issues', '01-open.md'), needYouTicket('01', 'Archived modern blocked', 'blocked'), 'utf8')
+  await mkdir(join(scratch, 'archived-modern'), { recursive: true })
+  await writeFile(join(scratch, 'archived-modern', '.archive.json'), marker('archived-modern'), 'utf8')
+
+  // Legacy marker-only archive: the marker sits beside still-live tickets.
+  const legacyIssues = join(scratch, 'archived-legacy', 'issues')
+  await mkdir(legacyIssues, { recursive: true })
+  await writeFile(join(legacyIssues, '01-open.md'), needYouTicket('01', 'Archived legacy blocked', 'blocked'), 'utf8')
+  await writeFile(join(scratch, 'archived-legacy', '.archive.json'), marker('archived-legacy'), 'utf8')
+
+  // 'deleted-feature' has no directory under .scratch at all.
+  const ledgerDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(ledgerDir, { recursive: true })
+  const request = (id, workspace, feature, risk) => ({
+    id,
+    workspace,
+    feature,
+    task: `${feature}/01`,
+    kind: 'authorization',
+    risk,
+    status: 'open',
+    phenomenon: `Pending ${risk} repair request for ${feature}.`,
+    evidence: `.scratch/${feature}/issues/01-open.md`,
+    suggestion: 'Ask a person.',
+    createdAt: '2026-12-22T08:00:00.000Z',
+    requestedBy: 'controller-session',
+  })
+  const ledgerPath = join(ledgerDir, 'repair-requests.json')
+  await writeFile(ledgerPath, `${JSON.stringify({
+    version: 1,
+    requests: {
+      'repair-active-major': request('repair-active-major', canonical, 'active', 'major'),
+      'repair-active-routine': request('repair-active-routine', canonical, 'active', 'routine'),
+      'repair-archived-modern': request('repair-archived-modern', canonical, 'archived-modern', 'major'),
+      'repair-archived-legacy': request('repair-archived-legacy', canonical, 'archived-legacy', 'major'),
+      'repair-deleted-feature': request('repair-deleted-feature', canonical, 'deleted-feature', 'major'),
+    },
+  }, null, 2)}\n`, 'utf8')
+  const ledgerBefore = await readFile(ledgerPath, 'utf8')
+
+  const route = await readRoute({ sessionId: lead.id, action: 'need-you' })
+  assert.equal(route.status, 200, route.text)
+  const ids = route.value.tasks.map(row => row.id)
+  assert.ok(ids.includes('repair-active-major'), 'the active feature major request stays a human todo')
+  assert.equal(ids.includes('repair-active-routine'), false, 'a routine request is still not a need-you row')
+  assert.equal(ids.includes('repair-archived-modern'), false, 'a modern archive request is hidden')
+  assert.equal(ids.includes('repair-archived-legacy'), false, 'a legacy marker-only archive request is hidden')
+  assert.equal(ids.includes('repair-deleted-feature'), false, 'a deleted feature request is hidden')
+  assert.ok(ids.includes('active/01'), 'active feature ticket todos still show')
+  assert.equal(ids.includes('archived-modern/01'), false)
+  assert.equal(ids.includes('archived-legacy/01'), false)
+  assert.equal(route.value.workspace, canonical)
+  const activeRepair = route.value.tasks.find(row => row.id === 'repair-active-major')
+  assert.equal(activeRepair.source, 'repair-request')
+  assert.equal(activeRepair.feature, 'active')
+  assert.equal(activeRepair.execution, 'needs-approval')
+  assert.equal(activeRepair.approvalRequired, true)
+
+  const viaCommand = await callPanel(ctx, lead, { action: 'need-you' })
+  assert.equal(viaCommand.ok, true, viaCommand.text)
+  assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same filtered rows')
+  assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore, 'filtering the read view never rewrites the ledger')
+
+  // The Portfolio Controller aggregate goes through the same panel read and
+  // must drop the same historical approval rows across Workspaces.
+  const controllerId = 'route-repair-scope-controller'
+  await writeFile(join(ledgerDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: {
+      sessionId: controllerId,
+      name: 'portfolio-controller',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      promptedAt: '2026-12-20T00:00:00.000Z',
+    },
+  }), 'utf8')
+  const controller = await newAgent(controllerId, base)
+  assert.equal(controller.id, controllerId)
+  const controllerRoute = await readRoute({ sessionId: controllerId, action: 'need-you' })
+  assert.equal(controllerRoute.status, 200, controllerRoute.text)
+  const ownRows = controllerRoute.value.tasks.filter(row => row.workspace === canonical)
+  const repairIds = ownRows.filter(row => row.source === 'repair-request').map(row => row.id)
+  assert.deepEqual(repairIds, ['repair-active-major'],
+    'the controller aggregate shows the active major request and hides archived or deleted requests')
+  assert.ok(ownRows.some(row => row.id === 'active/01'), 'the controller still sees the active ticket todo')
+  assert.equal(ownRows.some(row => row.id === 'archived-modern/01' || row.id === 'archived-legacy/01'), false)
+  assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore, 'the controller read never rewrites the ledger')
 })
 
 test('the read route serves notify-status and notify-quiet-hours with the command JSON and authorization', async () => {

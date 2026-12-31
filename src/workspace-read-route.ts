@@ -42,7 +42,8 @@
  * the command bridge, and this route accepts none of them.
  */
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createGitRunner } from './git-runner.js'
@@ -81,6 +82,7 @@ import type { ControllerFeishuBindingStatusResult } from './controller-feishu-bi
 import { resolveWorkspacePanelSessionRole, resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
 import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
+import { isFeatureArchived } from './feature-archive.js'
 import { openMajorRepairRequests } from './repair-requests.js'
 import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
@@ -402,6 +404,36 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): PanelNeedYouR
 }
 
 /**
+ * Whether one feature is a live, unarchived feature the panel may show a todo
+ * for.
+ *
+ * The repair-request ledger is durable history: a record stays after its
+ * feature is archived or deleted. The panel's need-you view only surfaces a
+ * major request while `.scratch/<feature>` still exists as a directory and
+ * carries no archive marker (`.scratch/<feature>/.archive.json`, both the
+ * modern cold-storage archive and the legacy marker-only archive). The
+ * feature name comes from the ledger, so path separators are rejected before
+ * any filesystem read.
+ * @param workspace - canonical Workspace root of the request.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns true only when the feature directory exists and is not archived.
+ */
+async function isLiveUnarchivedFeature(workspace: string, feature: string): Promise<boolean> {
+  const name = typeof feature === 'string' ? feature.trim() : ''
+  if (name === '' || name === '.' || name === '..' || name.startsWith('.')
+    || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+    return false
+  }
+  try {
+    if (!(await stat(join(workspace, '.scratch', name))).isDirectory()) return false
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && (error as { code?: unknown }).code === 'ENOENT') return false
+    throw error
+  }
+  return !(await isFeatureArchived(workspace, name))
+}
+
+/**
  * Project one open major repair request into the panel's need-you row. The
  * row is derived, never a ticket, and carries the same approval metadata the
  * controller aggregate returns so both panel roles render the same control.
@@ -461,7 +493,24 @@ export async function readPanelNeedYou(
   const { role } = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
   if (role === 'controller') {
     const result = await controller.needYou({ agent, signal })
-    return { workspace: '', tasks: result.tasks.map(controllerNeedYouRow) }
+    const tasks: PanelNeedYouRow[] = []
+    for (const row of result.tasks) {
+      // The controller aggregate adds a derived approval row for every open
+      // major request in the ledger. Keep that row only while its feature is
+      // still live and unarchived; ticket rows were already filtered by the
+      // Task need-you scan.
+      if (row.source === 'repair-request') {
+        let live = false
+        try {
+          live = await isLiveUnarchivedFeature(row.workspace, row.feature)
+        } catch (error) {
+          ctx.logger.warn('superagent: checking the feature of a repair-request need-you row failed: %o', error)
+        }
+        if (!live) continue
+      }
+      tasks.push(controllerNeedYouRow(row))
+    }
+    return { workspace: '', tasks }
   }
   if (role === 'domain-lead') {
     const result = await taskOperations.needYou({ agent, signal })
@@ -473,8 +522,18 @@ export async function readPanelNeedYou(
     try {
       const state = await repairRequests.read()
       const hint = needYouRowHint('repair-request', hostLanguage(ctx))
-      repairs = openMajorRepairRequests(state, result.workspace)
-        .map(request => majorRepairRequestNeedYouRow(request, hint))
+      for (const request of openMajorRepairRequests(state, result.workspace)) {
+        // A durable request outlives its feature: only a major request of a
+        // feature that still exists and is not archived becomes a human todo.
+        let live = false
+        try {
+          live = await isLiveUnarchivedFeature(request.workspace, request.feature)
+        } catch (error) {
+          ctx.logger.warn('superagent: checking the feature of a repair-request need-you row failed: %o', error)
+        }
+        if (!live) continue
+        repairs.push(majorRepairRequestNeedYouRow(request, hint))
+      }
     } catch (error) {
       ctx.logger.warn('superagent: reading the repair-request ledger for need-you failed: %o', error)
     }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -110,6 +110,10 @@ interface Harness {
   settleRepair: (requestId: string) => Promise<RepairRequest>
   sent: NotifyTransportMessage[]
   warnings: string[]
+  /** Feature names whose tickets were read through listForProjection, in call order. */
+  ticketReads: string[]
+  /** Deferred retract calls the observer made, in call order. */
+  retracts: Array<{ workspace: string; feature: string; keep: string[] }>
   /** What `authorizationDecision` answers, and the language it writes the four lines in. */
   authorization: { needed: boolean; language: 'en' | 'zh' }
   setNow: (milliseconds: number) => void
@@ -157,13 +161,25 @@ async function harness(): Promise<Harness> {
     language: 'en',
     warn: message => warnings.push(message),
   })
-  const policy = createNotificationPolicy({
+  const ticketReads: string[] = []
+  const retracts: Array<{ workspace: string; feature: string; keep: string[] }> = []
+  const basePolicy = createNotificationPolicy({
     store,
     operations,
     sender,
     now: () => clock,
     warn: message => warnings.push(message),
   })
+  const policy = {
+    ...basePolicy,
+    async submitAll(events: Parameters<typeof basePolicy.submitAll>[0]) {
+      return await basePolicy.submitAll(events)
+    },
+    async retractDeferred(input: Parameters<typeof basePolicy.retractDeferred>[0]) {
+      retracts.push({ workspace: input.workspace, feature: input.feature, keep: [...input.keep] })
+      return await basePolicy.retractDeferred(input)
+    },
+  }
 
   const h: Harness = {
     root,
@@ -248,6 +264,8 @@ async function harness(): Promise<Harness> {
     },
     sent,
     warnings,
+    ticketReads,
+    retracts,
     authorization: { needed: false, language: 'en' },
     setNow: (milliseconds) => {
       clock = milliseconds
@@ -266,7 +284,8 @@ async function harness(): Promise<Harness> {
 
   const makeObserver = (): NotificationObserver => createNotificationObserver({
     tasks: {
-      async listForProjection() {
+      async listForProjection(input) {
+        h.ticketReads.push(input.feature)
         return { tasks: h.tickets }
       },
     },
@@ -1510,6 +1529,170 @@ test('an open orchestrator failure already expressing the stop suppresses the ge
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0]!.text, /orchestrator/u)
     assert.doesNotMatch(h.sent[0]!.text, /run stopped/u)
+  } finally {
+    await h.close()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* archived-read-isolation/04: archive boundaries before any observation      */
+/* -------------------------------------------------------------------------- */
+
+/** Write one archived feature: the marker is the only archive truth. */
+async function markArchived(
+  workspace: string,
+  feature: string,
+  options: { liveTickets?: boolean } = {},
+): Promise<void> {
+  const directory = join(workspace, '.scratch', feature)
+  if (options.liveTickets === true) {
+    await mkdir(join(directory, 'issues'), { recursive: true })
+    // A legacy marker-only archive keeps its live tickets next to the marker.
+    await writeFile(
+      join(directory, 'issues', '01-live.md'),
+      '# 01: still readable on disk\n\n**Execution:** needs-decision\n**Worker:** none\n**Reports:** none\n',
+      'utf8',
+    )
+  } else {
+    await mkdir(directory, { recursive: true })
+  }
+  await writeFile(
+    join(directory, '.archive.json'),
+    JSON.stringify({
+      archivedAt: '2026-12-20T00:00:00.000Z',
+      archivedBy: 'observer-test',
+      feature,
+      workspace,
+    }),
+    'utf8',
+  )
+}
+
+test('reconcile skips marker and legacy marker-only archives before reading tickets, seeding or retracting', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const archivedModern = 'archived-modern'
+    const archivedLegacy = 'archived-legacy'
+    await markArchived(h.workspace, archivedModern)
+    await markArchived(h.workspace, archivedLegacy, { liveTickets: true })
+    // Both would notify if they were observed: open orchestrator failures are
+    // a non-delivery event that needs only the failure row and a subscribed target.
+    h.failures = [archivedModern, archivedLegacy].map(feature => ({
+      workspace: h.workspace,
+      feature,
+      kind: 'model-error' as const,
+      message: 'the archived orchestrator crashed before archiving',
+      at: '2026-12-21T11:40:00.000Z',
+      grantId: `grant-${feature}`,
+      orchestrator: `orch-${feature}`,
+    }))
+    await h.store.run((state) => {
+      for (const feature of [archivedModern, archivedLegacy]) {
+        subscribe(state, {
+          chatId: CHAT,
+          threadId: THREAD,
+          workspace: h.workspace,
+          feature,
+          by: 'human',
+          at: new Date(NOW).toISOString(),
+        })
+      }
+    })
+    h.ticketReads.length = 0
+    h.retracts.length = 0
+
+    const result = await h.observer.reconcile()
+
+    assert.equal(result.seeded, true)
+    assert.equal(result.seededVersions, 1, 'only the active feature contributes a baseline version')
+    assert.equal(result.submitted, 0)
+    assert.deepEqual(result.errors, [])
+    assert.deepEqual(h.ticketReads, [FEATURE], 'tickets are read for the active feature only')
+    assert.deepEqual(h.retracts.map(call => call.feature), [FEATURE],
+      'retract runs for the active feature only')
+    assert.equal(h.sent.length, 0, 'archived features never send')
+    const state = await h.store.read()
+    assert.deepEqual(Object.keys(state.lastSent), [
+      JSON.stringify([CHAT, h.workspace, FEATURE, 'run.completed']),
+    ], 'no archived feature seeds a lastSent version')
+    assert.equal(state.pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('observe, buildObservation and observeBatchAdvance skip archived features before any observation work', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const archivedModern = 'archived-modern'
+    const archivedLegacy = 'archived-legacy'
+    await markArchived(h.workspace, archivedModern)
+    await markArchived(h.workspace, archivedLegacy, { liveTickets: true })
+    h.failures = [archivedModern, archivedLegacy].map(feature => ({
+      workspace: h.workspace,
+      feature,
+      kind: 'model-error' as const,
+      message: 'the archived orchestrator crashed before archiving',
+      at: '2026-12-21T11:40:00.000Z',
+      grantId: `grant-${feature}`,
+      orchestrator: `orch-${feature}`,
+    }))
+    await h.store.run((state) => {
+      for (const feature of [archivedModern, archivedLegacy]) {
+        subscribe(state, {
+          chatId: CHAT,
+          threadId: THREAD,
+          workspace: h.workspace,
+          feature,
+          by: 'human',
+          at: new Date(NOW).toISOString(),
+        })
+      }
+    })
+    h.ticketReads.length = 0
+    h.retracts.length = 0
+
+    for (const feature of [archivedModern, archivedLegacy]) {
+      const observed = await h.observer.observe(h.workspace, feature)
+      assert.deepEqual(observed.observation, { workspace: h.workspace, feature, tickets: [] })
+      assert.deepEqual(observed.events, [], `${feature}: no event is detected`)
+      assert.deepEqual(observed.results, [], `${feature}: nothing is submitted`)
+      assert.equal(observed.error, undefined)
+
+      const built = await h.observer.buildObservation(h.workspace, feature)
+      assert.deepEqual(built, { workspace: h.workspace, feature, tickets: [] },
+        `${feature}: a direct observation carries no archived facts`)
+    }
+    assert.equal(h.ticketReads.length, 0, 'no archived feature reads its tickets')
+    assert.equal(h.retracts.length, 0, 'no archived feature retracts or touches the policy')
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).lastSent, {}, 'no archived feature seeds a version')
+
+    const outcomes = await h.observer.observeBatchAdvance({
+      batchId: 'batch-archived',
+      newlyPassed: [archivedModern, archivedLegacy].map(feature => ({
+        workspace: h.workspace,
+        feature,
+        reviewPassedAt: '2026-12-21T11:50:00.000Z',
+      })),
+    })
+    assert.equal(outcomes.length, 2)
+    assert.equal(outcomes.every(outcome => outcome.events.length === 0 && outcome.results.length === 0), true)
+    assert.equal(h.ticketReads.length, 0, 'a batch advance into an archived feature reads no tickets')
+    assert.equal(h.retracts.length, 0, 'a batch advance into an archived feature never retracts')
+    assert.equal(h.sent.length, 0)
+
+    // The active feature keeps the full path: observe reads, detects and retracts.
+    const active = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(active.events.map(event => event.kind), ['run.completed'])
+    assert.deepEqual(active.results.map(result => result.outcome), ['sent'])
+    assert.deepEqual(h.ticketReads, [FEATURE])
+    assert.deepEqual(h.retracts.map(call => ({ feature: call.feature, keep: call.keep })), [
+      { feature: FEATURE, keep: [] },
+    ], 'an active observation still retracts stale deferred notifications')
+    assert.equal(h.sent.length, 1)
   } finally {
     await h.close()
   }
