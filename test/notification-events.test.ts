@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  DISPLAY_TITLE_HEADER_LINES,
   detectNotificationEvents,
   notificationRepairRequestState,
   notificationTicketState,
+  parseDisplayTitle,
   writtenHumanRequest,
 } from '../src/notification-events.js'
 import type {
@@ -1359,4 +1361,156 @@ test('a terminal stop with neither stopReason nor stopMessage still yields a rea
   assert.deepEqual(events[0]!.lifecycle, { phase: 'stopped' })
   const text = renderNotification(events[0]!, 'en')
   assert.match(text, /the run for feature `demo` stopped/u)
+})
+
+
+/* ------------------------------------------------------------------------- *
+ * Optional spec display title (notification-readability/01)
+ * ------------------------------------------------------------------------- */
+
+test('parseDisplayTitle reads only the trimmed single-line field from the spec header', () => {
+  const spec = [
+    '# notification-readability',
+    '',
+    '**Display title:**   飞书通知更清楚，更像给人看的消息   ',
+    '',
+    'Status: draft',
+    '',
+    '**Depends on:** 无',
+    '',
+    '## Problem Statement',
+    '',
+    '**Display title:** 正文里的这一行不是标题',
+    '',
+  ].join('\n')
+  assert.equal(parseDisplayTitle(spec), '飞书通知更清楚，更像给人看的消息',
+    'the header value is trimmed and a field inside the body is never read')
+
+  assert.equal(parseDisplayTitle('\uFEFF# demo\r\n\r\n**Display title:**\t  A readable title \r\n\r\nStatus: draft\r\n'),
+    'A readable title', 'a BOM, CRLF line endings and leading/trailing tabs do not hide the value')
+  assert.equal(parseDisplayTitle('  **Display title:**  Indented label  \n'),
+    'Indented label', 'an indented header line is still the same single-line field')
+
+  assert.equal(parseDisplayTitle('# demo\n\nStatus: draft\n\n## Solution\n'),
+    undefined, 'a spec without the field has no display title')
+  assert.equal(parseDisplayTitle(''),
+    undefined, 'an empty spec has no display title')
+  for (const blank of [
+    '**Display title:**',
+    '**Display title:**    ',
+    '**Display title:**\t',
+    '**Display title:**\r',
+  ]) {
+    assert.equal(parseDisplayTitle(`# demo\n\n${blank}\n\nStatus: draft\n`), undefined,
+      `a blank value has no display title: ${JSON.stringify(blank)}`)
+  }
+})
+
+test('parseDisplayTitle never injects multi-line content and only recognizes the first matching header line', () => {
+  assert.equal(parseDisplayTitle('# demo\n\n**Display title:**\n飞书通知更清楚\n\nStatus: draft\n'), undefined,
+    'a label with no value on its own line does not take the next line as its title')
+  assert.equal(parseDisplayTitle('# demo\n\n**Display title:** 飞书通知\n更清楚，更像给人看的消息\n\nStatus: draft\n'),
+    '飞书通知', 'only the rest of the same line is the title; continuation lines are never joined')
+  assert.equal(parseDisplayTitle('# demo\n\n**Display title:** 第一行标题\n**Display title:** 第二行标题\n'),
+    '第一行标题', 'only the first matching line is recognized')
+  assert.equal(parseDisplayTitle('# demo\n\n**Display title:** 第一行标题\n\n## Details\n\n**Display title:** 第二行标题\n'),
+    '第一行标题')
+  assert.equal(parseDisplayTitle('# demo\n\n## Problem Statement\n\n**Display title:** 只在正文出现\n'), undefined,
+    'the field is read from the header before the first level-2 heading only')
+  const preamble = ['# demo', '', ...Array.from({ length: DISPLAY_TITLE_HEADER_LINES - 1 }, (_, index) => `line ${index}`), '']
+  assert.equal(parseDisplayTitle([...preamble.slice(0, DISPLAY_TITLE_HEADER_LINES), '**Display title:** 超出文首区域', ''].join('\n')),
+    undefined, 'a field past the header line window is body text, not a display title')
+})
+
+test('every event construction path carries displayTitle without changing kind, state version or dedupe key', () => {
+  const title = '飞书通知更清楚，更像给人看的消息'
+  const cases: Array<[string, Partial<NotificationObservation>]> = [
+    ['run.needs-human decision', {
+      tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+      humanDecisions: [decision({ task: '03-decide' })],
+    }],
+    ['run.needs-human major repair', {
+      majorRepairRequests: [notificationRepairRequestState(majorRepair())!],
+    }],
+    ['run.completed delivery', {
+      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+      review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+      deliverySummary: { title: 'Delivery title', summary: 'What was delivered.' },
+    }],
+    ['run.orchestrator-failed', { orchestratorFailure: orchestratorFailure() }],
+    ['run.lifecycle started', { run: { status: 'running', grantId: 'grant-run-1' } }],
+    ['run.lifecycle completed', { run: { status: 'completed', grantId: 'grant-run-1' } }],
+    ['run.lifecycle stopped', {
+      run: { status: 'stopped', grantId: 'grant-run-2', stopReason: 'no-progressable-work' },
+    }],
+    ['run.lifecycle needs-decision', {
+      run: { status: 'needs-decision', grantId: 'grant-run-3', stopReason: 'ticket-needs-decision' },
+    }],
+    ['run.lifecycle findings', {
+      review: { verdict: 'findings', cycle: 3, reviewedTaskIds: ['01-first'] },
+      run: { status: 'needs-decision', grantId: 'grant-run-4', stopReason: 'review-findings' },
+    }],
+  ]
+  for (const [label, extra] of cases) {
+    const without = detectNotificationEvents(observation(extra))
+    assert.equal(without.length, 1, `${label}: one event without a display title`)
+    assert.equal(Object.hasOwn(without[0]!, 'displayTitle'), false,
+      `${label}: no displayTitle property when the observation has none`)
+
+    const withTitle = detectNotificationEvents(observation({ ...extra, displayTitle: `  ${title}  ` }))
+    assert.equal(withTitle.length, 1, `${label}: the title never adds or removes an event`)
+    const [base] = without
+    const [titled] = withTitle
+    assert.equal(titled!.kind, base!.kind, `${label}: event kind is unchanged`)
+    assert.equal(titled!.stateVersion, base!.stateVersion,
+      `${label}: the display title is not part of the state version`)
+    assert.equal(titled!.itemKey, base!.itemKey, `${label}: the dedupe item key is unchanged`)
+    assert.deepEqual(titled!.tickets, base!.tickets, `${label}: ticket facts are unchanged`)
+    assert.equal(titled!.deferred, base!.deferred, `${label}: the immediate/pending classification is unchanged`)
+    assert.equal(titled!.displayTitle, title, `${label}: the trimmed title travels on the event`)
+
+    // A blank title is the same as no title at all.
+    const blank = detectNotificationEvents(observation({ ...extra, displayTitle: '   \t  ' }))
+    assert.deepEqual(blank, without, `${label}: a blank display title produces the exact title-less event`)
+  }
+})
+
+test('a display title never overwrites delivery, human decision or major repair written titles', () => {
+  const title = '这是需求的可读标题'
+
+  const decisionEvents = detectNotificationEvents(observation({
+    displayTitle: title,
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+    humanDecisions: [decision({ task: '03-decide', title: '书面决策标题' })],
+  }))
+  assert.equal(decisionEvents.length, 1)
+  assert.equal(decisionEvents[0]!.displayTitle, title)
+  assert.equal(decisionEvents[0]!.humanDecision?.title, '书面决策标题')
+  assert.equal(decisionEvents[0]!.stateVersion, 'needs-human:hd-aaa@v1')
+
+  const repairState = notificationRepairRequestState(majorRepair({
+    human: { ...majorRepair().human!, title: '书面修复标题', version: 2 },
+  }))
+  const repairEvents = detectNotificationEvents(observation({
+    displayTitle: title,
+    majorRepairRequests: [repairState!],
+  }))
+  assert.equal(repairEvents.length, 1)
+  assert.equal(repairEvents[0]!.displayTitle, title)
+  assert.equal(repairEvents[0]!.majorRepair?.title, '书面修复标题')
+  assert.equal(repairEvents[0]!.stateVersion, 'needs-human:repair:rr-aaa@v2')
+
+  const deliveryEvents = detectNotificationEvents(observation({
+    displayTitle: title,
+    tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+    deliverySummary: { title: '交付完成', summary: '把改动交付并验证通过。' },
+  }))
+  assert.equal(deliveryEvents.length, 1)
+  assert.equal(deliveryEvents[0]!.displayTitle, title)
+  assert.equal(deliveryEvents[0]!.delivery?.title, '交付完成')
+  assert.equal(deliveryEvents[0]!.delivery?.summary, '把改动交付并验证通过。')
+  assert.equal(deliveryEvents[0]!.stateVersion, 'completed:review-3')
+  // The renderer keeps rendering the written title; the display hint is additive only.
+  assert.match(renderNotification(deliveryEvents[0]!, 'zh'), /交付完成/u)
 })

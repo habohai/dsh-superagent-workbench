@@ -11,7 +11,8 @@
  *   requests, its open major repair requests that carry the controller's
  *   written title + four lines, its run record, the recorded overall review,
  *   the open orchestrator-failure row and the Domain Lead's written delivery
- *   summary) and assembles the pure `NotificationObservation` that
+ *   summary, plus the optional display title from the header of `spec.md`)
+ *   and assembles the pure `NotificationObservation` that
  *   `detectNotificationEvents` consumes.
  * - `observe(workspace, feature)` runs that pure detection and hands every
  *   event to `notificationPolicy.submitAll`, which owns coalescing, token
@@ -35,7 +36,7 @@
  * deps through `createNotificationObserver`.
  */
 
-import { readdir } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { finalReviewStateKey } from './final-review.js'
@@ -48,6 +49,7 @@ import {
   notificationHumanDecisionState,
   notificationRepairRequestState,
   notificationTicketState,
+  parseDisplayTitle,
 } from './notification-events.js'
 import { RepairRequestStore, openMajorRepairRequests } from './repair-requests.js'
 import type { RepairRequestState } from './repair-requests.js'
@@ -309,11 +311,42 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     }
   }
 
+  /**
+   * Read the feature's optional display title from the header of its
+   * `spec.md` (`**Display title:** text`).
+   *
+   * The read is display-only and strictly best effort: a missing spec or a
+   * missing/blank field is simply "no title" and silent, and any read failure
+   * only records a readable warning and returns "no title". It never creates
+   * or edits `spec.md`, never throws into the observation and never suppresses
+   * or delays a notification.
+   */
+  async function readDisplayTitle(
+    workspace: string,
+    feature: string,
+  ): Promise<string | undefined> {
+    const specPath = join(workspace, '.scratch', feature, 'spec.md')
+    try {
+      return parseDisplayTitle(await readFile(specPath, 'utf8'))
+    } catch (error) {
+      // A feature without a spec is the normal case: no title and no warning.
+      const code = error !== null && typeof error === 'object'
+        ? (error as { code?: unknown }).code
+        : undefined
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+      warn(
+        `superagent-workbench: reading the display title of feature ${feature} failed: `
+          + `${errorText(error)}. The feature is observed without a display title.`,
+      )
+      return undefined
+    }
+  }
+
   async function assembleObservation(
     workspace: string,
     feature: string,
   ): Promise<NotificationObservation> {
-    const [listed, runState, reviewState, failureRows, decisionState, repairState, deliveryState, authorization] = await Promise.all([
+    const [listed, runState, reviewState, failureRows, decisionState, repairState, deliveryState, authorization, displayTitle] = await Promise.all([
       deps.tasks.listForProjection({ workspace, feature }),
       deps.runs.read(),
       deps.reviews.read(),
@@ -322,6 +355,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
       repairRequests.read(),
       deliverySummaries.read(),
       readAuthorization(workspace, feature),
+      readDisplayTitle(workspace, feature),
     ])
     const run = await runOf(runState, workspace, feature)
     const review = reviewState.reviews[finalReviewStateKey(workspace, feature)]
@@ -359,6 +393,7 @@ export function createNotificationObserver(deps: NotificationObserverDeps): Noti
     return {
       workspace,
       feature,
+      ...(displayTitle === undefined ? {} : { displayTitle }),
       tickets: listed.tasks.map(view => notificationTicketState(view)),
       ...(humanDecisions.length === 0 ? {} : { humanDecisions }),
       ...(authorization === undefined

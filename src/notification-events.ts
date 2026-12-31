@@ -81,6 +81,17 @@
  * state (a request id plus its explicit version), never from a clock, so it
  * survives a restart.
  *
+ * A feature may also carry one optional, Domain-Lead-maintained human-readable
+ * display title in the header of `.scratch/<feature>/spec.md`
+ * (`**Display title:** text`). The observer reads it into the observation's
+ * `displayTitle` and every detected event carries it so the renderer can prefer
+ * it over an internal name. It is display-only: it never enters a state
+ * version, a dedupe key, a trigger, a subscription, an authorization decision
+ * or any scheduling rule, and a missing, blank or unreadable field simply
+ * yields an event without it. The written titles of a delivery, a human
+ * decision request and a major repair request stay untouched in their own
+ * fields and keep precedence over this display hint.
+ *
  * Rendering and sending are ticket 02's other halves (`notification-send.ts`);
  * coalescing, rate limiting and quiet hours live in the policy and quiet-hours
  * modules and are not implemented here.
@@ -276,6 +287,14 @@ export interface NotificationObservation {
   workspace: string
   /** Feature directory name under `.scratch/`. */
   feature: string
+  /**
+   * Optional human-readable display title read from the header of the
+   * feature's `spec.md` (`**Display title:** text`). Absent when the field is
+   * missing, blank or unreadable. Display only: never part of a state version,
+   * dedupe key, trigger or scheduling decision, and never a replacement for a
+   * delivery / human decision / major repair written title.
+   */
+  displayTitle?: string
   /** Every Task ticket of the feature. */
   tickets: readonly NotificationTicketState[]
   /** The feature's escalated human decision requests; absent means none. */
@@ -417,6 +436,15 @@ export interface NotifyEvent {
   workspace: string
   feature: string
   /**
+   * Optional human-readable display title from the feature's `spec.md`
+   * (`**Display title:** text`), for the renderer to prefer over an internal
+   * name. Absent when the spec has no usable title. Display only: it is not
+   * part of `stateVersion`, `itemKey`, the event kind, any trigger or any
+   * dedupe/subscription/authorization rule, and it never overwrites the written
+   * `delivery.title`, `humanDecision.title` or `majorRepair.title`.
+   */
+  displayTitle?: string
+  /**
    * Deterministic state version for `(chat, workspace, feature, kind)` dedupe.
    * The same observed state always yields the same string.
    */
@@ -533,9 +561,11 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   const workspace = requireText(observation.workspace, 'workspace')
   const feature = requireText(observation.feature, 'feature')
   const tickets = observation.tickets.map(ticket => normalizeTicket(ticket))
+  const displayTitle = normalizeDisplayTitle(observation.displayTitle)
   const normalized: NotificationObservation = {
     workspace,
     feature,
+    ...(displayTitle === undefined ? {} : { displayTitle }),
     tickets,
     ...(observation.run === undefined ? {} : { run: observation.run }),
     ...(observation.review === undefined ? {} : { review: observation.review }),
@@ -631,6 +661,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       kind: 'run.needs-human',
       workspace: observation.workspace,
       feature: observation.feature,
+      ...displayTitleField(observation),
       stateVersion: `needs-human:${decision.id}@v${decision.version}`,
       itemKey: `decision:${decision.id}`,
       // The message is the written title plus the four lines; no ticket fact
@@ -654,6 +685,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       kind: 'run.needs-human',
       workspace: observation.workspace,
       feature: observation.feature,
+      ...displayTitleField(observation),
       stateVersion: `needs-human:repair:${request.id}@v${request.version}`,
       itemKey: `repair:${request.id}`,
       tickets: [],
@@ -763,6 +795,7 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     kind: 'run.completed',
     workspace: observation.workspace,
     feature: observation.feature,
+    ...displayTitleField(observation),
     stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
     // No ticket facts: the delivery message must not name a ticket, a count or
     // a status list. The written title + summary are the whole content.
@@ -887,6 +920,7 @@ function runMilestone(
     kind: 'run.lifecycle',
     workspace: observation.workspace,
     feature: observation.feature,
+    ...displayTitleField(observation),
     stateVersion: version,
     itemKey: version,
     tickets: [],
@@ -925,6 +959,7 @@ function findingsInterrupt(
     kind: 'run.lifecycle',
     workspace: observation.workspace,
     feature: observation.feature,
+    ...displayTitleField(observation),
     stateVersion: version,
     itemKey: version,
     tickets: [],
@@ -965,6 +1000,7 @@ function detectOrchestratorFailed(observation: NotificationObservation): NotifyE
     kind: 'run.orchestrator-failed',
     workspace: observation.workspace,
     feature: observation.feature,
+    ...displayTitleField(observation),
     stateVersion: `orchestrator-failed:${kind}:${at}`,
     tickets: [],
     orchestratorFailure: {
@@ -985,6 +1021,66 @@ function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind 
     )
   }
   return value as OrchestratorFailureKind
+}
+
+/**
+ * How many physical lines at the top of a spec are searched for the display
+ * title. The field belongs to the spec header; anything further down is body
+ * text and never becomes a title.
+ */
+export const DISPLAY_TITLE_HEADER_LINES = 20
+
+/** The exact, case-sensitive label a display-title line starts with. */
+const DISPLAY_TITLE_LABEL = '**Display title:**'
+
+/**
+ * Parse the optional display title from the header of one `spec.md`.
+ *
+ * Only the top/header region is read: the scan stops at the first level-2 (or
+ * deeper) Markdown heading (`## …`) and after at most
+ * {@link DISPLAY_TITLE_HEADER_LINES} physical lines. Only the first line that
+ * starts with the exact label `**Display title:**` is considered; its value is
+ * the rest of that same line, trimmed. A value that continues on following
+ * lines is never joined into the title, and a label with no value on its own
+ * line yields no title. The function is pure and read-only: it never writes a
+ * spec or creates a file, and the field has no effect on the spec's budget,
+ * dependency parsing or scheduling.
+ * @param specContent - whole `spec.md` content.
+ * @returns the trimmed single-line title, or undefined when there is none.
+ */
+export function parseDisplayTitle(specContent: string): string | undefined {
+  if (typeof specContent !== 'string') return undefined
+  // A leading BOM (or CRLF line endings) must not hide the first line.
+  const lines = specContent.replace(/^\uFEFF/u, '').split(/\r?\n/u)
+  const limit = Math.min(lines.length, DISPLAY_TITLE_HEADER_LINES)
+  for (let index = 0; index < limit; index += 1) {
+    const line = lines[index] ?? ''
+    if (/^ {0,3}#{2,}(?:\s|$)/u.test(line)) break
+    if (!line.trimStart().startsWith(DISPLAY_TITLE_LABEL)) continue
+    const value = line.trimStart().slice(DISPLAY_TITLE_LABEL.length).trim()
+    return value === '' ? undefined : value
+  }
+  return undefined
+}
+
+/**
+ * The display title of one observation, trimmed; blank or non-string input
+ * means no title. Kept separate from `requireText`: a display title is
+ * optional and must never throw or suppress an event.
+ */
+function normalizeDisplayTitle(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text === '' ? undefined : text
+}
+
+/**
+ * The optional `displayTitle` field every event carries from its observation.
+ * Absent when the observation has no title, so an event without one keeps the
+ * exact shape it had before the field existed.
+ */
+function displayTitleField(observation: NotificationObservation): { displayTitle?: string } {
+  return observation.displayTitle === undefined ? {} : { displayTitle: observation.displayTitle }
 }
 
 function normalizeDeliverySummary(
