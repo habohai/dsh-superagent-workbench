@@ -16,6 +16,7 @@ import {
   createLarkCliCardMessageUpdater,
   createLarkCliInteractiveCardTransport,
   humanDecisionCardAction,
+  larkCliMessageChatId,
   larkCliSentMessageId,
   humanDecisionChoiceSemantics,
   needsHumanCardActionId,
@@ -676,6 +677,8 @@ class RecordingSubprocess implements NotifySubprocessRuntime {
   sendOutput = ''
   /** Stdout of an `im messages patch` invocation. */
   patchOutput = ''
+  /** Stdout of an `im +messages-mget` lookup. */
+  messageLookup = ''
   stderr = ''
   /** Keep the child running until its signal is aborted (timeout path). */
   hang = false
@@ -688,6 +691,7 @@ class RecordingSubprocess implements NotifySubprocessRuntime {
     if (this.spawnError !== undefined) throw this.spawnError
     let stdout = ''
     if (spec.argv.includes('+threads-messages-list')) stdout = this.threadLookup
+    else if (spec.argv.includes('+messages-mget')) stdout = this.messageLookup
     else if (spec.argv.includes('+messages-send') || spec.argv.includes('+messages-reply')) stdout = this.sendOutput
     else if (spec.argv.includes('messages') && spec.argv.includes('patch')) stdout = this.patchOutput
     const stderr = this.stderr
@@ -868,7 +872,7 @@ test('a delivered card with unreadable output keeps the original result shape an
   assert.equal('messageId' in result, false, 'a failed send never exposes a message id')
 })
 
-test('updateCard patches a delivered card by message_id with the same command / profile / cwd / env', async () => {
+test('updateCard with an explicit allowlisted chatId patches by message_id with the same command / profile / cwd / env', async () => {
   const fake = new RecordingSubprocess()
   fake.patchOutput = JSON.stringify({ ok: true, identity: 'bot', data: {} })
   const transport = createLarkCliInteractiveCardTransport({
@@ -886,9 +890,9 @@ test('updateCard patches a delivered card by message_id with the same command / 
     header: { template: 'grey', title: { tag: 'plain_text', content: 'Answered' } },
     body: { elements: [{ tag: 'markdown', content: '✓ done' }] },
   }
-  const result = await transport.updateCard({ messageId: ' om_card_chat ', card })
+  const result = await transport.updateCard({ messageId: ' om_card_chat ', card, chatId: CHAT })
   assert.deepEqual(result, { updated: true })
-  assert.equal(fake.calls.length, 1)
+  assert.equal(fake.calls.length, 1, 'an explicit allowlisted chatId is the guard: no lookup is needed')
   const spec = fake.calls[0]
   assert.deepEqual([...spec.argv], [
     '/opt/lark-cli',
@@ -915,8 +919,13 @@ test('updateCard patches a delivered card by message_id with the same command / 
   assert.deepEqual(JSON.parse(body.content as string), card)
 })
 
-test('the reusable by-message-id updater accepts { messageId, card } and applies the same options', async () => {
+test('the reusable by-message-id updater accepts { messageId, card }, proves the real chat and applies the same options', async () => {
   const fake = new RecordingSubprocess()
+  fake.messageLookup = JSON.stringify({
+    ok: true,
+    identity: 'bot',
+    data: { messages: [{ message_id: 'om_card_chat', chat_id: CHAT, msg_type: 'interactive' }], total: 1 },
+  })
   fake.patchOutput = JSON.stringify({ ok: true, identity: 'bot', data: {} })
   const update = createLarkCliCardMessageUpdater({
     subprocess: fake,
@@ -927,8 +936,19 @@ test('the reusable by-message-id updater accepts { messageId, card } and applies
     env: { LARK_TEST_ENV: '1' },
   })
   assert.deepEqual(await update({ messageId: 'om_card_chat', card: { schema: '2.0' } }), { updated: true })
-  assert.equal(fake.calls.length, 1)
-  const spec = fake.calls[0]
+  assert.equal(fake.calls.length, 2, 'the read-only chat lookup then the patch')
+  const lookup = fake.calls[0]
+  assert.equal(lookup.argv.includes('+messages-mget'), true)
+  assert.equal(lookup.argv.includes('patch'), false, 'the lookup never patches')
+  assert.equal(lookup.argv[0], '/opt/lark-cli')
+  assert.equal(flag(lookup.argv, '--profile'), 'superagent')
+  assert.equal(flag(lookup.argv, '--as'), 'bot')
+  assert.equal(flag(lookup.argv, '--message-ids'), 'om_card_chat')
+  assert.equal(flag(lookup.argv, '--format'), 'json')
+  assert.equal(lookup.argv.includes('--no-reactions'), true)
+  assert.equal(lookup.cwd, '/workspace/demo')
+  assert.deepEqual(lookup.env, { LARK_TEST_ENV: '1' })
+  const spec = fake.calls[1]
   assert.equal(spec.argv[0], '/opt/lark-cli')
   assert.equal(flag(spec.argv, '--profile'), 'superagent')
   assert.deepEqual(spec.argv.slice(-9), ['im', 'messages', 'patch', '--as', 'bot', '--message-id', 'om_card_chat', '--data', '-'])
@@ -939,7 +959,7 @@ test('the reusable by-message-id updater accepts { messageId, card } and applies
   assert.deepEqual(JSON.parse(stdinText(spec)), { content: JSON.stringify({ schema: '2.0' }) })
 })
 
-test('updateCard reports allowlist, missing subprocess, command failure, timeout and spawn failure as values', async () => {
+test('updateCard reports allowlist, missing subprocess, command failure, soft ok:false, timeout and spawn failure as values', async () => {
   const card: FeishuCardJson = { schema: '2.0' }
 
   const refusedFake = new RecordingSubprocess()
@@ -968,7 +988,7 @@ test('updateCard reports allowlist, missing subprocess, command failure, timeout
   failingFake.exitCode = 7
   failingFake.stderr = 'message not found or not sent by the app'
   const failing = createLarkCliInteractiveCardTransport({ subprocess: failingFake, chatAllowlist: [CHAT] })
-  const commandFailed = await failing.updateCard({ messageId: 'om_card_chat', card })
+  const commandFailed = await failing.updateCard({ messageId: 'om_card_chat', card, chatId: CHAT })
   assert.equal(commandFailed.updated, false)
   assert.equal(commandFailed.code, 'command-failed')
   assert.match(commandFailed.detail ?? '', /message not found or not sent by the app/u)
@@ -980,7 +1000,7 @@ test('updateCard reports allowlist, missing subprocess, command failure, timeout
     error: { type: 'authorization', subtype: 'missing_scope', message: 'no permission to update this card' },
   })
   const softFailing = createLarkCliInteractiveCardTransport({ subprocess: softFailingFake, chatAllowlist: [CHAT] })
-  const softFailed = await softFailing.updateCard({ messageId: 'om_card_chat', card })
+  const softFailed = await softFailing.updateCard({ messageId: 'om_card_chat', card, chatId: CHAT })
   assert.equal(softFailed.updated, false)
   assert.equal(softFailed.code, 'command-failed')
   assert.match(softFailed.detail ?? '', /authorization\/missing_scope/u)
@@ -989,7 +1009,7 @@ test('updateCard reports allowlist, missing subprocess, command failure, timeout
   const hangingFake = new RecordingSubprocess()
   hangingFake.hang = true
   const hanging = createLarkCliInteractiveCardTransport({ subprocess: hangingFake, chatAllowlist: [CHAT], timeoutMs: 25 })
-  const timedOut = await hanging.updateCard({ messageId: 'om_card_chat', card })
+  const timedOut = await hanging.updateCard({ messageId: 'om_card_chat', card, chatId: CHAT })
   assert.equal(timedOut.updated, false)
   assert.equal(timedOut.code, 'command-timeout')
   assert.match(timedOut.detail ?? '', /timed out after 25ms/u)
@@ -1000,10 +1020,224 @@ test('updateCard reports allowlist, missing subprocess, command failure, timeout
   missingError.code = 'ENOENT'
   missingFake.spawnError = missingError
   const missing = createLarkCliInteractiveCardTransport({ subprocess: missingFake, chatAllowlist: [CHAT] })
-  const notFound = await missing.updateCard({ messageId: 'om_card_chat', card })
+  const notFound = await missing.updateCard({ messageId: 'om_card_chat', card, chatId: CHAT })
   assert.equal(notFound.updated, false)
   assert.equal(notFound.code, 'command-not-found')
   assert.match(notFound.detail ?? '', /ENOENT/u)
+})
+
+test('larkCliMessageChatId reads only the requested message chat and fails closed on anything else', () => {
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({
+      ok: true,
+      identity: 'bot',
+      data: { messages: [{ message_id: 'om_a', chat_id: CHAT, msg_type: 'interactive' }], total: 1 },
+    }), 'om_a'),
+    CHAT,
+    'the real lark-cli mget envelope carries messages[].chat_id under data',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { items: [{ message_id: 'om_a', chat_id: CHAT }] } }), 'om_a'),
+    CHAT,
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify([{ message_id: 'om_a', chat_id: ` ${CHAT} ` }]), 'om_a'),
+    CHAT,
+    'a top-level array and surrounding whitespace are tolerated',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ messageId: 'om_a', chatId: 'oc_camel' }] } }), 'om_a'),
+    'oc_camel',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, result: { messages: [{ message_id: 'om_a', chat_id: CHAT }] } }), 'om_a'),
+    CHAT,
+  )
+  assert.equal(
+    larkCliMessageChatId(`log line before json\n${JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_a', chat_id: CHAT }] } })}\n`, 'om_a'),
+    CHAT,
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_other', chat_id: OTHER_CHAT }] } }), 'om_a'),
+    undefined,
+    'another message never proves the requested target chat',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_a' }] } }), 'om_a'),
+    undefined,
+    'a matching message without a chat_id proves nothing',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_a', chat_id: '   ' }] } }), 'om_a'),
+    undefined,
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_a', chat_id: CHAT }, { message_id: 'om_a', chat_id: OTHER_CHAT }] } }), 'om_a'),
+    undefined,
+    'conflicting chats for the same id fail closed',
+  )
+  assert.equal(
+    larkCliMessageChatId(JSON.stringify({ ok: false, error: { message: 'denied' }, data: { messages: [{ message_id: 'om_a', chat_id: CHAT }] } }), 'om_a'),
+    undefined,
+    'an explicit ok:false envelope never yields a chat',
+  )
+  assert.equal(larkCliMessageChatId('', 'om_a'), undefined)
+  assert.equal(larkCliMessageChatId('not json', 'om_a'), undefined)
+  assert.equal(larkCliMessageChatId('{}', 'om_a'), undefined)
+  assert.equal(larkCliMessageChatId(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_a', chat_id: CHAT }] } }), '  '), undefined)
+})
+
+test('updateCard without chatId resolves the real target and refuses a chat outside the allowlist without patching', async () => {
+  const fake = new RecordingSubprocess()
+  fake.messageLookup = JSON.stringify({
+    ok: true,
+    identity: 'bot',
+    data: { messages: [{ message_id: 'om_card_other', chat_id: OTHER_CHAT, msg_type: 'interactive' }], total: 1 },
+  })
+  fake.patchOutput = JSON.stringify({ ok: true, identity: 'bot', data: {} })
+  const transport = createLarkCliInteractiveCardTransport({
+    subprocess: fake,
+    command: '/opt/lark-cli',
+    profile: 'superagent',
+    chatAllowlist: [CHAT],
+    timeoutMs: 2_000,
+    cwd: '/workspace/demo',
+    env: { LARK_TEST_ENV: '1' },
+  })
+  const result = await transport.updateCard({ messageId: 'om_card_other', card: { schema: '2.0' } })
+  assert.equal(result.updated, false)
+  assert.equal(result.code, 'chat-not-allowed')
+  assert.match(result.detail ?? '', /belongs to chat oc_other_chat/u)
+  assert.match(result.detail ?? '', /not in notify\.larkCli\.chatAllowlist/u)
+  assert.equal(fake.calls.length, 1, 'only the read-only lookup is spawned')
+  const lookup = fake.calls[0]
+  assert.equal(lookup.argv.includes('+messages-mget'), true)
+  assert.equal(lookup.argv.includes('patch'), false, 'a non-allowlisted real target never spawns im messages patch')
+  assert.equal(lookup.argv.includes('--yes'), false)
+  assert.equal(lookup.argv[0], '/opt/lark-cli')
+  assert.equal(flag(lookup.argv, '--profile'), 'superagent')
+  assert.equal(flag(lookup.argv, '--as'), 'bot')
+  assert.equal(flag(lookup.argv, '--message-ids'), 'om_card_other')
+  assert.equal(flag(lookup.argv, '--format'), 'json')
+  assert.equal(lookup.argv.includes('--no-reactions'), true)
+  assert.equal(lookup.cwd, '/workspace/demo')
+  assert.deepEqual(lookup.env, { LARK_TEST_ENV: '1' })
+})
+
+test('updateCard without chatId patches an allowlisted real target with the same command / profile / cwd / env', async () => {
+  const fake = new RecordingSubprocess()
+  fake.messageLookup = `log line before json\n${JSON.stringify({
+    ok: true,
+    identity: 'bot',
+    data: { messages: [{ message_id: 'om_card_chat', chat_id: CHAT, msg_type: 'interactive' }], total: 1 },
+  })}\n`
+  fake.patchOutput = JSON.stringify({ ok: true, identity: 'bot', data: {} })
+  const transport = createLarkCliInteractiveCardTransport({
+    subprocess: fake,
+    command: '/opt/lark-cli',
+    profile: 'superagent',
+    chatAllowlist: [CHAT],
+    timeoutMs: 2_000,
+    cwd: '/workspace/demo',
+    env: { LARK_TEST_ENV: '1' },
+  })
+  const card: FeishuCardJson = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '✓ done' }] } }
+  const result = await transport.updateCard({ messageId: ' om_card_chat ', card })
+  assert.deepEqual(result, { updated: true })
+  assert.equal(fake.calls.length, 2, 'the read-only chat lookup then the patch')
+  const [lookup, patch] = fake.calls
+  assert.equal(lookup.argv.includes('+messages-mget'), true)
+  assert.equal(lookup.argv.includes('patch'), false)
+  assert.equal(lookup.argv[0], '/opt/lark-cli')
+  assert.equal(flag(lookup.argv, '--profile'), 'superagent')
+  assert.equal(flag(lookup.argv, '--message-ids'), 'om_card_chat')
+  assert.equal(lookup.cwd, '/workspace/demo')
+  assert.deepEqual(lookup.env, { LARK_TEST_ENV: '1' })
+  assert.deepEqual([...patch.argv], [
+    '/opt/lark-cli',
+    '--profile',
+    'superagent',
+    'im',
+    'messages',
+    'patch',
+    '--as',
+    'bot',
+    '--message-id',
+    'om_card_chat',
+    '--data',
+    '-',
+  ])
+  assert.equal(patch.cwd, '/workspace/demo')
+  assert.deepEqual(patch.env, { LARK_TEST_ENV: '1' })
+  assert.deepEqual(JSON.parse(stdinText(patch)), { content: JSON.stringify(card) })
+})
+
+test('updateCard without chatId refuses with chat-not-allowed and never patches when the target chat cannot be proven', async () => {
+  const card: FeishuCardJson = { schema: '2.0' }
+  const permissionError = new Error('spawn lark-cli ENOENT') as NodeJS.ErrnoException
+  permissionError.code = 'ENOENT'
+  const cases: {
+    name: string
+    configure: (fake: RecordingSubprocess) => void
+    timeoutMs?: number
+    detail?: RegExp
+  }[] = [
+    { name: 'empty lookup output', configure: fake => { fake.messageLookup = '' } },
+    { name: 'unreadable lookup output', configure: fake => { fake.messageLookup = 'not json' } },
+    {
+      name: 'soft ok:false lookup envelope',
+      configure: fake => { fake.messageLookup = JSON.stringify({ ok: false, error: { type: 'authorization', message: 'no permission to read this message' } }) },
+    },
+    {
+      name: 'lookup returns no messages',
+      configure: fake => { fake.messageLookup = JSON.stringify({ ok: true, identity: 'bot', data: { messages: [], total: 0 } }) },
+    },
+    {
+      name: 'lookup message without a chat_id',
+      configure: fake => { fake.messageLookup = JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_card_unknown' }] } }) },
+    },
+    {
+      name: 'lookup names only another message',
+      configure: fake => { fake.messageLookup = JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_someone_else', chat_id: CHAT }] } }) },
+    },
+    {
+      name: 'lookup command failure',
+      configure: fake => {
+        fake.exitCode = 7
+        fake.stderr = 'missing im:message:readonly scope'
+      },
+      detail: /missing im:message:readonly scope/u,
+    },
+    {
+      name: 'lookup timeout',
+      configure: fake => { fake.hang = true },
+      timeoutMs: 25,
+      detail: /timed out after 25ms/u,
+    },
+    {
+      name: 'lookup spawn failure',
+      configure: fake => { fake.spawnError = permissionError },
+      detail: /ENOENT/u,
+    },
+  ]
+  for (const item of cases) {
+    const fake = new RecordingSubprocess()
+    fake.patchOutput = JSON.stringify({ ok: true, identity: 'bot', data: {} })
+    item.configure(fake)
+    const transport = createLarkCliInteractiveCardTransport({
+      subprocess: fake,
+      chatAllowlist: [CHAT],
+      ...(item.timeoutMs === undefined ? {} : { timeoutMs: item.timeoutMs }),
+    })
+    const result = await transport.updateCard({ messageId: 'om_card_unknown', card })
+    assert.equal(result.updated, false, `${item.name}: never reports an update`)
+    assert.equal(result.code, 'chat-not-allowed', `${item.name}: refuses as chat-not-allowed`)
+    assert.equal(typeof result.detail === 'string' && result.detail !== '', true, `${item.name}: carries a readable detail`)
+    assert.match(result.detail ?? '', /could not be proven/u, `${item.name}: says the chat could not be proven`)
+    if (item.detail !== undefined) assert.match(result.detail ?? '', item.detail, `${item.name}: keeps the lookup failure detail`)
+    assert.equal(fake.calls.length, 1, `${item.name}: only the single read-only lookup is spawned`)
+    assert.equal(fake.calls.some(spec => spec.argv.includes('patch')), false, `${item.name}: no patch is ever spawned`)
+  }
 })
 
 test('updateCard rejects an empty messageId or a non-object card without spawning lark-cli', async () => {
