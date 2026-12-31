@@ -2336,3 +2336,295 @@ test('a delivery summary written inside quiet hours waits for the morning digest
     await secondHost.close()
   }
 })
+
+/* ------------------------------------------------------------------------- *
+ * feishu-human-loop/05: buffered findings snapshots are retracted once a pass
+ * or run.completed supersedes them, in quiet hours and under rate limiting.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * A real Host home with one done ticket and a recorded overall-review findings
+ * cycle 3, plus a subscribed notification state. No run record and no delivery
+ * summary are written yet: a later pass alone produces no event, and the
+ * delivery appears only once the Domain Lead's summary is added.
+ */
+async function seedFindingsBufferHome(label, options = {}) {
+  const home = await mkdtemp(join(host.home, `${label}-`))
+  const rawWorkspace = join(home, 'workspace')
+  const issues = join(rawWorkspace, '.scratch', FEATURE, 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(
+    join(issues, '01-first.md'),
+    ticketBody('01', 'first ticket').replace('**Execution:** pending', '**Execution:** done'),
+    'utf8',
+  )
+  const workspace = await realpath(rawWorkspace)
+  const dataDir = join(home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const key = `${workspace}\u0000${FEATURE}`
+  const at = '2026-12-22T00:00:00.000Z'
+  await writeFile(join(dataDir, 'notifications.json'), JSON.stringify({
+    version: 1,
+    subscriptions: [{ chatId: CHAT, workspace, feature: FEATURE, by: 'human', at }],
+    workspaceSwitches: [{ workspace, enabled: true, chatId: CHAT }],
+    featureSwitches: [],
+    lastSent: {},
+    bucket: {
+      [CHAT]: { tokens: options.tokens ?? 0, updatedAt: options.bucketUpdatedAt ?? at },
+    },
+    pending: [],
+  }), 'utf8')
+  const record = (cycle, verdict) => ({
+    workspace,
+    feature: FEATURE,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict,
+    summary: verdict === 'pass' ? 'the feature meets the spec' : 'the feature still needs one follow-up',
+    findings: verdict === 'pass' ? [] : ['the follow-up is not finalised'],
+    findingTaskIds: verdict === 'pass' ? [] : ['demo/02'],
+    reviewedTaskIds: ['demo/01'],
+    cycle,
+    recordedAt: at,
+    file: `.scratch/${FEATURE}/reviews/main-controller.md`,
+    referenceTaskId: 'demo/01',
+    requestFingerprint: `findings-fingerprint-${cycle}`,
+  })
+  const writeReview = async (cycle, verdict) => {
+    await writeFile(join(dataDir, 'reviews.json'), JSON.stringify({
+      version: 1,
+      reviews: { [key]: record(cycle, verdict) },
+    }), 'utf8')
+  }
+  const writeSummary = async () => {
+    await writeFile(join(dataDir, 'delivery-summaries.json'), JSON.stringify({
+      version: 1,
+      summaries: {
+        [key]: {
+          workspace,
+          feature: FEATURE,
+          title: DELIVERY_TITLE,
+          summary: DELIVERY_SUMMARY,
+          by: 'findings-retract-main',
+          createdAt: at,
+          updatedAt: at,
+        },
+      },
+    }), 'utf8')
+  }
+  const readNotifications = async () => JSON.parse(
+    await readFile(join(dataDir, 'notifications.json'), 'utf8'),
+  )
+  await writeReview(options.cycle ?? 3, 'findings')
+  return { home, workspace, dataDir, key, at, writeReview, writeSummary, readNotifications }
+}
+
+test('quiet hours retract buffered findings after a pass and after a run.completed delivery on the real Host', async () => {
+  const seeded = await seedFindingsBufferHome('findings-quiet-retract', {
+    tokens: 6,
+    bucketUpdatedAt: '2026-12-22T00:00:00.000Z',
+  })
+  const fakeLark = await installFakeLarkCli('findings-quiet-retract')
+  const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
+  // A window guaranteed to contain "now": two hours before and after the
+  // current UTC wall-clock minute. Its end is the morning digest time.
+  const local = quiet.quietHoursLocalTime(Date.now(), 'UTC')
+  const start = quiet.formatClockTime((local.minuteOfDay - 120 + 1440) % 1440)
+  const end = quiet.formatClockTime((local.minuteOfDay + 120) % 1440)
+  const secondHost = await openRealHost({
+    bundle: true,
+    home: seeded.home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      quietHours:
+        enabled: true
+        start: ${JSON.stringify(start)}
+        end: ${JSON.stringify(end)}
+        digestAt: ${JSON.stringify(end)}
+        timeZone: UTC
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(fakeLark.scriptPath)}
+        profile: ''
+        chatAllowlist:
+          - ${CHAT}
+`,
+  })
+  try {
+    const observer = secondHost.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+    const policy = secondHost.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
+    assert.ok(observer)
+    assert.ok(policy)
+
+    // Booting the real Host reconciles the feature and buffers the findings
+    // interrupt inside quiet hours; nothing reaches lark-cli.
+    let state = await seeded.readNotifications()
+    assert.equal(state.pending.length, 1, 'the boot observation buffers exactly one interrupt')
+    const held = state.pending[0]
+    assert.equal(held.eventKind, 'run.lifecycle')
+    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.equal(held.reason, 'quiet-hours')
+    const digestAtMs = Date.parse(held.dueAt)
+    assert.ok(digestAtMs > Date.now(), 'the quiet-hours digest is still ahead')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
+      'quiet hours never send the buffered findings interrupt')
+
+    // A pass alone (no delivery summary yet) produces no event and retracts
+    // the stale findings snapshot on the next observation.
+    await seeded.writeReview(4, 'pass')
+    const passed = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
+    state = await seeded.readNotifications()
+    assert.equal(state.pending.length, 0,
+      'the pass observation retracts the buffered findings snapshot before the digest tick')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
+
+    // A fresh findings cycle is buffered again; adding the delivery summary and
+    // recording a pass makes run.completed appear and retracts that snapshot on
+    // the same observation.
+    await seeded.writeReview(5, 'findings')
+    const findings = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(findings.events.map(event => event.stateVersion), [
+      'run-lifecycle:review:findings:cycle-5',
+    ])
+    state = await seeded.readNotifications()
+    assert.deepEqual(
+      state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
+      [['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'quiet-hours']],
+    )
+    await seeded.writeSummary()
+    await seeded.writeReview(6, 'pass')
+    const completed = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
+    state = await seeded.readNotifications()
+    assert.deepEqual(
+      state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
+      [['run.completed', 'completed:review-6', 'quiet-hours']],
+      'the run.completed observation retracts the old findings snapshot and buffers only the delivery',
+    )
+
+    const early = await policy.tick({ now: digestAtMs - 60_000 })
+    assert.equal(early.sent.length + early.digests.length, 0)
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
+      'nothing goes out before the morning digest time')
+
+    const morning = await policy.tick({ now: digestAtMs + 1000 })
+    assert.equal(morning.sent.length, 1, 'the morning tick sends only the delivery as its own message')
+    assert.equal(morning.digests.length, 0, 'no old findings digest is produced')
+    const invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1)
+    const payload = JSON.parse(invocations[0].stdin)
+    assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
+    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5/u,
+      'the superseded findings snapshots never reach lark-cli')
+    assert.equal((await seeded.readNotifications()).pending.length, 0)
+  } finally {
+    await secondHost.close()
+  }
+})
+
+test('rate limiting retracts superseded findings, keeps the still-current cycle and sends it exactly once on the real Host', async () => {
+  const bootNow = new Date().toISOString()
+  const seeded = await seedFindingsBufferHome('findings-rate-limit-retract', {
+    tokens: 0,
+    bucketUpdatedAt: bootNow,
+  })
+  const fakeLark = await installFakeLarkCli('findings-rate-limit-retract')
+  const secondHost = await openRealHost({
+    bundle: true,
+    home: seeded.home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      quietHours:
+        enabled: false
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(fakeLark.scriptPath)}
+        profile: ''
+        chatAllowlist:
+          - ${CHAT}
+`,
+  })
+  try {
+    const observer = secondHost.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
+    const policy = secondHost.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
+    assert.ok(observer)
+    assert.ok(policy)
+
+    // The token bucket starts empty: the boot observation folds the findings
+    // interrupt into the rate-limit pending buffer instead of sending it.
+    let state = await seeded.readNotifications()
+    assert.equal(state.pending.length, 1)
+    const held = state.pending[0]
+    assert.equal(held.eventKind, 'run.lifecycle')
+    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
+    assert.equal(held.reason, 'rate-limit')
+    const dueAt = Date.parse(held.dueAt)
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
+
+    // Re-observing the same findings cycle keeps its pending snapshot.
+    const replay = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(replay.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-3'])
+    state = await seeded.readNotifications()
+    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
+      ['run-lifecycle:review:findings:cycle-3', 'rate-limit'],
+    ], 'the still-current findings cycle is not retracted by its own replay')
+
+    // A newer findings cycle supersedes the buffered cycle 3 snapshot.
+    await seeded.writeReview(4, 'findings')
+    const next = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(next.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
+    state = await seeded.readNotifications()
+    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
+      ['run-lifecycle:review:findings:cycle-4', 'rate-limit'],
+    ], 'the rate-limit snapshot of the superseded cycle is retracted')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
+
+    // At the next window one token refills and the still-current cycle leaves
+    // exactly once in the digest; the retracted cycle 3 never appears.
+    const due = await policy.tick({ now: dueAt + 1000 })
+    assert.equal(due.digests.length, 1)
+    assert.equal(due.sent.length, 0)
+    let invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1)
+    const digestPayload = JSON.parse(invocations[0].stdin)
+    assert.match(digestPayload.zh_cn.title, /^\[Superagent event digest\]/u)
+    const digestText = digestPayload.zh_cn.content[0][0].text
+    assert.match(digestText, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.doesNotMatch(digestText, /cycle 3/u, 'the retracted rate-limit findings snapshot is never sent')
+
+    const later = await policy.tick({ now: dueAt + 2 * 60_000 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1, 'the current findings cycle is sent only once')
+
+    const replayAfter = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(replayAfter.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
+    assert.deepEqual(replayAfter.results.map(result => result.outcome), ['suppressed'])
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+
+    // A fresh findings cycle buffered under the still-empty bucket is retracted
+    // when a pass with written delivery text produces run.completed.
+    await seeded.writeReview(5, 'findings')
+    const buffered = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(buffered.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
+    state = await seeded.readNotifications()
+    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
+      ['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'rate-limit'],
+    ])
+    await seeded.writeSummary()
+    await seeded.writeReview(6, 'pass')
+    const completed = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
+    state = await seeded.readNotifications()
+    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion]), [
+      ['run.completed', 'completed:review-6'],
+    ], 'the run.completed observation retracts the stale rate-limit findings snapshot')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1,
+      'no superseded findings snapshot reaches lark-cli under rate limiting')
+  } finally {
+    await secondHost.close()
+  }
+})

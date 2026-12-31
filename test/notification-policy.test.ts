@@ -1041,3 +1041,174 @@ test('quiet hours buffer lifecycle interrupts by default; an explicit lifecycle 
     await allowed.close()
   }
 })
+
+// --- feishu-human-loop/05: retracting buffered findings snapshots ---
+
+test('retractDeferred drops stale findings snapshots from the quiet-hours buffer and keeps the current cycle and other pending kinds', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+
+    const stale = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
+    assert.equal(stale.outcome, 'buffered', 'quiet hours buffer the findings interrupt')
+    const current = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
+    assert.equal(current.outcome, 'buffered')
+    const progress = await h.policy.submit(lifecycleEvent(h.workspace, 'started', { grantId: 'grant-progress-1' }))
+    assert.equal(progress.outcome, 'buffered')
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 3)
+    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.equal(h.sent.length, 0)
+
+    const removed = await h.policy.retractDeferred({
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: ['run-lifecycle:review:findings:cycle-4'],
+    })
+    assert.equal(removed, 1, 'only the stale findings cycle is retracted')
+    const remaining = await h.store.read()
+    assert.deepEqual(
+      remaining.pending.map(entry => entry.stateVersion).sort(),
+      ['run-lifecycle:grant:grant-progress-1:started', 'run-lifecycle:review:findings:cycle-4'],
+      'the still-current findings cycle and the pure-progress snapshot stay buffered',
+    )
+
+    const early = await h.policy.tick({ now: morning - MINUTE })
+    assert.equal(early.sent.length + early.digests.length, 0)
+    const due = await h.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 1, 'the current findings cycle and the progress notice share the morning digest')
+    assert.equal(due.sent.length, 0)
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
+    assert.match(h.sent[0]!.text, /run started/u, 'the other pending kind keeps its existing behaviour')
+    assert.deepEqual((await h.store.read()).pending, [])
+
+    // Replaying the same cycle after the digest is suppressed and a later tick
+    // does not send the current findings snapshot a second time.
+    assert.equal((await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))).outcome, 'suppressed')
+    const later = await h.policy.tick({ now: morning + 60 * MINUTE })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 1)
+
+    // A new findings cycle still sends once.
+    h.setNow(Date.parse('2026-12-22T12:00:00+08:00'))
+    const next = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 5 }))
+    assert.equal(next.outcome, 'sent')
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1]!.text, /overall review \(cycle 5\) for feature `demo` recorded findings/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('retractDeferred drops stale findings snapshots from the rate-limit buffer and keeps the current cycle and other pending kinds', async () => {
+  const h = await harness({ config: { bucket: { capacity: 1 } } })
+  try {
+    await h.subscribe()
+    // Spend the single token so the findings interrupts overflow into pending.
+    const spent = await h.policy.submit(lifecycleEvent(h.workspace, 'stopped', { grantId: 'grant-bucket-0' }))
+    assert.equal(spent.outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.store.read()).bucket[CHAT]!.tokens, 0)
+
+    const stale = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
+    assert.equal(stale.outcome, 'folded')
+    const current = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
+    assert.equal(current.outcome, 'folded')
+    const progress = await h.policy.submit(lifecycleEvent(h.workspace, 'started', { grantId: 'grant-bucket-1' }))
+    assert.equal(progress.outcome, 'buffered')
+    const waiting = await h.store.read()
+    assert.deepEqual(
+      waiting.pending.map(entry => [entry.stateVersion, entry.reason]).sort(),
+      [
+        ['run-lifecycle:grant:grant-bucket-1:started', 'coalesce-window'],
+        ['run-lifecycle:review:findings:cycle-3', 'rate-limit'],
+        ['run-lifecycle:review:findings:cycle-4', 'rate-limit'],
+      ],
+    )
+    assert.equal(h.sent.length, 1)
+
+    const removed = await h.policy.retractDeferred({
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: ['run-lifecycle:review:findings:cycle-4'],
+    })
+    assert.equal(removed, 1, 'only the stale rate-limit findings snapshot is retracted')
+    const remaining = await h.store.read()
+    assert.deepEqual(
+      remaining.pending.map(entry => entry.stateVersion).sort(),
+      ['run-lifecycle:grant:grant-bucket-1:started', 'run-lifecycle:review:findings:cycle-4'],
+    )
+
+    // At the next window one token is refilled: the current findings cycle
+    // leaves once in the digest; the later tick only sends the progress notice.
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.digests.length, 1)
+    assert.equal(due.sent.length, 0)
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[1]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
+    assert.doesNotMatch(h.sent[1]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
+
+    const later = await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal(later.digests.length, 1, 'the deferred progress notice leaves on its next refilled window')
+    assert.equal(later.sent.length, 0)
+    assert.equal(h.sent.length, 3)
+    assert.match(h.sent[2]!.text, /run started/u)
+    for (const message of h.sent.slice(2)) {
+      assert.doesNotMatch(message.text, /overall review.*recorded findings/u,
+        'the current findings cycle is not repeated by later ticks')
+    }
+    assert.equal((await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))).outcome, 'suppressed')
+    assert.equal(h.sent.length, 3, 'replaying the same cycle after the digest stays silent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('retractDeferred keeps the existing deferred run.needs-human retraction alongside findings snapshots', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.setNow(Date.parse('2026-12-21T23:30:00+08:00'))
+    const deferred = deferredHumanEvent(h.workspace, 2)
+    const findings = lifecycleEvent(h.workspace, 'findings', { cycle: 3 })
+    assert.equal((await h.policy.submit(deferred)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(findings)).outcome, 'buffered')
+
+    assert.equal(await h.policy.retractDeferred({
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [deferred.stateVersion],
+      keepFindings: [findings.stateVersion],
+    }), 0, 'both current snapshots are kept')
+
+    assert.equal(await h.policy.retractDeferred({
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: ['needs-human:changed@v2'],
+      keepFindings: [findings.stateVersion],
+    }), 1, 'a stale deferred needs-human snapshot is still retracted while current findings stay')
+    assert.deepEqual((await h.store.read()).pending.map(entry => entry.stateVersion), [findings.stateVersion])
+
+    // A stale findings snapshot is retracted while the current deferred
+    // needs-human snapshot stays; omitting keepFindings keeps no findings.
+    assert.equal((await h.policy.submit(deferredHumanEvent(h.workspace, 2))).outcome, 'buffered')
+    assert.equal(await h.policy.retractDeferred({
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [deferred.stateVersion],
+    }), 1)
+    const after = await h.store.read()
+    assert.deepEqual(after.pending.map(entry => [entry.eventKind, entry.stateVersion]), [
+      ['run.needs-human', deferred.stateVersion],
+    ], 'existing deferred needs-human handling is unchanged')
+  } finally {
+    await h.close()
+  }
+})
