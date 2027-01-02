@@ -23,6 +23,7 @@ import type {
   RepairRequestActor,
   RepairRequestState,
 } from '../src/repair-requests.js'
+import type { HumanDecisionOption } from '../src/human-decisions.js'
 import {
   createPortfolioControllerOperations,
   portfolioControllerScopes,
@@ -1325,4 +1326,211 @@ test('readRepairRequestHuman returns only a complete written block', () => {
   assert.equal(readRepairRequestHuman(requested().request), undefined)
   const handBuilt = { ...major, human: { ...humanText(), version: 0 } } as RepairRequest
   assert.equal(readRepairRequestHuman(handBuilt), undefined, 'an invalid version is not notifiable')
+})
+
+/** Concrete structured choices in the shared 07 shape, written in the Host language. */
+function repairOptions(): HumanDecisionOption[] {
+  return [
+    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+    { id: 'keep', label: '保持原边界', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+  ]
+}
+
+test('a major request persists structured options and a recommendation beside the four lines; routine requests never carry them', () => {
+  const options = repairOptions()
+  const major = requested({
+    risk: 'major',
+    human: { ...humanText(), options, recommendedOptionId: 'widen' },
+  })
+  assert.deepEqual(major.request.human, {
+    ...humanText(),
+    options,
+    recommendedOptionId: 'widen',
+    version: 1,
+  })
+  assert.equal(major.request.human?.options?.length, 3)
+  assert.equal(major.request.phenomenon, 'The ticket acceptance contradicts the spec.',
+    'the structured choices never replace or leak into the technical fields')
+
+  // The legacy four-line contract is unchanged and never invents choices.
+  const legacy = requested({ risk: 'major', human: humanText() }).request
+  assert.deepEqual(legacy.human, { ...humanText(), version: 1 })
+  assert.equal(Object.hasOwn(legacy.human!, 'options'), false)
+  assert.equal(Object.hasOwn(legacy.human!, 'recommendedOptionId'), false)
+
+  // A routine request never notifies, so structured choices are refused
+  // readably instead of being stored silently without a consumer.
+  assert.throws(
+    () => requested({
+      risk: 'routine',
+      human: { ...humanText(), options, recommendedOptionId: 'widen' },
+    }),
+    /routine repair request cannot carry structured options/u,
+  )
+  assert.throws(
+    () => requested({
+      risk: 'routine',
+      human: { ...humanText(), recommendedOptionId: 'widen' },
+    }),
+    /routine repair request cannot carry structured options/u,
+  )
+})
+
+test('repair options follow the shared 07 validation and a refused selection stores nothing', () => {
+  const options = repairOptions()
+  const cases: [string, unknown, unknown, RegExp][] = [
+    ['one option', [options[0]], undefined, /between 2 and 3 options; got 1/u],
+    ['four options', [...options, { id: 'extra', label: '再来一个', role: 'act' }], undefined, /between 2 and 3 options; got 4/u],
+    ['duplicate id', [options[0], { ...options[1], id: 'widen' }], undefined, /cannot repeat option id "widen"/u],
+    ['duplicate role', [options[0], { ...options[1], role: 'act' }], undefined, /role "act" at most once/u],
+    ['unknown role', [options[0], { ...options[1], role: 'approve' }], undefined, /role must be one of/u],
+    ['dangling recommendation', options, 'missing', /recommended option "missing" is not one of/u],
+    ['recommendation without options', undefined, 'widen', /requires options/u],
+    ['oversized label', [options[0], { ...options[1], label: 'x'.repeat(41) }], undefined, /label.*longer than 40/u],
+    ['multi-line consequence', [{ ...options[0], consequence: 'first\nsecond' }, options[1]], undefined, /must be one line/u],
+  ]
+  for (const [label, badOptions, recommendedOptionId, reason] of cases) {
+    const state = emptyState()
+    assert.throws(
+      () => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: 'alpha/01',
+        kind: 'ticket',
+        risk: 'major',
+        phenomenon: 'The ticket acceptance contradicts the spec.',
+        human: {
+          ...humanText(),
+          ...(badOptions === undefined
+            ? {}
+            : { options: badOptions as readonly HumanDecisionOption[] }),
+          ...(recommendedOptionId === undefined
+            ? {}
+            : { recommendedOptionId: String(recommendedOptionId) }),
+        },
+        actor: controller,
+        now: NOW,
+      }),
+      reason,
+      `expected the shared 07 refusal for ${label}`,
+    )
+    assert.deepEqual(state, emptyState(), `${label} writes nothing`)
+  }
+})
+
+test('repair option or recommendation changes bump the human version; identical choices do not', () => {
+  const state = emptyState()
+  const write = (human: Record<string, unknown>, at: number) => requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed again.',
+    human: { ...humanText(), ...human },
+    actor: controller,
+    now: NOW + at,
+  })
+  const options = repairOptions()
+  const created = write({ options, recommendedOptionId: 'widen' }, 0)
+  assert.equal(created.request.human?.version, 1)
+
+  const same = write({ options: repairOptions(), recommendedOptionId: 'widen' }, 1000)
+  assert.equal(same.request.human?.version, 1, 'the same choices and recommendation are not a new version')
+
+  const withoutBlock = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'Observed without a human block.',
+    actor: controller,
+    now: NOW + 2000,
+  })
+  assert.equal(withoutBlock.request.human?.version, 1, 'a refresh without the block keeps the stored choices')
+  assert.deepEqual(withoutBlock.request.human?.options, options)
+  assert.equal(withoutBlock.request.human?.recommendedOptionId, 'widen')
+
+  const movedRecommendation = write({ options: repairOptions(), recommendedOptionId: 'keep' }, 3000)
+  assert.equal(movedRecommendation.request.human?.version, 2, 'a changed recommendation is a new version')
+  assert.equal(movedRecommendation.request.human?.recommendedOptionId, 'keep')
+
+  const relabeled = repairOptions()
+  relabeled[0]!.label = '扩大这张票的写范围'
+  const changedLabel = write({ options: relabeled, recommendedOptionId: 'keep' }, 4000)
+  assert.equal(changedLabel.request.human?.version, 3, 'a changed option label is a new version')
+  assert.equal(changedLabel.request.human?.options?.[0]?.label, '扩大这张票的写范围')
+
+  const reconsequence = repairOptions()
+  reconsequence[0]!.consequence = '允许这次修复改到原边界之外的代码后重跑一次。'
+  const changedConsequence = write({ options: reconsequence, recommendedOptionId: 'keep' }, 5000)
+  assert.equal(changedConsequence.request.human?.version, 4, 'a changed consequence is a new version')
+  assert.equal(changedConsequence.request.human?.options?.[0]?.consequence, reconsequence[0]!.consequence)
+
+  const rerolled = repairOptions()
+  rerolled[1] = { ...rerolled[1]!, role: 'hold' }
+  // Keep roles unique: the third option becomes the decline choice.
+  rerolled[2] = { ...rerolled[2]!, role: 'decline' }
+  const changedRole = write({ options: rerolled, recommendedOptionId: 'keep' }, 6000)
+  assert.equal(changedRole.request.human?.version, 5, 'a changed role is a new version')
+  assert.deepEqual(changedRole.request.human?.options?.map(option => option.role), ['act', 'hold', 'decline'])
+
+  const renamed = repairOptions().map(option => (
+    option.id === 'widen' ? { ...option, id: 'expand' } : option
+  ))
+  const changedId = write({ options: renamed, recommendedOptionId: 'expand' }, 7000)
+  assert.equal(changedId.request.human?.version, 6, 'a changed option id and recommendation bump once')
+  assert.equal(changedId.request.human?.recommendedOptionId, 'expand')
+
+  const removed = write({ recommendedOptionId: undefined }, 8000)
+  assert.equal(removed.request.human?.version, 7, 'removing the structured choices is a visible change')
+  assert.equal(Object.hasOwn(removed.request.human!, 'options'), false)
+  assert.equal(Object.hasOwn(removed.request.human!, 'recommendedOptionId'), false)
+  assert.equal(removed.request.human?.title, humanText().title, 'the four lines themselves stay intact')
+})
+
+test('structured choices survive a fresh store read and an invalid stored selection degrades to no human text', async () => {
+  await withHome('repair-human-options', async () => {
+    const options = repairOptions()
+    const store = new RepairRequestStore()
+    const created = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'major',
+      phenomenon: 'The ticket acceptance contradicts the spec.',
+      human: { ...humanText(), options, recommendedOptionId: 'widen' },
+      actor: controller,
+      now: NOW,
+    }))
+    const reread = await new RepairRequestStore().read()
+    const record = reread.requests[created.request.id]!
+    assert.deepEqual(record.human, {
+      ...humanText(),
+      options,
+      recommendedOptionId: 'widen',
+      version: 1,
+    })
+    assert.deepEqual(readRepairRequestHuman(record)?.options, options)
+    assert.equal(readRepairRequestHuman(record)?.recommendedOptionId, 'widen')
+
+    // A hand-edited selection that no longer passes the shared 07 rules makes
+    // the written block unreadable as human text instead of crashing the
+    // ledger read or handing the notification adapter invalid choices.
+    const path = repairRequestStatePath()
+    const raw = JSON.parse(await readFile(path, 'utf8'))
+    raw.requests[created.request.id].human.recommendedOptionId = 'missing'
+    await writeFile(path, `${JSON.stringify(raw, null, 2)}\n`, 'utf8')
+    const degraded = await new RepairRequestStore().read()
+    const degradedRecord = degraded.requests[created.request.id]!
+    assert.equal(degradedRecord.human, undefined)
+    assert.equal(degradedRecord.status, 'open')
+    assert.equal(degradedRecord.risk, 'major')
+    assert.equal(degradedRecord.phenomenon, 'The ticket acceptance contradicts the spec.',
+      'the technical fields stay readable and are never used as human text')
+    assert.equal(readRepairRequestHuman(degradedRecord), undefined)
+  })
 })

@@ -26,7 +26,9 @@
  * major request renders; `phenomenon` / `evidence` are never used as a
  * substitute, so a request without a complete block produces no message at all.
  * The block is optional for every request (a routine request never notifies),
- * and `human.version` bumps only when one of the five written values changes.
+ * and `human.version` bumps only when one of the five written values, any
+ * structured option or the recommendation changes (notification-experience/08;
+ * a routine request never carries structured options).
  */
 
 import { randomUUID } from 'node:crypto'
@@ -52,6 +54,11 @@ import type {
   CauseValue,
   RepairCause,
 } from './cause-attribution.js'
+import {
+  HumanDecisionError,
+  normalizeHumanDecisionOptions,
+} from './human-decisions.js'
+import type { HumanDecisionOption, HumanDecisionSelection } from './human-decisions.js'
 
 /** Risk tier of one repair request. */
 export const REPAIR_REQUEST_RISKS = ['routine', 'major'] as const
@@ -119,6 +126,12 @@ export const REPAIR_REQUEST_HUMAN_LINE_LIMIT = 600
  * lines are the entire body of the human notification of an open `major`
  * request, so no internal directory, ticket id, Worker id, UUID, raw error or
  * tool name has to be hidden from them.
+ *
+ * Since notification-experience/08 it may also carry the structured `options`
+ * and `recommendedOptionId` defined by notification-experience/07, beside the
+ * title and four lines. They are data for the decision card only: the message
+ * body stays the written title and four lines, and a legacy block without them
+ * reads and notifies exactly as before.
  */
 export interface RepairRequestHumanText {
   /** Human-readable title; the notification heading. */
@@ -131,7 +144,17 @@ export interface RepairRequestHumanText {
   recommendation: string
   /** Line 4: how the person can reply (at most three options). */
   howToReply: string
-  /** Starts at 1; increments only when one of the five written values changes. */
+  /**
+   * Optional structured choices (2–3 concrete options, shared 07 shape).
+   * Absent on legacy blocks and never inferred for them.
+   */
+  options?: HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
+  /**
+   * Starts at 1; increments only when one of the five written values, any
+   * structured option or the recommendation changes.
+   */
   version: number
 }
 
@@ -377,6 +400,14 @@ export interface RepairRequestHumanTextInput {
   whyNow: string | undefined
   recommendation: string | undefined
   howToReply: string | undefined
+  /**
+   * Optional structured choices for a major request (notification-experience/08).
+   * Validated by the shared 07 rules; omitting them keeps the legacy four-line
+   * contract and never invents an option or a recommendation.
+   */
+  options?: readonly HumanDecisionOption[]
+  /** Optional stable id of the recommended option; must name one of `options`. */
+  recommendedOptionId?: string
 }
 
 /** Result of creating or refreshing one repair request. */
@@ -437,11 +468,44 @@ function requireHumanLine(value: unknown, field: string, limit: number): string 
 }
 
 /**
+ * Validate the optional structured choices of one repair request with the
+ * shared 07 rules, mapping the shared refusal onto the repair-request code.
+ * @param options - raw structured options, or undefined for the legacy shape.
+ * @param recommendedOptionId - raw recommended option id, when provided.
+ * @returns the normalized selection fields, empty when no options were given.
+ */
+function normalizeRepairSelectionInput(
+  options: readonly HumanDecisionOption[] | undefined,
+  recommendedOptionId: string | undefined,
+): HumanDecisionSelection {
+  try {
+    return normalizeHumanDecisionOptions(options, recommendedOptionId)
+  } catch (error) {
+    if (error instanceof HumanDecisionError) {
+      throw new RepairRequestError('invalid-request', error.message, error.details)
+    }
+    throw error
+  }
+}
+
+/** Whether two normalized selections are the same structured choices. */
+function sameRepairSelection(
+  existing: Pick<RepairRequestHumanText, 'options' | 'recommendedOptionId'>,
+  selection: HumanDecisionSelection,
+): boolean {
+  return JSON.stringify(existing.options ?? null) === JSON.stringify(selection.options ?? null)
+    && existing.recommendedOptionId === selection.recommendedOptionId
+}
+
+/**
  * Normalize the written title and four lines of one repair request.
  *
- * The version starts at 1 and increments only when one of the five values
- * changes, so re-writing the same text never re-notifies while a real update
- * notifies exactly once more.
+ * The version starts at 1 and increments only when one of the five values,
+ * any structured option (id, label, role or consequence) or the recommended
+ * option changes, so re-writing the same content never re-notifies while a
+ * real update notifies exactly once more. Options are optional and validated
+ * by the shared 07 rules; omitting them on a legacy block stores no `options`
+ * key at all.
  * @param input - the five written values.
  * @param existing - the block already stored on an open request, when there is one.
  * @returns the validated block with its version.
@@ -460,13 +524,15 @@ export function normalizeRepairRequestHuman(
   )
   const howToReply = requireHumanLine(input.howToReply, 'humanHowToReply', REPAIR_REQUEST_HUMAN_LINE_LIMIT)
   const text = { title, decide, whyNow, recommendation, howToReply }
-  if (existing === undefined) return { ...text, version: 1 }
+  const selection = normalizeRepairSelectionInput(input.options, input.recommendedOptionId)
+  if (existing === undefined) return { ...text, ...selection, version: 1 }
   const changed = existing.title !== title
     || existing.decide !== decide
     || existing.whyNow !== whyNow
     || existing.recommendation !== recommendation
     || existing.howToReply !== howToReply
-  return { ...text, version: changed ? existing.version + 1 : existing.version }
+    || !sameRepairSelection(existing, selection)
+  return { ...text, ...selection, version: changed ? existing.version + 1 : existing.version }
 }
 
 /**
@@ -496,7 +562,21 @@ function readStoredHumanText(value: unknown): RepairRequestHumanText | undefined
     || version < 1) {
     return undefined
   }
-  return { title, decide, whyNow, recommendation, howToReply, version }
+  // Structured options are read through the same shared validation as a write.
+  // A hand-edited invalid selection degrades the whole block to "no human
+  // text", so it can neither crash the ledger read nor reach the notification
+  // adapter with a duplicate role or a dangling recommendation.
+  let selection: HumanDecisionSelection
+  try {
+    selection = normalizeHumanDecisionOptions(
+      value.options as readonly HumanDecisionOption[] | undefined,
+      value.recommendedOptionId as string | undefined,
+    )
+  } catch (error) {
+    if (error instanceof HumanDecisionError) return undefined
+    throw error
+  }
+  return { title, decide, whyNow, recommendation, howToReply, ...selection, version }
 }
 
 function storedHumanLine(value: unknown, limit: number): string | undefined {
@@ -541,6 +621,17 @@ export function requestRepair(
   const suggestion = typeof input.suggestion === 'string' ? input.suggestion.trim() : ''
   const cause = normalizeRepairCauseInput(input.cause)
   const files = normalizeRepairFilesInput(input.files)
+  // Structured options are a major-request contract only (notification-
+  // experience/08): a routine request never carries them and never notifies,
+  // so supplying them is refused readably instead of being silently dropped.
+  if (risk === 'routine'
+    && (input.human?.options !== undefined || input.human?.recommendedOptionId !== undefined)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      'A routine repair request cannot carry structured options or a recommendedOptionId; '
+        + 'options belong to a major request with the written human title and four lines.',
+    )
+  }
   const at = new Date(input.now ?? Date.now()).toISOString()
   const key = repairRequestKey(workspace, feature, task, kind)
   const existing = Object.values(state.requests).find(request => (

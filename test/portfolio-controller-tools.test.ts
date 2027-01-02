@@ -16,7 +16,13 @@ import type {
   FeatureDependencyStatus,
   FeatureSchedulability,
 } from '../src/feature-schedulability.js'
-import { registerPortfolioControllerTools, selectActiveRepairRequests, selectRepairLedgerRequests } from '../src/portfolio-controller-tools.js'
+import {
+  PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN,
+  PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH,
+  registerPortfolioControllerTools,
+  selectActiveRepairRequests,
+  selectRepairLedgerRequests,
+} from '../src/portfolio-controller-tools.js'
 import { portfolioControllerScopes } from '../src/portfolio-controller.js'
 import type {
   PortfolioControllerOperations,
@@ -47,7 +53,11 @@ interface StatusOutput {
  */
 function registeredPortfolioTool(
   status: PortfolioControllerStatusResult,
-  options: { ledgerStore?: { read(): Promise<unknown> }; agentId?: string } = {},
+  options: {
+    ledgerStore?: { read(): Promise<unknown> }
+    agentId?: string
+    requestRepair?: (input: unknown) => Promise<unknown>
+  } = {},
 ): { definition: ToolDefinition; exec: ToolRunContext } {
   const definitions = new Map<string, ToolDefinition>()
   const ctx = {
@@ -66,6 +76,7 @@ function registeredPortfolioTool(
   } as unknown as Context
   const operations = {
     status: async () => status,
+    ...(options.requestRepair === undefined ? {} : { requestRepair: options.requestRepair }),
   } as unknown as PortfolioControllerOperations
   registerPortfolioControllerTools(
     ctx,
@@ -480,4 +491,146 @@ test('repair_requests returns only records of existing unarchived features and k
     await rm(fixture.root, { recursive: true, force: true })
     await rm(fixture.otherRoot, { recursive: true, force: true })
   }
+})
+
+test('superagent_portfolio requestRepair exposes optional options and recommendedOptionId and describes humanTitle as the direct-question card title', () => {
+  const { definition } = registeredPortfolioTool(statusWith({}))
+  const properties = definition.parameters.properties as Record<string, {
+    type?: string
+    enum?: readonly string[]
+    description?: string
+    items?: {
+      type?: string
+      required?: readonly string[]
+      properties?: Record<string, {
+        type?: string
+        enum?: readonly string[]
+      }>
+      additionalProperties?: boolean
+    }
+  }>
+  const options = properties.options
+  assert.ok(options, 'the requestRepair schema exposes options')
+  assert.equal(options.type, 'array')
+  assert.equal(options.items?.type, 'object')
+  assert.equal(options.items?.additionalProperties, false)
+  assert.deepEqual(Object.keys(options.items?.properties ?? {}).sort(), ['consequence', 'id', 'label', 'role'])
+  assert.deepEqual([...(options.items?.required ?? [])].sort(), ['id', 'label', 'role'],
+    'id, label and role are required on one structured option; consequence is optional')
+  for (const field of ['id', 'label', 'role']) {
+    assert.equal(options.items?.properties?.[field]?.type, 'string')
+  }
+  assert.deepEqual(options.items?.properties?.role?.enum, ['act', 'decline', 'hold'],
+    'an option role reuses the three existing callback semantics')
+  assert.equal(options.items?.properties?.consequence?.type, 'string')
+  assert.equal(properties.recommendedOptionId?.type, 'string')
+
+  assert.match(properties.humanTitle?.description ?? '', /direct(?:ly)? (?:as )?the question the person must decide/iu)
+  assert.match(properties.humanTitle?.description ?? '', /decision card title/u)
+  assert.match(options.description ?? '', /2–3 concrete options/u)
+  assert.match(options.description ?? '', /act \/ decline \/ hold/u)
+  assert.match(options.description ?? '', /Routine requests never carry options/u)
+  assert.match(properties.recommendedOptionId?.description ?? '', /must name one of options/u)
+
+  // The exported copy the tool embeds carries the same contract in both languages.
+  for (const text of ['options', 'recommendedOptionId', '2–3 concrete options', 'recommendedOptionId', 'legacy four-line contract', 'routine request never notifies']) {
+    assert.ok(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN.includes(text), `the English repair description carries ${text}`)
+  }
+  assert.match(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN, /humanTitle as the direct question the person must decide/u)
+  assert.match(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN, /read-only card without choices/u)
+  for (const text of ['options', 'recommendedOptionId', '2–3 个具体选项', '旧四行契约', '只读卡降级', 'routine 请求永远不通知', 'routine 请求永远不通知，也不带选项']) {
+    assert.ok(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH.includes(text), `the Chinese repair description carries ${text}`)
+  }
+  assert.match(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH, /humanTitle 直接写要人决定的问题/u)
+  assert.match(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH, /不会把 id、role 这类技术字段写进人话正文/u)
+})
+
+test('superagent_portfolio requestRepair forwards options and the recommendation inside the human block, and omits them on legacy calls', async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const { definition, exec } = registeredPortfolioTool(statusWith({}), {
+    requestRepair: async (input) => {
+      const forwarded = input as Record<string, unknown>
+      calls.push(forwarded)
+      return {
+        request: {
+          id: 'rr-forwarded',
+          workspace: forwarded.workspace,
+          feature: forwarded.feature,
+          task: forwarded.task,
+          kind: forwarded.kind,
+          risk: forwarded.risk,
+          status: 'open',
+          phenomenon: forwarded.phenomenon,
+          evidence: forwarded.evidence ?? '',
+          suggestion: forwarded.suggestion ?? '',
+          createdAt: '2026-12-21T11:00:00.000Z',
+          requestedBy: 'portfolio-controller',
+          payload: { human: forwarded.human },
+        },
+        created: true,
+        approvalRequired: forwarded.risk === 'major',
+        message: 'Recorded.',
+      }
+    },
+  })
+  const options = [
+    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+    { id: 'keep', label: '保持原边界', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+  ]
+  const base = {
+    action: 'requestRepair',
+    workspace: '/workspace',
+    feature: 'demo',
+    task: 'demo/06',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary.',
+    humanTitle: '是否允许这次修复改到授权边界之外的代码',
+    humanDecide: '是否允许这次修复改到授权边界之外的代码。',
+    humanWhyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
+    humanRecommendation: '先扩大这一处范围，再由领域主责收尾。',
+    humanHowToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起。',
+  }
+  const structured = await definition.execute({
+    ...base,
+    options,
+    recommendedOptionId: 'widen',
+  }, exec) as { request: { id: string } ; created: boolean }
+  assert.equal(structured.request.id, 'rr-forwarded')
+  assert.equal(structured.created, true)
+  assert.deepEqual((calls[0]!.human as { options?: unknown }).options, options,
+    'the structured options are forwarded to the repair request writer unchanged')
+  assert.equal((calls[0]!.human as { recommendedOptionId?: unknown }).recommendedOptionId, 'widen')
+  assert.equal((calls[0]!.human as { title?: unknown }).title, base.humanTitle)
+  assert.equal(calls[0]!.risk, 'major')
+
+  // A legacy call passes exactly the old four-line block: no options key is
+  // added by the tool, so the stored record and its version stay as before.
+  await definition.execute({ ...base, task: 'demo/07' }, exec)
+  const legacyHuman = calls[1]!.human as Record<string, unknown>
+  assert.equal(Object.hasOwn(legacyHuman, 'options'), false)
+  assert.equal(Object.hasOwn(legacyHuman, 'recommendedOptionId'), false)
+  assert.deepEqual(Object.keys(legacyHuman).sort(), [
+    'decide', 'howToReply', 'recommendation', 'title', 'whyNow',
+  ])
+  assert.equal(legacyHuman.version, undefined, 'the tool never supplies the stored version')
+
+  // Passing options without the written lines still forwards a human block, so
+  // the writer refuses the missing title readably instead of dropping options.
+  await definition.execute({
+    action: 'requestRepair',
+    workspace: '/workspace',
+    feature: 'demo',
+    task: 'demo/08',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'Observed.',
+    options,
+    recommendedOptionId: 'widen',
+  }, exec)
+  const optionsOnly = calls[2]!.human as Record<string, unknown>
+  assert.deepEqual(optionsOnly.options, options)
+  assert.equal(optionsOnly.title, undefined)
+  assert.equal(optionsOnly.recommendedOptionId, 'widen')
 })

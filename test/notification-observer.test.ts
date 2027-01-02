@@ -1136,6 +1136,87 @@ test('an open major repair request is one delivered four-line message, deduped b
   }
 })
 
+test('a repair request written with structured options carries them on the delivered event; changing a choice bumps and resends once', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const options: HumanDecisionOption[] = [
+      { id: 'opt-widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+      { id: 'opt-keep', label: '保持原边界', role: 'decline' },
+      { id: 'opt-hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+    ]
+    const human = {
+      title: 'Allow the extra write scope',
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options,
+      recommendedOptionId: 'opt-widen',
+      version: 1,
+    }
+    const request = await h.recordRepair({ human })
+    assert.equal(request.risk, 'major')
+    assert.equal(request.human?.version, 1)
+    assert.deepEqual(request.human?.options, options, 'requestRepair stores the structured choices on the human block')
+    assert.equal(request.human?.recommendedOptionId, 'opt-widen')
+
+    /** The delivered messages that carry the written repair request. */
+    const repairMessages = (): NotifyTransportMessage[] => h.sent.filter(
+      message => message.text.includes('Allow the extra write scope'),
+    )
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    const firstEvent = first.events.find(event => event.majorRepair !== undefined)
+    assert.ok(firstEvent)
+    assert.equal(firstEvent.stateVersion, `needs-human:repair:${request.id}@v1`)
+    assert.deepEqual(firstEvent.majorRepair?.options, options,
+      'the observed event keeps the structured choices unchanged from the ledger')
+    assert.equal(firstEvent.majorRepair?.recommendedOptionId, 'opt-widen')
+    /** The delivery outcomes of the repair event alone. */
+    const repairOutcomes = (observed: typeof first): string[] => observed.results
+      .filter(result => result.event.majorRepair?.id === request.id)
+      .map(result => result.outcome)
+    assert.deepEqual(repairOutcomes(first), ['sent'])
+    assert.equal(repairMessages().length, 1)
+    const delivered = repairMessages()[0]!.text
+    for (const technical of ['opt-widen', 'opt-keep', 'opt-hold', 'controller-session', 'TypeError', 'superagent_task']) {
+      assert.equal(delivered.includes(technical), false, `${technical} is never written into the human message`)
+    }
+
+    // Rewriting the same choices is not a new version and sends nothing.
+    const replay = await h.recordRepair({ human: { ...human, options: options.map(option => ({ ...option })) } })
+    assert.equal(replay.human?.version, 1)
+    const observedReplay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(repairOutcomes(observedReplay), ['suppressed'])
+    assert.equal(repairMessages().length, 1)
+
+    // Changing a label and moving the recommendation bumps the repair human
+    // version; the event state version follows and exactly one new message is sent.
+    const revised: HumanDecisionOption[] = [
+      { ...options[0]!, label: '扩大这张票的写范围' },
+      options[1]!,
+      options[2]!,
+    ]
+    const changed = await h.recordRepair({ human: { ...human, options: revised, recommendedOptionId: 'opt-keep' } })
+    assert.equal(changed.human?.version, 2)
+    assert.deepEqual(changed.human?.options, revised)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    const nextEvent = next.events.find(event => event.majorRepair !== undefined)
+    assert.ok(nextEvent)
+    assert.equal(nextEvent.stateVersion, `needs-human:repair:${request.id}@v2`)
+    assert.deepEqual(nextEvent.majorRepair?.options, revised)
+    assert.equal(nextEvent.majorRepair?.recommendedOptionId, 'opt-keep')
+    assert.deepEqual(repairOutcomes(next), ['sent'])
+    assert.equal(repairMessages().length, 2, 'a changed choice notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(repairOutcomes(afterChange), ['suppressed'])
+    assert.equal(repairMessages().length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
 test('a settled repair request stops notifying and a routine request never starts', async () => {
   const h = await harness()
   try {
