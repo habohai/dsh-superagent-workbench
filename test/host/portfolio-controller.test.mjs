@@ -287,7 +287,8 @@ test('the panel entry ensures one persistent Portfolio Controller Session that i
   // A normal Domain Lead cannot use the controller tool.
   const denied = await callTool(ctx, anchor, PORTFOLIO_TOOL, { action: 'workspaces' })
   assert.equal(denied.isError, true)
-  assert.match(denied.text, /Portfolio Controller/i)
+  assert.match(denied.text, /ordinary unbound Session/i)
+  assert.equal(errorCode(denied), 'ORDINARY_SESSION_PLUGIN_TOOL_FORBIDDEN')
 })
 
 test('the controller reads across Workspaces without a cwd binding and delegates one ticket with its own grant', async () => {

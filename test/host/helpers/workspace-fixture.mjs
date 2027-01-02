@@ -6,6 +6,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, readdir, readlink, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /** Slash command the panel Client calls through `remote.commands.execute`. */
 export const PANEL_COMMAND = 'superagent-workspace'
@@ -149,8 +150,94 @@ export async function snapshotDirectory(root, prefix = '') {
   return snapshot
 }
 
+/** Execute one model-facing tool call directly, without panel emulation. */
+export async function callToolDirect(ctx, agent, name, args) {
+  const batch = await ctx.tools.execute({
+    calls: [{
+      type: 'tool-call',
+      id: `call-${Math.random().toString(36).slice(2)}`,
+      name,
+      arguments: JSON.stringify(args),
+    }],
+    signal: new AbortController().signal,
+    ...(agent === undefined ? {} : { agent }),
+  })
+  const result = batch.results[0].result
+  return {
+    result,
+    text: result.content.map(block => block.text ?? '').join(''),
+    isError: result.isError,
+  }
+}
+
+/**
+ * Run one command-shaped top-level Workspace action as the panel does. This
+ * keeps older setup fixtures working now that an ordinary unbound Session no
+ * longer has the Agent workspace tool; direct role and guard behavior is
+ * covered by role-tool-visibility.test.mjs.
+ */
+async function callPanelThroughToolShape(ctx, agent, payload) {
+  const panel = await callPanel(ctx, agent, payload)
+  let value = panel.value
+  // The Agent tool wraps a migration preview/apply in `{ migration, wrote }`.
+  // Mirror that wrapper when the legacy fixture used the tool as its setup
+  // path; the production operation is still the same one the panel called.
+  if (panel.ok && payload.action === 'migrate' && value?.preview !== undefined) {
+    value = {
+      action: 'migrate',
+      message: value.message,
+      migration: value.preview,
+      ...(value.workspace === undefined ? {} : { workspace: value.workspace }),
+      ...(value.binding === undefined ? {} : { binding: value.binding }),
+      ...(value.repositories === undefined ? {} : { repositories: value.repositories }),
+      wrote: value.preview.wrote,
+    }
+  }
+  return {
+    result: { isError: !panel.ok, value },
+    text: panel.text,
+    isError: !panel.ok,
+  }
+}
+
+async function isBoundDomainLead(agent) {
+  const { WorkspaceStore } = await import(pathToFileURL(join(process.cwd(), 'lib', 'workspace-store.js')).href)
+  const state = await new WorkspaceStore().read()
+  return Object.values(state.workspaces).some(record => record.planningSessionId === String(agent.id))
+}
+
+async function isPortfolioController(agent) {
+  const { portfolioControllerScopes } = await import(pathToFileURL(join(process.cwd(), 'lib', 'portfolio-controller.js')).href)
+  return portfolioControllerScopes.has(String(agent.id))
+}
+
+// Actions the real panel command accepts. The helper only stands in for the
+// panel for these action shapes; tool-only actions (for example
+// set-verify-config and set-delivery-summary) still traverse the real Agent
+// tool guard, so their authorization tests remain meaningful.
+const PANEL_WORKSPACE_ACTIONS = new Set([
+  'list', 'overview', 'inspect', 'detect', 'create', 'import', 'enter', 'release',
+  'init-status', 'init-claim', 'init-select', 'need-you', 'answer-task',
+  'finalise-ticket', 'cancel-ticket', 'controller-session', 'add-repositories',
+  'migrate', 'remove-repository', 'run-requirement', 'archive-feature',
+  'unarchive-feature', 'settle-repair-request', 'notify-status', 'notify-on',
+  'notify-off', 'notify-workspace', 'notify-quiet-hours', 'notify-quiet-hours-set',
+  'controller-feishu-binding-status', 'controller-feishu-binding-bind',
+  'controller-feishu-binding-unbind',
+])
+
 /** Execute one model-facing tool call as a real Agent. */
 export async function callTool(ctx, agent, name, args) {
+  if (
+    agent !== undefined
+    && agent.session?.header?.origin !== 'subagent'
+    && name === 'superagent_workspace'
+    && !(await isBoundDomainLead(agent))
+    && !(await isPortfolioController(agent))
+    && PANEL_WORKSPACE_ACTIONS.has(args?.action)
+  ) {
+    return await callPanelThroughToolShape(ctx, agent, args)
+  }
   if (agent !== undefined && agent.session?.header?.origin !== 'subagent') {
     const grant = await import('./test-orchestrator-grant.mjs')
     if (name === 'superagent_worker') {
@@ -168,22 +255,7 @@ export async function callTool(ctx, agent, name, args) {
       return await grant.invokeTestRunStart(ctx, agent, args)
     }
   }
-  const batch = await ctx.tools.execute({
-    calls: [{
-      type: 'tool-call',
-      id: `call-${Math.random().toString(36).slice(2)}`,
-      name,
-      arguments: JSON.stringify(args),
-    }],
-    signal: new AbortController().signal,
-    ...(agent === undefined ? {} : { agent }),
-  })
-  const result = batch.results[0].result
-  return {
-    result,
-    text: result.content.map(block => block.text ?? '').join(''),
-    isError: result.isError,
-  }
+  return await callToolDirect(ctx, agent, name, args)
 }
 
 /** Execute the panel's session command against the real Host command registry. */

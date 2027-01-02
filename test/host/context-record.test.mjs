@@ -358,16 +358,17 @@ test('only the bound Domain Lead may append; other Sessions and non-Workspace Se
   const { agent: main, root, base } = await createBoundWorkspace('context-main-only')
   const ledgerPath = join(root, 'docs', 'notes', 'context.md')
   const other = await newAgent('context-other', root)
-  assert.ok(
+  assert.equal(
     ctx.tools.getAll(other).some(entry => entry.name === CONTEXT_TOOL),
-    'a normal Session still sees the tool and is rejected by authority',
+    false,
+    'an ordinary unbound Session sees no Superagent plugin tools',
   )
   const rejected = await callTool(ctx, other, CONTEXT_TOOL, record({
     id: 'ctx-2026-12-15-010',
     statement: 'Not the bound Domain Lead.',
   }))
   assert.equal(rejected.isError, true)
-  assert.match(rejected.text, /Domain Lead|bound/i)
+  assert.match(rejected.text, /ordinary unbound Session|not available|unavailable/i)
   await assert.rejects(stat(ledgerPath), { code: 'ENOENT' })
 
   const outsider = await newAgent('context-outsider', base)
@@ -376,7 +377,7 @@ test('only the bound Domain Lead may append; other Sessions and non-Workspace Se
     statement: 'Not in a Workspace.',
   }))
   assert.equal(outside.isError, true)
-  assert.match(outside.text, /not a Superagent Workspace|Enter or create/i)
+  assert.match(outside.text, /ordinary unbound Session|not available|unavailable/i)
 
   const accepted = await callTool(ctx, main, CONTEXT_TOOL, record({
     id: 'ctx-2026-12-15-012',

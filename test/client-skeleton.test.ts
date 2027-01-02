@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const require = createRequire(import.meta.url)
 
 interface Registration {
-  spec: { name: string; key?: string; id?: string; order?: number; locale?: string }
+  spec: { name: string; key?: string; id?: string; order?: number; label?: () => string; locale?: string }
   component: unknown
 }
 
@@ -47,26 +47,40 @@ test('client registers an independent tab type and its body/title slots', () => 
   const tabs: Array<{ id: string; kind: string; guide?: Array<{ icon?: unknown }> }> = []
   const registrations: Registration[] = []
   const dictionaries: Array<{ namespace: string; bundles: Record<string, Record<string, string>> }> = []
+  const effects: Array<() => void> = []
+  let disposedSlots = 0
+  let disposedTabs = 0
+  let disposedDictionaries = 0
   const ctx = {
+    effect(callback: () => (() => void) | void) {
+      const dispose = callback()
+      if (typeof dispose === 'function') effects.push(dispose)
+    },
     slots: {
       inject(_name: string, register: () => () => void) {
         return register()
       },
       register(spec: Registration['spec'], component: unknown) {
         registrations.push({ spec, component })
-        return () => {}
+        return () => {
+          disposedSlots += 1
+        }
       },
     },
     sidebarRightTabs: {
       register(definition: { id: string; kind: string; guide?: Array<{ icon?: unknown }> }) {
         tabs.push(definition)
-        return () => {}
+        return () => {
+          disposedTabs += 1
+        }
       },
     },
     locale: {
       register(namespace: string, bundles: Record<string, Record<string, string>>) {
         dictionaries.push({ namespace, bundles })
-        return () => {}
+        return () => {
+          disposedDictionaries += 1
+        }
       },
       bind() {
         return (key: string) => key
@@ -79,7 +93,7 @@ test('client registers an independent tab type and its body/title slots', () => 
   assert.equal(tabs.length, 1)
   assert.equal(tabs[0]?.id, 'dsh-superagent-workbench')
   assert.equal(tabs[0]?.kind, 'dsh-superagent-workbench')
-  assert.equal(registrations.length, 5)
+  assert.equal(registrations.length, 7)
   assert.equal(registrations[0]?.spec.name, 'sidebar.right.pane.tab')
   assert.equal(registrations[0]?.spec.key, 'dsh-superagent-workbench')
   assert.equal(registrations[0]?.spec.locale, 'superagent-workbench')
@@ -95,6 +109,15 @@ test('client registers an independent tab type and its body/title slots', () => 
   assert.equal(registrations[4]?.spec.id, 'superagent.environment.repositories')
   assert.equal(registrations[4]?.spec.order, 10)
   assert.equal(registrations[4]?.spec.locale, 'superagent-workbench')
+  assert.equal(registrations[5]?.spec.name, 'settings.section')
+  assert.equal(registrations[5]?.spec.id, 'superagent')
+  assert.equal(registrations[5]?.spec.order, 300)
+  assert.equal(typeof registrations[5]?.spec.label, 'function')
+  assert.equal(registrations[5]?.spec.label?.(), 'Superagent')
+  assert.equal(registrations[5]?.spec.locale, 'superagent-workbench')
+  assert.equal(registrations[6]?.spec.name, 'settings.section.icon')
+  assert.equal(registrations[6]?.spec.id, registrations[5]?.spec.id)
+  assert.equal(registrations[6]?.spec.locale, 'superagent-workbench')
   assert.equal(dictionaries.length, 1, 'the Client registers one locale namespace')
   assert.equal(dictionaries[0]?.namespace, 'superagent-workbench')
   assert.deepEqual(
@@ -109,4 +132,10 @@ test('client registers an independent tab type and its body/title slots', () => 
   const Title = registrations[1]?.component as React.ComponentType
   assert.match(renderToStaticMarkup(React.createElement(Title)), /Superagent/)
   assert.match(renderToStaticMarkup(React.createElement(Body)), /Superagent Workbench/)
+
+  assert.equal(effects.length, 2, 'dictionaries and panel each keep an unload disposer')
+  for (const dispose of effects.reverse()) dispose()
+  assert.equal(disposedSlots, registrations.length, 'unload disposes every slot registration, including Settings section and icon')
+  assert.equal(disposedTabs, 1, 'unload disposes the workbench tab type')
+  assert.equal(disposedDictionaries, 1, 'unload disposes the locale dictionaries')
 })

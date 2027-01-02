@@ -548,19 +548,25 @@ test('Workers and non-bound Sessions never receive the brief or its read-only to
 
   const other = await newAgent('brief-other-normal', root)
   assert.equal((await briefMessages(other)).length, 0, 'a non-bound normal Session receives no brief')
-  assert.ok(
+  assert.equal(
     ctx.tools.getAll(other).some(entry => entry.name === BRIEF_TOOL),
-    'a normal Session still sees the tool and is rejected by authority',
+    false,
+    'an ordinary unbound Session sees no Superagent plugin tools',
   )
   const otherCall = await callTool(ctx, other, BRIEF_TOOL, {})
   assert.equal(otherCall.isError, true)
-  assert.match(otherCall.text, /Domain Lead|bound/i)
+  assert.match(otherCall.text, /ordinary unbound Session|not available|unavailable/i)
 
   const outsider = await newAgent('brief-outsider', base)
   assert.equal((await briefMessages(outsider)).length, 0)
+  assert.equal(
+    ctx.tools.getAll(outsider).some(entry => entry.name === BRIEF_TOOL),
+    false,
+    'a normal Session outside a Workspace also sees no Superagent plugin tools',
+  )
   const outsiderCall = await callTool(ctx, outsider, BRIEF_TOOL, {})
   assert.equal(outsiderCall.isError, true)
-  assert.match(outsiderCall.text, /not a Superagent Workspace|Enter or create/i)
+  assert.match(outsiderCall.text, /ordinary unbound Session|not available|unavailable/i)
 })
 
 test('a Worker Session that existed before the plugin loaded also has the brief tool hidden and denied', async () => {

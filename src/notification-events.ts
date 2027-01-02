@@ -3,91 +3,60 @@
  *
  * The Host owns "when to tell a human"; the model never decides. This module
  * turns one observation of a feature's durable state into zero or more events
- * from exactly four kinds (`run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`, `run.lifecycle`). Everything the Domain Lead owns
- * is process noise and yields nothing (human-friendly-notifications/01):
+ * from exactly two active kinds (`run.needs-human` and `run.completed`):
  *
- * - `blocked` / `failed` tickets (a failed Worker report is the Domain Lead's
- *   retry decision, not a human decision),
- * - unfinalised `draft` tickets,
- * - a `dispatch-failed` run,
- * - a post-integration verification failure (including the second and later
- *   failures of one streak),
- * - a batch advancing (`batch.advanced`).
+ * - `run.needs-human` is produced only by a written decision request. There
+ *   are three sources, all of which carry a written title and four lines:
+ *   an escalated `needs-decision` / `authorization` / `conversation` human
+ *   decision request (`src/human-decisions.ts`), and an open `major` repair
+ *   request with the Portfolio Controller's written text
+ *   (`src/repair-requests.ts`). A ticket execution state, a run record or a
+ *   process event never synthesizes one.
+ * - `run.completed` is produced only by a delivery completion. It is detected
+ *   only when the overall review passed, every counted ticket is done, and the
+ *   Domain Lead has written a durable delivery title + summary
+ *   (`src/delivery-notes.ts`). Without that record detection produces no event
+ *   at all.
  *
- * `needs-decision` is a human event only after the Domain Lead explicitly
- * escalates (human-friendly-notifications/02): a Worker reporting
- * `needs-decision` is the Domain Lead's cue to answer it itself, and the ticket
- * state alone never notifies. The Domain Lead escalates by writing a durable
- * human decision request (`src/human-decisions.ts`) with a human-readable title
- * and exactly four lines; the observation carries the feature's open requests
- * and each one becomes its own `run.needs-human` event. A request whose ticket
- * has left `needs-decision` produces nothing.
- *
- * The second escalation source is the derived `authorization` need-you row
- * (human-friendly-notifications/05): the observer resolves it with the same
- * predicates as the row (the feature needs a run, carries a spec, and no
- * effective authorization covers it), and the system writes the four lines
- * from that scope. Those requests are gated by that authorization fact instead
- * of by a ticket; once an authorization covers the feature, the person
- * revoked it, or the feature needs no run, the same record produces no event.
- *
- * An open `major` repair request that carries the Portfolio Controller's
- * written title and four lines is a third escalation source
- * (human-friendly-notifications/06). It produces its own `run.needs-human`
- * event with the same written shape, versioned by the request id and the
- * written block's `version`; a routine request, a settled request and a major
- * request without a complete written block produce nothing, and the technical
- * fields (`phenomenon` / `evidence`) are never rendered.
- *
- * A new overall-review `findings` conclusion is an interrupt notice on the
- * same `run.lifecycle` kind (feishu-human-loop/02), never a new event kind and
- * never a `run.needs-human` card. It is its own lifecycle phase, `findings`,
- * whose stable dedupe identity is the recorded review cycle:
- * `run-lifecycle:review:findings:cycle-<cycle>`. The latest recorded review is
- * the only authority: a `pass` (delivered by `run.completed`) or a findings
- * record superseded by a newer pass never produces a findings event, and a
- * repeated observation or Host restart re-derives the same version so the
- * existing `needsSend`/`markSent` dedupe keeps it silent while a newer findings
- * cycle notifies once more. One observation produces at most one interrupt:
- * when the run stopped because of those same findings
- * (`needs-decision` / `review-findings`), the findings notice is the one
- * message and the generic stop milestone is not added; when the run stopped
- * for another reason the single interrupt carries that stop fact alongside
- * the findings conclusion and keeps a version per `(findings cycle, run stop)`
- * so every other stop covered by 01 still notifies. An open
- * `run.orchestrator-failed` record already expresses the interrupt and keeps
- * its short alert as the only message, exactly as it suppresses the generic
- * terminal milestone; a `run.completed` delivery stays the only terminal
- * message of a pass.
- *
- * `run.completed` is a delivery result, not a progress report
- * (human-friendly-notifications/04). It is detected only when the overall
- * review passed, every counted ticket is done, and the Domain Lead has written
- * a durable delivery title + summary (`src/delivery-notes.ts`). Without that
- * record detection produces no event at all, so the Host can never fall back
- * to a feature directory name, a ticket id or an automatic summary. The event
- * carries only the two written values; the renderer turns them into three
- * lines. `run.orchestrator-failed` (the five durable orchestrator-failure
- * kinds) stays a short system-level alert.
+ * Everything else is progress or Domain-Lead-owned work and is silent here.
+ * In particular `run.lifecycle` (every phase, including overall-review
+ * `findings`), `run.orchestrator-failed` and ticket-shaped `run.needs-human`
+ * notifications are no longer produced (notification-experience/01). Their
+ * event shapes, rendering and card callbacks stay in the codebase for old
+ * queued snapshots and historical cards, but detection never emits them; a
+ * run starting, pausing, stopping, needing a decision, recording findings or
+ * failing in the orchestrator is looked up on the workbench instead of being
+ * pushed. A pass review superseded by nothing still only becomes the
+ * `run.completed` delivery; findings never notify.
  *
  * Detection is a pure function of the state the Host already keeps (Task
- * tickets, the run record, the recorded overall review and the explicit
- * orchestrator-failure row). The run record is part of the observation for
- * later tickets but no current trigger reads it. Detection is deliberately
- * re-entrant: a Host restart that re-observes the same state again produces
- * the same event with the same `stateVersion`, and the `needsSend`/`markSent`
- * dedupe then suppresses the second send. The version is derived from durable
- * state (a request id plus its explicit version), never from a clock, so it
- * survives a restart.
+ * tickets, the recorded overall review, the explicit human decision requests,
+ * the open major repair requests and the written delivery summary). The run
+ * record is part of the observation for rendering facts but no current trigger
+ * reads it. Detection is deliberately re-entrant: a Host restart that
+ * re-observes the same state again produces the same event with the same
+ * `stateVersion`, and the `needsSend`/`markSent` dedupe then suppresses the
+ * second send. The version is derived from durable state (a request id plus
+ * its explicit version), never from a clock, so it survives a restart.
+ *
+ * A feature may also carry one optional, Domain-Lead-maintained human-readable
+ * display title in the header of `.scratch/<feature>/spec.md`
+ * (`**Display title:** text`). The observer reads it into the observation's
+ * `displayTitle` and every detected event carries it so the renderer can prefer
+ * it over an internal name. It is display-only: it never enters a state
+ * version, a dedupe key, a trigger, a subscription, an authorization decision
+ * or any scheduling rule, and a missing, blank or unreadable field simply
+ * yields an event without it. The written titles of a delivery, a human
+ * decision request and a major repair request stay untouched in their own
+ * fields and keep precedence over this display hint.
  *
  * Rendering and sending are ticket 02's other halves (`notification-send.ts`);
  * coalescing, rate limiting and quiet hours live in the policy and quiet-hours
  * modules and are not implemented here.
  */
 
-import { HUMAN_DECISION_SOURCE_KINDS } from './human-decisions.js'
-import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
+import { HUMAN_DECISION_SOURCE_KINDS, normalizeHumanDecisionOptions } from './human-decisions.js'
+import type { HumanDecisionOption, HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 import { readRepairRequestHuman } from './repair-requests.js'
 import type { RepairRequest } from './repair-requests.js'
 import type { NotifyEventKind } from './notification-store.js'
@@ -96,9 +65,10 @@ import type { OrchestratorFailureKind } from './orchestrator.js'
 /**
  * One Task ticket's notification-relevant state.
  *
- * Only `needs-decision` tickets trigger a human notification; the other fields
- * are carried so the nearest-human template and the interactive card can name
- * the ticket, its state and the question the Domain Lead recorded.
+ * Tickets are still observed and carried for delivery completion counting and
+ * for historical template/card rendering, but no ticket execution state alone
+ * triggers a notification. Human notifications come only from the written
+ * decision request records or delivery notes.
  */
 export interface NotificationTicketState {
   /** Task ticket id, e.g. `02-event-detection-and-template-send`. */
@@ -224,6 +194,14 @@ export interface NotificationWrittenRequest {
   recommendation: string
   /** Line 4: how the person can reply. */
   howToReply: string
+  /**
+   * Optional structured choices (notification-experience/07). Carried through
+   * from the stored request when present; absent on legacy records and never
+   * invented for them. The card renderer of this ticket does not read it yet.
+   */
+  options?: readonly HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
 }
 
 /**
@@ -276,6 +254,14 @@ export interface NotificationObservation {
   workspace: string
   /** Feature directory name under `.scratch/`. */
   feature: string
+  /**
+   * Optional human-readable display title read from the header of the
+   * feature's `spec.md` (`**Display title:** text`). Absent when the field is
+   * missing, blank or unreadable. Display only: never part of a state version,
+   * dedupe key, trigger or scheduling decision, and never a replacement for a
+   * delivery / human decision / major repair written title.
+   */
+  displayTitle?: string
   /** Every Task ticket of the feature. */
   tickets: readonly NotificationTicketState[]
   /** The feature's escalated human decision requests; absent means none. */
@@ -404,18 +390,21 @@ export interface NotifyEventRunLifecycleFact {
   detail?: string
 }
 
-/** The recorded overall review a `findings` interrupt is derived from. */
-interface FindingsReviewFact {
-  verdict: 'findings'
-  cycle?: number
-}
-
 /** One detected notification event, ready for rendering and dedupe. */
 export interface NotifyEvent {
   /** One of the four sendable kinds. */
   kind: NotifyEventKind
   workspace: string
   feature: string
+  /**
+   * Optional human-readable display title from the feature's `spec.md`
+   * (`**Display title:** text`), for the renderer to prefer over an internal
+   * name. Absent when the spec has no usable title. Display only: it is not
+   * part of `stateVersion`, `itemKey`, the event kind, any trigger or any
+   * dedupe/subscription/authorization rule, and it never overwrites the written
+   * `delivery.title`, `humanDecision.title` or `majorRepair.title`.
+   */
+  displayTitle?: string
   /**
    * Deterministic state version for `(chat, workspace, feature, kind)` dedupe.
    * The same observed state always yields the same string.
@@ -522,10 +511,11 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
 /**
  * Detect the notification events one observation justifies.
  *
- * The fixed evaluation order is `run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`, `run.lifecycle`. An observation that matches no
- * trigger returns an empty array; process noise and every Domain-Lead-owned
- * state never synthesize an event.
+ * The fixed evaluation order is `run.needs-human`, `run.completed`. An
+ * observation that matches no trigger returns an empty array; process noise
+ * and every Domain-Lead-owned state never synthesize an event. The retired
+ * `run.lifecycle`, findings and `run.orchestrator-failed` notices are never
+ * produced.
  * @param observation - the feature state the Host just observed.
  * @returns the events to consider, possibly empty.
  */
@@ -533,9 +523,11 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   const workspace = requireText(observation.workspace, 'workspace')
   const feature = requireText(observation.feature, 'feature')
   const tickets = observation.tickets.map(ticket => normalizeTicket(ticket))
+  const displayTitle = normalizeDisplayTitle(observation.displayTitle)
   const normalized: NotificationObservation = {
     workspace,
     feature,
+    ...(displayTitle === undefined ? {} : { displayTitle }),
     tickets,
     ...(observation.run === undefined ? {} : { run: observation.run }),
     ...(observation.review === undefined ? {} : { review: observation.review }),
@@ -559,12 +551,6 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   events.push(...detectNeedsHuman(normalized))
   const completed = detectCompleted(normalized)
   if (completed !== undefined) events.push(completed)
-  const orchestratorFailed = detectOrchestratorFailed(normalized)
-  if (orchestratorFailed !== undefined) events.push(orchestratorFailed)
-  events.push(...detectRunLifecycle(normalized, {
-    completedExpressed: completed !== undefined,
-    orchestratorFailureExpressed: orchestratorFailed !== undefined,
-  }))
   return events
 }
 
@@ -589,6 +575,7 @@ export function notificationHumanDecisionState(
     whyNow: requireText(request.whyNow, 'human decision why-now line'),
     recommendation: requireText(request.recommendation, 'human decision recommendation line'),
     howToReply: requireText(request.howToReply, 'human decision how-to-reply line'),
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 
@@ -631,6 +618,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       kind: 'run.needs-human',
       workspace: observation.workspace,
       feature: observation.feature,
+      ...displayTitleField(observation),
       stateVersion: `needs-human:${decision.id}@v${decision.version}`,
       itemKey: `decision:${decision.id}`,
       // The message is the written title plus the four lines; no ticket fact
@@ -654,6 +642,7 @@ function detectNeedsHuman(observation: NotificationObservation): NotifyEvent[] {
       kind: 'run.needs-human',
       workspace: observation.workspace,
       feature: observation.feature,
+      ...displayTitleField(observation),
       stateVersion: `needs-human:repair:${request.id}@v${request.version}`,
       itemKey: `repair:${request.id}`,
       tickets: [],
@@ -675,6 +664,9 @@ function writtenValues(request: NotificationWrittenRequest): NotificationWritten
     whyNow: request.whyNow,
     recommendation: request.recommendation,
     howToReply: request.howToReply,
+    // Structured options and the recommendation are preserved, never dropped
+    // by the adapter only listing the legacy four lines. Absent on old records.
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 
@@ -698,6 +690,19 @@ export function notificationRepairRequestState(
   const workspace = typeof request.workspace === 'string' ? request.workspace.trim() : ''
   const feature = typeof request.feature === 'string' ? request.feature.trim() : ''
   if (workspace === '' || feature === '') return undefined
+  // The repair request's human block may grow `options` and
+  // `recommendedOptionId` (added to the repair writer in ticket 08). The
+  // shared reader above only lists the legacy title and four lines, so the
+  // optional fields are read from the stored block itself and passed through
+  // unchanged; until 08 writes them they are simply absent.
+  const rawHuman = request.human as {
+    options?: readonly HumanDecisionOption[]
+    recommendedOptionId?: string
+  } | undefined
+  const selection = normalizeHumanDecisionOptions(
+    rawHuman?.options,
+    rawHuman?.recommendedOptionId,
+  )
   return {
     id: requireText(request.id, 'repair request id'),
     version: requireDecisionVersion(human.version),
@@ -707,6 +712,7 @@ export function notificationRepairRequestState(
     whyNow: requireText(human.whyNow, 'repair request why-now line'),
     recommendation: requireText(human.recommendation, 'repair request recommendation line'),
     howToReply: requireText(human.howToReply, 'repair request how-to-reply line'),
+    ...selection,
   }
 }
 
@@ -763,6 +769,7 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     kind: 'run.completed',
     workspace: observation.workspace,
     feature: observation.feature,
+    ...displayTitleField(observation),
     stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
     // No ticket facts: the delivery message must not name a ticket, a count or
     // a status list. The written title + summary are the whole content.
@@ -773,218 +780,63 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
 }
 
 /**
- * The suspended states a run moves through inside one started grant.
- * A `running` / `waiting-integration` / `waiting-review` round-trip is still
- * the same run and must never produce a second start notice.
+ * How many physical lines at the top of a spec are searched for the display
+ * title. The field belongs to the spec header; anything further down is body
+ * text and never becomes a title.
  */
-const RUN_LIFECYCLE_WAITING_STATUSES: readonly string[] = ['waiting-integration', 'waiting-review']
+export const DISPLAY_TITLE_HEADER_LINES = 20
+
+/** The exact, case-sensitive label a display-title line starts with. */
+const DISPLAY_TITLE_LABEL = '**Display title:**'
 
 /**
- * Detect the key run milestone notifications (feishu-human-loop/01) and the
- * overall-review findings interrupt carried on the same kind
- * (feishu-human-loop/02).
+ * Parse the optional display title from the header of one `spec.md`.
  *
- * The run's state version is anchored to its stable identity, `grantId` first
- * and `startedAt` for legacy records that only have the latter. A record with
- * neither identity is ignored for run milestones: a legacy record without
- * enough fields must never crash detection or invent a run to notify about.
- * The waiting states produce nothing for the run itself, and a terminal
- * already expressed by `run.completed` or `run.orchestrator-failed` is left to
- * those notices instead of duplicating it with the generic end notice.
- *
- * A recorded findings verdict contributes the `findings` interrupt regardless
- * of the run record (the review conclusion is its own authoritative fact).
- * When a run milestone and the findings interrupt fall on the same observation
- * they still produce at most one interrupt: the findings notice absorbs the
- * same-fact `needs-decision` / `review-findings` stop, or carries another stop
- * reason in the same message under a version that also names that stop so a
- * later, different stop is never suppressed. Pure-progress milestones
- * (`started` / `completed`) are not interrupts and remain alongside it.
+ * Only the top/header region is read: the scan stops at the first level-2 (or
+ * deeper) Markdown heading (`## …`) and after at most
+ * {@link DISPLAY_TITLE_HEADER_LINES} physical lines. Only the first line that
+ * starts with the exact label `**Display title:**` is considered; its value is
+ * the rest of that same line, trimmed. A value that continues on following
+ * lines is never joined into the title, and a label with no value on its own
+ * line yields no title. The function is pure and read-only: it never writes a
+ * spec or creates a file, and the field has no effect on the spec's budget,
+ * dependency parsing or scheduling.
+ * @param specContent - whole `spec.md` content.
+ * @returns the trimmed single-line title, or undefined when there is none.
  */
-function detectRunLifecycle(
-  observation: NotificationObservation,
-  expressed: { completedExpressed: boolean; orchestratorFailureExpressed: boolean },
-): NotifyEvent[] {
-  const review = observation.review
-  // The latest recorded review is the only authority. A pass is delivery
-  // (`run.completed`), never findings, and no findings interrupt is added when
-  // a terminal already has its own notice.
-  const findings: FindingsReviewFact | undefined = review !== undefined
-    && review.verdict === 'findings'
-    && !expressed.completedExpressed
-    && !expressed.orchestratorFailureExpressed
-    ? review as FindingsReviewFact
-    : undefined
-  const findingsOnly = (): NotifyEvent[] => findings === undefined
-    ? []
-    : [findingsInterrupt(observation, findings)]
-
-  const run = observation.run
-  if (run === undefined) return findingsOnly()
-  const status = typeof run.status === 'string' ? run.status.trim() : ''
-  if (status === '') return findingsOnly()
-  const grantId = typeof run.grantId === 'string' ? run.grantId.trim() : ''
-  const startedAt = typeof run.startedAt === 'string' ? run.startedAt.trim() : ''
-  const identity = grantId !== ''
-    ? `grant:${grantId}`
-    : (startedAt !== '' ? `started:${startedAt}` : '')
-  const stopReason = typeof run.stopReason === 'string' ? run.stopReason.trim() : ''
-  const detail = typeof run.stopMessage === 'string' ? run.stopMessage.trim() : ''
-
-  if (status === 'running') {
-    // Pure progress is not an interrupt: a recovered run still announces its
-    // start while a new findings cycle (if any) keeps its own interrupt slot.
-    return identity === ''
-      ? findingsOnly()
-      : [...findingsOnly(), runMilestone(observation, identity, 'started', stopReason, detail)]
+export function parseDisplayTitle(specContent: string): string | undefined {
+  if (typeof specContent !== 'string') return undefined
+  // A leading BOM (or CRLF line endings) must not hide the first line.
+  const lines = specContent.replace(/^\uFEFF/u, '').split(/\r?\n/u)
+  const limit = Math.min(lines.length, DISPLAY_TITLE_HEADER_LINES)
+  for (let index = 0; index < limit; index += 1) {
+    const line = lines[index] ?? ''
+    if (/^ {0,3}#{2,}(?:\s|$)/u.test(line)) break
+    if (!line.trimStart().startsWith(DISPLAY_TITLE_LABEL)) continue
+    const value = line.trimStart().slice(DISPLAY_TITLE_LABEL.length).trim()
+    return value === '' ? undefined : value
   }
-  if (RUN_LIFECYCLE_WAITING_STATUSES.includes(status)) return findingsOnly()
-  if (status !== 'completed' && status !== 'stopped' && status !== 'needs-decision') return findingsOnly()
-
-  if (expressed.completedExpressed || expressed.orchestratorFailureExpressed) return findingsOnly()
-
-  if (findings !== undefined) {
-    if (status === 'completed') {
-      // A terminal progress milestone is not the interrupt: keep both facts.
-      return identity === ''
-        ? [findingsInterrupt(observation, findings)]
-        : [
-          findingsInterrupt(observation, findings),
-          runMilestone(observation, identity, 'completed', stopReason, detail),
-        ]
-    }
-    if (stopReason === 'review-findings') {
-      // The run stopped because of these very findings: one findings notice
-      // carries the fact instead of also sending the generic stop milestone.
-      return [findingsInterrupt(observation, findings)]
-    }
-    // The run stopped for another reason in the same observation: still only
-    // one interrupt message, which names the findings conclusion plus that
-    // stop fact. Its version also names the run stop, so the findings cycle
-    // alone never swallows another stop's coverage.
-    return [findingsInterrupt(observation, findings, identity === ''
-      ? { stopReason, detail }
-      : { stopIdentity: `${identity}:${status}`, stopReason, detail })]
-  }
-
-  if (identity === '') return []
-  return [runMilestone(observation, identity, status, stopReason, detail)]
-}
-
-/** One plain `run.lifecycle` milestone of a run, with its stop facts when any. */
-function runMilestone(
-  observation: NotificationObservation,
-  identity: string,
-  phase: RunLifecyclePhase,
-  stopReason: string,
-  detail: string,
-): NotifyEvent {
-  // Every run milestone is its own dedupe item: a start notice and a terminal
-  // notice of the same run must never overwrite each other's sent version
-  // when the buffered progress notice leaves after the immediate interrupt.
-  const version = `run-lifecycle:${identity}:${phase}`
-  return {
-    kind: 'run.lifecycle',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    stateVersion: version,
-    itemKey: version,
-    tickets: [],
-    lifecycle: {
-      phase,
-      ...(stopReason === '' ? {} : { stopReason }),
-      ...(detail === '' ? {} : { detail }),
-    },
-  }
+  return undefined
 }
 
 /**
- * The one interrupt for a recorded overall-review findings conclusion.
- *
- * Its stable identity is the review cycle, so repeating the observation, a
- * Host restart or re-reading the same record keeps the same version while a
- * new findings cycle gets a new one. When the same observation also stopped
- * the run for a different reason, that stop fact travels in the same event
- * and the version also names the run stop: one interrupt for this
- * observation, and no other stop of 01 is ever folded away or deduped under
- * the findings cycle alone.
+ * The display title of one observation, trimmed; blank or non-string input
+ * means no title. Kept separate from `requireText`: a display title is
+ * optional and must never throw or suppress an event.
  */
-function findingsInterrupt(
-  observation: NotificationObservation,
-  review: FindingsReviewFact,
-  stop?: { stopIdentity?: string; stopReason: string; detail: string },
-): NotifyEvent {
-  const cycle = typeof review.cycle === 'number' && Number.isFinite(review.cycle)
-    ? review.cycle
-    : undefined
-  const base = `run-lifecycle:review:findings${cycle === undefined ? '' : `:cycle-${cycle}`}`
-  const version = stop?.stopIdentity === undefined ? base : `${base}:stop:${stop.stopIdentity}`
-  const stopReason = stop?.stopReason ?? ''
-  const detail = stop?.detail ?? ''
-  return {
-    kind: 'run.lifecycle',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    stateVersion: version,
-    itemKey: version,
-    tickets: [],
-    lifecycle: {
-      phase: 'findings',
-      ...(cycle === undefined ? {} : { cycle }),
-      ...(stopReason === '' ? {} : { stopReason }),
-      ...(detail === '' ? {} : { detail }),
-    },
-  }
+function normalizeDisplayTitle(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text === '' ? undefined : text
 }
-
-const ORCHESTRATOR_FAILURE_KINDS: readonly OrchestratorFailureKind[] = [
-  'launch-failed',
-  'run-start-failed',
-  'model-error',
-  'report-missing',
-  'contract-tag-missing',
-]
 
 /**
- * Detect the notification for the feature's open orchestrator-failure record.
- *
- * Every one of the five orchestrator-failure kinds is covered. It is a
- * system-level failure (the Host could not start or run the orchestrator), not
- * a Task failure, and carries no ticket facts: the failure belongs to the
- * feature's orchestrator, not to one Task. The state version is anchored to
- * the record's own `kind` and `at`, so re-observing the same record keeps the
- * same version while a newer failure record notifies again.
+ * The optional `displayTitle` field every event carries from its observation.
+ * Absent when the observation has no title, so an event without one keeps the
+ * exact shape it had before the field existed.
  */
-function detectOrchestratorFailed(observation: NotificationObservation): NotifyEvent | undefined {
-  const failure = observation.orchestratorFailure
-  if (failure === undefined) return undefined
-  const kind = requireOrchestratorFailureKind(failure.kind)
-  const message = requireText(failure.message, 'orchestrator failure message')
-  const at = requireText(failure.at, 'orchestrator failure time')
-  return {
-    kind: 'run.orchestrator-failed',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    stateVersion: `orchestrator-failed:${kind}:${at}`,
-    tickets: [],
-    orchestratorFailure: {
-      kind,
-      message,
-      at,
-      ...(failure.grantId === undefined ? {} : { grantId: failure.grantId }),
-      ...(failure.orchestrator === undefined ? {} : { orchestrator: failure.orchestrator }),
-    },
-  }
-}
-
-function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind {
-  if (!(ORCHESTRATOR_FAILURE_KINDS as readonly string[]).includes(value)) {
-    throw new TypeError(
-      `superagent-workbench: unknown orchestrator failure kind ${JSON.stringify(value)}. `
-        + `Expected one of: ${ORCHESTRATOR_FAILURE_KINDS.join(', ')}.`,
-    )
-  }
-  return value as OrchestratorFailureKind
+function displayTitleField(observation: NotificationObservation): { displayTitle?: string } {
+  return observation.displayTitle === undefined ? {} : { displayTitle: observation.displayTitle }
 }
 
 function normalizeDeliverySummary(
@@ -1012,6 +864,7 @@ function normalizeHumanDecision(
     whyNow: requireText(decision.whyNow, 'human decision why-now line'),
     recommendation: requireText(decision.recommendation, 'human decision recommendation line'),
     howToReply: requireText(decision.howToReply, 'human decision how-to-reply line'),
+    ...normalizeHumanDecisionOptions(decision.options, decision.recommendedOptionId),
   }
 }
 
@@ -1027,6 +880,7 @@ function normalizeRepairRequest(
     whyNow: requireText(request.whyNow, 'repair request why-now line'),
     recommendation: requireText(request.recommendation, 'repair request recommendation line'),
     howToReply: requireText(request.howToReply, 'repair request how-to-reply line'),
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 

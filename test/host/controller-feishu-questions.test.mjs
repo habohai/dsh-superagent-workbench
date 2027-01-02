@@ -194,11 +194,42 @@ async function dlDecisionCardSends(text) {
   return (await cardSends()).filter(send => send.stdin.includes(text))
 }
 
-/** One card's option buttons: Card 2.0 body-level buttons in element order. */
+/**
+ * One card's option buttons: Card 2.0 body-level buttons plus the buttons
+ * inside the one responsive `flow` `column_set`, in element order.
+ */
 function cardButtons(card) {
   return (card.body?.elements ?? [])
-    .filter(element => element.tag === 'button')
+    .flatMap(element => {
+      if (element.tag === 'button') return [element]
+      if (element.tag !== 'column_set') return []
+      return (element.columns ?? []).flatMap(column => column.elements ?? [])
+        .filter(child => child.tag === 'button')
+    })
     .map(element => ({ ...element, value: element.behaviors?.[0]?.value }))
+}
+
+/**
+ * Assert one settled DL question card is the short button-less receipt
+ * (notification-experience/13) and return its single markdown line.
+ */
+function buttonlessReceiptLine(card, label) {
+  assert.equal(card.schema, '2.0', `${label}: Card 2.0`)
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' }, `${label}: default width`)
+  assert.equal(card.header?.template, 'grey', `${label}: grey receipt header`)
+  const elements = card.body?.elements ?? []
+  assert.equal(elements.length, 1, `${label}: the receipt has exactly one body element`)
+  assert.equal(elements[0].tag, 'markdown', `${label}: only the receipt line`)
+  const text = JSON.stringify(card)
+  for (const forbidden of [
+    '"button"', '"disabled"', '"behaviors"', '"callback"', '"column_set"', '"form"', '"checker"',
+    '✓', 'Answered in DSH', 'Answered in Feishu', 'DL-DECISION',
+  ]) {
+    assert.equal(text.includes(forbidden), false, `${label}: receipt must not contain ${forbidden}`)
+  }
+  assert.equal(cardButtons(card).length, 0, `${label}: no buttons`)
+  assert.equal((card.body?.elements ?? []).some(element => element.tag === 'form'), false, `${label}: no form controls`)
+  return elements[0].content
 }
 
 /** A human decision card's buttons (Card 2.0: body.elements → column_set → column). */
@@ -547,27 +578,38 @@ test('a Feishu-triggered controller ask_user_question is answered by a Feishu ca
   assert.equal(hostFlagValue(send.args, '--profile'), PROFILE)
   assert.equal(send.args.includes('--markdown'), false)
   const card = JSON.parse(send.stdin)
-  assert.equal(card.header.title.content, 'Release channel')
+  assert.equal(card.header.title.content, QUESTION_TEXT, 'the visible title is the question itself, not the old header title')
   assert.equal(card.schema, '2.0', 'a single-select question is a Card 2.0 card')
   assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
   assert.deepEqual(card.body.elements.map(element => element.tag), [
-    'markdown', 'markdown', 'button', 'button', 'markdown',
+    'markdown', 'markdown', 'column_set', 'markdown',
   ])
+  const initialTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(initialTexts[0], 'You need to decide about “Release channel”.',
+    'the main body names the marker-free human header context; no short detail means no invented second sentence')
+  assert.equal(initialTexts[1], '**Stable** — The already shipped channel.\n**Canary** — Early access to the next release.',
+    'real option descriptions stay supporting copy')
+  assert.equal(initialTexts.some(text => text.includes(QUESTION_TEXT)), false, 'the question is the title, not repeated body text')
   const cardText = JSON.stringify(card)
   assert.ok(cardText.includes(QUESTION_TEXT))
   assert.equal(cardText.includes('superagent-needs-human'), false, 'a question card is not a needs-human card')
   const buttons = cardButtons(card)
   assert.deepEqual(buttons.map(button => button.text.content), ['Stable', 'Canary'])
+  const optionRow = card.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(optionRow.flex_mode, 'flow', 'the option row flows and wraps at the available width')
+  assert.deepEqual(optionRow.columns.map(column => column.width), ['auto', 'auto'])
+  assert.equal(optionRow.columns.every(column => column.elements.length === 1), true)
   for (const button of buttons) {
     assert.equal(button.value.kind, 'superagent-controller-question')
     assert.equal(button.value.questionId, QUESTION_ID)
     assert.equal(button.value.label, button.text.content)
-    assert.equal(button.width, 'fill', 'each option button spans the single column')
+    assert.equal(button.width, 'default', 'natural button width so the flow row can wrap; no full-width source layout')
+    assert.equal(button.type, 'default', 'no primary or danger button by source')
     assert.equal(button.behaviors?.[0]?.type, 'callback')
     assert.equal('actions' in button, false, 'Card 2.0 buttons are not Card 1.0 action rows')
   }
-  for (const raw of card.body.elements.filter(element => element.tag === 'button')) {
+  for (const raw of optionRow.columns.flatMap(column => column.elements)) {
     assert.equal('value' in raw, false, 'Card 2.0 carries the callback value in behaviors, not the top level')
   }
   assert.equal(buttons[0].value.actionId, buttons[1].value.actionId,
@@ -654,6 +696,13 @@ test('the existing needs-human card callback still runs through the composed han
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+      // Unified written decision card (notification-experience/10): real
+      // structured options; only options-bearing cards carry option callbacks.
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
   const published = await sender.publish(event)
@@ -664,9 +713,15 @@ test('the existing needs-human card callback still runs through the composed han
   assert.ok(needsSend, 'the needs-human decision card was sent')
   const card = JSON.parse(needsSend.stdin)
   assert.equal(card.schema, '2.0', 'a human decision card is Card 2.0')
+  assert.equal(card.header.title.content, 'Choose the write scope')
   const act = decisionCardButtons(card)
     .find(button => button.behaviors?.[0]?.value?.choice === 'act')
-  assert.ok(act, 'the needs-human card has its act button')
+  assert.ok(act, 'the needs-human card has its real act option button')
+  assert.equal(act.text.content, 'Widen the write scope (Recommended)',
+    'the recommended real option carries the unified recommended suffix')
+  assert.deepEqual(decisionCardButtons(card).map(button => button.text.content),
+    ['Widen the write scope (Recommended)', 'Keep the current scope'])
+  assert.equal(decisionCardButtons(card).every(button => button.width === 'default'), true)
 
   const before = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
   const choiceActionId = act.behaviors[0].value.actionId
@@ -882,7 +937,7 @@ test('a waiting ask_user_question takes a bound p2p text as its custom answer, n
   await finishFeishuTurn()
 })
 
-test('plan-review and approval intents present approve/reject controls and return the chosen label', async () => {
+test('plan-review and approval intents use the unified question title and neutral responsive option row while returning the chosen raw label', async () => {
   await startFeishuTurn('om_question_trigger_intent_1', 'Please ask me about the plan')
 
   const planBefore = (await cardSends()).length
@@ -903,12 +958,22 @@ test('plan-review and approval intents present approve/reject controls and retur
   assert.ok(planSend.stdin.includes('Do you approve this plan?'))
   assert.ok(planSend.stdin.includes('# The plan'))
   const planCard = JSON.parse(planSend.stdin)
+  assert.equal(planCard.header.title.content, 'Do you approve this plan?', 'the title is the question, not an intent placeholder')
+  const planBodyTexts = planCard.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(planBodyTexts.some(text => text.includes('# The plan')), false, 'the full plan is not poured into the main body')
+  const planDetails = planCard.body.elements.find(element => element.tag === 'collapsible_panel')
+  assert.equal(planDetails?.expanded, false, 'the complete plan stays in collapsed secondary details')
+  assert.equal(planDetails.header.title.content, 'Details')
+  assert.deepEqual(planDetails.elements, [{ tag: 'markdown', content: '# The plan\n- one step' }])
   const planButtons = cardButtons(planCard)
   assert.deepEqual(planButtons.map(button => button.value.label), ['Approve plan', 'Request changes'])
   assert.match(planButtons[0].text.content, /Approve/u)
   assert.match(planButtons[1].text.content, /Reject/u)
-  assert.equal(planButtons[0].type, 'primary')
-  assert.equal(planButtons[1].type, 'danger')
+  assert.equal(planButtons.every(button => button.type === 'default' && button.width === 'default'), true,
+    'intent options share the neutral responsive layout instead of primary/danger or full-width buttons')
+  const planRow = planCard.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(planRow.flex_mode, 'flow')
+  assert.deepEqual(planRow.columns.map(column => column.width), ['auto', 'auto'])
 
   await appendEvent(CARD_EVENT, optionClickEvent(planButtons[0], 'evt-question-intent-plan-1'))
   assert.deepEqual(await planAsked, {
@@ -932,12 +997,18 @@ test('plan-review and approval intents present approve/reject controls and retur
   const approvalSend = (await cardSends()).at(-1)
   assert.ok(approvalSend.stdin.includes('Allow this access?'))
   const approvalCard = JSON.parse(approvalSend.stdin)
+  assert.equal(approvalCard.header.title.content, 'Allow this access?')
+  const approvalBodyTexts = approvalCard.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(approvalBodyTexts[0], 'You need to decide about “Approval”. Read /tmp/host-approval.txt.',
+    'the human header names the context and the question detail is the reason')
   const approvalButtons = cardButtons(approvalCard)
   assert.deepEqual(approvalButtons.map(button => button.value.label), ['Allow once', 'Deny once'])
   assert.match(approvalButtons[0].text.content, /Approve/u)
   assert.match(approvalButtons[1].text.content, /Reject/u)
-  assert.equal(approvalButtons[0].type, 'primary')
-  assert.equal(approvalButtons[1].type, 'danger')
+  assert.equal(approvalButtons.every(button => button.type === 'default' && button.width === 'default'), true)
+  const approvalRow = approvalCard.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(approvalRow.flex_mode, 'flow')
+  assert.deepEqual(approvalRow.columns.map(column => column.width), ['auto', 'auto'])
 
   await appendEvent(CARD_EVENT, optionClickEvent(approvalButtons[1], 'evt-question-intent-approval-1'))
   assert.deepEqual(await approvalAsked, {
@@ -951,7 +1022,7 @@ test('plan-review and approval intents present approve/reject controls and retur
 /* dl-human-questions/02: Domain Lead explicit decision dual-channel           */
 /* -------------------------------------------------------------------------- */
 
-test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first answer patches the Feishu card disabled', async () => {
+test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first answer patches the Feishu card to a button-less receipt', async () => {
   const id = 'dl-decision-dsh-first'
   const text = 'Finalise the DL DSH-first requirement?'
   const created = []
@@ -980,13 +1051,23 @@ test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first an
     const card = JSON.parse(send.stdin)
     assert.equal(card.schema, '2.0')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(card.header.title.content, '[DL-DECISION] Finalise the plan?')
+    assert.equal(card.header.title.content, text,
+      'the visible title is the question itself, with no [DL-DECISION] marker or placeholder title')
     const initialTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
     assert.equal(initialTexts[0], '**From: Domain Lead (DL)**')
+    assert.equal(initialTexts[1], 'You need to decide about “Finalise the plan?”.',
+      'the marker-free human header names the requirement; there is no short detail for a second sentence')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false,
+      'the internal routing marker appears nowhere on the card while routing still recognized the raw header')
     assert.equal(JSON.stringify(card).includes('The controller is waiting'), false)
     assert.equal(JSON.stringify(card).includes('总控在等你回答'), false)
     const buttons = cardButtons(card)
     assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+    assert.equal(buttons.every(button => button.type === 'default' && button.width === 'default'), true,
+      'the unified responsive option row: neutral natural-width buttons')
+    const optionRow = card.body.elements.find(element => element.tag === 'column_set')
+    assert.equal(optionRow.flex_mode, 'flow')
+    assert.deepEqual(optionRow.columns.map(column => column.width), ['auto', 'auto'])
     assert.equal(buttons[0].value.actionId, buttons[1].value.actionId)
     assert.match(buttons[0].value.actionId, /^cq_[0-9a-f]{32}$/u)
 
@@ -1013,15 +1094,10 @@ test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first an
     assert.equal(hostFlagValue(patch.args, '--data'), '-')
     assert.equal(hostFlagValue(patch.args, '--profile'), PROFILE)
     const patched = patchedCard(patch)
-    assert.equal(patched.schema, '2.0')
-    assert.deepEqual(patched.config, { update_multi: true, width_mode: 'default' })
-    const settledButtons = cardButtons(patched)
-    assert.equal(settledButtons.every(button => button.disabled === true), true, 'every Feishu option button is disabled')
-    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
-    const settledText = JSON.stringify(patched)
-    assert.match(settledText, /Answered:\*\* Revise/u)
-    assert.match(settledText, /Answered in DSH/u)
-    assert.equal(settledText.includes('The controller'), false)
+    assert.equal(buttonlessReceiptLine(patched, 'DSH-first DL receipt'), '**Answered:** Revise',
+      'the receipt shows the actual DSH answer and keeps no buttons or check marks')
+    assert.equal(patched.header.title.content, text, 'the receipt header still shows the question without the marker')
+    assert.equal(JSON.stringify(patched).includes('The controller'), false)
 
     // A late / replayed click after DSH settled never wins or sends another patch.
     const patchesAfter = (await cardPatches()).length
@@ -1035,7 +1111,7 @@ test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first an
   }
 })
 
-test('real Host: a Feishu-first DL answer ends the wait, cancels the DSH waterfall and patches the card disabled', async () => {
+test('real Host: a Feishu-first DL answer ends the wait, cancels the DSH waterfall and patches the card to a button-less receipt', async () => {
   const id = 'dl-decision-feishu-first'
   const text = 'Finalise the DL Feishu-first requirement?'
   const created = []
@@ -1076,10 +1152,9 @@ test('real Host: a Feishu-first DL answer ends the wait, cancels the DSH waterfa
     const patch = (await cardPatches()).at(-1)
     assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
     const patched = patchedCard(patch)
-    const settledButtons = cardButtons(patched)
-    assert.equal(settledButtons.every(button => button.disabled === true), true)
-    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
-    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+    assert.equal(buttonlessReceiptLine(patched, 'Feishu-first DL receipt'), '**Answered:** Revise',
+      'the receipt shows the actual Feishu answer and keeps no buttons or check marks')
+    assert.equal(patched.header.title.content, text, 'the receipt header still shows the question without the marker')
 
     // Duplicate and replayed callbacks, then a late losing DSH answer: only
     // the first settlement is effective and only one patch is sent.
@@ -1094,7 +1169,7 @@ test('real Host: a Feishu-first DL answer ends the wait, cancels the DSH waterfa
     await pause(200)
     assert.equal((await cardPatches()).length, patchesAfter, 'the late DSH answer does not patch the card again')
     const settledAgain = patchedCard((await cardPatches()).at(-1))
-    assert.deepEqual(cardButtons(settledAgain).map(button => button.text.content), ['Finalise', '✓ Revise'],
+    assert.equal(buttonlessReceiptLine(settledAgain, 'unchanged Feishu-first receipt'), '**Answered:** Revise',
       'the first, Feishu answer remains the recorded one')
   } finally {
     off()
@@ -1128,7 +1203,7 @@ test('real Host: an unmarked DL clarification stays DSH-only and never sends a F
   }
 })
 
-test('real Host: a Feishu form submit answers a multi-select DL decision and disables the patched form', async () => {
+test('real Host: a Feishu form submit answers a multi-select DL decision and patches it to a button-less receipt listing every choice', async () => {
   const id = 'dl-multi-decision'
   const text = 'Which DL tickets should be finalised?'
   let releaseDsh
@@ -1153,6 +1228,11 @@ test('real Host: a Feishu form submit answers a multi-select DL decision and dis
     const card = JSON.parse(send.stdin)
     assert.equal(card.schema, '2.0')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.header.title.content, text, 'the real-time DL question is the title, not the marked header')
+    const multiTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+    assert.equal(multiTexts[0], '**From: Domain Lead (DL)**')
+    assert.equal(multiTexts[1], 'You need to decide about “Select tickets”.')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false)
     const { fields, submit } = formOf(card)
     assert.deepEqual(fields.map(field => field.text.content), ['T1', 'T2', 'T3'])
     assert.match(submit.name, /^sa_cq_submit_cq_[0-9a-f]{32}$/u)
@@ -1173,14 +1253,10 @@ test('real Host: a Feishu form submit answers a multi-select DL decision and dis
     assert.deepEqual(JSON.parse(result.text), { answers: [{ id, selected: ['T1', 'T3'] }] })
     await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the patched multi-select card')
     const patched = patchedCard((await cardPatches()).at(-1))
-    const settled = formOf(patched)
-    assert.deepEqual(settled.fields.map(field => ({ checked: field.checked, disabled: field.disabled })), [
-      { checked: true, disabled: true },
-      { checked: false, disabled: true },
-      { checked: true, disabled: true },
-    ])
-    assert.equal(settled.submit.disabled, true)
-    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+    assert.equal(buttonlessReceiptLine(patched, 'multi-select DL receipt'), '**Answered:** T1, T3',
+      'every chosen label is shown and the disabled form / checkers / submit are gone')
+    assert.equal(JSON.stringify(patched).includes('T2'), false, 'an unselected option is not shown as an answer')
+    assert.equal(patched.header.title.content, text)
 
     // Duplicate submit replay changes nothing, and late DSH resolution loses.
     const patchesAfter = (await cardPatches()).length
@@ -1199,7 +1275,8 @@ test('real Host: a Feishu form submit answers a multi-select DL decision and dis
     releaseDsh({ answers: [{ id, selected: ['T2'] }] })
     await pause(200)
     assert.equal((await cardPatches()).length, patchesAfter)
-    assert.deepEqual(formOf(patchedCard((await cardPatches()).at(-1))).fields.map(field => field.checked), [true, false, true])
+    assert.equal(buttonlessReceiptLine(patchedCard((await cardPatches()).at(-1)), 'unchanged multi-select receipt'),
+      '**Answered:** T1, T3', 'duplicate submits and the late DSH answer never rewrite the receipt')
   } finally {
     off()
   }
@@ -1233,6 +1310,10 @@ test('real Host: bound p2p text answers an optionless DL decision as custom, the
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
     assert.equal(cardButtons(card).length, 0, 'an optionless decision has no answer buttons')
     assert.equal(JSON.stringify(card).includes('From: Domain Lead (DL)'), true)
+    assert.equal(card.header.title.content, text)
+    const customTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+    assert.equal(customTexts[1], 'You need to decide about “Explain the scope”.')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false)
     await waitFor(() => observed.length === 1, 'the ordinary DSH answerer for the optionless DL question')
     const observedSignal = observed[0].signal
     assert.ok(observedSignal instanceof AbortSignal)
@@ -1246,9 +1327,9 @@ test('real Host: bound p2p text answers an optionless DL decision as custom, the
     await waitFor(() => observedSignal.aborted === true, 'the DSH native question to be cancelled after the Feishu text answer')
     await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the patched custom-answer card')
     const patched = patchedCard((await cardPatches()).at(-1))
-    assert.equal(cardButtons(patched).length, 0)
-    assert.match(JSON.stringify(patched), new RegExp(`Answered:\\*\\* ${customText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u'))
-    assert.match(JSON.stringify(patched), /Answered in Feishu/u)
+    assert.equal(buttonlessReceiptLine(patched, 'custom-answer DL receipt'), `**Answered:** ${customText}`,
+      'the receipt shows the actual free-text answer with no buttons or channel note')
+    assert.equal(patched.header.title.content, text)
 
     const ledgerPath = join(dataDir, 'controller-feishu-inbound.json')
     await waitFor(async () => {
@@ -1366,10 +1447,9 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
     await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the Feishu card patch after the Feishu-first answer')
     const patch = (await cardPatches()).at(-1)
     assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
-    const settledButtons = cardButtons(patchedCard(patch))
-    assert.equal(settledButtons.every(button => button.disabled === true), true)
-    assert.deepEqual(settledButtons.map(button => button.text.content), ['Finalise', '✓ Revise'])
-    assert.match(JSON.stringify(patchedCard(patch)), /Answered in Feishu/u)
+    const receipt = patchedCard(patch)
+    assert.equal(buttonlessReceiptLine(receipt, 'forwarder Feishu-first receipt'), '**Answered:** Revise')
+    assert.equal(receipt.header.title.content, text)
 
     // Duplicate / late Feishu callbacks, and no native answerer remains: the
     // Gateway already cancelled and dropped the forwarded pending event.
@@ -1386,7 +1466,8 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
   }
 
   // 3. DSH-first with the real forwarder: a real Gateway result settlement
-  // reaches the DL tool and the Feishu card is patched disabled by message_id.
+  // reaches the DL tool and the Feishu card is patched to a button-less
+  // receipt by message_id.
   {
     const id = 'dl-forwarder-dsh-first'
     const text = 'Finalise the DL forwarder DSH-first requirement?'
@@ -1419,10 +1500,8 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
     const patch = (await cardPatches()).at(-1)
     assert.equal(hostFlagValue(patch.args, '--message-id'), 'om_question_card_sent')
     const settled = patchedCard(patch)
-    const settledButtons = cardButtons(settled)
-    assert.equal(settledButtons.every(button => button.disabled === true), true)
-    assert.deepEqual(settledButtons.map(button => button.text.content), ['✓ Finalise', 'Revise'])
-    assert.match(JSON.stringify(settled), /Answered in DSH/u)
+    assert.equal(buttonlessReceiptLine(settled, 'forwarder DSH-first receipt'), '**Answered:** Finalise')
+    assert.equal(settled.header.title.content, text)
     await waitFor(() => pendingRemoteEvents().length === 0, 'no native pending event after the DSH-first answer')
 
     // A late Feishu click after DSH settled changes nothing.
@@ -1463,7 +1542,7 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
   }
 
   // 5. Cancellation of the original request withdraws the native wait and
-  // expires the Feishu card with disabled controls.
+  // expires the Feishu card to an unanswered button-less receipt.
   {
     const id = 'dl-forwarder-cancel'
     const text = 'Probe cancel with the real forwarder?'
@@ -1488,9 +1567,10 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
     await waitFor(() => pendingRemoteEvents().length === 0, 'the Gateway pending event to be cancelled on original abort')
     await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the expired Feishu patch on original abort')
     const expired = patchedCard((await cardPatches()).at(-1))
-    assert.equal(cardButtons(expired).every(button => button.disabled === true), true)
-    assert.match(JSON.stringify(expired), /Expired/u)
-    assert.equal(JSON.stringify(expired).includes('✓'), false)
+    assert.equal(buttonlessReceiptLine(expired, 'cancelled DL receipt'),
+      '**Expired:** The question was cancelled or timed out; no answer was recorded.')
+    assert.equal(JSON.stringify(expired).includes('Finalise'), false, 'cancellation never fabricates an answer')
+    assert.equal(JSON.stringify(expired).includes('Revise'), false, 'cancellation never fabricates an answer')
   }
 
   // 6. Host timeout of the original request settles both sides the same way.
@@ -1516,7 +1596,9 @@ test('real Host with bundled api-remotes forwarder: the prepended DL bridge runs
     await waitFor(() => pendingRemoteEvents().length === 0, 'the Gateway pending event to be cancelled on timeout')
     await waitFor(async () => (await cardPatches()).length === patchesBefore + 1, 'the expired Feishu patch on timeout')
     const expired = patchedCard((await cardPatches()).at(-1))
-    assert.equal(cardButtons(expired).every(button => button.disabled === true), true)
-    assert.match(JSON.stringify(expired), /Expired/u)
+    assert.equal(buttonlessReceiptLine(expired, 'timed-out DL receipt'),
+      '**Expired:** The question was cancelled or timed out; no answer was recorded.')
+    assert.equal(JSON.stringify(expired).includes('Finalise'), false, 'timeout never fabricates an answer')
+    assert.equal(JSON.stringify(expired).includes('Revise'), false, 'timeout never fabricates an answer')
   }
 })

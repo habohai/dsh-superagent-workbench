@@ -181,13 +181,13 @@ describe('Config', () => {
     )
   })
 
-  test('defaults the coalescing window to ten minutes and the bucket to six per hour', () => {
+  test('defaults the coalescing window to ten minutes and the bucket to thirty per hour', () => {
     const notify = validate({}).notify
     assert.deepEqual(notify, DEFAULT_NOTIFY_SETTINGS)
     assert.equal(notify.coalesce.windowMs, 600_000)
     assert.equal(notify.coalesce.maxEvents, 10)
-    assert.equal(notify.bucket.capacity, 6)
-    assert.equal(notify.bucket.refillMs, 600_000)
+    assert.equal(notify.bucket.capacity, 30)
+    assert.equal(notify.bucket.refillMs, 120_000)
   })
 
   test('defaults quiet hours to 22:00-08:00 Asia/Shanghai with nothing allowed through', () => {
@@ -212,7 +212,7 @@ describe('Config', () => {
     }).notify
     assert.deepEqual(notify, {
       coalesce: { windowMs: 60_000, maxEvents: 10 },
-      bucket: { capacity: 3, refillMs: 600_000 },
+      bucket: { capacity: 3, refillMs: 120_000 },
       quietHours: DEFAULT_NOTIFY_CONFIG.quietHours,
       larkCli: DEFAULT_NOTIFY_SETTINGS.larkCli,
     })

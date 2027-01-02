@@ -58,6 +58,60 @@ export const HUMAN_DECISION_TITLE_LIMIT = 120
 /** Longest single line accepted for each of the four body lines. */
 export const HUMAN_DECISION_LINE_LIMIT = 600
 
+/**
+ * Structured choices a written decision may carry
+ * (notification-experience/07).
+ *
+ * The legacy four lines stay mandatory and keep their own version semantics;
+ * `options` is an additive, optional description of the concrete choices a
+ * person can make. Each option maps to exactly one of the three existing
+ * callback semantics (`act` / `decline` / `hold`), so a later card renderer can
+ * show concrete labels without inventing new callback kinds. Records written
+ * before this field existed simply have no `options`, and nothing is inferred
+ * or filled in for them.
+ */
+
+/** Fewest structured options a written decision may carry. */
+export const HUMAN_DECISION_OPTIONS_MIN = 2
+
+/** Most structured options a written decision may carry. */
+export const HUMAN_DECISION_OPTIONS_MAX = 3
+
+/** Longest stable option id accepted inside one request. */
+export const HUMAN_DECISION_OPTION_ID_LIMIT = 64
+
+/** Longest short option label accepted inside one request. */
+export const HUMAN_DECISION_OPTION_LABEL_LIMIT = 40
+
+/** Longest optional one-sentence consequence accepted for one option. */
+export const HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT = 200
+
+/** The three existing callback semantics an option's `role` may name. */
+export const HUMAN_DECISION_OPTION_ROLES = ['act', 'decline', 'hold'] as const
+
+/** Callback semantics one structured option maps to. */
+export type HumanDecisionOptionRole = (typeof HUMAN_DECISION_OPTION_ROLES)[number]
+
+/** One concrete choice shown for a written decision. */
+export interface HumanDecisionOption {
+  /** Stable id inside one request; referenced by `recommendedOptionId`. */
+  id: string
+  /** Short human-readable label, written in the Host output language. */
+  label: string
+  /** Which existing callback semantics choosing this option carries. */
+  role: HumanDecisionOptionRole
+  /** Optional one-sentence consequence of choosing this option. */
+  consequence?: string
+}
+
+/** Optional structured choices and the recommended option of one request. */
+export interface HumanDecisionSelection {
+  /** Two or three concrete choices; absent on legacy records. */
+  options?: HumanDecisionOption[]
+  /** Stable id of the recommended option; must name one of `options` when present. */
+  recommendedOptionId?: string
+}
+
 /** Source kind of a `needs-decision` Task ticket the Domain Lead escalated. */
 export const HUMAN_DECISION_NEEDS_DECISION_KIND = 'needs-decision' as const
 
@@ -187,6 +241,13 @@ export interface HumanDecisionRequest {
   recommendation: string
   /** Line 4: how the person can reply (at most three options). */
   howToReply: string
+  /**
+   * Optional structured choices (2–3 concrete options). Absent on records
+   * written before notification-experience/07 and never inferred for them.
+   */
+  options?: HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
   /** Where the request came from: a needs-decision ticket or a conversation topic. */
   source: HumanDecisionSource
   /** Optional detail data for the details view; never rendered in the message. */
@@ -268,14 +329,25 @@ export function humanDecisionDetailFacts(
   }
 }
 
-/** The system-written title and four lines of one authorization request. */
-export interface AuthorizationDecisionText {
+/** The system-written title, four lines, structured options and recommendation of one authorization request. */
+export interface AuthorizationDecisionText extends HumanDecisionSelection {
   title: string
   decide: string
   whyNow: string
   recommendation: string
   howToReply: string
+  /** The concrete authorization choices; always present and in the Host language. */
+  options: HumanDecisionOption[]
+  /** The recommended option: authorizing this one run. */
+  recommendedOptionId: string
 }
+
+/** Stable option ids the authorization generator always emits. */
+export const AUTHORIZATION_DECISION_OPTION_IDS = {
+  authorize: 'authorize',
+  decline: 'decline',
+  hold: 'hold',
+} as const
 
 /**
  * One ready Task the authorization card may name: its stable id and its
@@ -419,6 +491,27 @@ export function authorizationDecisionText(
       howToReply: listed.length === 0
         ? '点「按建议办」= 授权这一次运行，并开始已经就绪的工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。'
         : '点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
+      options: [
+        {
+          id: AUTHORIZATION_DECISION_OPTION_IDS.authorize,
+          label: '授权这次运行',
+          role: 'act',
+          consequence: listed.length === 0 ? '开始已经就绪的工作。' : '开始列出的就绪工作。',
+        },
+        {
+          id: AUTHORIZATION_DECISION_OPTION_IDS.decline,
+          label: '暂不授权',
+          role: 'decline',
+          consequence: '先不授权，等你在对话里说明想怎么调整。',
+        },
+        {
+          id: AUTHORIZATION_DECISION_OPTION_IDS.hold,
+          label: '先放着',
+          role: 'hold',
+          consequence: '暂不运行，保持现状。',
+        },
+      ],
+      recommendedOptionId: AUTHORIZATION_DECISION_OPTION_IDS.authorize,
     }
   }
   const title = listed.length === 0
@@ -434,6 +527,27 @@ export function authorizationDecisionText(
     howToReply: listed.length === 0
       ? 'Tap "Act on the suggestion" to authorize this one run and start the ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.'
       : 'Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
+    options: [
+      {
+        id: AUTHORIZATION_DECISION_OPTION_IDS.authorize,
+        label: 'Authorize this run',
+        role: 'act',
+        consequence: listed.length === 0 ? 'Start the work that is already ready.' : 'Start the listed ready work.',
+      },
+      {
+        id: AUTHORIZATION_DECISION_OPTION_IDS.decline,
+        label: "Don't authorize",
+        role: 'decline',
+        consequence: 'Nothing is authorized yet; I will wait for you to explain in the conversation what you want adjusted.',
+      },
+      {
+        id: AUTHORIZATION_DECISION_OPTION_IDS.hold,
+        label: 'Leave it for now',
+        role: 'hold',
+        consequence: 'Nothing runs yet; keep the current state.',
+      },
+    ],
+    recommendedOptionId: AUTHORIZATION_DECISION_OPTION_IDS.authorize,
   }
 }
 
@@ -622,6 +736,10 @@ export interface HumanDecisionWriteInput {
   whyNow: string
   recommendation: string
   howToReply: string
+  /** Optional structured choices (2–3 concrete options). */
+  options?: readonly HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
   source: HumanDecisionSource
   /** Optional detail data; a conversation question may have none. */
   details?: HumanDecisionDetails
@@ -671,6 +789,7 @@ export function upsertHumanDecision(
     HUMAN_DECISION_LINE_LIMIT,
   )
   const howToReply = requireSingleLine(input.howToReply, 'howToReply', HUMAN_DECISION_LINE_LIMIT)
+  const selection = normalizeHumanDecisionOptions(input.options, input.recommendedOptionId)
   const source = normalizeSource(input.source, { task, topic })
   const details = input.details === undefined ? undefined : normalizeDetails(input.details)
   const at = input.at === undefined
@@ -688,6 +807,7 @@ export function upsertHumanDecision(
       ...(task === undefined ? {} : { task }),
       ...(topic === undefined ? {} : { topic }),
       ...text,
+      ...selection,
       source,
       ...(details === undefined ? {} : { details }),
       version: 1,
@@ -703,9 +823,16 @@ export function upsertHumanDecision(
     || existing.whyNow !== whyNow
     || existing.recommendation !== recommendation
     || existing.howToReply !== howToReply
+  // The structured choices and the recommendation are human-facing too: any
+  // change to an option id, label, role, consequence or the recommended id
+  // moves the version, so the notification state version moves with it. An
+  // option removed by an older writer also counts as a change.
+  const selectionChanged = !sameJson(existing.options, selection.options)
+    || existing.recommendedOptionId !== selection.recommendedOptionId
+  const versionChanged = textChanged || selectionChanged
   const sourceChanged = !sameJson(existing.source, source)
   const detailsChanged = !sameJson(existing.details, details)
-  const changed = textChanged || sourceChanged || detailsChanged
+  const changed = versionChanged || sourceChanged || detailsChanged
   const request: HumanDecisionRequest = {
     id,
     workspace,
@@ -713,14 +840,15 @@ export function upsertHumanDecision(
     ...(task === undefined ? {} : { task }),
     ...(topic === undefined ? {} : { topic }),
     ...text,
+    ...selection,
     source,
     ...(details === undefined ? {} : { details }),
-    version: textChanged ? existing.version + 1 : existing.version,
+    version: versionChanged ? existing.version + 1 : existing.version,
     createdAt: existing.createdAt,
     updatedAt: changed ? at : existing.updatedAt,
   }
   state.requests[id] = request
-  return { request, created: false, versionChanged: textChanged, changed }
+  return { request, created: false, versionChanged, changed }
 }
 
 /**
@@ -829,6 +957,7 @@ function parseState(parsed: unknown, file: string): HumanDecisionState {
       throw stateInvalid(file, `requests[${JSON.stringify(id)}].version must be a positive integer`)
     }
     const identity = readIdentity(request, file, id)
+    const selection = readSelection(request, file, id)
     const stored: HumanDecisionRequest = {
       id,
       workspace: readText(request.workspace, file, `requests[${JSON.stringify(id)}].workspace`),
@@ -843,6 +972,7 @@ function parseState(parsed: unknown, file: string): HumanDecisionState {
         `requests[${JSON.stringify(id)}].recommendation`,
       ),
       howToReply: readText(request.howToReply, file, `requests[${JSON.stringify(id)}].howToReply`),
+      ...selection,
       source: readSource(request.source, file, id, identity),
       ...(request.details === undefined ? {} : { details: readDetails(request.details, file, id) }),
       version,
@@ -985,6 +1115,34 @@ function readDetails(value: unknown, file: string, id: string): HumanDecisionDet
   }
 }
 
+/**
+ * Read the optional structured choices of one stored request.
+ *
+ * A legacy record without `options` and without a recommendation reads as
+ * "no structured choices": nothing is rejected and nothing is invented.
+ * Present fields go through the same shared validation as a write, so a
+ * hand-edited invalid ledger is a readable state error instead of a card with
+ * duplicate roles or a dangling recommendation.
+ */
+function readSelection(
+  record: Record<string, unknown>,
+  file: string,
+  id: string,
+): HumanDecisionSelection {
+  if (record.options === undefined && record.recommendedOptionId === undefined) return {}
+  try {
+    return normalizeHumanDecisionOptions(
+      record.options as readonly HumanDecisionOption[] | undefined,
+      record.recommendedOptionId as string | undefined,
+    )
+  } catch (error) {
+    if (error instanceof HumanDecisionError) {
+      throw stateInvalid(file, `requests[${JSON.stringify(id)}].options ${error.message}`)
+    }
+    throw error
+  }
+}
+
 function normalizeSource(
   value: HumanDecisionSource,
   identity: { task?: string; topic?: string },
@@ -1094,6 +1252,129 @@ function normalizeDetails(value: HumanDecisionDetails): HumanDecisionDetails {
     ...optionalArray(value.scope, 'details.scope'),
     ...optionalField(value.file, 'details.file'),
   }
+}
+
+/**
+ * Validate and normalize the optional structured choices and recommendation.
+ *
+ * Shared by the write path, the ledger read path and the notification adapter
+ * so every caller enforces the same contract:
+ *
+ * - absent `options` is legal and yields no fields at all (legacy records are
+ *   never given invented choices); a `recommendedOptionId` without `options`
+ *   is refused because it would point at nothing;
+ * - when present, `options` must hold {@link HUMAN_DECISION_OPTIONS_MIN} to
+ *   {@link HUMAN_DECISION_OPTIONS_MAX} entries, each with a non-empty
+ *   single-line stable `id` (at most {@link HUMAN_DECISION_OPTION_ID_LIMIT}
+ *   characters), a short non-empty single-line `label` (at most
+ *   {@link HUMAN_DECISION_OPTION_LABEL_LIMIT} characters), a `role` that is
+ *   exactly one of {@link HUMAN_DECISION_OPTION_ROLES}, and an optional
+ *   non-empty single-line `consequence` (at most
+ *   {@link HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT} characters);
+ * - option ids are unique, roles are unique (each callback semantics at most
+ *   once), and a provided `recommendedOptionId` must name an existing option.
+ * @param options - raw structured options, or undefined for a legacy-style record.
+ * @param recommendedOptionId - raw recommended option id, when provided.
+ * @returns the normalized fields to spread onto a record or event; empty when no options were given.
+ */
+export function normalizeHumanDecisionOptions(
+  options: readonly HumanDecisionOption[] | undefined,
+  recommendedOptionId?: string,
+): HumanDecisionSelection {
+  if (options === undefined) {
+    if (recommendedOptionId !== undefined) {
+      throw new HumanDecisionError(
+        'invalid-request',
+        'A human decision recommendation requires options; recommendedOptionId cannot point at nothing.',
+        { recommendedOptionId },
+      )
+    }
+    return {}
+  }
+  if (!Array.isArray(options)) {
+    throw new HumanDecisionError('invalid-request', 'The options of a human decision request must be an array.')
+  }
+  if (options.length < HUMAN_DECISION_OPTIONS_MIN || options.length > HUMAN_DECISION_OPTIONS_MAX) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `A human decision request needs between ${HUMAN_DECISION_OPTIONS_MIN} and ${HUMAN_DECISION_OPTIONS_MAX} `
+        + `options; got ${options.length}.`,
+      { count: options.length, min: HUMAN_DECISION_OPTIONS_MIN, max: HUMAN_DECISION_OPTIONS_MAX },
+    )
+  }
+  const ids = new Set<string>()
+  const roles = new Set<HumanDecisionOptionRole>()
+  const normalized: HumanDecisionOption[] = []
+  options.forEach((value, index) => {
+    const prefix = `options[${index}]`
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new HumanDecisionError('invalid-request', `A human decision request requires ${prefix} to be an object.`)
+    }
+    const option = value as Partial<HumanDecisionOption>
+    const id = requireSingleLine(
+      option.id as string,
+      `${prefix}.id`,
+      HUMAN_DECISION_OPTION_ID_LIMIT,
+    )
+    if (ids.has(id)) {
+      throw new HumanDecisionError(
+        'invalid-request',
+        `A human decision request cannot repeat option id ${JSON.stringify(id)}.`,
+        { optionId: id },
+      )
+    }
+    ids.add(id)
+    const label = requireSingleLine(
+      option.label as string,
+      `${prefix}.label`,
+      HUMAN_DECISION_OPTION_LABEL_LIMIT,
+    )
+    const role = option.role
+    if (typeof role !== 'string' || !(HUMAN_DECISION_OPTION_ROLES as readonly string[]).includes(role)) {
+      throw new HumanDecisionError(
+        'invalid-request',
+        `A human decision option role must be one of ${HUMAN_DECISION_OPTION_ROLES.map(entry => JSON.stringify(entry)).join(', ')}; `
+          + `got ${JSON.stringify(role)}.`,
+        { optionId: id, role },
+      )
+    }
+    const typedRole = role as HumanDecisionOptionRole
+    if (roles.has(typedRole)) {
+      throw new HumanDecisionError(
+        'invalid-request',
+        `A human decision request can use the option role ${JSON.stringify(typedRole)} at most once.`,
+        { role: typedRole },
+      )
+    }
+    roles.add(typedRole)
+    const consequence = option.consequence === undefined
+      ? undefined
+      : requireSingleLine(
+        option.consequence as string,
+        `${prefix}.consequence`,
+        HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT,
+      )
+    normalized.push({
+      id,
+      label,
+      role: typedRole,
+      ...(consequence === undefined ? {} : { consequence }),
+    })
+  })
+  if (recommendedOptionId === undefined) return { options: normalized }
+  const recommended = requireSingleLine(
+    recommendedOptionId,
+    'recommendedOptionId',
+    HUMAN_DECISION_OPTION_ID_LIMIT,
+  )
+  if (!ids.has(recommended)) {
+    throw new HumanDecisionError(
+      'invalid-request',
+      `The recommended option ${JSON.stringify(recommended)} is not one of the request's options.`,
+      { recommendedOptionId: recommended, optionIds: [...ids] },
+    )
+  }
+  return { options: normalized, recommendedOptionId: recommended }
 }
 
 function optionalField(value: string | undefined, label: string): Record<string, string> {

@@ -136,6 +136,23 @@ function decisionCardButtons(card, label) {
   const gridRows = elements.filter(element => element.tag === 'column_set')
   assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
   if (gridRows.length > 0) {
+    if (gridRows.length === 1 && gridRows[0].flex_mode === 'flow') {
+      const row = gridRows[0]
+      assert.ok(row.columns.length >= 2, `${label}: one column per real option`)
+      assert.deepEqual(row.columns.map(column => column.width), row.columns.map(() => 'auto'),
+        `${label}: option columns size to their buttons and flow-wrap`)
+      assert.deepEqual(
+        row.columns.map(column => column.elements.map(element => element.tag)),
+        row.columns.map(() => ['button']),
+        `${label}: one direct button per option column`,
+      )
+      assert.deepEqual(
+        row.columns.map(column => column.elements.map(element => element.width)),
+        row.columns.map(() => ['default']),
+        `${label}: natural button widths for the responsive row`,
+      )
+      return row.columns.flatMap(column => column.elements).map(button => withButtonValue(button))
+    }
     assert.equal(gridRows.length, 2, `${label}: two button rows`)
     for (const row of gridRows) {
       assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
@@ -177,6 +194,7 @@ function decisionEvent(id, version, title, overrides = {}) {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
+    displayTitle: '登录改造',
     stateVersion: `needs-human:${id}@v${version}`,
     itemKey: `decision:${id}`,
     tickets: [],
@@ -195,6 +213,12 @@ function decisionEvent(id, version, title, overrides = {}) {
         ? 'Widen the write scope and rerun the ticket.'
         : 'Use main; the release branch adds no value.',
       howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act', consequence: 'The ticket can rerun.' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
     ...overrides,
   }
@@ -218,6 +242,12 @@ function repairEvent(id, version, title) {
       whyNow: 'Without it the rerun is refused again.',
       recommendation: 'Widen this one scope, then let the Domain Lead close it.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Extend the repair scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 }
@@ -503,18 +533,21 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   const buttons = decisionCardButtons(card, 'decision card')
   assert.deepEqual(buttons.map(button => button.text.content), [
-    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    'Widen the write scope (Recommended)', 'Keep the current scope', 'Decide later',
   ])
   assert.equal(buttons[0].type, 'primary')
+  assert.deepEqual(buttons.slice(1).map(button => button.type), ['default', 'default'])
   assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
-  assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
+  assert.equal(buttons.some(button => button.value.kind === 'superagent-human-decision-detail'), false,
+    'new cards render no secondary see-details decision button')
+  assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+  for (const generic of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+    assert.equal(JSON.stringify(card).includes(generic), false, `the decision card renders no generic ${generic}`)
+  }
   const body = card.body.elements[0].content
-  assert.deepEqual(body.split('\n'), [
-    '**What you need to decide:** Allow src/outside-scope.ts?',
-    '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
-    '**My recommendation:** Widen the write scope and rerun the ticket.',
-    '**How you can reply:** Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
-  ], 'exactly the four written lines make up the body')
+  assert.equal(body, 'You need to decide about “登录改造”. The ticket stopped because the write scope is too narrow.',
+    'the body is at most two sentences: the readable requirement name and the existing whyNow')
+  assert.equal(body.split('\n').length, 1)
   for (const technical of ['01-first', 'demo', '.scratch/', '/Users/', 'needs-decision']) {
     assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
   }
@@ -531,6 +564,11 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(action.detail.task, 'demo/01-first')
   assert.equal(action.detail.version, 1)
   assert.equal(action.consumed, undefined)
+  assert.deepEqual(action.choiceLabels, {
+    act: 'Widen the write scope', decline: 'Keep the current scope', hold: 'Decide later',
+  }, 'the persisted mapping carries the real labels for injection and receipt data')
+  assert.equal(action.recommendedOptionId, 'widen')
+  assert.equal(action.readOnly, undefined)
 
   // The operator clicks the "act" button: one NDJSON line on stdout.
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId))}\n`, 'utf8')
@@ -552,12 +590,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   const apiCalls = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api')
   assert.equal(apiCalls.length, 1)
   const lookups = await contactLookups()
-  assert.equal(lookups.length, 1, 'the click resolved the operator display name with one contact +get-user call')
-  assert.equal(lookups[0].args.includes('contact'), true)
-  assert.equal(lookups[0].args.includes('+get-user'), true)
-  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user', 'the contact lookup uses the user identity')
-  assert.equal(hostFlagValue(lookups[0].args, '--user-id'), OPERATOR)
-  assert.equal(hostFlagValue(lookups[0].args, '--user-id-type'), 'open_id')
+  assert.equal(lookups.length, 0, 'the button-less receipt needs no contact +get-user display-name lookup')
 
   const api = apiCalls[0]
   assert.equal(api.args.includes('POST'), true)
@@ -567,21 +600,22 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   const update = JSON.parse(api.stdin)
   assert.equal(update.token, CALLBACK_TOKEN)
   assert.equal(update.card.schema, '2.0')
-  assert.match(update.card.body.elements[0].content, /Selected:/u)
-  assert.match(update.card.body.elements[0].content, /Act on the suggestion/u)
-  assert.match(
-    update.card.body.elements[0].content,
-    new RegExp(`^Operator: ${OPERATOR_NAME} · `, 'mu'),
-    'the selected card body shows the resolved display name',
-  )
-  assert.equal(update.card.body.elements[0].content.includes(OPERATOR), false,
-    'the selected card body never shows the raw open_id')
-  assert.equal(update.card.body.elements[0].content.includes('operator_id'), false)
-  const updatedButtons = decisionCardButtons(update.card, 'answered card')
-  assert.equal(updatedButtons.length, 4)
-  assert.equal(updatedButtons.every(button => button.disabled === true), true, 'every button is disabled')
-  assert.equal(updatedButtons.every(button => button.type !== 'danger'), true, 'no red button after the click')
-  assert.match(JSON.stringify(updatedButtons), /✓ Act on the suggestion/u)
+  assert.equal(update.card.header.template, 'grey')
+  assert.equal(update.card.header.title.content, 'Choose the write scope',
+    'the receipt header keeps the original decision question')
+  const updateElements = update.card.body.elements
+  assert.equal(updateElements.length, 1, 'the receipt is only the question plus the selected option line')
+  assert.equal(updateElements[0].tag, 'markdown')
+  assert.equal(updateElements[0].content, '**Selected:** Widen the write scope',
+    'only the real selected label remains: no recommended suffix, check mark, semantics or operator line')
+  const updatedSerialized = JSON.stringify(update.card)
+  for (const gone of ['button', 'disabled', 'behaviors', 'column_set', 'callback', '✓', 'Recommended',
+    OPERATOR, OPERATOR_NAME, 'operator_id', 'Operator:', 'You need to decide', 'Widen the write scope (Recommended)',
+    'This card', '按钮']) {
+    assert.equal(updatedSerialized.includes(gone), false, `the receipt never keeps ${gone}`)
+  }
+  assert.equal(update.card.body.elements[0].content.includes(action.choiceSemantics.act), false,
+    'the long choice-semantics explanation stays only in the controller reply, not on the receipt')
 
   await waitFor(async () => {
     const state = await readState()
@@ -595,7 +629,7 @@ test('fake lark-cli: decision card -> ready -> choice callback -> controller pro
   assert.equal(consumed.messageId, 'om_card_host_sent')
 })
 
-test('fake lark-cli: "see details" sends the detailed card version once and never prompts', async () => {
+test('fake lark-cli: an already-sent card-style detail callback stays compatible, sends the detailed card once and never prompts', async () => {
   const event = decisionEvent('hd-host-02', 1, 'Choose the second scope')
   const published = await sender.publish(event)
   assert.equal(published.results[0].outcome, 'sent')
@@ -603,9 +637,11 @@ test('fake lark-cli: "see details" sends the detailed card version once and neve
   assert.equal(sends.length, 2, 'the second request is its own card')
   const card = JSON.parse(sends[1].stdin)
   const buttons = decisionCardButtons(card, 'second decision card')
-  const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
-  assert.ok(detailButton, 'the card offers the detail button')
-  const actionId = detailButton.value.actionId
+  assert.equal(buttons.some(button => button.value.kind === 'superagent-human-decision-detail'), false,
+    'the new card renders only its real options, no detail button')
+  const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
+  // An already-delivered old card carried the detail callback with this same
+  // actionId; the retained detail metadata keeps that click protocol working.
 
   const cardSendsBefore = (await cardSends()).length
   const postSendsBefore = (await postSends()).length
@@ -656,7 +692,7 @@ test('fake lark-cli: "see details" sends the detailed card version once and neve
   assert.equal(stored.consumed, undefined, 'a detail click leaves the choice buttons usable')
 })
 
-test('fake lark-cli: a major repair request card is the written four lines and its click only replies', async () => {
+test('fake lark-cli: a major repair request card shows its real options and its click only replies', async () => {
   const before = (await cardSends()).length
   const event = repairEvent('rr-host-01', 1, 'Allow the extra write scope')
   const published = await sender.publish(event)
@@ -668,16 +704,17 @@ test('fake lark-cli: a major repair request card is the written four lines and i
   assert.equal(card.header.title.content, 'Allow the extra write scope')
   assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   const buttons = decisionCardButtons(card, 'repair card')
-  assert.equal(buttons.length, 4)
+  assert.equal(buttons.length, 3)
   assert.deepEqual(buttons.map(button => button.text.content), [
-    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    'Extend the repair scope (Recommended)', 'Keep the current scope', 'Decide later',
   ])
-  assert.deepEqual(card.body.elements[0].content.split('\n'), [
-    '**What you need to decide:** May this repair touch code outside the ticket write scope?',
-    '**Why this needs you now:** Without it the rerun is refused again.',
-    '**My recommendation:** Widen this one scope, then let the Domain Lead close it.',
-    '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
-  ], 'exactly the written four lines make up the body')
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'default', 'default'])
+  assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+  assert.equal(card.body.elements[0].content, 'Without it the rerun is refused again.',
+    'no readable requirement name was supplied, so only the shorter whyNow is shown')
+  for (const generic of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+    assert.equal(JSON.stringify(card).includes(generic), false, `the repair card renders no generic ${generic}`)
+  }
   const cardWithoutOpaqueIds = JSON.stringify(card).replace(/nh_[0-9a-f]+/gu, '')
   for (const technical of ['06', 'demo', '.scratch/', '/Users/', 'rr-host-01', 'needs-decision']) {
     assert.equal(cardWithoutOpaqueIds.includes(technical), false, `${technical} stays off the card`)
@@ -742,23 +779,21 @@ test('the real observer turns an unauthorized feature into one authorization car
   const card = JSON.parse(sends.at(-1).stdin)
   assert.equal(card.header.title.content, '“First ready ticket” needs a run — authorize?',
     'the system-generated title names the first ready work in the header')
-  const body = card.body.elements[0].content.split('\n')
-  assert.equal(body.length, 4, 'exactly four Markdown lines, one per written line')
-  assert.deepEqual(body.filter(line => line.startsWith('**')), [
-    '**What you need to decide:** Requirement “demo” has 1 piece of ready work that needs your authorization for this one run: “First ready ticket”. Authorize it now?',
-    '**Why this needs you now:** Requirement “demo” has no run authorization yet, so I cannot start.',
-    '**My recommendation:** My recommendation: authorize this one run so the listed ready work starts.',
-    '**How you can reply:** Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
-  ], 'exactly the four written lines make up the body, naming the feature, the ready work and each button consequence')
-  const serializedBody = body.join('\n')
-  for (const visible of [FEATURE, 'First ready ticket', '1 piece of ready work', 'authorize this one run']) {
-    assert.equal(serializedBody.includes(visible), true, `${visible} is visible without opening see-details`)
-  }
+  const serializedBody = card.body.elements[0].content
+  assert.equal(serializedBody, 'This requirement has no run authorization yet, so I cannot start.',
+    'without a readable display title the shorter reason is neutral and never exposes the feature directory slug')
+  assert.equal(serializedBody.includes('demo'), false)
+  assert.equal(card.header.title.content.includes('First ready ticket'), true, 'the question still names the concrete ready work')
   assert.equal(serializedBody.includes('change the scope first'), false, 'the old misleading button consequence is gone')
   const buttons = decisionCardButtons(card, 'authorization card')
   assert.deepEqual(buttons.map(button => button.text.content), [
-    'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    'Authorize this run (Recommended)', "Don't authorize", 'Leave it for now',
   ])
+  assert.deepEqual(buttons.map(button => button.type), ['primary', 'default', 'default'])
+  assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+  for (const generic of ['Act on the suggestion', 'See details', 'I have another idea']) {
+    assert.equal(JSON.stringify(card).includes(generic), false, `the authorization card renders no generic ${generic}`)
+  }
   const serialized = JSON.stringify(card)
   // By product decision the authorization card names the feature and the ready
   // ticket title; the ticket id, path, Worker and tool names stay off it.
@@ -783,6 +818,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   // Controller instead of injecting the ordinary user choice reply.
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
   const handoffsBefore = (await controllerHandoffMessages()).length
+  const apiBeforeAuth = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', { event_id: 'evt-card-host-auth-act' }))}\n`, 'utf8')
   await waitFor(
     async () => (await controllerHandoffMessages()).length === handoffsBefore + 1,
@@ -822,10 +858,23 @@ test('the real observer turns an unauthorized feature into one authorization car
     return consumed?.injected === true && consumed?.cardUpdated === true
   }, 'the authorization action consumed and its card updated')
   const updateCalls = (await readJsonLines(invocationsFile))
-    .filter(entry => entry.kind === 'api' && entry.stdin.includes(actionId))
+    .filter(entry => entry.kind === 'api')
+    .slice(apiBeforeAuth)
+  assert.equal(updateCalls.length, 1, 'exactly one update call was made for the answered card')
   assert.equal(updateCalls.length, 1, 'the selected authorization card was updated once')
   const updatedCard = JSON.parse(updateCalls[0].stdin).card
-  assert.match(JSON.stringify(updatedCard), /✓ Act on the suggestion/u)
+  assert.equal(updatedCard.header.template, 'grey')
+  assert.equal(updatedCard.header.title.content, '“First ready ticket” needs a run — authorize?',
+    'the authorization receipt keeps the original question header')
+  assert.deepEqual(updatedCard.body.elements, [{ tag: 'markdown', content: '**Selected:** Authorize this run' }],
+    'the authorization receipt names only the real chosen option')
+  const updatedSerialized = JSON.stringify(updatedCard)
+  for (const gone of ['button', 'disabled', 'behaviors', 'column_set', '✓', 'Recommended',
+    'Act on the suggestion', 'This card', '已选择']) {
+    assert.equal(updatedSerialized.includes(gone), false, `the authorization receipt never keeps ${gone}`)
+  }
+  assert.equal(updatedSerialized.includes('Act on the suggestion'), false,
+    'the authorization receipt uses the real chosen option, not the old generic label')
 
   // A repeated callback is ignored from durable state; a reconnect replays the
   // whole events file and must not deliver a second evidence card either.
@@ -848,14 +897,15 @@ test('the real observer turns an unauthorized feature into one authorization car
     'a reconnect replay never relays a second evidence card')
   assert.equal((await controllerChoiceMessages(actionId)).length, 0)
 
-  // "See details" answers with the authorization scope and the ready Task in
-  // the same chat, once.
-  const detailButton = buttons.find(button => button.value.kind === 'superagent-human-decision-detail')
-  assert.ok(detailButton, 'the authorization card offers the detail button')
+  // The new authorization card renders no see-details button, but an already
+  // delivered old card's detail callback with the same actionId stays valid:
+  // it answers with the authorization scope and the ready Task once.
+  assert.equal(buttons.some(button => button.value.kind === 'superagent-human-decision-detail'), false,
+    'the unified authorization card renders no secondary detail button')
   const cardsBeforeDetail = (await cardSends()).length
   const postsBefore = (await postSends()).length
-  const choiceMessagesBefore = (await controllerChoiceMessages(detailButton.value.actionId)).length
-  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(detailButton.value.actionId, { event_id: 'evt-card-host-auth-detail' }))}\n`, 'utf8')
+  const choiceMessagesBefore = (await controllerChoiceMessages(actionId)).length
+  await appendFile(eventsFile, `${JSON.stringify(detailCallbackEvent(actionId, { event_id: 'evt-card-host-auth-detail' }))}\n`, 'utf8')
   await waitFor(async () => (await cardSends()).length === cardsBeforeDetail + 1, 'the authorization detail card')
   const detailCard = JSON.parse((await cardSends()).at(-1).stdin)
   assert.equal(detailCard.schema, '2.0')
@@ -868,7 +918,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.match(detailText, /^ {2}- scope: demo\/01$/mu, 'the detail names the ready Task the authorization would let run')
   assert.equal(detailText.includes('**Ticket:**'), false, 'an authorization request is not a ticket')
   assert.equal(
-    (await controllerChoiceMessages(detailButton.value.actionId)).length,
+    (await controllerChoiceMessages(actionId)).length,
     choiceMessagesBefore,
     'a detail click never prompts the controller',
   )
@@ -889,7 +939,7 @@ test('the real observer turns an unauthorized feature into one authorization car
   assert.equal((await cardSends()).length, cardsAfterDetail, 'no new card after authorizing')
 })
 
-test('fake lark-cli: a failed contact lookup still injects and shows the localized you fallback on the selected card', async () => {
+test('fake lark-cli: a click by an operator with no resolvable contact still injects and updates to the button-less receipt without a lookup', async () => {
   const sendsBefore = (await cardSends()).length
   const apiBefore = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').length
   const event = decisionEvent('hd-host-03', 1, 'Choose the fallback scope')
@@ -902,8 +952,9 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
   const buttons = decisionCardButtons(card, 'fallback decision card')
   const actionId = buttons.find(button => button.value.choice === 'act').value.actionId
 
-  // The fake contact lookup fails for this operator (non-zero exit), so the
-  // handler must warn, fall back and still finish the injection and update.
+  // The operator has no resolvable Feishu display name. The receipt shows only
+  // the question and the chosen real label, so no contact lookup is attempted
+  // and the injection and in-place update still complete.
   await appendFile(eventsFile, `${JSON.stringify(callbackEvent(actionId, 'act', {
     event_id: 'evt-card-host-fallback-1',
     operator_id: UNKNOWN_OPERATOR,
@@ -923,10 +974,15 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
   const api = (await readJsonLines(invocationsFile)).filter(entry => entry.kind === 'api').at(-1)
   assert.equal(hostFlagValue(api.args, '--as'), 'bot', 'the card update outbound identity is still the bot')
   const update = JSON.parse(api.stdin)
-  const body = update.card.body.elements[0].content
-  assert.match(body, /^Operator: you · /mu, 'a failed lookup falls back to the localized you')
-  assert.equal(body.includes(UNKNOWN_OPERATOR), false, 'the selected card body never shows the open_id')
-  assert.equal(body.includes('operator_id'), false)
+  assert.equal(update.card.header.title.content, 'Choose the fallback scope')
+  assert.deepEqual(update.card.body.elements, [{ tag: 'markdown', content: '**Selected:** Widen the write scope' }],
+    'the receipt carries only the real chosen label and no operator fallback line')
+  const updatedSerialized = JSON.stringify(update.card)
+  assert.equal(updatedSerialized.includes(UNKNOWN_OPERATOR), false, 'the receipt never shows any open_id')
+  assert.equal(updatedSerialized.includes('operator_id'), false)
+  for (const gone of ['button', 'disabled', 'Operator:', 'you', 'This card']) {
+    assert.equal(updatedSerialized.includes(gone), false, `the receipt never keeps ${gone}`)
+  }
 
   await waitFor(async () => {
     const state = await readState()
@@ -939,8 +995,7 @@ test('fake lark-cli: a failed contact lookup still injects and shows the localiz
 
   const lookups = (await contactLookups())
     .filter(entry => hostFlagValue(entry.args, '--user-id') === UNKNOWN_OPERATOR)
-  assert.equal(lookups.length, 1, 'the failed lookup still went through contact +get-user')
-  assert.equal(hostFlagValue(lookups[0].args, '--as'), 'user')
+  assert.equal(lookups.length, 0, 'the receipt never runs contact +get-user for the operator')
 })
 
 test('fake lark-cli: the legacy per-ticket card is Card 2.0 and its selected update drops open_ids', async () => {
@@ -1023,27 +1078,15 @@ test('fake lark-cli: the legacy per-ticket card is Card 2.0 and its selected upd
   assert.equal(update.card.header.template, 'grey')
   assert.equal(update.card.header.title.content, '[Superagent needs a human] demo')
   const updatedElements = update.card.body.elements
+  assert.equal(updatedElements.length, 1, 'the legacy answered card becomes the same button-less receipt')
   assert.equal(updatedElements[0].tag, 'markdown')
-  assert.match(updatedElements[0].content, /^\*\*Selected:\*\* /mu)
-  assert.match(updatedElements[0].content, /^Operator: Card Operator · /mu)
-  const updatedRows = updatedElements.filter(element => element.tag === 'column_set')
-  assert.equal(updatedRows.length, 1)
-  assert.equal(updatedRows[0].flex_mode, 'none')
-  assert.deepEqual(updatedRows[0].columns.map(column => column.width), ['weighted', 'weighted', 'weighted'])
-  assert.deepEqual(updatedRows[0].columns.map(column => column.weight), [1, 1, 1])
-  assert.deepEqual(
-    updatedRows[0].columns.map(column => column.elements.map(element => element.tag)),
-    [['button'], ['button'], ['button']],
-  )
-  const updatedButtons = updatedRows[0].columns.flatMap(column => column.elements)
-  assert.equal(updatedButtons.length, 3)
-  assert.equal(updatedButtons.every(button => button.disabled === true), true)
-  assert.equal(updatedButtons.every(button => button.width === 'fill'), true)
-  assert.equal(updatedButtons.every(button => button.value === undefined), true)
-  assert.deepEqual(updatedButtons.map(button => button.behaviors?.[0]?.value?.choice), ['act', 'decline', 'hold'])
-  assert.equal(updatedButtons.every(button => button.behaviors?.[0]?.value?.actionId === actionId), true)
-  assert.match(JSON.stringify(updatedButtons), /✓ Act on the suggestion/u)
-  assert.deepEqual(updatedButtons.map(button => button.type), ['primary', 'default', 'default'])
+  assert.equal(updatedElements[0].content, '**Selected:** Act on the suggestion (01-first)',
+    'the legacy receipt keeps the answered item context and the label the person actually clicked')
+  const updatedSerialized = JSON.stringify(update.card)
+  for (const gone of ['button', 'disabled', 'behaviors', 'column_set', '✓', 'Operator:', 'Card Operator',
+    OPERATOR, 'Decline', 'Hold', 'full ', 'buttons are disabled']) {
+    assert.equal(updatedSerialized.includes(gone), false, `the legacy receipt never keeps ${gone}`)
+  }
 
   await waitFor(async () => {
     const state = await readState()

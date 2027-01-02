@@ -48,6 +48,7 @@ before(async () => {
     operations: await load('notify-operations.js'),
     policy: await load('notification-policy.js'),
     render: await load('notification-render.js'),
+    card: await load('notification-card.js'),
     send: await load('notification-send.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
@@ -77,7 +78,9 @@ class FakeLarkCliProcess {
   constructor() {
     this.spawns = []
     this.messages = []
+    this.updates = []
     this.sendFailure = undefined
+    this.updateFailure = undefined
     this.threadCounter = 0
   }
 
@@ -112,11 +115,55 @@ class FakeLarkCliProcess {
         message.title = payload.zh_cn.title
         message.markdown = md.text
         message.mdTag = md.tag
+      } else if (hostFlagValue(argv, '--msg-type') === 'interactive') {
+        // Card 2.0 messages carry the JSON document on stdin. `card` is the
+        // raw parsed card; `title` / `markdown` mirror what the assertions on
+        // post messages read, limited to the main card header and the
+        // top-level markdown elements (never the collapsed technical panel).
+        const card = JSON.parse(text)
+        message.card = card
+        // Like the real CLI, a delivered interactive card reports the
+        // provider message id of the new message.
+        stdout = JSON.stringify({
+          ok: true,
+          identity: 'bot',
+          data: { message_id: `om_host_card_${this.messages.length + 1}`, chat_id: message.chatId },
+        })
+        message.title = card.header?.title?.content
+        const cardElements = card.body?.elements ?? []
+        message.markdown = cardElements
+          .filter(element => element.tag === 'markdown')
+          .map(element => element.content ?? '')
+          .join('\n')
       }
       this.messages.push(message)
       if (this.sendFailure !== undefined) {
         exitCode = this.sendFailure.exitCode ?? 1
         stderr = this.sendFailure.stderr ?? ''
+      }
+    } else if (argv.includes('im') && argv.includes('messages') && argv.includes('patch')) {
+      // notification-experience/15: the by-message-id card update capability
+      // runs `im messages patch --as bot --message-id <id> --data -`, with
+      // `{ content: "<serialized card JSON>" }` on stdin. Record the patch
+      // separately from new-message sends: an update never adds a message.
+      const stdin = spec.stdio.stdin
+      const raw = typeof stdin === 'object' ? stdin.data : ''
+      const body = JSON.parse(raw)
+      const patch = {
+        argv: [...argv],
+        messageId: hostFlagValue(argv, '--message-id'),
+        as: hostFlagValue(argv, '--as'),
+        profile: hostFlagValue(argv, '--profile'),
+        raw,
+        body,
+        card: JSON.parse(body.content),
+      }
+      this.updates.push(patch)
+      if (this.updateFailure !== undefined) {
+        exitCode = this.updateFailure.exitCode ?? 1
+        stderr = this.updateFailure.stderr ?? ''
+      } else {
+        stdout = JSON.stringify({ ok: true, identity: 'bot', data: {} })
       }
     }
     const stdoutReader = { readFrom: () => ({ text: stdout }) }
@@ -145,18 +192,30 @@ async function createRuntime(workspace, options = {}) {
   })
   const warnings = []
   const fakeLark = new FakeLarkCliProcess()
-  const transport = modules.lark.createLarkCliNotifyTransport({
+  // The default Host transport routes a message with a `card` to the
+  // interactive card channel and everything else to the post transport. The
+  // runtime mirrors that default so display-only cards are observable here.
+  const larkOptions = {
     subprocess: fakeLark,
     command: 'lark-cli',
     profile: options.profile ?? '',
     chatAllowlist: options.chatAllowlist ?? [CHAT],
     timeoutMs: 2_000,
-  })
+  }
+  const transport = modules.card.createCardRoutingNotifyTransport(
+    modules.lark.createLarkCliNotifyTransport(larkOptions),
+    modules.card.createLarkCliInteractiveCardTransport(larkOptions),
+  )
   const sender = modules.send.createNotificationSender({
     store,
     operations,
     transport,
     language: 'en',
+    ...(options.cards === undefined ? {} : { cards: options.cards }),
+    // Mirrors the composition root (notification-experience/15): the real
+    // lark-cli by-message-id updater is wired as the optional updateCard
+    // dependency alongside the same transport options.
+    updateCard: modules.card.createLarkCliCardMessageUpdater(larkOptions),
     warn: message => warnings.push(message),
   })
   const policy = modules.policy.createNotificationPolicy({
@@ -230,23 +289,34 @@ function completedEvent(workspace, version) {
 }
 
 /**
- * A hand-built deferred needs-human state; `deferred` still takes the
- * coalescing window even though detection produces no such event any more.
+ * A deferred written decision request.
+ *
+ * No observation sets the reserved `deferred` flag any more, but the policy
+ * still routes it through the coalescing window. A real written decision keeps
+ * that path covered without a retired ticket snapshot.
  */
 function deferredHumanEvent(workspace, cycle) {
+  const id = `hd-deferred-${cycle}`
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
-    stateVersion: `needs-human:review@findings@cycle-${cycle}`,
-    tickets: [{
-      id: '02-draft',
-      title: 'Draft follow-up',
-      execution: 'draft',
-      file: `.scratch/${FEATURE}/issues/02-draft.md`,
-    }],
-    review: { verdict: 'findings', cycle },
+    stateVersion: `needs-human:${id}@v1`,
+    itemKey: `decision:${id}`,
+    tickets: [],
     deferred: true,
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${FEATURE}/03-decide`,
+      title: `Deferred decision ${cycle}`,
+      decide: `Should follow-up ${cycle} wait for a later window?`,
+      whyNow: 'The Domain Lead wrote this request for the person to decide.',
+      recommendation: 'Keep the current scope until the person replies.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
   }
 }
 
@@ -560,7 +630,7 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
   }
 })
 
-test('a completed message is delivered as the fixed three-line delivery with no model step', async () => {
+test('a completed message is delivered as exactly two plain-text lines with no model step', async () => {
   const { workspace } = await createFeatureWorkspace('completed-template')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -571,17 +641,30 @@ test('a completed message is delivered as the fixed three-line delivery with no 
     assert.equal(result.results[0].outcome, 'sent')
     assert.equal(calls.length, 1)
     const rendered = modules.send.renderNotification(event, 'en')
+    assert.equal(rendered, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
     const expectedPost = modules.lark.splitPostMarkdown(rendered)
+    assert.equal(expectedPost.title, '', 'the two-line text has no Markdown heading to become a post title')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post',
+      'a delivery uses the default text post channel, never the interactive card channel')
     assert.equal(calls[0].title, expectedPost.title)
-    assert.equal(calls[0].title, '登录改造已完成', 'the heading is the Domain Lead-written delivery title')
-    assert.equal(calls[0].markdown, expectedPost.body, 'the message body is the fixed template without its heading')
+    assert.equal(calls[0].markdown.trimEnd(), expectedPost.body.trimEnd(),
+      'the delivered post body is the same readable two-line text as the renderer output')
+    assert.equal(calls[0].markdown, rendered)
     assert.equal(calls[0].markdown.trimEnd().split('\n').join('\n'), [
-      '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
-      '**The result:** the overall review passed.',
-      '**Do you need to do anything:** nothing to do.',
-    ].join('\n'), 'exactly three result lines')
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+    ].join('\n'), 'exactly two lines: the delivered prefix + Domain Lead title, then the Domain Lead summary verbatim')
+    assert.doesNotMatch(calls[0].markdown, /^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do/u,
+      'no heading, bold fixed labels or fixed result/action lines')
     assert.doesNotMatch(calls[0].markdown, /demo|01-first|\.scratch\//u,
       'no internal directory, ticket id or statistic appears')
+    assert.equal(calls[0].card, undefined, 'a delivery is never parsed as or sent as an interactive card')
+    const serialized = calls[0].text
+    for (const forbidden of ['"schema":"2.0"', '"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"header"', '"body"']) {
+      assert.equal(serialized.includes(forbidden), false, `the delivery text never carries card field ${forbidden}`)
+    }
+    assert.equal(runtime.warnings.length, 0, 'no card warning or callback-not-ready warning for a two-line delivery')
+    assert.deepEqual((await runtime.store.read()).cardActions, {}, 'no card action record is written')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -622,7 +705,7 @@ async function registerFakeGateway(calls) {
   }))
 }
 
-test('a detected orchestrator failure reaches lark-cli urgently as a plain template for all five kinds', async () => {
+test('a detected orchestrator failure is ignored by detection and never reaches a channel or the queue', async () => {
   const { workspace } = await createFeatureWorkspace('orchestrator-failed')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -631,44 +714,39 @@ test('a detected orchestrator failure reaches lark-cli urgently as a plain templ
     const kinds = ['launch-failed', 'run-start-failed', 'model-error', 'report-missing', 'contract-tag-missing']
     for (const [index, kind] of kinds.entries()) {
       const at = `2026-12-22T10:00:0${index}.000Z`
-      const events = modules.events.detectNotificationEvents({
+      const observation = {
         workspace,
         feature: FEATURE,
         tickets: [],
         orchestratorFailure: { kind, message: `the orchestrator failed with ${kind}`, at },
-      })
-      assert.deepEqual(events.map(event => event.kind), ['run.orchestrator-failed'], kind)
-      const result = await runtime.policy.submit(events[0])
-      assert.equal(result.outcome, 'sent', `${kind} is sent immediately`)
+      }
+      assert.deepEqual(modules.events.detectNotificationEvents(observation), [],
+        `${kind}: an orchestrator failure is Domain-Lead-owned and produces no event`)
+      // Even a queued or hand-built retired alert is refused by the policy:
+      // no send, no pending entry and no dedupe record.
+      const retired = {
+        kind: 'run.orchestrator-failed',
+        workspace,
+        feature: FEATURE,
+        stateVersion: `orchestrator-failed:${kind}:${at}`,
+        tickets: [],
+        orchestratorFailure: observation.orchestratorFailure,
+      }
+      const result = await runtime.policy.submit(retired)
+      assert.equal(result.outcome, 'suppressed', kind)
     }
-    assert.equal(calls.length, kinds.length)
-    for (const [index, kind] of kinds.entries()) {
-      assert.equal(calls[index].title, '[Superagent orchestrator failed]')
-      assert.equal(calls[index].markdown.includes('demo'), false, 'the short alert names no feature directory')
-      assert.match(calls[index].markdown, new RegExp(`the orchestrator failed with ${kind}`))
-      assert.match(calls[index].markdown, /^\*\*What happened:\*\* /mu)
-      assert.match(calls[index].markdown, /^\*\*What you need to do:\*\* /mu)
-      assert.match(calls[index].markdown, /re-authorize or retry the run/u)
-    }
-    const replay = modules.events.detectNotificationEvents({
-      workspace,
-      feature: FEATURE,
-      tickets: [],
-      orchestratorFailure: {
-        kind: 'contract-tag-missing',
-        message: 'the orchestrator failed with contract-tag-missing',
-        at: '2026-12-22T10:00:04.000Z',
-      },
-    })
-    const duplicate = await runtime.policy.submit(replay[0])
-    assert.equal(duplicate.outcome, 'suppressed')
-    assert.equal(calls.length, kinds.length, 'the same orchestrator-failure record is not sent twice')
+    assert.equal(calls.length, 0, 'no orchestrator failure reaches lark-cli')
+    assert.equal(runtime.warnings.length, 0)
+    const state = await runtime.store.read()
+    assert.deepEqual(state.pending, [], 'no retired alert waits for a window, digest or quiet hours')
+    assert.deepEqual(state.lastSent, {}, 'no dedupe slot is recorded for a suppressed retired alert')
+    assert.deepEqual(state.cardActions, {}, 'no display card or action record is created')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
-test('the coalescing window sends one message containing every event of one feature', async () => {
+test('each written decision is its own immediate message and never enters the coalescing window', async () => {
   const { workspace } = await createFeatureWorkspace('policy-coalesce')
   await addTicket(workspace, '02-second')
   const runtime = await createRuntime(workspace)
@@ -680,26 +758,41 @@ test('the coalescing window sends one message containing every event of one feat
 
     const early = await runtime.policy.tick({ now: Date.parse(NOW) + 9 * 60_000 })
     assert.equal(early.sent.length, 0)
-    assert.equal(calls.length, 0, 'nothing goes out before the ten-minute window expires')
+    assert.equal(calls.length, 2, 'both deferred-flagged written decisions already left at submit time')
+    assert.equal(calls[0].title, 'Deferred decision 2', 'the first written title heads its own message')
+    assert.equal(calls[1].title, 'Deferred decision 3', 'the second written title heads its own message')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Should follow-up 2 wait for a later window?',
+      '**Why this needs you now:** The Domain Lead wrote this request for the person to decide.',
+      '**My recommendation:** Keep the current scope until the person replies.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the first decision keeps exactly its written four lines')
+    assert.deepEqual(calls[1].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Should follow-up 3 wait for a later window?',
+      '**Why this needs you now:** The Domain Lead wrote this request for the person to decide.',
+      '**My recommendation:** Keep the current scope until the person replies.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the second decision keeps exactly its written four lines')
+    assert.equal(calls[0].markdown.includes('Deferred decision 3'), false, 'no decision is folded into another')
+    assert.equal(calls[0].markdown.includes('**Needs your decision or action**'), false,
+      'no decision becomes a grouped progress summary')
 
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
-    assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, '[Superagent progress summary] demo has 2 event(s)', 'the coalesced heading is the real post title')
-    assert.match(calls[0].markdown, /^- \[\*\*needs a human\*\*\] /mu, 'the event kind is a bold label')
-    assert.match(calls[0].markdown, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[0].markdown, /produced 2 event\(s\) inside the coalescing window/u)
-    assert.match(calls[0].markdown, /02-draft/u)
+    assert.equal(due.sent.length, 0, 'the old ten-minute window releases nothing more')
+    assert.equal(due.digests.length, 0)
+    assert.equal(calls.length, 2, 'no coalesced message is ever sent for the two decisions')
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
-    assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
+    assert.deepEqual(state.bucket, {}, 'decision cards spend no token and create no bucket record')
+    assert.equal(Object.keys(state.lastSent).length, 2,
+      'each written decision request records its own dedupe version')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
-test('the token bucket folds the seventh message into one digest delivered on the Host tick', async () => {
+test('written decisions beyond the old bucket capacity all leave individually and create no digest or rate-limit pending', async () => {
   const { workspace } = await createFeatureWorkspace('policy-bucket')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -711,33 +804,56 @@ test('the token bucket folds the seventh message into one digest delivered on th
         kind: 'run.needs-human',
         workspace,
         feature,
-        stateVersion: `needs-human:${feature}-ticket@needs-decision#1`,
-        tickets: [{
-          id: `${feature}-ticket`,
-          title: `${feature} ticket`,
-          execution: 'needs-decision',
-          file: `.scratch/${feature}/issues/${feature}-ticket.md`,
-        }],
+        stateVersion: `needs-human:${feature}-decision@v1`,
+        itemKey: `decision:${feature}-decision`,
+        tickets: [],
+        humanDecision: {
+          id: `${feature}-decision`,
+          version: 1,
+          source: 'needs-decision',
+          sourceKind: 'needs-decision',
+          task: `${feature}/03-decide`,
+          title: `${feature} decision`,
+          decide: `Should ${feature} proceed?`,
+          whyNow: 'The Domain Lead stopped and wrote this request for the person.',
+          recommendation: 'Approve the suggested option and continue.',
+          howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+        },
       })
     }
 
-    assert.equal(calls.length, 6, 'the first six messages spend the per-chat bucket')
+    assert.equal(calls.length, 7, 'all seven written decisions leave at once, past the old capacity of six')
+    for (const [index, feature] of features.entries()) {
+      assert.equal(calls[index].title, `${feature} decision`, `${feature} keeps its own written title`)
+      assert.deepEqual(calls[index].markdown.trimEnd().split('\n'), [
+        `**What you need to decide:** Should ${feature} proceed?`,
+        '**Why this needs you now:** The Domain Lead stopped and wrote this request for the person.',
+        '**My recommendation:** Approve the suggested option and continue.',
+        '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+      ], `${feature} keeps exactly its own four written lines`)
+      assert.equal(calls[index].markdown.includes('Progress summary'), false, 'no decision is a digest')
+      assert.equal(calls[index].markdown.includes('**Needs your decision or action**'), false,
+        'no decision is a grouped summary')
+      for (const other of features) {
+        if (other !== feature) {
+          assert.equal(calls[index].markdown.includes(`${other} decision`), false, `${feature} does not carry ${other}`)
+        }
+      }
+    }
     const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 1)
-    assert.equal(waiting.pending[0].reason, 'rate-limit')
+    assert.equal(waiting.pending.length, 0, 'no decision waits in rate-limit pending')
+    assert.deepEqual(waiting.bucket, {}, 'decision cards never spend or reserve a token')
 
     const tick = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
-    assert.equal(tick.digests.length, 1)
-    assert.equal(calls.length, 7)
-    assert.match(calls[6].markdown, /folded into this single digest/u)
-    assert.match(calls[6].markdown, /bucket-6-ticket/u)
-    assert.equal((await runtime.store.read()).pending.length, 0)
+    assert.equal(tick.digests.length, 0, 'the Host tick sends no digest')
+    assert.equal(tick.sent.length, 0)
+    assert.equal(calls.length, 7, 'the tick adds no message')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
-test('quiet hours hold every kind at night, then send one digest plus the delivery result at 08:00', async () => {
+test('quiet hours hold every kind at night, then release an independent decision card plus the delivery result at 08:00', async () => {
   const { workspace } = await createFeatureWorkspace('policy-quiet-hours')
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
@@ -750,7 +866,7 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 0, 'nothing is delivered at night')
 
     await runtime.policy.submit(completedEvent(workspace, 'completed:review-2'))
-    await runtime.policy.submit({
+    const retired = await runtime.policy.submit({
       kind: 'run.orchestrator-failed',
       workspace,
       feature: FEATURE,
@@ -762,9 +878,10 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
         at: '2026-12-21T15:30:00.000Z',
       },
     })
+    assert.equal(retired.outcome, 'suppressed', 'the retired failure alert is refused at night too')
 
     const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 3, 'a decision, a delivery and a failure all wait')
+    assert.equal(waiting.pending.length, 2, 'only the written decision and the delivery wait')
     assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
     assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
 
@@ -774,18 +891,115 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 0)
 
     const tick = await runtime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'one digest covers the decision and the failure')
-    assert.equal(tick.sent.length, 1, 'the delivery result is its own message')
+    assert.equal(tick.digests.length, 0, 'the written decision is never folded into a digest')
+    assert.equal(tick.sent.length, 2, 'the written decision and the delivery result are each their own message')
     assert.equal(calls.length, 2)
-    assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
-    assert.equal(calls[0].markdown.trimEnd().split('\n').length, 3, 'three result lines')
-    assert.match(calls[1].title, /^\[Superagent event digest\] /u, 'the digest heading is the real post title')
-    assert.match(calls[1].markdown, /^- \[\*\*needs a human\*\*\] /mu)
-    assert.match(calls[1].markdown, /^- \[\*\*orchestrator failed\*\*\] /mu)
-    assert.match(calls[1].markdown, /^\*\*What you need to do:\*\*$/mu)
-    assert.match(calls[1].markdown, /folded into this single digest/u)
-    assert.match(calls[1].markdown, /feature demo/u)
+    assert.equal(calls[0].title, 'Choose the write scope', 'the written decision keeps its own written title')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post',
+      'without a card consumer the independent decision falls back to its four-line Markdown post')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Allow src/outside-scope.ts?',
+      '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
+      '**My recommendation:** Widen the write scope and rerun the ticket.',
+      '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    ], 'the decision leaves as its own four-line card text')
+    assert.equal(calls[1].title, '', 'the two-line delivery has no Markdown heading to become a post title')
+    assert.deepEqual(calls[1].markdown.split('\n'), [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+    ], 'the delivery result carries the written title after the prefix and the written summary verbatim: exactly two lines')
+    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'post',
+      'the morning delivery leaves as its own two-line text post even though it passed through sendMany')
+    assert.equal(calls[1].card, undefined, 'the morning delivery is never a display or interactive card')
+    assert.equal(calls[1].text.includes('"schema":"2.0"'), false, 'no Card 2.0 JSON is sent')
+    assert.equal(runtime.warnings.length, 0, 'no card warning or callback-not-ready warning for the two-line delivery')
+    assert.equal(calls[0].markdown.includes('登录改造已完成'), false, 'the decision card is not mixed with the delivery')
+    assert.equal(calls[1].markdown.includes('Choose the write scope'), false, 'the delivery carries no decision')
+    for (const call of calls) {
+      assert.doesNotMatch(call.markdown, /Progress summary|Recent progress|\*\*Needs your decision or action\*\*/u,
+        'neither message is a digest or grouped summary')
+      assert.doesNotMatch(call.markdown, /\[Superagent|needs a human|orchestrator failed|automated work did not complete|folded|feature demo|model-error|the orchestrator stopped/u,
+        'no raw template prefix, kind, retired failure content, technical reason or scheduling wording')
+    }
     assert.equal((await runtime.store.read()).pending.length, 0)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('quiet hours hold several deliveries, then release them at 08:00 as one plain-text delivery summary beside an independent decision', async () => {
+  const { workspace } = await createFeatureWorkspace('policy-quiet-delivery-summary')
+  const night = Date.parse('2026-12-21T23:30:00+08:00')
+  const morning = Date.parse('2026-12-22T08:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: night })
+  const calls = runtime.calls
+  try {
+    for (const feature of [FEATURE, 'login-flow', 'export-center']) await subscribe(runtime, workspace, feature)
+    const decision = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#6'))
+    assert.equal(decision.outcome, 'buffered', 'the written decision waits for the morning')
+
+    const loginEvent = {
+      ...completedEvent(workspace, 'completed:review-2'),
+      feature: 'login-flow',
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportEvent = {
+      ...completedEvent(workspace, 'completed:review-3'),
+      feature: 'export-center',
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续，不会再从头开始。' },
+    }
+    assert.equal((await runtime.policy.submit(loginEvent)).outcome, 'buffered', 'the first delivery waits in quiet hours')
+    assert.equal((await runtime.policy.submit(exportEvent)).outcome, 'buffered', 'the second delivery joins the same quiet batch')
+    assert.equal(calls.length, 0, 'nothing is delivered at night')
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 3, 'the decision and both deliveries wait')
+    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
+    assert.equal(waiting.bucket[CHAT], undefined, 'no token is reserved while waiting')
+
+    runtime.clock.now = morning
+    const tick = await runtime.policy.tick({ now: morning })
+    assert.equal(tick.digests.length, 0, 'the delivery summary is not a progress digest')
+    assert.equal(tick.sent.length, 2, 'one independent decision message plus one merged delivery summary')
+    assert.equal(calls.length, 2, 'exactly two lark-cli message sends reached the real Host transport')
+
+    const decisionCall = calls.find(call => call.markdown.startsWith('**What you need to decide:**'))
+    assert.ok(decisionCall, 'the written decision keeps its own four-line Markdown post')
+    assert.equal(decisionCall.title, 'Choose the write scope')
+    assert.equal(hostFlagValue(decisionCall.argv, '--msg-type'), 'post')
+    for (const forbidden of ['登录改造已完成', '导出中心支持断点续传', '新的登录流程已经上线', '大文件导出中断后', 'Delivered:']) {
+      assert.equal(decisionCall.markdown.includes(forbidden), false, `the decision message carries no delivery content: ${forbidden}`)
+    }
+
+    const summaryCall = calls.find(call => call.markdown.startsWith('Delivered: '))
+    assert.ok(summaryCall, 'both deliveries leave as one plain-text delivery summary')
+    assert.equal(hostFlagValue(summaryCall.argv, '--msg-type'), 'post', 'the summary is sent on the plain-text post channel')
+    assert.equal(summaryCall.card, undefined, 'the delivery summary is never an interactive or display card')
+    assert.equal(summaryCall.title, '', 'the plain-text summary has no Markdown heading to become a post title')
+    assert.equal(summaryCall.markdown, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续，不会再从头开始。',
+    ].join('\n'), 'every item keeps its written title line and written summary verbatim in one message')
+    assert.equal(summaryCall.markdown, modules.render.renderDeliverySummaryNotification([loginEvent, exportEvent], 'en'))
+    assert.equal(summaryCall.markdown.split('Delivered: ').length - 1, 2)
+    for (const forbidden of ['Choose the write scope', 'What should happen about', 'Reply 1 to widen', 'Progress summary', 'Recent progress', '**', '## ', '"schema"']) {
+      assert.equal(summaryCall.markdown.includes(forbidden), false, `the delivery summary carries no decision or digest content: ${forbidden}`)
+    }
+    assert.equal(calls.some(call => call.markdown === 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。'), false,
+      'the two quiet deliveries do not also leave as separate messages')
+    assert.equal(runtime.warnings.length, 0, 'no card warning or transport warning for the plain-text summary')
+
+    const sent = await runtime.store.read()
+    assert.equal(sent.pending.length, 0, 'the whole batch is cleared once delivered')
+    assert.equal(sent.bucket[CHAT].tokens, 29, 'the merged summary spends exactly one token and the decision spends none')
+    assert.deepEqual(Object.values(sent.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'needs-human:01-first@needs-decision#6',
+    ], 'both delivery versions and the independent decision are recorded')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -1458,27 +1672,15 @@ async function findingsWorkspace(label) {
   return { workspace, events: modules.events.detectNotificationEvents(observation) }
 }
 
-test('review findings produce one run.lifecycle findings interrupt and draft tickets produce no human decision notification on the real Host', async () => {
+test('review findings and draft tickets produce no notification on the real Host', async () => {
   const { workspace, events } = await findingsWorkspace('findings-silent')
-  assert.equal(events.length, 1,
-    'the new overall-review findings cycle is the one interrupt; the unfinalised draft adds none')
-  const [findings] = events
-  assert.equal(findings.kind, 'run.lifecycle')
-  assert.deepEqual(findings.lifecycle, { phase: 'findings', cycle: 3 },
-    'the findings interrupt is the fifth run.lifecycle phase, anchored to review cycle 3')
-  assert.equal(findings.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-  assert.equal(findings.itemKey, findings.stateVersion)
-  assert.deepEqual(findings.tickets, [],
-    'the unfinalised draft is Domain-Lead-owned and produces no human decision notification')
+  assert.deepEqual(events, [],
+    'a findings review cycle and an unfinalised draft are both silent now')
 
   const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
   const observed = await observer.observe(workspace, FEATURE)
-  assert.deepEqual(observed.events, events,
-    'the observer exposes the same single findings event with the same stable version')
-  assert.equal(observed.results.length, 1)
-  assert.deepEqual(observed.results[0].event, findings)
-  assert.equal(observed.results[0].outcome, 'suppressed',
-    'nobody is subscribed to this feature, so the interrupt is not delivered here')
+  assert.deepEqual(observed.events, [], 'the observer exposes no findings event either')
+  assert.deepEqual(observed.results, [], 'nothing is submitted, buffered or sent for findings')
 })
 
 test('a blocked ticket and draft churn produce no human notification on the real Host', async () => {
@@ -1662,7 +1864,7 @@ test('a conversation question is one four-line message without any needs-decisio
     await rm(runtime.root, { recursive: true, force: true })
   }
 
-  // Night: the same question obeys quiet hours and reaches the morning digest.
+  // Night: the same question obeys quiet hours and leaves at dawn as its own message.
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
   const nightRuntime = await createRuntime(workspace, { now: night })
@@ -1673,12 +1875,20 @@ test('a conversation question is one four-line message without any needs-decisio
     assert.equal(nightRuntime.calls.length, 0, 'nothing is delivered at night')
     nightRuntime.clock.now = morning
     const tick = await nightRuntime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'the morning digest carries the conversation question')
+    assert.equal(tick.digests.length, 0, 'the morning folds no question into a digest')
+    assert.equal(tick.sent.length, 1, 'the question leaves as its own morning message')
     assert.equal(nightRuntime.calls.length, 1)
-    assert.ok(nightRuntime.calls[0].markdown.includes(text.title), 'the digest keeps the written title')
-    assert.ok(nightRuntime.calls[0].markdown.includes(text.decide), 'the digest keeps the four lines')
+    assert.equal(nightRuntime.calls[0].title, text.title, 'the independent message keeps the written title')
+    assert.deepEqual(nightRuntime.calls[0].markdown.trimEnd().split('\n'), [
+      `**What you need to decide:** ${text.decide}`,
+      `**Why this needs you now:** ${text.whyNow}`,
+      `**My recommendation:** ${text.recommendation}`,
+      `**How you can reply:** ${text.howToReply}`,
+    ], 'the morning message keeps exactly the four written lines')
+    assert.equal(nightRuntime.calls[0].markdown.includes('Progress summary'), false)
+    assert.equal(nightRuntime.calls[0].markdown.includes('**Needs your decision or action**'), false)
     assert.equal(nightRuntime.calls[0].markdown.includes('open-repair-ticket'), false,
-      'the digest stays free of the internal topic handle')
+      'the independent message stays free of the internal topic handle')
   } finally {
     await rm(nightRuntime.root, { recursive: true, force: true })
   }
@@ -2072,22 +2282,43 @@ function pendingRunCompleted(pending) {
   return (pending ?? []).filter(entry => entry.eventKind === 'run.completed')
 }
 
+/** Main markdown of a Card 2.0 payload (top-level elements only, never collapsed technical details). */
+function cardMainMarkdown(card) {
+  const elements = Array.isArray(card?.body?.elements) ? card.body.elements : []
+  return elements
+    .filter(element => element.tag === 'markdown')
+    .map(element => element.content ?? '')
+    .join('\n')
+}
+
+/** The human-visible body text of one lark-cli invocation, post or Card 2.0. */
+function invocationMessageBody(invocation) {
+  const payload = JSON.parse(invocation.stdin)
+  return payload?.schema === '2.0'
+    ? cardMainMarkdown(payload)
+    : payload?.zh_cn?.content?.[0]?.[0]?.text
+}
+
 /**
- * lark-cli invocations that sent a `run.completed` delivery message. Progress
- * `run.lifecycle` messages render with their fixed `[Superagent ...]` title and
- * are left to their own rules; deliveries carry the Domain Lead's written title.
+ * lark-cli invocations that sent a `run.completed` delivery message. A
+ * delivery is exactly two plain-text lines: the first starts with `已交付：`
+ * (en: `Delivered: `) and the second is the Domain Lead's written summary
+ * verbatim. It always travels on the text post channel, never as an
+ * interactive card, so only the post `md` body is inspected.
  */
 function deliveryInvocations(invocations) {
   return invocations.filter(invocation => {
     if (!invocation.args.includes('--content')) return false
+    if (hostFlagValue(invocation.args, '--msg-type') !== 'post') return false
     let payload
     try {
       payload = JSON.parse(invocation.stdin)
     } catch {
       return false
     }
-    const title = payload?.zh_cn?.title
-    return typeof title === 'string' && !title.startsWith('[Superagent ')
+    const body = payload?.zh_cn?.content?.[0]?.[0]?.text
+    return typeof body === 'string'
+      && (body.startsWith('已交付：') || body.startsWith('Delivered: '))
   })
 }
 
@@ -2174,14 +2405,27 @@ test('writing the delivery summary closes a historical run.completed gap once; a
 
     const firstInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the one delivery message')
     assert.equal(firstInvocations[0].args.includes('+messages-send'), true)
+    assert.equal(hostFlagValue(firstInvocations[0].args, '--msg-type'), 'post',
+      'the real default Host sends a delivery as a two-line text post, never an interactive card')
     const firstPayload = JSON.parse(firstInvocations[0].stdin)
-    assert.equal(firstPayload.zh_cn.title, DELIVERY_TITLE)
-    assert.deepEqual(firstPayload.zh_cn.content[0][0].text.trimEnd().split('\n'), [
-      `**What was delivered:** ${DELIVERY_SUMMARY}`,
-      '**The result:** the overall review passed.',
-      '**Do you need to do anything:** nothing to do.',
-    ], 'the written summary plus the two fixed lines: exactly three result lines')
-    assert.doesNotMatch(firstPayload.zh_cn.content[0][0].text, /demo|01-first|\.scratch\//u)
+    assert.equal(firstPayload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(firstPayload.zh_cn.title, '', 'the two-line text has no Markdown heading to become a post title')
+    const firstBody = firstPayload.zh_cn.content[0][0].text
+    assert.deepEqual(firstBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the delivered prefix + written title, then the written summary verbatim: exactly two lines')
+    assert.doesNotMatch(firstBody, /^#|\*\*|交付了什么|结果如何|是否需要人操作|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do/u,
+      'no heading, bold fixed labels or fixed result/action lines')
+    assert.doesNotMatch(firstBody, /demo|01-first|\.scratch\//u)
+    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"header"', '"elements"']) {
+      assert.equal(firstInvocations[0].stdin.includes(forbidden), false, `the delivery text never carries card field ${forbidden}`)
+    }
+    assert.deepEqual(
+      JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8')).cardActions,
+      {},
+      'a display card records no clickable action mapping',
+    )
     const afterFirst = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.deepEqual(runCompletedLastSent(afterFirst.lastSent), {
       [JSON.stringify([CHAT, seeded.workspace, FEATURE, 'run.completed'])]: 'completed:review-1',
@@ -2216,9 +2460,14 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.equal(nextCycle.events[0].stateVersion, 'completed:review-2')
     assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
     const twoInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 2, 'the new review-cycle delivery')
+    assert.equal(hostFlagValue(twoInvocations[1].args, '--msg-type'), 'post')
     const secondPayload = JSON.parse(twoInvocations[1].stdin)
-    assert.equal(secondPayload.zh_cn.title, '登录改造与回滚都已完成')
-    assert.equal(secondPayload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
+    assert.equal(secondPayload.schema, undefined, 'the next review-cycle delivery is text, never a card')
+    assert.equal(secondPayload.zh_cn.title, '')
+    assert.deepEqual(secondPayload.zh_cn.content[0][0].text.split('\n'), [
+      'Delivered: 登录改造与回滚都已完成',
+      '登录改造上线，旧入口仍可用，回滚路径也验证通过。',
+    ], 'the next review-cycle delivery is exactly the new written title line and written summary line')
 
     await write('登录改造与回滚都已完成', '登录改造上线，旧入口仍可用，回滚路径也验证通过。')
     await waitFor(() => observed.length === 5, 'the repeated new-cycle summary write to observe once')
@@ -2311,8 +2560,16 @@ test('a delivery summary written inside quiet hours waits for the morning digest
     assert.equal(morning.digests.length, 0, 'the delivery is not folded into a digest')
     const invocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the morning delivery')
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
-    assert.equal(payload.zh_cn.content[0][0].text.trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the morning delivery tick sends the delivery as its own two-line text post, never a card')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '')
+    const morningBody = payload.zh_cn.content[0][0].text
+    assert.deepEqual(morningBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the morning delivery is exactly the delivered title line and the written summary line')
+    assert.equal(morningBody.includes('**'), false, 'no bold fixed labels')
     const delivered = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.equal(delivered.pending.length, 0)
     assert.deepEqual(runCompletedLastSent(delivered.lastSent), {
@@ -2372,7 +2629,27 @@ async function seedFindingsBufferHome(label, options = {}) {
     bucket: {
       [CHAT]: { tokens: options.tokens ?? 0, updatedAt: options.bucketUpdatedAt ?? at },
     },
-    pending: [],
+    pending: options.seedLegacyFindings === true
+      ? [{
+          chatId: CHAT,
+          workspace,
+          feature: FEATURE,
+          eventKind: 'run.lifecycle',
+          stateVersion: 'run-lifecycle:review:findings:cycle-3',
+          createdAt: at,
+          dueAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          reason: options.legacyReason ?? 'quiet-hours',
+          event: {
+            kind: 'run.lifecycle',
+            workspace,
+            feature: FEATURE,
+            stateVersion: 'run-lifecycle:review:findings:cycle-3',
+            itemKey: 'run-lifecycle:review:findings:cycle-3',
+            tickets: [],
+            lifecycle: { phase: 'findings', cycle: 3 },
+          },
+        }]
+      : [],
   }), 'utf8')
   const record = (cycle, verdict) => ({
     workspace,
@@ -2419,10 +2696,12 @@ async function seedFindingsBufferHome(label, options = {}) {
   return { home, workspace, dataDir, key, at, writeReview, writeSummary, readNotifications }
 }
 
-test('quiet hours retract buffered findings after a pass and after a run.completed delivery on the real Host', async () => {
+test('quiet hours drop a seeded retired findings snapshot on the real Host and still deliver a later run.completed at the morning tick', async () => {
   const seeded = await seedFindingsBufferHome('findings-quiet-retract', {
     tokens: 6,
     bucketUpdatedAt: '2026-12-22T00:00:00.000Z',
+    seedLegacyFindings: true,
+    legacyReason: 'quiet-hours',
   })
   const fakeLark = await installFakeLarkCli('findings-quiet-retract')
   const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
@@ -2457,42 +2736,36 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     assert.ok(observer)
     assert.ok(policy)
 
-    // Booting the real Host reconciles the feature and buffers the findings
-    // interrupt inside quiet hours; nothing reaches lark-cli.
+    // Booting the real Host reconciles the feature and discards the retired
+    // findings snapshot an older Host left in quiet hours. Nothing reaches
+    // lark-cli and nothing is kept for the morning digest.
     let state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 1, 'the boot observation buffers exactly one interrupt')
-    const held = state.pending[0]
-    assert.equal(held.eventKind, 'run.lifecycle')
-    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(held.reason, 'quiet-hours')
-    const digestAtMs = Date.parse(held.dueAt)
-    assert.ok(digestAtMs > Date.now(), 'the quiet-hours digest is still ahead')
+    assert.equal(state.pending.length, 0,
+      'the boot observation drops the retired findings snapshot before any digest')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
-      'quiet hours never send the buffered findings interrupt')
+      'retired findings snapshots never reach lark-cli')
 
-    // A pass alone (no delivery summary yet) produces no event and retracts
-    // the stale findings snapshot on the next observation.
+    // A pass alone (no delivery summary yet) produces no event and leaves no
+    // retired snapshot behind for a later digest.
     await seeded.writeReview(4, 'pass')
     const passed = await observer.observe(seeded.workspace, FEATURE)
     assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
     state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 0,
-      'the pass observation retracts the buffered findings snapshot before the digest tick')
+    assert.equal(state.pending.length, 0)
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // A fresh findings cycle is buffered again; adding the delivery summary and
-    // recording a pass makes run.completed appear and retracts that snapshot on
-    // the same observation.
+    // A fresh findings cycle is silent as well: it neither sends nor queues
+    // anything for the morning digest.
     await seeded.writeReview(5, 'findings')
     const findings = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(findings.events.map(event => event.stateVersion), [
-      'run-lifecycle:review:findings:cycle-5',
-    ])
+    assert.deepEqual(findings.events, [], 'a new findings cycle is not a human notification')
+    assert.deepEqual(findings.results, [])
     state = await seeded.readNotifications()
-    assert.deepEqual(
-      state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
-      [['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'quiet-hours']],
-    )
+    assert.equal(state.pending.length, 0, 'no findings snapshot is buffered again')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
+
+    // Adding the written delivery summary with a pass produces the one active
+    // run.completed event, which waits inside the quiet hours window.
     await seeded.writeSummary()
     await seeded.writeReview(6, 'pass')
     const completed = await observer.observe(seeded.workspace, FEATURE)
@@ -2501,8 +2774,10 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     assert.deepEqual(
       state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
       [['run.completed', 'completed:review-6', 'quiet-hours']],
-      'the run.completed observation retracts the old findings snapshot and buffers only the delivery',
+      'the queued buffer holds only the active delivery completion',
     )
+    const digestAtMs = Date.parse(state.pending[0].dueAt)
+    assert.ok(digestAtMs > Date.now(), 'the quiet-hours digest is still ahead')
 
     const early = await policy.tick({ now: digestAtMs - 60_000 })
     assert.equal(early.sent.length + early.digests.length, 0)
@@ -2511,24 +2786,35 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
 
     const morning = await policy.tick({ now: digestAtMs + 1000 })
     assert.equal(morning.sent.length, 1, 'the morning tick sends only the delivery as its own message')
-    assert.equal(morning.digests.length, 0, 'no old findings digest is produced')
+    assert.equal(morning.digests.length, 0, 'no retired findings digest is produced')
     const invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(payload.zh_cn.title, DELIVERY_TITLE)
-    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5/u,
-      'the superseded findings snapshots never reach lark-cli')
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the morning delivery is a two-line plain-text post, not a display card')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '')
+    const morningBody = payload.zh_cn.content[0][0].text
+    assert.deepEqual(morningBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the morning delivery is exactly the delivered title line and the written summary line')
+    assert.equal(morningBody.includes('**'), false, 'no bold fixed labels')
+    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5|findings/iu,
+      'retired findings snapshots and cycles never reach lark-cli')
     assert.equal((await seeded.readNotifications()).pending.length, 0)
   } finally {
     await secondHost.close()
   }
 })
 
-test('rate limiting retracts superseded findings, keeps the still-current cycle and sends it exactly once on the real Host', async () => {
+test('rate limiting drops a seeded retired findings snapshot on the real Host while an active run.completed still leaves once', async () => {
   const bootNow = new Date().toISOString()
   const seeded = await seedFindingsBufferHome('findings-rate-limit-retract', {
     tokens: 0,
     bucketUpdatedAt: bootNow,
+    seedLegacyFindings: true,
+    legacyReason: 'rate-limit',
   })
   const fakeLark = await installFakeLarkCli('findings-rate-limit-retract')
   const secondHost = await openRealHost({
@@ -2553,78 +2839,624 @@ test('rate limiting retracts superseded findings, keeps the still-current cycle 
     assert.ok(observer)
     assert.ok(policy)
 
-    // The token bucket starts empty: the boot observation folds the findings
-    // interrupt into the rate-limit pending buffer instead of sending it.
+    // The token bucket starts empty, but the boot observation first discards
+    // the retired rate-limit findings snapshot. No findings digest is queued.
     let state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 1)
-    const held = state.pending[0]
-    assert.equal(held.eventKind, 'run.lifecycle')
-    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(held.reason, 'rate-limit')
-    const dueAt = Date.parse(held.dueAt)
+    assert.equal(state.pending.length, 0,
+      'the boot observation drops the retired rate-limit findings snapshot')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // Re-observing the same findings cycle keeps its pending snapshot.
+    // Re-observing the same findings cycle produces no event and no pending
+    // entry, and a newer findings cycle remains equally silent.
     const replay = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(replay.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-3'])
-    state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
-      ['run-lifecycle:review:findings:cycle-3', 'rate-limit'],
-    ], 'the still-current findings cycle is not retracted by its own replay')
-
-    // A newer findings cycle supersedes the buffered cycle 3 snapshot.
+    assert.deepEqual(replay.events, [])
     await seeded.writeReview(4, 'findings')
     const next = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(next.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
+    assert.deepEqual(next.events, [], 'a newer findings cycle is not an active notification')
     state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
-      ['run-lifecycle:review:findings:cycle-4', 'rate-limit'],
-    ], 'the rate-limit snapshot of the superseded cycle is retracted')
+    assert.equal(state.pending.length, 0, 'no retired findings cycle is buffered or resent')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // At the next window one token refills and the still-current cycle leaves
-    // exactly once in the digest; the retracted cycle 3 never appears.
-    const due = await policy.tick({ now: dueAt + 1000 })
-    assert.equal(due.digests.length, 1)
-    assert.equal(due.sent.length, 0)
-    let invocations = await readLarkInvocationLog(fakeLark.logPath)
-    assert.equal(invocations.length, 1)
-    const digestPayload = JSON.parse(invocations[0].stdin)
-    assert.match(digestPayload.zh_cn.title, /^\[Superagent event digest\]/u)
-    const digestText = digestPayload.zh_cn.content[0][0].text
-    assert.match(digestText, /overall review \(cycle 4\) for this feature recorded findings/u)
-    assert.doesNotMatch(digestText, /cycle 3/u, 'the retracted rate-limit findings snapshot is never sent')
-
-    const later = await policy.tick({ now: dueAt + 2 * 60_000 })
-    assert.equal(later.sent.length + later.digests.length, 0)
-    invocations = await readLarkInvocationLog(fakeLark.logPath)
-    assert.equal(invocations.length, 1, 'the current findings cycle is sent only once')
-
-    const replayAfter = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(replayAfter.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
-    assert.deepEqual(replayAfter.results.map(result => result.outcome), ['suppressed'])
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
-
-    // A fresh findings cycle buffered under the still-empty bucket is retracted
-    // when a pass with written delivery text produces run.completed.
-    await seeded.writeReview(5, 'findings')
-    const buffered = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(buffered.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
-    state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
-      ['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'rate-limit'],
-    ])
+    // A written delivery summary plus a pass produces the active delivery
+    // completion. Under rate limiting it waits with its own due time rather
+    // than being folded into a findings digest.
     await seeded.writeSummary()
     await seeded.writeReview(6, 'pass')
     const completed = await observer.observe(seeded.workspace, FEATURE)
     assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
     state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion]), [
-      ['run.completed', 'completed:review-6'],
-    ], 'the run.completed observation retracts the stale rate-limit findings snapshot')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1,
-      'no superseded findings snapshot reaches lark-cli under rate limiting')
+    assert.equal(state.pending.length, 1)
+    const held = state.pending[0]
+    assert.equal(held.eventKind, 'run.completed')
+    assert.equal(held.stateVersion, 'completed:review-6')
+    assert.equal(held.reason, 'rate-limit')
+    const dueAt = Date.parse(held.dueAt)
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
+      'the active delivery waits for its rate-limit window and no findings message goes out')
+
+    const due = await policy.tick({ now: dueAt + 1000 })
+    assert.equal(due.sent.length, 1, 'the active delivery leaves as its own message once the window is due')
+    assert.equal(due.digests.length, 0, 'no retired findings snapshot is folded into a digest')
+    let invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1)
+    const payload = JSON.parse(invocations[0].stdin)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the delivery is a two-line plain-text post, not a display card or a findings digest')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '', 'the delivery post has no title heading; it is not a progress digest')
+    assert.deepEqual(payload.zh_cn.content[0][0].text.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the delivery is exactly the delivered title line and the written summary line')
+    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 4|findings/iu,
+      'no retired findings snapshot or newer findings cycle reaches lark-cli')
+
+    const later = await policy.tick({ now: dueAt + 2 * 60_000 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1, 'the active delivery is sent only once')
+
+    const replayAfter = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(replayAfter.events.map(event => event.kind), ['run.completed'])
+    assert.deepEqual(replayAfter.results.map(result => result.outcome), ['suppressed'])
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+    assert.equal((await seeded.readNotifications()).pending.length, 0)
   } finally {
     await secondHost.close()
+  }
+})
+
+/* ------------------------------------------------------------------------- *
+ * notification-experience/05: saving quiet hours recalculates the running
+ * policy immediately, without waiting for the next scheduler tick.
+ * ------------------------------------------------------------------------- */
+
+test('saving quiet hours through the real controller command recalculates held deliveries and decisions at once', async () => {
+  const label = 'quiet-recalc-host'
+  const seeded = await seedSummaryTriggerHome(label)
+  const fakeLark = await installFakeLarkCli(label)
+  const controllerSessionId = `${label}-controller`
+  await writeFile(join(seeded.dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+  const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
+  const now = Date.now()
+  const local = quiet.quietHoursLocalTime(now, 'UTC')
+  const start = quiet.formatClockTime((local.minuteOfDay - 120 + 1440) % 1440)
+  const shorterEnd = quiet.formatClockTime((local.minuteOfDay + 60) % 1440)
+  const secondHost = await openRealHost({
+    bundle: true,
+    home: seeded.home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      quietHours:
+        enabled: true
+        start: ${JSON.stringify(start)}
+        end: ${JSON.stringify(shorterEnd)}
+        digestAt: ${JSON.stringify(shorterEnd)}
+        timeZone: UTC
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(fakeLark.scriptPath)}
+        profile: ''
+        chatAllowlist:
+          - ${CHAT}
+`,
+  })
+  let controllerHandle
+  try {
+    const policy = secondHost.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
+    assert.ok(policy, 'the real Host provides the running notification policy')
+    controllerHandle = await secondHost.ctx.agents.create({
+      sessionId: controllerSessionId,
+      meta: { cwd: seeded.home },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+
+    const decision = {
+      kind: 'run.needs-human',
+      workspace: seeded.workspace,
+      feature: FEATURE,
+      stateVersion: 'needs-human:hd-host-recalc@needs-decision#1',
+      itemKey: 'decision:hd-host-recalc',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-recalc',
+        version: 1,
+        source: 'needs-decision',
+        sourceKind: 'needs-decision',
+        task: `${FEATURE}/03-decide`,
+        title: 'Host recalc decision',
+        decide: 'Should the held decision leave as soon as quiet hours allow it?',
+        whyNow: 'The saved quiet-hours window was changed by the person.',
+        recommendation: 'Send the independent card immediately.',
+        howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      },
+    }
+    const delivery = (version, title, summary) => ({
+      kind: 'run.completed',
+      workspace: seeded.workspace,
+      feature: FEATURE,
+      stateVersion: version,
+      tickets: [],
+      review: { verdict: 'pass', cycle: 2 },
+      delivery: { title, summary },
+    })
+    const firstDelivery = delivery('completed:review-2', DELIVERY_TITLE, DELIVERY_SUMMARY)
+    const secondDelivery = delivery('completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    for (const event of [decision, firstDelivery, secondDelivery]) {
+      assert.equal((await policy.submit(event)).outcome, 'buffered', `${event.stateVersion} waits inside quiet hours`)
+    }
+    let state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.equal(state.pending.length, 3, 'the decision and both deliveries wait in pending')
+    assert.ok(state.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0, 'nothing is delivered while the window holds them')
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0)
+
+    // First save: a shorter window that still contains "now". The command
+    // itself moves every held entry to the newly computed end; no tick runs.
+    const moved = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: true,
+      start,
+      end: shorterEnd,
+    })
+    assert.equal(moved.ok, true, moved.text)
+    assert.equal(moved.value.action, 'quiet-hours-set')
+    assert.equal(moved.value.stored, true)
+    assert.equal(moved.value.digestAt, shorterEnd)
+    assert.deepEqual(moved.value.recalculated, { sent: 0, digests: 0, pending: 3 })
+    state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.equal(state.pending.length, 3, 'still inside the new window, nothing leaves yet')
+    const expectedEnd = new Date(quiet.nextDailyOccurrenceMs(now, shorterEnd, 'UTC')).toISOString()
+    assert.ok(state.pending.every(entry => entry.dueAt === expectedEnd),
+      'the running policy recalculated every held entry to the new end at once')
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0)
+
+    // Second save: turn quiet hours off. The running policy releases
+    // immediately: the decision as its own message and both deliveries as one
+    // merged plain-text summary, before any scheduler tick.
+    const disabled = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: false,
+      start: '22:00',
+      end: '08:00',
+    })
+    assert.equal(disabled.ok, true, disabled.text)
+    assert.equal(disabled.value.stored, true)
+    assert.deepEqual(disabled.value.recalculated, { sent: 2, digests: 0, pending: 0 })
+    const sends = (await readLarkInvocationLog(fakeLark.logPath)).filter(invocation => invocation.args.includes('--msg-type'))
+    assert.equal(sends.length, 2, 'exactly two messages reached lark-cli immediately after the save')
+    const decisionCall = sends.find(invocation => {
+      const payload = JSON.parse(invocation.stdin)
+      return payload?.zh_cn?.title === 'Host recalc decision'
+    })
+    assert.ok(decisionCall, 'the held written decision leaves as its own message with its written title')
+    assert.equal(hostFlagValue(decisionCall.args, '--msg-type'), 'post',
+      'without a ready card consumer the independent decision falls back to its four-line Markdown post')
+    const decisionBody = JSON.parse(decisionCall.stdin).zh_cn.content[0][0].text
+    assert.deepEqual(decisionBody.trimEnd().split('\n'), [
+      '**What you need to decide:** Should the held decision leave as soon as quiet hours allow it?',
+      '**Why this needs you now:** The saved quiet-hours window was changed by the person.',
+      '**My recommendation:** Send the independent card immediately.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the decision leaves as its own four-line message with its written title')
+    for (const forbidden of [DELIVERY_TITLE, '导出中心支持断点续传', 'Delivered: ']) {
+      assert.equal(JSON.stringify(decisionCall.stdin).includes(forbidden), false,
+        `the decision message carries no delivery content: ${forbidden}`)
+    }
+    const summary = (await readDeliveryInvocations(fakeLark.logPath))
+    assert.equal(summary.length, 1, 'both held deliveries leave as one merged plain-text summary')
+    const summaryPayload = JSON.parse(summary[0].stdin)
+    assert.equal(summaryPayload.schema, undefined, 'the delivery summary is plain text, never a card')
+    assert.equal(summaryPayload.zh_cn.title, '')
+    assert.equal(summaryPayload.zh_cn.content[0][0].text, [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(state.pending, [])
+    assert.equal(Object.keys(state.lastSent).length, 2,
+      'one dedupe slot for the merged deliveries and one for the independent decision')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-3',
+      'needs-human:hd-host-recalc@needs-decision#1',
+    ], 'every released state version is recorded as sent in the real Host state')
+    assert.equal(state.bucket[CHAT].tokens, 29, 'the merged summary spends one token; the decision spends none')
+
+    // Saving the same setting again touches nothing already sent.
+    const again = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: false,
+      start: '22:00',
+      end: '08:00',
+    })
+    assert.equal(again.ok, true, again.text)
+    assert.deepEqual(again.value.recalculated, { sent: 0, digests: 0, pending: 0 })
+    const sendsAfterRepeat = (await readLarkInvocationLog(fakeLark.logPath)).filter(invocation => invocation.args.includes('--msg-type'))
+    assert.equal(sendsAfterRepeat.length, 2, 'a repeated save never duplicates or reorders already-sent messages')
+    const stateAfterRepeat = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(stateAfterRepeat.pending, [])
+    assert.equal(stateAfterRepeat.bucket[CHAT].tokens, 29)
+    assert.deepEqual(stateAfterRepeat.lastSent, state.lastSent)
+  } finally {
+    await controllerHandle?.dispose()
+    await secondHost.close()
+  }
+})
+
+test('the card-routing lark-cli sender persists a delivered written decision card message id and snapshot across a restart', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-state-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const decision = (version, title) => ({
+      kind: 'run.needs-human',
+      workspace,
+      feature: FEATURE,
+      displayTitle: '登录改造',
+      stateVersion: `needs-human:hd-host-card@v${version}`,
+      itemKey: 'decision:hd-host-card',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-card',
+        version,
+        source: 'needs-decision',
+        task: '03-decide',
+        title,
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped because the write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply in the conversation if you want another option.',
+        options: [
+          { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+          { id: 'keep', label: 'Keep the scope', role: 'hold' },
+        ],
+        recommendedOptionId: 'widen',
+      },
+    })
+
+    const first = await runtime.sender.send(decision(1, 'Should the write scope be widened?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.ok(runtime.calls[0].card !== undefined, 'the ready consumer turns the written decision into an interactive card')
+    assert.equal(hostFlagValue(runtime.calls[0].argv, '--msg-type'), 'interactive')
+
+    const sentState = await runtime.store.read()
+    assert.equal(sentState.decisionCards.length, 1)
+    const stored = sentState.decisionCards[0]
+    assert.equal(stored.messageId, 'om_host_card_1', 'the provider message id from the interactive send receipt is persisted')
+    assert.equal(stored.actionId, Object.values(sentState.cardActions)[0].actionId)
+    assert.equal(stored.snapshot.decisionId, 'hd-host-card')
+    assert.equal(stored.snapshot.decisionVersion, 1)
+    assert.equal(stored.snapshot.stateVersion, 'needs-human:hd-host-card@v1')
+    assert.equal(stored.snapshot.workspace, workspace)
+    assert.equal(stored.snapshot.chatId, CHAT)
+    assert.equal(stored.snapshot.threadId, THREAD)
+    assert.equal(stored.snapshot.requirementName, '登录改造')
+    assert.equal(stored.snapshot.title, 'Should the write scope be widened?')
+    assert.deepEqual(stored.snapshot.options.map(option => [option.id, option.label, option.role]), [
+      ['widen', 'Widen this one scope', 'act'],
+      ['keep', 'Keep the scope', 'hold'],
+    ])
+    assert.equal(stored.snapshot.recommendedOptionId, 'widen')
+    assert.deepEqual(runtime.warnings, [])
+
+    // A fresh store over the same file reads the record back after a simulated restart.
+    const restarted = new modules.store.NotificationStore(runtime.file)
+    const reloaded = await restarted.read()
+    assert.deepEqual(reloaded.decisionCards, sentState.decisionCards)
+
+    // A newer version delivered as a new message appends its own record while
+    // the previous card and snapshot stay available by their own message id.
+    const second = await runtime.sender.send(decision(2, 'Should the write scope be widened now?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(second.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2)
+    const afterSecond = await restarted.read()
+    assert.deepEqual(afterSecond.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    const query = { workspace, feature: FEATURE, decisionId: 'hd-host-card', chatId: CHAT, threadId: THREAD }
+    assert.equal(modules.store.findLatestNotificationDecisionCard(afterSecond, query)?.snapshot.decisionVersion, 2)
+    const previous = modules.store.findPreviousNotificationDecisionCard(afterSecond, query)
+    assert.equal(previous?.messageId, 'om_host_card_1')
+    assert.deepEqual(previous?.snapshot, stored.snapshot, 'the previous card snapshot is unchanged by sending the newer version')
+    assert.equal(modules.store.isNotificationDecisionCardAnswered(afterSecond, previous), false,
+      'the old card is not marked answered by a new version')
+    assert.equal('answered' in afterSecond.decisionCards[0], false)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a substantively new written decision card invalidates the previous unanswered card through the real lark-cli patch updater, and a rejected patch only warns', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-invalidate-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const decision = (version, title) => ({
+      kind: 'run.needs-human',
+      workspace,
+      feature: FEATURE,
+      displayTitle: '登录改造',
+      stateVersion: `needs-human:hd-host-supersede@v${version}`,
+      itemKey: 'decision:hd-host-supersede',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-supersede',
+        version,
+        source: 'needs-decision',
+        task: '03-decide',
+        title,
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped because the write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply in the conversation if you want another option.',
+        options: [
+          { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+          { id: 'keep', label: 'Keep the scope', role: 'hold' },
+        ],
+        recommendedOptionId: 'widen',
+      },
+    })
+
+    // Version 1: the first delivered card has no previous card to invalidate.
+    const first = await runtime.sender.send(decision(1, 'Should the write scope be widened?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 0)
+    assert.deepEqual(runtime.warnings, [])
+
+    // Version 2 changes the question title (substantive): new card first, then
+    // the real updater patches the old message id to the button-less terminal card.
+    const second = await runtime.sender.send(decision(2, 'Should the write scope be widened now?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(second.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2, 'only the new card is a new message')
+    assert.equal(runtime.fakeLark.updates.length, 1, 'the old card is updated in place once')
+    const patch = runtime.fakeLark.updates[0]
+    assert.equal(patch.messageId, 'om_host_card_1', 'the patch targets the previous card message id')
+    assert.equal(patch.as, 'bot')
+    const patchFlag = patch.argv.indexOf('--message-id')
+    assert.ok(patchFlag > 0)
+    assert.equal(patch.argv[patchFlag + 1], 'om_host_card_1')
+    assert.deepEqual(patch.argv.slice(patchFlag + 2), ['--data', '-'])
+    assert.deepEqual(Object.keys(patch.body), ['content'], 'lark-cli patch receives the documented content envelope')
+    assert.deepEqual(
+      patch.card,
+      modules.card.renderSupersededHumanDecisionCard({
+        title: 'Should the write scope be widened?',
+        requirementName: '登录改造',
+        language: 'en',
+      }),
+    )
+    assert.equal(patch.card.header.template, 'grey')
+    const invalidatedText = JSON.stringify(patch.card)
+    assert.doesNotMatch(invalidatedText, /"button"|behaviors|callback|column_set|superagent-needs-human/u)
+    assert.match(invalidatedText, /no longer active/iu)
+    assert.match(invalidatedText, /登录改造/u)
+    assert.deepEqual(runtime.warnings, [])
+    // The new card itself is still the normal clickable decision card.
+    assert.equal(runtime.calls[1].card.header.template, 'blue')
+    assert.equal(runtime.calls[1].card.header.title.content, 'Should the write scope be widened now?')
+    assert.equal(runtime.calls[1].card.body.elements.some(element => element.tag === 'column_set'), true)
+    const afterSecond = await runtime.store.read()
+    assert.deepEqual(afterSecond.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    assert.equal(afterSecond.decisionCards[0].snapshot.title, 'Should the write scope be widened?')
+    assert.deepEqual(Object.values(afterSecond.lastSent), ['needs-human:hd-host-supersede@v2'])
+
+    // Version 3 changes the recommendation (substantive), but the provider refuses
+    // the patch for version 2's card: the new card stays sent and only a warning is logged.
+    runtime.fakeLark.updateFailure = { exitCode: 1, stderr: 'patch permission denied' }
+    const thirdEvent = decision(3, 'Should the write scope be widened now?')
+    thirdEvent.humanDecision.recommendedOptionId = 'keep'
+    const third = await runtime.sender.send(thirdEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(third.outcome, 'sent', 'the rejected old-card update never rolls back the delivered new card')
+    assert.equal(runtime.calls.length, 3, 'the new card is not re-sent and no replacement message is added')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates[1].messageId, 'om_host_card_2')
+    assert.equal(runtime.warnings.length, 1)
+    assert.match(runtime.warnings[0], /om_host_card_2/u)
+    assert.match(runtime.warnings[0], /patch permission denied|command-failed/u)
+    assert.match(runtime.warnings[0], /not re-sent/u)
+    const afterThird = await runtime.store.read()
+    assert.deepEqual(afterThird.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2', 'om_host_card_3'])
+    assert.deepEqual(Object.values(afterThird.lastSent), ['needs-human:hd-host-supersede@v3'])
+    assert.equal(runtime.calls.every(message => message.shortcut === '+messages-send' || message.shortcut === '+messages-reply'), true,
+      'invalidating an old card never recalls a message or sends a second replacement')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+/** One version of a written decision used by the clarification-refresh host tests. */
+function clarificationDecisionEvent(workspace, id, version, overrides = {}) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    displayTitle: '登录改造',
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      source: 'needs-decision',
+      task: '03-decide',
+      title: 'Should the write scope be widened?',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want another option.',
+      options: [
+        { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+        { id: 'keep', label: 'Keep the scope', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
+      ...overrides,
+    },
+  }
+}
+
+function hostCardButtons(card) {
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column =>
+      (column.elements ?? []).filter(button => button.tag === 'button')))
+}
+
+test('a clarification-only written decision version refreshes the original card through the real lark-cli patch updater without sending a new message', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-clarify-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const firstEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify', 1)
+    const first = await runtime.sender.send(firstEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 0)
+    const sentState = await runtime.store.read()
+    const originalRecord = sentState.decisionCards[0]
+    const originalActionId = originalRecord.actionId
+    const originalButtons = hostCardButtons(runtime.calls[0].card)
+    assert.equal(originalButtons.length, 2)
+    assert.equal(originalButtons.every(button => button.behaviors[0].value.actionId === originalActionId), true)
+    assert.deepEqual(runtime.warnings, [])
+
+    // An empty token bucket for the chat must not matter: a written decision
+    // stays on the independent needs-human path, never rate limited or digested.
+    await runtime.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: NOW }
+    })
+    const clarified = clarificationDecisionEvent(workspace, 'hd-host-clarify', 2, {
+      decide: 'Allow src/outside-scope.ts to be edited for this rerun?',
+      whyNow: 'The ticket stopped because the write scope needs one additional file.',
+      recommendation: 'Widen the write scope for this file and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want to discuss another option.',
+    })
+    const second = await runtime.policy.submit(clarified)
+    assert.equal(second.outcome, 'sent', 'the clarified version is delivered through the needs-human priority path')
+    assert.equal(second.sends.length, 1)
+    assert.equal(second.sends[0].outcome, 'sent')
+    assert.equal(runtime.calls.length, 1, 'refreshing the original card sends no new message through lark-cli')
+    assert.equal(runtime.fakeLark.updates.length, 1, 'exactly one in-place patch is issued')
+    const patch = runtime.fakeLark.updates[0]
+    assert.equal(patch.messageId, 'om_host_card_1', 'the patch targets the original provider message id')
+    assert.equal(patch.as, 'bot')
+    const patchFlag = patch.argv.indexOf('--message-id')
+    assert.ok(patchFlag > 0)
+    assert.equal(patch.argv[patchFlag + 1], 'om_host_card_1')
+    assert.deepEqual(patch.argv.slice(patchFlag + 2), ['--data', '-'])
+    assert.deepEqual(Object.keys(patch.body), ['content'], 'lark-cli patch receives the documented content envelope')
+    assert.equal(patch.card.header.template, 'blue', 'the refreshed original stays the active blue card')
+    assert.equal(patch.card.header.title.content, 'Should the write scope be widened?', 'the question title is unchanged')
+    assert.ok(JSON.stringify(patch.card.body).includes('The ticket stopped because the write scope needs one additional file.'),
+      'the refreshed body shows the clarified whyNow')
+    assert.equal(JSON.stringify(patch.card.body).includes('the write scope is too narrow'), false, 'the old prose is gone')
+    const refreshedButtons = hostCardButtons(patch.card)
+    assert.deepEqual(refreshedButtons.map(button => button.text.content), ['Widen this one scope (Recommended)', 'Keep the scope'])
+    assert.deepEqual(refreshedButtons.map(button => button.type), ['primary', 'default'])
+    assert.deepEqual(refreshedButtons.map(button => button.behaviors[0].value), originalButtons.map(button => button.behaviors[0].value),
+      'every refreshed option button keeps the original actionId and callback choice')
+    assert.deepEqual(runtime.warnings, [])
+
+    const refreshedState = await runtime.store.read()
+    assert.equal(refreshedState.decisionCards.length, 1, 'no new card record is appended')
+    assert.equal(refreshedState.decisionCards[0].messageId, 'om_host_card_1')
+    assert.equal(refreshedState.decisionCards[0].actionId, originalActionId)
+    assert.equal(refreshedState.decisionCards[0].snapshot.decisionVersion, 2)
+    assert.equal(refreshedState.decisionCards[0].snapshot.stateVersion, 'needs-human:hd-host-clarify@v2')
+    assert.equal(refreshedState.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.')
+    assert.equal(refreshedState.cardActions[originalActionId].detail.version, 2)
+    assert.deepEqual(Object.values(refreshedState.lastSent), ['needs-human:hd-host-clarify@v2'])
+    assert.deepEqual(refreshedState.pending, [], 'no summary, digest or coalescing entry is created')
+    assert.deepEqual(refreshedState.bucket[CHAT], { tokens: 0, updatedAt: NOW }, 'no token is spent on the refresh')
+
+    // Replaying the clarified version neither patches nor sends again.
+    assert.equal((await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 1)
+
+    // A later title change is substantive against the refreshed snapshot: it
+    // sends a new card and invalidates the original (now previous) card.
+    const thirdEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify', 3, {
+      title: 'Should the write scope be widened now?',
+    })
+    const third = await runtime.sender.send(thirdEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(third.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2, 'only the substantive new version is a new message')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates[1].messageId, 'om_host_card_1')
+    assert.equal(runtime.fakeLark.updates[1].card.header.template, 'grey')
+    assert.match(JSON.stringify(runtime.fakeLark.updates[1].card), /no longer active/iu)
+    assert.equal(runtime.calls[1].card.header.template, 'blue')
+    assert.equal(runtime.calls[1].card.header.title.content, 'Should the write scope be widened now?')
+    const afterThird = await runtime.store.read()
+    assert.deepEqual(afterThird.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    assert.equal(afterThird.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.',
+      'the refreshed snapshot stays with the original card')
+    assert.equal(afterThird.decisionCards[1].snapshot.title, 'Should the write scope be widened now?')
+    assert.deepEqual(runtime.warnings, [])
+    assert.equal(runtime.calls.every(message => message.shortcut === '+messages-send' || message.shortcut === '+messages-reply'), true,
+      'no recall or replacement message is ever sent')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a rejected in-place clarification patch only warns, sends no new card and leaves the version retryable', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-clarify-fail-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const firstEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify-fail', 1)
+    assert.equal((await runtime.sender.send(firstEvent, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    const before = await runtime.store.read()
+    const originalRecord = before.decisionCards[0]
+    const originalAction = before.cardActions[originalRecord.actionId]
+
+    runtime.fakeLark.updateFailure = { exitCode: 1, stderr: 'patch permission denied' }
+    const clarified = clarificationDecisionEvent(workspace, 'hd-host-clarify-fail', 2, {
+      whyNow: 'The ticket stopped because the write scope needs one additional file.',
+    })
+    const failed = await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(failed.outcome, 'failed', 'the version is not reported as delivered when the patch is rejected')
+    assert.equal(runtime.calls.length, 1, 'a rejected refresh never falls back to a new card or text message')
+    assert.equal(runtime.fakeLark.updates.length, 1)
+    assert.equal(runtime.fakeLark.updates[0].messageId, 'om_host_card_1')
+    assert.equal(runtime.warnings.length, 1)
+    assert.match(runtime.warnings[0], /om_host_card_1/u)
+    assert.match(runtime.warnings[0], /patch permission denied|command-failed/u)
+    assert.match(runtime.warnings[0], /No new card was sent and the old message was not recalled/u)
+    let state = await runtime.store.read()
+    assert.deepEqual(state.decisionCards, before.decisionCards, 'the snapshot still describes what the original card shows')
+    assert.deepEqual(state.cardActions[originalRecord.actionId], originalAction)
+    assert.deepEqual(Object.values(state.lastSent), ['needs-human:hd-host-clarify-fail@v1'])
+
+    // Restoring the provider lets the same unsent version refresh the same original card.
+    runtime.fakeLark.updateFailure = undefined
+    const retried = await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(retried.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1, 'even the successful retry sends no new message')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates.every(patch => patch.messageId === 'om_host_card_1'), true)
+    assert.equal(runtime.warnings.length, 1, 'the successful retry adds no warning')
+    state = await runtime.store.read()
+    assert.equal(state.decisionCards.length, 1)
+    assert.equal(state.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.')
+    assert.equal(state.cardActions[originalRecord.actionId].detail.version, 2)
+    assert.deepEqual(Object.values(state.lastSent), ['needs-human:hd-host-clarify-fail@v2'])
+    assert.equal((await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
   }
 })

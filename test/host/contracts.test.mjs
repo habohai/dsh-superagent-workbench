@@ -92,15 +92,18 @@ test('real Agent accepts injected context and enforces a scoped tool restriction
     'agent.inject lands the message in the next-step inbox',
   )
 
-  const release = parent.ctx.tools.restrict({ deny: [WORKSPACE_TOOL] })
+  // The generic DSH contract uses a native tool: the ordinary top-level role
+  // now hides every Superagent plugin tool independently of this restriction.
+  const restrictedTool = 'read'
+  const release = parent.ctx.tools.restrict({ deny: [restrictedTool] })
   assert.equal(
-    parent.ctx.tools.getAll(parent).some(entry => entry.name === WORKSPACE_TOOL),
+    parent.ctx.tools.getAll(parent).some(entry => entry.name === restrictedTool),
     false,
     'deny removes the tool from this Agent scope',
   )
   release()
   assert.equal(
-    parent.ctx.tools.getAll(parent).some(entry => entry.name === WORKSPACE_TOOL),
+    parent.ctx.tools.getAll(parent).some(entry => entry.name === restrictedTool),
     true,
     'disposing the restriction restores the inherited tool',
   )

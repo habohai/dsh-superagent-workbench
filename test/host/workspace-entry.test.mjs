@@ -9,6 +9,7 @@ import {
   callPanel,
   callPanelGateway,
   callTool,
+  callToolDirect,
   createGitRepo,
   createWorkbenchWorkspace,
   runGit,
@@ -466,10 +467,9 @@ test('enter binds an unowned existing Workspace, requires human takeover, and ke
   record = listed.value.workspaces.find(row => row.root === canonicalOne)
   assert.equal(record.planningSessionId, 'entry-enter-a', 'silent replacement is refused')
 
-  const toolTakeover = await callTool(ctx, sessionB, TOOL, { action: 'enter', path: one, takeover: true })
+  const toolTakeover = await callToolDirect(ctx, sessionB, TOOL, { action: 'enter', path: one, takeover: true })
   assert.equal(toolTakeover.isError, true, 'the Agent tool cannot supply takeover')
-  assert.match(toolTakeover.text, /user-action-required/i)
-  assert.match(toolTakeover.text, /panel/i)
+  assert.match(toolTakeover.text, /ordinary unbound Session/i)
   const toolDefinition = ctx.tools.getAll().find(entry => entry.name === TOOL)
   assert.equal(toolDefinition?.parameters?.properties?.takeover, undefined)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
@@ -1034,8 +1034,7 @@ test('reuse returns the reuse / new choice, unbinds the old Domain Lead only on 
   assert.equal(choice.result.value.binding.status, 'choice-required')
   assert.equal(choice.result.value.binding.planningSessionId, firstLeadId)
   assert.deepEqual(choice.result.value.binding.choices, ['reuse', 'new'])
-  assert.match(choice.text, /binding: "reuse"/)
-  assert.match(choice.text, /binding: "new"/)
+  assert.match(choice.text, /choice-required/u)
   let listed = await callPanel(ctx, reuseCaller, { action: 'list' })
   assert.equal(
     listed.value.workspaces.find(row => row.root === root).planningSessionId,

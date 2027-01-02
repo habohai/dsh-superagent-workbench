@@ -534,6 +534,10 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   const intruder = await newAgent('stop-intruder', join(workspace, '..'), provider)
   const taken = await callPanel(ctx, intruder, { action: 'enter', path: workspace, takeover: true })
   assert.equal(taken.ok, true, taken.text)
+  // A real Domain Lead no longer sees the run tool; lend the intruder the
+  // test-orchestrator role so this case still exercises the stop authority
+  // check rather than the top-level role boundary.
+  await provisionTestOrchestrator(intruder, 'stop-intruder-other')
   const refused = await callTool(ctx, intruder, RUN_TOOL, {
     action: 'stop',
     feature: 'demo',
@@ -546,6 +550,7 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   // Restore the original bound Domain Lead for the remainder of the run.
   const restored = await callPanel(ctx, agent, { action: 'enter', path: workspace, takeover: true })
   assert.equal(restored.ok, true, restored.text)
+  await provisionTestOrchestrator(agent, 'stop-lead-other')
 
   // Run authorization converged on the Portfolio Controller, so the Workspace
   // Domain Lead is no longer the orchestrator's ancestor: its hard stop

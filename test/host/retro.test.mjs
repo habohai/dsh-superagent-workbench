@@ -245,7 +245,7 @@ test('superagent_retro refuses a Session that is not the bound Domain Lead', asy
   await waitIdle(outsider)
   const denied = await callTool(ctx, outsider, RETRO_TOOL, { action: 'read' })
   assert.equal(denied.isError, true)
-  assert.match(denied.text, /not-main-session|Domain Lead/u)
+  assert.match(denied.text, /ordinary unbound Session/u)
 
   const workerSkill = await ctx.skills.get('workspace-retro')
   assert.equal(workerSkill?.invocation.userInvocable, true)

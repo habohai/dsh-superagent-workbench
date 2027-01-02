@@ -297,7 +297,8 @@ test('the controller can read the repair ledger read-only and still cannot settl
   // through superagent_portfolio, and the controller still cannot settle.
   const denied = await callTool(ctx, agent, PORTFOLIO_TOOL, { action: 'repair_requests', workspace })
   assert.equal(denied.isError, true, denied.text)
-  assert.match(denied.text, /Only the Portfolio Controller Session may read the repair-request ledger/u)
+  assert.match(denied.text, /Workspace Domain Lead/u)
+  assert.match(denied.text, /Portfolio Controller/u)
 
   const controllerSettle = await callTool(ctx, controller, REPAIR_TOOL, {
     action: 'settle',

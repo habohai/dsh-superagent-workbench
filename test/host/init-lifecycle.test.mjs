@@ -274,8 +274,17 @@ test('imported and discovered Workspaces are not auto-prompt eligible while plug
 
 test('the Agent workspace create tool binds a new Domain Lead and leaves initialization to that Session', async () => {
   const base = await freshDir('init-agent-create')
+  const ownerPath = join(base, 'owner-workspace')
+  await createWorkbenchWorkspace(ownerPath, { title: 'Owner Workspace' })
+  const ownerRoot = await realpath(ownerPath)
   const workspace = join(base, 'created-in-tool')
   const agent = await newAgent('init-agent-create-main', base)
+  // Only a bound Domain Lead still sees the Agent workspace tool. Bind the
+  // caller to an unrelated Workspace so it can create this one; creating it
+  // must not rebind the caller and must mint a fresh Domain Lead.
+  const entered = await callPanel(ctx, agent, { action: 'enter', path: ownerRoot })
+  assert.equal(entered.ok, true, entered.text)
+  await waitIdle(agent)
   const questions = []
   const off = ctx.on('user-questions/request', async (request) => {
     questions.push(request)
@@ -293,7 +302,7 @@ test('the Agent workspace create tool binds a new Domain Lead and leaves initial
     assert.equal(questions.length, 0, 'the create caller is not the Domain Lead, so it asks no initialization question')
 
     const root = await realpath(workspace)
-    assert.equal(ctx.workingDirectory.get(agent.session), base, 'the create caller keeps its cwd')
+    assert.equal(ctx.workingDirectory.get(agent.session), ownerRoot, 'the create caller keeps its cwd')
     const leadId = created.result.value.workspace.planningSessionId
     assert.ok(leadId)
     assert.notEqual(leadId, 'init-agent-create-main')
@@ -452,6 +461,13 @@ test('panel initialization creates or reuses the bound Domain Lead and sends the
     const mainAgent = ctx.agents.get(first.value.planningSessionId)
     assert.ok(mainAgent, 'the created Domain Lead is live')
     assert.equal(ctx.workingDirectory.get(mainAgent.session), root, 'the created Domain Lead starts in the Workspace')
+    const createdPluginTools = ctx.tools.getAll(mainAgent)
+      .map(tool => tool.name)
+      .filter(name => name.startsWith('superagent_'))
+    assert.equal(createdPluginTools.length, 16, 'panel initialization applies the Domain Lead tool policy to its new Session')
+    for (const hidden of ['superagent_portfolio', 'superagent_run', 'superagent_worker']) {
+      assert.equal(createdPluginTools.includes(hidden), false, `the new Domain Lead does not see ${hidden}`)
+    }
     const briefInjected = mainAgent.session.snapshotEvents().some(event => (
       event.type === 'agent/inbox/spliced'
       && event.data.inserted.some(message => (

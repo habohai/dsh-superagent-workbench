@@ -8,6 +8,7 @@ import {
   ControllerFeishuBindingError,
   ControllerFeishuBindingStore,
   createControllerFeishuBindingManagement,
+  createControllerFeishuBindingOwnerSettings,
   createControllerFeishuConversationDirectory,
   discoverControllerFeishuP2pCandidates,
   initializeControllerFeishuBinding,
@@ -779,6 +780,114 @@ test('binding management reports lark-cli failures readably and never changes th
       (error: unknown) => error instanceof ControllerFeishuBindingError && error.code === 'invalid-request',
     )
     assert.equal(await readFile(file, 'utf8'), before)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('owner-settings binding path needs no caller Session, refuses bind without a controller and keeps the command gate intact', async () => {
+  const { root, file } = await tempFile()
+  try {
+    const store = new ControllerFeishuBindingStore(file)
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const before = await readFile(file, 'utf8')
+    const subprocess = discoverySubprocess([p2pChat(CHAT)])
+
+    // No caller Session: the owner-settings path still reads the persisted
+    // binding and the dedicated-bot owner p2p candidates for the current role.
+    const owner = createControllerFeishuBindingOwnerSettings({
+      store,
+      profile: PROFILE,
+      controllerSessionId: 'controller-1',
+      command: 'lark-cli-test',
+      now: () => NOW,
+      subprocess,
+    })
+    const status = await owner.status()
+    assert.equal(status.action, 'controller-feishu-binding-status')
+    assert.equal(status.bound, true)
+    assert.equal(status.state, 'bound')
+    assert.equal(status.binding?.chatId, CHAT)
+    assert.equal(status.controllerAvailable, true)
+    assert.equal(status.controllerSessionId, 'controller-1')
+    assert.deepEqual(status.candidates, [{ chatId: CHAT, name: 'Dedicated bot' }])
+
+    // A new owner-settings instance (restart) rebinds / unbinds the same file.
+    const restarted = createControllerFeishuBindingOwnerSettings({
+      store: new ControllerFeishuBindingStore(file),
+      profile: PROFILE,
+      controllerSessionId: 'controller-1',
+      command: 'lark-cli-test',
+      now: () => NOW,
+      subprocess: discoverySubprocess([p2pChat(CHAT)]),
+    })
+    const rebound = await restarted.bind({ chatId: CHAT })
+    assert.equal(rebound.binding.chatId, CHAT)
+    assert.equal(rebound.binding.source, 'manual')
+    const unbound = await restarted.unbind()
+    assert.equal(unbound.state, 'unbound')
+    assert.equal((await new ControllerFeishuBindingStore(file).read())?.status, 'unbound')
+
+    // Without a current controller: status stays readable, bind is refused
+    // before any discovery or write, unbind still writes explicit unbound.
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const boundBefore = await readFile(file, 'utf8')
+    const noControllerSubprocess = discoverySubprocess([p2pChat(CHAT)])
+    const noController = createControllerFeishuBindingOwnerSettings({
+      store,
+      profile: PROFILE,
+      controllerSessionId: async () => undefined,
+      command: 'lark-cli-test',
+      now: () => NOW,
+      subprocess: noControllerSubprocess,
+    })
+    const readable = await noController.status()
+    assert.equal(readable.controllerAvailable, false)
+    assert.equal(readable.controllerSessionId, undefined)
+    assert.equal(readable.state, 'bound')
+    assert.equal(readable.binding?.chatId, CHAT)
+    assert.match(readable.message, /No current Portfolio Controller is recorded/)
+    const spawnsBefore = noControllerSubprocess.spawns.length
+    await assert.rejects(
+      () => noController.bind({ chatId: CHAT }),
+      isBindingError('no-current-controller'),
+    )
+    assert.equal(noControllerSubprocess.spawns.length, spawnsBefore,
+      'owner bind without a controller spawns no discovery')
+    assert.equal(await readFile(file, 'utf8'), boundBefore,
+      'owner bind without a controller leaves the binding unchanged')
+    const explicitUnbound = await noController.unbind()
+    assert.equal(explicitUnbound.state, 'unbound')
+    assert.equal((await new ControllerFeishuBindingStore(file).read())?.status, 'unbound')
+
+    // The existing controller-session command path is unchanged: a
+    // non-controller Session and a subagent claim are still refused, and no
+    // durable controller Session is still not-main-session (not the new code).
+    await store.bind({ chatId: CHAT, profile: PROFILE, botOpenId: BOT, source: 'manual', now: NOW })
+    const commandSubprocess = discoverySubprocess([p2pChat(CHAT)])
+    const command = bindingManager(store, commandSubprocess)
+    await assert.rejects(() => command.status({ sessionId: 'domain-lead-1' }), isBindingError('not-main-session'))
+    await assert.rejects(
+      () => command.bind({ sessionId: 'controller-1', chatId: CHAT, callerOrigin: 'subagent' }),
+      isBindingError('not-human-source'),
+    )
+    const commandNoController = bindingManager(store, commandSubprocess, { controllerSessionId: '' })
+    await assert.rejects(
+      () => commandNoController.status({ sessionId: 'controller-1' }),
+      isBindingError('not-main-session'),
+    )
+    await assert.rejects(
+      () => commandNoController.bind({ sessionId: 'controller-1', chatId: CHAT }),
+      isBindingError('not-main-session'),
+    )
+    assert.equal(commandSubprocess.spawns.length, 0, 'refused command Sessions still spawn no discovery')
+    assert.equal(await readFile(file, 'utf8'), boundBefore,
+      'refused command calls leave the binding unchanged')
+
+    // The command path's payload shape gained no owner-only field.
+    const commandStatus = await command.status({ sessionId: 'controller-1' })
+    assert.equal('controllerAvailable' in commandStatus, false)
+    assert.equal('controllerSessionId' in commandStatus, false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

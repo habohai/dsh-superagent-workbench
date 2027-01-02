@@ -21,6 +21,8 @@ import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
+import { SettingsPage } from './settings-page.js'
+import { SuperagentIcon } from './superagent-icon.js'
 import {
   createEnvironmentRepositoriesRow,
   ENVIRONMENT_REPOSITORIES_ORDER,
@@ -44,30 +46,31 @@ export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'r
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'
 
-/** Icon shared by the guide entry and the tab chip. */
-function SuperagentIcon({ size = 16 }: { size?: number }): ReactNode {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      style={{ display: 'block', flex: 'none' }}
-    >
-      <rect x="2" y="2" width="20" height="20" rx="5" fill="var(--dsw-alias-bg-layer-3)" />
-      <circle cx="8" cy="8" r="2.4" fill="var(--dsw-alias-label-primary)" />
-      <circle cx="16" cy="8" r="2.4" fill="var(--dsw-alias-label-primary)" />
-      <circle cx="12" cy="16" r="2.4" fill="var(--dsw-alias-label-primary)" />
-      <path
-        d="M9.6 9.9 10.9 13M14.4 9.9 13.1 13M10.4 8h3.2"
-        stroke="var(--dsw-alias-label-primary)"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
+/** Settings section id; the navigation icon registers under the same id. */
+export const SETTINGS_SECTION_ID = 'superagent'
+
+/**
+ * Settings navigation order.  The installed DSH runtime ships account (-10),
+ * general (0), models (10), agent presets (20) and remote connection (25),
+ * while the installed community plugins use 200 (Jenkins) and 210 (feature
+ * workbench); 300 places Superagent after every existing entry.
+ */
+export const SETTINGS_SECTION_ORDER = 300
+
+/**
+ * Settings navigation label.  `Superagent` is the product name in both
+ * locales, so it is read from the client dictionary's English baseline
+ * `tab.title` entry rather than from the localized workbench tab title
+ * (`工作台` in Chinese).  The page copy inside the section follows the active
+ * locale through the `settings.*` keys.
+ * @returns the section label shown in the Settings navigation.
+ */
+export function settingsSectionLabel(): string {
+  return messages.en['tab.title']
 }
+
+/** Re-export the shared node logo for consumers and tests. */
+export { SuperagentIcon } from './superagent-icon.js'
 
 /** Tab chip content. */
 function TabTitle({ t }: { t?: Translator } = {}): ReactNode {
@@ -129,6 +132,55 @@ function registerPanel(
   }
   return () => {
     for (const dispose of disposers.reverse()) dispose()
+  }
+}
+
+/**
+ * Register the Superagent Settings section and its dedicated node logo.
+ *
+ * Both entries use the native DSH `settings.section` / `settings.section.icon`
+ * slots and the same id, so the Settings navigation shows the Superagent node
+ * logo instead of the shell's generic configuration glyph.  The section body
+ * is the Settings page from superagent-settings/03 rendered with this
+ * plugin's `superagent-workbench` locale namespace, so its copy follows the
+ * active DSH locale.  Registration waits for the optional Settings slots via
+ * `ctx.slots.inject`; when the installed Host has no Settings surface the
+ * workbench tab and every other registration keep working unchanged.
+ * @param ctx - client plugin context.
+ * @returns disposer that removes both the section and its icon.
+ */
+function registerSettingsSection(ctx: ClientContext): () => void {
+  const disposers: Array<() => void> = []
+  try {
+    disposers.push(ctx.slots.inject('settings.section', () =>
+      ctx.slots.register({
+        name: 'settings.section',
+        id: SETTINGS_SECTION_ID,
+        order: SETTINGS_SECTION_ORDER,
+        label: settingsSectionLabel,
+        locale: LOCALE_NAMESPACE,
+      }, SettingsPage)))
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] Settings 分区槽位注册失败：', error)
+  }
+  try {
+    disposers.push(ctx.slots.inject('settings.section.icon', () =>
+      ctx.slots.register({
+        name: 'settings.section.icon',
+        id: SETTINGS_SECTION_ID,
+        locale: LOCALE_NAMESPACE,
+      }, SuperagentIcon)))
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] Settings 分区图标槽位注册失败：', error)
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The plugin is going away; a failing disposer must not mask the rest.
+      }
+    }
   }
 }
 
@@ -417,7 +469,9 @@ export function apply(ctx: ClientContext): void {
     const disposeEnvironmentRows = registerEnvironmentRows(ctx, readTransport)
     const disposeRunActivity = registerRunActivitySection(ctx, readTransport, stopRun, t)
     const disposeComposerBlocks = registerInternalSessionComposerBlocks(ctx, t)
+    const disposeSettingsSection = registerSettingsSection(ctx)
     return () => {
+      disposeSettingsSection()
       disposeComposerBlocks()
       disposeRunActivity()
       disposeEnvironmentRows()

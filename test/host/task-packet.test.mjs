@@ -934,7 +934,7 @@ test('only the bound Domain Lead can validate a Task Packet; Workers and other S
   for (const actor of [worker, other]) {
     const rejected = await callPacket(actor, packetArgs())
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|Domain Lead/i)
+    assert.match(rejected.text, /Worker|subagent|ordinary unbound Session|Domain Lead/i)
   }
   assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
   assert.equal((await readTask(mainAgent, 'demo', 'demo/01')).execution, 'pending')

@@ -21,6 +21,8 @@ import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import type { RepairRequestPlanningSignal } from './planning-wakeup.js'
 import { REPAIR_REQUEST_STATUSES, RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import { HUMAN_DECISION_OPTION_ROLES } from './human-decisions.js'
+import type { HumanDecisionOption } from './human-decisions.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import { runPlanParameters } from './workspace-run-tools.js'
 import { notifyBatchAdvanced } from './notification-observer.js'
@@ -250,6 +252,20 @@ const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
         whyNow: { type: 'string', required: true },
         recommendation: { type: 'string', required: true },
         howToReply: { type: 'string', required: true },
+        options: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', required: true },
+              label: { type: 'string', required: true },
+              role: { type: 'string', required: true },
+              consequence: { type: 'string' },
+            },
+          },
+        },
+        recommendedOptionId: { type: 'string' },
         version: { type: 'number', required: true },
       },
     },
@@ -480,7 +496,14 @@ export const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
   + 'human explicitly approves it. For a major request also pass humanTitle, humanDecide, humanWhyNow, '
   + 'humanRecommendation and humanHowToReply: the written plain-language title plus the four lines that become the '
   + 'single human notification of that open request (never a directory, ticket id, Worker, UUID, raw error or tool '
-  + 'name). Omitting them records the request without notifying anyone; a routine request never notifies. Settling '
+  + 'name). Write humanTitle as the direct question the person must decide: it is the decision card title. When the '
+  + 'decision needs clickable choices, also pass 2–3 concrete options (each with a stable id, a short label, a role '
+  + 'of act / decline / hold used at most once, and an optional one-sentence consequence) plus one '
+  + 'recommendedOptionId naming one of them; they share the same validation as written decisions and are stored '
+  + 'beside the title and four lines, never rendered as technical fields in the message. Omitting options keeps '
+  + 'the legacy four-line contract working and the card layer degrades to a read-only card without choices. '
+  + 'Omitting the whole block records the request without notifying anyone; a routine request never notifies and '
+  + 'never carries options. Settling '
   + 'the request stops the notification, and a card click is only a conversation reply, never an approval. The '
   + 'controller may create open only; accepted / rejected / stale belong to the owning Workspace Domain Lead. It '
   + 'writes repair-requests.json and never edits a ticket, file or code.'
@@ -495,7 +518,11 @@ export const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
   + '同键再来会刷新现有 open 请求而不是新增条目。routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，'
   + '且在人类明确批准前绝不进入任何执行队列。major 请求还要传 humanTitle、humanDecide、humanWhyNow、'
   + 'humanRecommendation 与 humanHowToReply：这组人话标题 + 四行就是该 open 请求唯一一条人类通知的全部内容'
-  + '（绝不出现目录名、票号、Worker、UUID、报错原文或工具名）。不写这组字段仍会记台账，但不会通知任何人；'
+  + '（绝不出现目录名、票号、Worker、UUID、报错原文或工具名）。humanTitle 直接写要人决定的问题，它是决策卡标题；'
+  + '如需可点击的决策卡，再传 2–3 个具体选项 options（每项含稳定 id、短 label、角色 role 为 act / decline / hold 且'
+  + '同一 role 最多一次，可选一句 consequence）与一个推荐项（命中其中某项的 recommendedOptionId）；它们沿用书面决定同一套'
+  + '校验，与标题、四行一起保存，不会把 id、role 这类技术字段写进人话正文。不传 options 时旧四行契约照常可用、'
+  + '旧调用不失败，卡片层按无选项的只读卡降级；routine 请求永远不通知，也不带选项。不写这组字段仍会记台账，但不会通知任何人；'
   + 'routine 请求永远不通知。请求结算或关闭后不再通知；卡片按钮只是对话回复，绝不等于批准。总控只能创建 open；'
   + 'accepted / rejected / stale 只能由所属 Workspace 的领域主责写。它写 repair-requests.json，绝不改票、改文件或改代码。'
 
@@ -535,12 +562,16 @@ function humanTextProvided(args: {
   humanWhyNow?: string
   humanRecommendation?: string
   humanHowToReply?: string
+  options?: readonly HumanDecisionOption[]
+  recommendedOptionId?: string
 }): boolean {
   return args.humanTitle !== undefined
     || args.humanDecide !== undefined
     || args.humanWhyNow !== undefined
     || args.humanRecommendation !== undefined
     || args.humanHowToReply !== undefined
+    || args.options !== undefined
+    || args.recommendedOptionId !== undefined
 }
 
 /**
@@ -650,8 +681,8 @@ export function registerPortfolioControllerTools(
       humanTitle: {
         type: 'string',
         description: localizeHostText(ctx,
-          'Plain-language title of the human notification for a major repair request (required together with the four human lines). It is the message heading, so never put a directory, ticket id, Worker, UUID, raw error or tool name in it.',
-          'major 修复请求的人类通知标题（与四行一起必填）。它会是消息标题，所以绝不要写目录名、票号、Worker、UUID、报错原文或工具名。',
+          'Plain-language title of the human notification for a major repair request, written directly as the question the person must decide (required together with the four human lines). It is the decision card title and the message heading, so never put a directory, ticket id, Worker, UUID, raw error or tool name in it.',
+          'major 修复请求的人类通知标题，直接写要人决定的问题（与四行一起必填）。它是决策卡标题，也是消息标题，所以绝不要写目录名、票号、Worker、UUID、报错原文或工具名。',
         ),
       },
       humanDecide: {
@@ -680,6 +711,30 @@ export function registerPortfolioControllerTools(
         description: localizeHostText(ctx,
           'Line 4 of the human notification: how the person can reply, at most three options.',
           '人类通知第 4 行：你可以怎么回，最多三个选项。',
+        ),
+      },
+      options: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string', required: true },
+            label: { type: 'string', required: true },
+            role: { type: 'string', required: true, enum: HUMAN_DECISION_OPTION_ROLES },
+            consequence: { type: 'string' },
+          },
+        },
+        description: localizeHostText(ctx,
+          'Optional structured choices for a major repair request that should get a clickable decision card: 2–3 concrete options, each with a stable id (at most 64 characters), a short label (at most 40), a role of act / decline / hold (each role at most once) and an optional one-sentence consequence (at most 200). Pass together with humanTitle and the four lines; validated by the same shared rules as written decisions. Omit to keep the legacy four-line contract, which still notifies and degrades to a read-only card without choices. Routine requests never carry options.',
+          'major 修复请求的可选结构化选项，用于可点击的决策卡：2–3 个具体选项，每项含稳定 id（≤64 字）、短标签 label（≤40 字）、角色 role 为 act / decline / hold（每个 role 最多一次）以及可选的一句后果 consequence（≤200 字）。需与 humanTitle 及四行一起传，沿用书面决定同一套共享校验。省略时保持旧四行契约：照常通知，卡片层按无选项的只读卡降级。routine 请求不带选项。',
+        ),
+      },
+      recommendedOptionId: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Optional stable id of the recommended option among options for a major repair request; it must name one of options, and options must be provided with it.',
+          'major 修复请求推荐项的稳定 id，必须是 options 中的一项；给出时 options 也必须同时提供。',
         ),
       },
       evidence: {
@@ -867,6 +922,10 @@ export function registerPortfolioControllerTools(
                   whyNow: args.humanWhyNow,
                   recommendation: args.humanRecommendation,
                   howToReply: args.humanHowToReply,
+                  ...(args.options === undefined ? {} : { options: args.options }),
+                  ...(args.recommendedOptionId === undefined
+                    ? {}
+                    : { recommendedOptionId: args.recommendedOptionId }),
                 },
               }
             : {}),

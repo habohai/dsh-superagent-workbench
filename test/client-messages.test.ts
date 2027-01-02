@@ -350,40 +350,27 @@ test('the cannot-archive group and Go handle copy is localized in zh and en', ()
   assert.match(en['schedulability.unreviewed.hint'], /overall review/)
 })
 
-test('the controller Feishu channel binding entry and all of its states are localized in zh and en', () => {
+test('the old controller-panel quiet-hours and Feishu binding copy is removed from both dictionaries', () => {
+  const legacyPrefixes = ['quietHours.', 'feishuBinding.'] as const
+  for (const key of Object.keys(en)) {
+    for (const prefix of legacyPrefixes) {
+      assert.equal(key.startsWith(prefix), false, `en no longer carries the old panel key ${key}`)
+    }
+  }
+  for (const key of Object.keys(zh)) {
+    for (const prefix of legacyPrefixes) {
+      assert.equal(key.startsWith(prefix), false, `zh no longer carries the old panel key ${key}`)
+    }
+  }
+  // The Settings page is the only visible editor and keeps its own settings.* copy.
+  for (const key of ['settings.feishu.title', 'settings.quietHours.title'] as const) {
+    assert.ok(key in en, `en keeps ${key}`)
+    assert.ok(key in zh, `zh keeps ${key}`)
+  }
+})
+
+test('the response-validation errors for the legacy controller Feishu binding commands stay localized in zh and en', () => {
   const keys = [
-    'feishuBinding.title',
-    'feishuBinding.hint',
-    'feishuBinding.loading',
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.reload',
-    'feishuBinding.reloading',
-    'feishuBinding.current',
-    'feishuBinding.boundChat',
-    'feishuBinding.boundProfile',
-    'feishuBinding.boundAt',
-    'feishuBinding.source.initial',
-    'feishuBinding.source.manual',
-    'feishuBinding.unbound',
-    'feishuBinding.state.unset',
-    'feishuBinding.state.unbound',
-    'feishuBinding.state.unusable',
-    'feishuBinding.reason',
-    'feishuBinding.candidates',
-    'feishuBinding.candidatesHint',
-    'feishuBinding.candidateAria',
-    'feishuBinding.candidatesError',
-    'feishuBinding.noCandidates',
-    'feishuBinding.currentMark',
-    'feishuBinding.bind',
-    'feishuBinding.rebind',
-    'feishuBinding.unbind',
-    'feishuBinding.binding',
-    'feishuBinding.unbinding',
-    'feishuBinding.boundNotice',
-    'feishuBinding.reboundNotice',
-    'feishuBinding.unboundNotice',
     'error.unexpectedControllerFeishuBindingStatus',
     'error.unexpectedControllerFeishuBindingBind',
     'error.unexpectedControllerFeishuBindingUnbind',
@@ -393,79 +380,298 @@ test('the controller Feishu channel binding entry and all of its states are loca
     assert.ok(key in zh, `zh has ${key}`)
     assert.notEqual(en[key], '', `en ${key} is not empty`)
     assert.notEqual(zh[key], '', `zh ${key} is not empty`)
-  }
-  for (const key of [
-    'feishuBinding.title',
-    'feishuBinding.hint',
-    'feishuBinding.loading',
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.current',
-    'feishuBinding.unbound',
-    'feishuBinding.candidates',
-    'feishuBinding.candidatesError',
-    'feishuBinding.noCandidates',
-    'feishuBinding.bind',
-    'feishuBinding.rebind',
-    'feishuBinding.unbind',
-    'feishuBinding.boundNotice',
-    'feishuBinding.reboundNotice',
-    'feishuBinding.unboundNotice',
-    'error.unexpectedControllerFeishuBindingStatus',
-  ] as const) {
     assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
   }
+  assert.equal(
+    en['error.unexpectedControllerFeishuBindingStatus'],
+    'Unexpected response from the controller Feishu binding status operation.',
+  )
+  assert.equal(
+    en['error.unexpectedControllerFeishuBindingBind'],
+    'Unexpected response from the controller Feishu binding bind operation.',
+  )
+  assert.equal(
+    en['error.unexpectedControllerFeishuBindingUnbind'],
+    'Unexpected response from the controller Feishu binding unbind operation.',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingStatus'],
+    '飞书通道绑定状态读取返回了无法识别的结果。',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingBind'],
+    '飞书通道绑定操作返回了无法识别的结果。',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingUnbind'],
+    '飞书通道解绑操作返回了无法识别的结果。',
+  )
+  assert.equal(
+    createTranslator(en)('error.unexpectedControllerFeishuBindingBind'),
+    'Unexpected response from the controller Feishu binding bind operation.',
+  )
+  assert.equal(
+    createTranslator(zh)('error.unexpectedControllerFeishuBindingUnbind'),
+    '飞书通道解绑操作返回了无法识别的结果。',
+  )
+})
 
-  // The title is exactly the requested 「飞书通道」 entry, not a notification label.
-  assert.equal(zh['feishuBinding.title'], '飞书通道')
-  assert.equal(en['feishuBinding.title'], 'Feishu channel')
-  // The three actions and the unbound state use the acceptance vocabulary.
-  assert.equal(zh['feishuBinding.unbound'], '未绑定')
-  assert.equal(en['feishuBinding.unbound'], 'Not bound')
-  assert.equal(zh['feishuBinding.bind'], '绑定')
-  assert.equal(zh['feishuBinding.rebind'], '重新绑定')
-  assert.equal(zh['feishuBinding.unbind'], '解绑')
-  assert.equal(en['feishuBinding.bind'], 'Bind')
-  assert.equal(en['feishuBinding.rebind'], 'Rebind')
-  assert.equal(en['feishuBinding.unbind'], 'Unbind')
-
-  // Read / writer failure copy is readable in both languages.
-  assert.match(zh['feishuBinding.readError'], /读取飞书通道绑定失败/)
-  assert.match(en['feishuBinding.readError'], /Could not read the Feishu channel binding/)
-  assert.match(zh['feishuBinding.writeError'], /修改飞书通道绑定失败/)
-  assert.match(en['feishuBinding.writeError'], /Could not change the Feishu channel binding/)
-  assert.match(zh['feishuBinding.candidatesError'], /专用机器人私聊候选失败/)
-  assert.match(en['feishuBinding.candidatesError'], /dedicated bot p2p chats/)
-  assert.match(zh['feishuBinding.noCandidates'], /私聊候选/)
-  assert.match(en['feishuBinding.noCandidates'], /No dedicated-bot p2p chat/)
-
-  // Every message that embeds a Host value carries the matching placeholder.
-  for (const key of [
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.candidatesError',
-    'feishuBinding.reason',
-  ] as const) {
+test('the Superagent Settings page, its three groups, and its loading / unavailable / error states are localized in zh and en', () => {
+  const keys = [
+    'settings.title',
+    'settings.hint',
+    'settings.loading',
+    'settings.reload',
+    'settings.unavailable',
+    'settings.loadError',
+    'settings.refreshError',
+    'settings.refreshUnavailable',
+    'settings.httpError',
+    'settings.invalidResponse',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+  assert.equal(zh['settings.title'], 'Superagent 设置')
+  assert.equal(en['settings.title'], 'Superagent settings')
+  assert.match(zh['settings.hint'], /插件级设置/)
+  assert.match(zh['settings.hint'], /Workspace/)
+  assert.match(en['settings.hint'], /Plugin-level settings/i)
+  assert.match(en['settings.hint'], /Workspace/)
+  assert.match(zh['settings.loading'], /正在加载/)
+  assert.match(en['settings.loading'], /Loading/)
+  assert.match(zh['settings.unavailable'], /无法提供|不可用/)
+  assert.match(en['settings.unavailable'], /unavailable/i)
+  assert.match(zh['settings.unavailable'], /owner|设置路由/)
+  assert.match(en['settings.unavailable'], /owner settings route|settings route/)
+  for (const key of ['settings.loadError', 'settings.refreshError'] as const) {
     assert.match(en[key], /\{message\}/, `en ${key} embeds the Host message`)
     assert.match(zh[key], /\{message\}/, `zh ${key} embeds the Host message`)
   }
-  assert.match(en['feishuBinding.boundChat'], /\{chatId\}/)
-  assert.match(zh['feishuBinding.boundChat'], /\{chatId\}/)
-  assert.match(en['feishuBinding.boundProfile'], /\{profile\}/)
-  assert.match(zh['feishuBinding.boundProfile'], /\{profile\}/)
-  assert.match(en['feishuBinding.boundAt'], /\{at\}/)
-  assert.match(en['feishuBinding.boundAt'], /\{source\}/)
-  assert.match(zh['feishuBinding.boundAt'], /\{at\}/)
-  assert.match(zh['feishuBinding.boundAt'], /\{source\}/)
-  assert.match(en['feishuBinding.candidateAria'], /\{chatId\}/)
-  assert.match(zh['feishuBinding.candidateAria'], /\{chatId\}/)
+  assert.match(en['settings.httpError'], /\{status\}/)
+  assert.match(zh['settings.httpError'], /\{status\}/)
+  assert.match(zh['settings.invalidResponse'], /无法识别/)
+  assert.match(en['settings.invalidResponse'], /unexpected response/i)
+})
 
+test('the Settings Feishu channel group keeps bind / rebind / unbind, candidates, no-controller, and write-failure copy in zh and en', () => {
+  const keys = [
+    'settings.feishu.title',
+    'settings.feishu.hint',
+    'settings.feishu.reload',
+    'settings.feishu.reloading',
+    'settings.feishu.current',
+    'settings.feishu.boundChat',
+    'settings.feishu.boundProfile',
+    'settings.feishu.boundAt',
+    'settings.feishu.source.initial',
+    'settings.feishu.source.manual',
+    'settings.feishu.unbound',
+    'settings.feishu.state.unset',
+    'settings.feishu.state.unbound',
+    'settings.feishu.state.unusable',
+    'settings.feishu.reason',
+    'settings.feishu.noController',
+    'settings.feishu.candidates',
+    'settings.feishu.candidatesHint',
+    'settings.feishu.candidateAria',
+    'settings.feishu.candidatesError',
+    'settings.feishu.noCandidates',
+    'settings.feishu.currentMark',
+    'settings.feishu.bind',
+    'settings.feishu.rebind',
+    'settings.feishu.unbind',
+    'settings.feishu.binding',
+    'settings.feishu.unbinding',
+    'settings.feishu.boundNotice',
+    'settings.feishu.reboundNotice',
+    'settings.feishu.unboundNotice',
+    'settings.feishu.writeError',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+
+  assert.equal(zh['settings.feishu.title'], '飞书通道')
+  assert.equal(en['settings.feishu.title'], 'Feishu channel')
+  assert.equal(zh['settings.feishu.unbound'], '未绑定')
+  assert.equal(en['settings.feishu.unbound'], 'Not bound')
+  assert.equal(zh['settings.feishu.bind'], '绑定')
+  assert.equal(zh['settings.feishu.rebind'], '重新绑定')
+  assert.equal(zh['settings.feishu.unbind'], '解绑')
+  assert.equal(en['settings.feishu.bind'], 'Bind')
+  assert.equal(en['settings.feishu.rebind'], 'Rebind')
+  assert.equal(en['settings.feishu.unbind'], 'Unbind')
+
+  // No current controller: the reason is explicit in both languages and says binding is disabled.
+  assert.match(zh['settings.feishu.noController'], /没有记录的总控/)
+  assert.match(zh['settings.feishu.noController'], /禁用/)
+  assert.match(zh['settings.feishu.noController'], /解绑仍然可用/)
+  assert.match(en['settings.feishu.noController'], /No current Portfolio Controller/)
+  assert.match(en['settings.feishu.noController'], /disabled/)
+  assert.match(en['settings.feishu.noController'], /unbinding is still available/i)
+
+  // Discovery errors and candidate absence stay readable failures, not success.
+  assert.match(zh['settings.feishu.candidatesError'], /私聊候选失败/)
+  assert.match(en['settings.feishu.candidatesError'], /Could not list the dedicated bot p2p chats/)
+  assert.match(zh['settings.feishu.noCandidates'], /没有找到/)
+  assert.match(en['settings.feishu.noCandidates'], /No dedicated-bot p2p chat was found/)
+  assert.match(zh['settings.feishu.writeError'], /修改飞书通道绑定失败/)
+  assert.match(en['settings.feishu.writeError'], /Could not change the Feishu channel binding/)
+
+  // Every message that embeds a Host or user value carries the matching placeholder.
+  for (const key of [
+    'settings.feishu.reason',
+    'settings.feishu.candidatesError',
+    'settings.feishu.writeError',
+  ] as const) {
+    assert.match(en[key], /\{message\}/, `en ${key} embeds the message`)
+    assert.match(zh[key], /\{message\}/, `zh ${key} embeds the message`)
+  }
+  for (const key of ['settings.feishu.boundChat', 'settings.feishu.candidateAria'] as const) {
+    assert.match(en[key], /\{chatId\}/, `en ${key} carries the chat id`)
+    assert.match(zh[key], /\{chatId\}/, `zh ${key} carries the chat id`)
+  }
+  for (const key of ['settings.feishu.boundProfile'] as const) {
+    assert.match(en[key], /\{profile\}/)
+    assert.match(zh[key], /\{profile\}/)
+  }
+  for (const key of ['settings.feishu.boundAt'] as const) {
+    assert.match(en[key], /\{at\}/)
+    assert.match(en[key], /\{source\}/)
+    assert.match(zh[key], /\{at\}/)
+    assert.match(zh[key], /\{source\}/)
+  }
   assert.equal(
-    createTranslator(zh)('feishuBinding.readError', { message: 'Host 说明' }),
-    '读取飞书通道绑定失败：Host 说明',
+    createTranslator(zh)('settings.feishu.writeError', { message: '宿主说明' }),
+    '修改飞书通道绑定失败：宿主说明',
   )
   assert.equal(
-    createTranslator(en)('feishuBinding.writeError', { message: 'Host reason' }),
+    createTranslator(en)('settings.feishu.writeError', { message: 'Host reason' }),
     'Could not change the Feishu channel binding: Host reason',
   )
+})
+
+test('the Settings quiet-hours group keeps enabled / start / end, validation, cross-midnight, and digestAt copy in zh and en', () => {
+  const keys = [
+    'settings.quietHours.title',
+    'settings.quietHours.hint',
+    'settings.quietHours.enabled',
+    'settings.quietHours.enabledAria',
+    'settings.quietHours.start',
+    'settings.quietHours.startAria',
+    'settings.quietHours.end',
+    'settings.quietHours.endAria',
+    'settings.quietHours.crossesMidnight',
+    'settings.quietHours.digestAt',
+    'settings.quietHours.save',
+    'settings.quietHours.saving',
+    'settings.quietHours.saved',
+    'settings.quietHours.saveError',
+    'settings.quietHours.error.startFormat',
+    'settings.quietHours.error.endFormat',
+    'settings.quietHours.error.same',
+    'settings.quietHours.advancedNote',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+  assert.equal(zh['settings.quietHours.title'], '勿扰时段')
+  assert.equal(en['settings.quietHours.title'], 'Quiet hours')
+  assert.equal(zh['settings.quietHours.save'], '保存勿扰时段')
+  assert.equal(en['settings.quietHours.save'], 'Save quiet hours')
+  assert.match(zh['settings.quietHours.crossesMidnight'], /\{start\}/)
+  assert.match(zh['settings.quietHours.crossesMidnight'], /\{end\}/)
+  assert.match(en['settings.quietHours.crossesMidnight'], /\{start\}/)
+  assert.match(en['settings.quietHours.crossesMidnight'], /\{end\}/)
+  assert.match(zh['settings.quietHours.crossesMidnight'], /跨零点/)
+  assert.match(en['settings.quietHours.crossesMidnight'], /Crosses midnight/i)
+  assert.match(zh['settings.quietHours.digestAt'], /\{time\}/)
+  assert.match(en['settings.quietHours.digestAt'], /\{time\}/)
+  assert.match(zh['settings.quietHours.digestAt'], /digest/)
+  assert.match(en['settings.quietHours.digestAt'], /digest/)
+  for (const key of ['settings.quietHours.error.startFormat', 'settings.quietHours.error.endFormat'] as const) {
+    assert.match(zh[key], /HH:MM/)
+    assert.match(en[key], /HH:MM/)
+    assert.match(zh[key], /24 小时制/)
+    assert.match(en[key], /24-hour/)
+  }
+  assert.match(zh['settings.quietHours.error.same'], /开始和结束不能是同一时间/)
+  assert.match(zh['settings.quietHours.error.same'], /跨零点/)
+  assert.match(en['settings.quietHours.error.same'], /Start and end cannot be the same time/)
+  assert.match(en['settings.quietHours.error.same'], /crosses midnight/i)
+  assert.match(zh['settings.quietHours.saveError'], /保存勿扰时段失败：\{message\}/)
+  assert.match(en['settings.quietHours.saveError'], /\{message\}/)
+  assert.match(zh['settings.quietHours.saved'], /已保存勿扰时段/)
+  assert.match(en['settings.quietHours.saved'], /Quiet hours saved/)
+  assert.match(zh['settings.quietHours.advancedNote'], /只读/)
+  assert.match(en['settings.quietHours.advancedNote'], /read-only/i)
+  assert.equal(
+    createTranslator(zh)('settings.quietHours.crossesMidnight', { start: '23:30', end: '07:05' }),
+    '跨零点：从 23:30 到次日 07:05 为勿扰时段。',
+  )
+  assert.equal(
+    createTranslator(en)('settings.quietHours.crossesMidnight', { start: '23:30', end: '07:05' }),
+    'Crosses midnight: quiet from 23:30 until 07:05 the next day.',
+  )
+  assert.equal(
+    createTranslator(en)('settings.quietHours.digestAt', { time: '07:05' }),
+    'Held notifications go out in one digest at the end time (07:05).',
+  )
+})
+
+test('the Settings deployment parameters are described as read-only profile Config needing cordis.patch in zh and en', () => {
+  const keys = [
+    'settings.deployment.title',
+    'settings.deployment.source',
+    'settings.deployment.scopeNote',
+    'settings.deployment.group.runtime',
+    'settings.deployment.group.notification',
+    'settings.deployment.group.verification',
+    'settings.deployment.emptyString',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+  assert.match(zh['settings.deployment.title'], /只读/)
+  assert.match(en['settings.deployment.title'], /read-only/i)
+  for (const dictionary of [en, zh]) {
+    assert.match(dictionary['settings.deployment.source'], /profile Config/)
+    assert.match(dictionary['settings.deployment.source'], /cordis\.patch/)
+    assert.match(dictionary['settings.deployment.scopeNote'], /Workspace/)
+  }
+  assert.match(en['settings.deployment.source'], /profile Config/)
+  assert.match(zh['settings.deployment.source'], /profile Config/)
+  assert.match(en['settings.deployment.source'], /cordis\.patch/)
+  assert.match(zh['settings.deployment.source'], /cordis\.patch/)
+  assert.equal(zh['settings.deployment.group.runtime'], '运行')
+  assert.equal(zh['settings.deployment.group.notification'], '通知')
+  assert.equal(zh['settings.deployment.group.verification'], '验证')
+  assert.equal(en['settings.deployment.group.runtime'], 'Runtime')
+  assert.equal(en['settings.deployment.group.notification'], 'Notifications')
+  assert.equal(en['settings.deployment.group.verification'], 'Verification')
+  assert.equal(zh['settings.deployment.emptyString'], '（空）')
+  assert.equal(en['settings.deployment.emptyString'], '(empty)')
+
+  // The whole settings.* namespace is complete and identical in both languages.
+  const enSettingsKeys = Object.keys(en).filter(key => key.startsWith('settings.')).sort()
+  const zhSettingsKeys = Object.keys(zh).filter(key => key.startsWith('settings.')).sort()
+  assert.ok(enSettingsKeys.length >= 60, 'the settings dictionary namespace is substantial')
+  assert.deepEqual(zhSettingsKeys, enSettingsKeys, 'zh and en carry the same settings.* keys')
 })

@@ -27,20 +27,33 @@
  * update uses the callback token through
  * `lark-cli api POST /open-apis/interactive/v1/card/update --as bot`; a failed
  * update only logs one warning and never rolls back a successful injection.
- * The selected card body names the operator by their Feishu display name,
- * resolved from operator_id with `lark-cli contact +get-user --as user`
- * (user identity; the bot identity cannot read it). An empty result, an
- * error or a timeout only warns and falls back to the localized "you"; the
- * open_id is never shown in the card body, only in the audit message and
- * the `consumed.operatorId` record.
+ * After a valid click the original message is updated in place to a short,
+ * button-less receipt (notification-experience/11): the question as the grey
+ * header and the chosen option's real label only. No button (not even a grey
+ * disabled one), no long choice-semantics sentence, no operator name or
+ * timestamp and no "buttons are disabled" note reaches the receipt; the
+ * message is never recalled and no second replacement message is sent. The
+ * operator identity stays in the injected audit message and in
+ * `consumed.operatorId`; the receipt never shows an open_id.
  *
- * A human decision card (human-friendly-notifications/03) adds a second action
- * kind, `superagent-human-decision-detail`: clicking "see details" sends the
- * detailed version (ticket number, reason, handling record) into the same chat
- * instead of injecting a reply. That send is idempotent per card action and
- * per callback event id, and it is refused once the request text moved on
- * (`action-superseded`), so an old card can never answer or describe a newer
- * request.
+ * Unified written decision cards (notification-experience/10) offer one
+ * enabled button per real structured option only; their callback carries the
+ * existing `act` / `decline` / `hold` role, and an unoffered role is refused
+ * as `unknown-choice`. A read-only fallback card has no button or callback at
+ * all, so a fabricated click on its inert bookkeeping record is refused as
+ * `read-only-card`. Answering any already-delivered record (new options-bearing
+ * card, old generic 2×2 card or legacy per-ticket card) updates only that one
+ * answered message to the button-less receipt; history messages are never
+ * batch-rewritten. Old records without options metadata keep their original
+ * callback protocol.
+ *
+ * The second action kind, `superagent-human-decision-detail`, is retained for
+ * already-delivered old cards (and the persisted detail metadata). Clicking
+ * it sends the detailed version (ticket number, reason, handling record) into
+ * the same chat instead of injecting a reply. That send is idempotent per
+ * card action and per callback event id, and it is refused once the request
+ * text moved on (`action-superseded`), so an old card can never answer or
+ * describe a newer request. Read-only records refuse it as `read-only-card`.
  *
  * authorization-card-run/02 adds one Host handoff for the "act" choice of a
  * current authorization request: when the stored request is the one this card
@@ -59,8 +72,10 @@ import type { Readable, Writable } from 'node:stream'
 import {
   HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
   NEEDS_HUMAN_CARD_ACTION_KIND,
-  humanDecisionCardElements,
+  humanDecisionActionOptions,
+  isReadOnlyHumanDecisionAction,
   invokeLarkCli,
+  renderHumanDecisionReceipt,
   renderHumanDecisionDetailCard,
 } from './notification-card.js'
 import type { FeishuCardJson } from './notification-card.js'
@@ -207,13 +222,13 @@ export type NeedsHumanCardUpdater = (input: {
   operatorId: string
 }) => Promise<NeedsHumanCardUpdateResult> | NeedsHumanCardUpdateResult
 
-/** Timeout of one operator display-name resolution attempt. */
+/** Retained timeout constant of the legacy operator display-name resolver. */
 export const NEEDS_HUMAN_CARD_OPERATOR_NAME_TIMEOUT_MS = 5_000
 
 /**
- * Resolve the clicking operator's Feishu display name for the selected card.
- * Returning an empty value, throwing or timing out all fall back to the
- * localized "you" without ever blocking the injection or the card update.
+ * Resolve a clicking operator's Feishu display name. Retained for the exported
+ * `createLarkCliOperatorNameResolver` seam; the receipt no longer renders an
+ * operator name, so the callback handler does not call this.
  */
 export type NeedsHumanCardOperatorNameResolver = (
   operatorId: string,
@@ -286,11 +301,12 @@ export interface NeedsHumanCardCallbackHandlerDeps {
   /** Injectable request-id factory for tests. */
   newRequestId?: () => string
   /**
-   * Resolve the clicking operator's display name for the selected card body.
-   * Absent, empty, throwing or timing out means the localized "you" fallback.
+   * Legacy display-name resolver seam, still accepted so existing Host wiring
+   * typechecks. The button-less receipt shows only the question and selected
+   * label, so the handler no longer invokes it.
    */
   resolveOperatorName?: NeedsHumanCardOperatorNameResolver
-  /** Timeout of one display-name resolution (test seam). */
+  /** Legacy display-name timeout seam; unused by the receipt path. */
   operatorNameTimeoutMs?: number
 }
 
@@ -329,10 +345,6 @@ export function createNeedsHumanCardCallbackHandler(
 ): NeedsHumanCardCallbackHandler {
   const warn = deps.warn ?? (() => undefined)
   const now = deps.now ?? (() => Date.now())
-  const operatorNameTimeoutMs = positiveMs(
-    deps.operatorNameTimeoutMs,
-    NEEDS_HUMAN_CARD_OPERATOR_NAME_TIMEOUT_MS,
-  )
   const allowlist = new Set(
     deps.chatAllowlist
       .filter((entry): entry is string => typeof entry === 'string')
@@ -364,48 +376,6 @@ export function createNeedsHumanCardCallbackHandler(
     } catch (error) {
       warn(`superagent-workbench: reading the recorded card action ${actionId} failed: ${errorText(error)}`)
       return undefined
-    }
-  }
-
-  /**
-   * The clicking operator's display name for the selected card, or undefined
-   * when the lookup returned nothing usable, threw or timed out. Resolution is
-   * best-effort: it runs after the injection and only ever adds a warning.
-   */
-  const resolveOperatorDisplayName = async (operatorId: string): Promise<string | undefined> => {
-    const resolver = deps.resolveOperatorName
-    if (resolver === undefined) return undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let timedOut = false
-    try {
-      const resolved = await Promise.race([
-        Promise.resolve().then(() => resolver(operatorId)),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true
-            resolve(undefined)
-          }, operatorNameTimeoutMs)
-        }),
-      ])
-      const name = normalizeOperatorDisplayName(resolved, operatorId)
-      if (name === undefined) {
-        warn(
-          `superagent-workbench: could not resolve the Feishu display name of operator_id=${operatorId} for the `
-            + `selected card: ${timedOut
-              ? `the lookup timed out after ${operatorNameTimeoutMs}ms`
-              : 'the lookup returned no usable name'}. `
-            + 'Using the localized "you" fallback.',
-        )
-      }
-      return name
-    } catch (error) {
-      warn(
-        `superagent-workbench: resolving the Feishu display name of operator_id=${operatorId} for the selected card `
-          + `failed: ${errorText(error)}. Using the localized "you" fallback.`,
-      )
-      return undefined
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
     }
   }
 
@@ -472,6 +442,7 @@ export function createNeedsHumanCardCallbackHandler(
   ): Promise<NeedsHumanCardCallbackOutcome> => {
     const record = await readRecord(event.actionId)
     if (record === undefined) return ignored(event, 'unknown-action')
+    if (isReadOnlyHumanDecisionAction(record)) return ignored(event, 'read-only-card')
     const detail = record.detail
     if (detail === undefined) return ignored(event, 'action-is-not-a-detail-button')
     if (record.chatId !== event.chatId) return ignored(event, 'chat-does-not-match-action')
@@ -612,6 +583,13 @@ export function createNeedsHumanCardCallbackHandler(
           if (!Number.isFinite(expiresAt) || expiresAt <= now()) {
             return { kind: 'ignored', reason: 'expired-action' }
           }
+          if (isReadOnlyHumanDecisionAction(record)) {
+            return { kind: 'ignored', reason: 'read-only-card' }
+          }
+          const offeredOptions = humanDecisionActionOptions(record)
+          if (offeredOptions !== undefined && !offeredOptions.some(option => option.role === event.choice)) {
+            return { kind: 'ignored', reason: 'unknown-choice' }
+          }
           if (typeof record.choiceSemantics[event.choice] !== 'string') {
             return { kind: 'ignored', reason: 'unknown-choice' }
           }
@@ -738,11 +716,9 @@ export function createNeedsHumanCardCallbackHandler(
             + 'injected but the card was not updated.',
         )
       } else {
-        const operatorName = await resolveOperatorDisplayName(event.operatorId)
         const card = renderNeedsHumanCardSelected(record, {
           choice: event.choice,
           operatorId: event.operatorId,
-          operatorName,
           at: new Date(now()).toISOString(),
         })
         try {
@@ -867,93 +843,40 @@ export function buildNeedsHumanCardChoiceMessage(
 }
 
 /**
- * Render the card update shown after a valid click: the chosen option is
- * named, the recorded semantics are repeated and all three buttons are
- * disabled. The body names the operator by `operatorName` (or the localized
- * "you" / "你" fallback); the raw `operatorId` is never shown there.
- * The legacy per-ticket update is a Card 2.0 default-width card: its three
- * buttons stay in one equal-width `column_set` row, and as on the
- * human-decision update it no longer carries the Card 1.0 `open_ids` field.
+ * Render the short receipt that replaces an answered card in place
+ * (notification-experience/11).
+ *
+ * Every kind of answered record becomes the same button-less Card 2.0 receipt
+ * of {@link renderHumanDecisionReceipt}: a grey header with the original
+ * question and a body naming only the chosen option's real label. There is no
+ * button at all (not even a grey disabled one), no callback behavior or action
+ * value, no long choice-semantics sentence, no "buttons are disabled" note and
+ * no operator name, timestamp or open_id. `selection.operatorId`, `at` and
+ * `operatorName` remain accepted for call-site compatibility but are ignored;
+ * the operator stays recorded in `consumed.operatorId` and the audit message.
+ *
+ * An already-delivered legacy per-ticket card keeps its item label in
+ * parentheses so the shared header still says which item was answered; written
+ * decision cards (new options-bearing or old generic 2×2) never add it.
  */
 export function renderNeedsHumanCardSelected(
   record: NotificationCardActionRecord,
   selection: {
     choice: NotificationCardChoice
-    operatorId: string
-    at: string
+    operatorId?: string
+    at?: string
     operatorName?: string
   },
 ): FeishuCardJson {
-  const zh = record.language === 'zh'
-  const label = record.choiceLabels[selection.choice]
-  const operatorName = normalizeOperatorDisplayName(selection.operatorName, selection.operatorId)
-    ?? (zh ? '你' : 'you')
   const detail = record.detail
-  if (detail !== undefined) {
-    // A Card 2.0 human decision card keeps its two-column layout after a click:
-    // all four buttons stay where the person saw them, disabled, and the
-    // chosen one is marked.
-    const selectedBody = zh
-      ? `**已选择：** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
-        + `操作人：${operatorName} · ${selection.at}\n`
-        + '这张卡片的按钮已禁用；同一个选择不会重复注入总控会话。'
-      : `**Selected:** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
-        + `Operator: ${operatorName} · ${selection.at}\n`
-        + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
-    return {
-      schema: '2.0',
-      config: { update_multi: true, width_mode: 'default' },
-      header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
-      body: {
-        padding: '12px 12px 20px 12px',
-        elements: humanDecisionCardElements({
-          body: selectedBody,
-          actionId: record.actionId,
-          labels: { ...record.choiceLabels, detail: detail.label },
-          selected: selection.choice,
-          disabled: true,
-        }),
-      },
-    }
-  }
-  const body = zh
-    ? `**已选择：** ${label}（${record.itemLabel}）\n${record.choiceSemantics[selection.choice]}\n\n`
-      + `操作人：${operatorName} · ${selection.at}\n`
-      + '这张卡片的按钮已禁用；同一个选择不会重复注入总控会话。'
-    : `**Selected:** ${label} (${record.itemLabel})\n${record.choiceSemantics[selection.choice]}\n\n`
-      + `Operator: ${operatorName} · ${selection.at}\n`
-      + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
-  const buttons = NOTIFICATION_CARD_CHOICES.map(choice => ({
-    tag: 'button',
-    text: {
-      tag: 'plain_text',
-      content: choice === selection.choice ? `✓ ${record.choiceLabels[choice]}` : record.choiceLabels[choice],
-    },
-    type: choice === 'act' ? 'primary' : 'default',
-    width: 'fill',
-    disabled: true,
-    behaviors: [{ type: 'callback', value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: record.actionId, choice } }],
-  }))
-  return {
-    schema: '2.0',
-    config: { update_multi: true, width_mode: 'default' },
-    header: { template: 'grey', title: { tag: 'plain_text', content: record.title } },
-    body: {
-      elements: [
-        { tag: 'markdown', content: body },
-        {
-          tag: 'column_set',
-          flex_mode: 'none',
-          columns: buttons.map(button => ({
-            tag: 'column',
-            width: 'weighted',
-            weight: 1,
-            elements: [button],
-          })),
-        },
-      ],
-    },
-  }
+  return renderHumanDecisionReceipt({
+    title: record.title,
+    selectedLabel: record.choiceLabels[selection.choice],
+    language: record.language,
+    // Only an already-delivered legacy per-ticket card has no detail metadata;
+    // it keeps its item label so the shared header still names the answered item.
+    ...(detail === undefined && record.itemKind !== 'human-decision' ? { itemLabel: record.itemLabel } : {}),
+  })
 }
 
 /** Dependencies of {@link createLarkCliCardUpdater}. */

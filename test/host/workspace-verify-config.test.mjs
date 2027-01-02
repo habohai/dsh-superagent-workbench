@@ -289,12 +289,11 @@ test('invalid verify-config input is refused readably and an unauthorized Sessio
     reason: '无权会话尝试写入',
   })
   assert.equal(refusedWrite.isError, true, refusedWrite.text)
-  assert.match(refusedWrite.text, /not-main-session/)
-  assert.match(refusedWrite.text, /bound to Domain Lead/)
+  assert.match(refusedWrite.text, /ordinary unbound Session/u)
 
   const refusedRead = await callTool(ctx, intruder, WORKSPACE_TOOL, { action: 'get-verify-config' })
   assert.equal(refusedRead.isError, true, refusedRead.text)
-  assert.match(refusedRead.text, /not-main-session/)
+  assert.match(refusedRead.text, /ordinary unbound Session/u)
 
   assert.equal(await readFile(configPath, 'utf8'), beforeIntruder, 'the unauthorized call changed nothing')
   assert.equal(await readFile(auditPath, 'utf8'), auditBeforeIntruder, 'the unauthorized call appended no record')

@@ -306,7 +306,7 @@ test('archive-feature compacts into .scratch/archive: SUMMARY, cold tickets, no 
     const name = heading.replace(/^## /u, '')
     assert.notEqual((sections.get(name) ?? '').trim(), '', `the ${name} section is non-empty`)
   }
-  assert.match(sections.get('最终决策') ?? '', /2026-\d{2}-\d{2}/u, 'decisions carry a date')
+  assert.match(sections.get('最终决策') ?? '', /\d{4}-\d{2}-\d{2}/u, 'decisions carry a date')
   assert.match(sections.get('统计') ?? '', /Tickets: 1 total, 1 done/u)
   assert.match(sections.get('统计') ?? '', /Review cycles: 2/u)
 

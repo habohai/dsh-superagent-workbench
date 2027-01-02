@@ -535,6 +535,24 @@ export interface WorkspaceOperations {
    * bound to a Workspace (for example the panel's initialization selection).
    */
   notifyBound(agent: Agent): Promise<void>
+  /**
+   * Current Domain Lead Session ids derived from the durable Workspace records.
+   * A Session with no entry is an ordinary unbound top-level Session.
+   */
+  domainLeadSessionIds(): Promise<string[]>
+  /**
+   * Observe durable changes to the set of bound Domain Lead Sessions. The
+   * listener re-reads {@link domainLeadSessionIds}; it is not a "newly bound"
+   * signal because one transition can demote an old Domain Lead as well.
+   * @param listener - called after the binding change is durable.
+   * @returns a disposer that removes the listener.
+   */
+  onDomainLeadChange(listener: () => void | Promise<void>): () => void
+  /**
+   * Notify membership listeners for a binding write performed outside this
+   * operations object (for example the panel's initialization selection).
+   */
+  notifyDomainLeadChange(): Promise<void>
 }
 
 function failureMessage(error: unknown): string {
@@ -696,6 +714,7 @@ export function createWorkspaceOperations(
   runAuthorityStore?: Pick<PortfolioRunAuthorityStore, 'run'>,
 ): WorkspaceOperations {
   const boundListeners = new Set<(agent: Agent) => void | Promise<void>>()
+  const domainLeadChangeListeners = new Set<() => void | Promise<void>>()
 
   async function notifyBoundListeners(agent: Agent): Promise<void> {
     for (const listener of [...boundListeners]) {
@@ -703,6 +722,16 @@ export function createWorkspaceOperations(
         await listener(agent)
       } catch (error) {
         ctx.logger.warn('superagent: Workspace bound listener failed: %o', error)
+      }
+    }
+  }
+
+  async function notifyDomainLeadChangeListeners(): Promise<void> {
+    for (const listener of [...domainLeadChangeListeners]) {
+      try {
+        await listener()
+      } catch (error) {
+        ctx.logger.warn('superagent: Domain Lead membership listener failed: %o', error)
       }
     }
   }
@@ -867,6 +896,7 @@ export function createWorkspaceOperations(
       current.updatedAt = now
       return { ...current }
     })
+    await notifyDomainLeadChangeListeners()
     const createdAgent = ctx.agents.get(created.sessionId)
     if (createdAgent !== undefined) await notifyBoundListeners(createdAgent)
     const repositories = await handoverRepositoryLines(input.root)
@@ -1667,10 +1697,17 @@ export function createWorkspaceOperations(
     existed: boolean
   }): Promise<string[]> {
     const failures: string[] = []
+    let removedDomainLead = false
     try {
       await store.run(async (state) => {
+        const record = state.workspaces[options.root]
+        removedDomainLead = record?.planningSessionId !== undefined && record.planningSessionId !== ''
         delete state.workspaces[options.root]
       })
+      // The rollback may remove a Domain Lead written by resolveDomainLead
+      // before a later step failed. Recompute the live role masks after the
+      // durable deletion so that Session cannot keep the Domain Lead surface.
+      if (removedDomainLead) await notifyDomainLeadChangeListeners()
     } catch (error) {
       failures.push(`the plugin Workspace record (${failureMessage(error)})`)
     }
@@ -1836,6 +1873,7 @@ export function createWorkspaceOperations(
         )
       }
       const sessionId = String(agent.session.header.id)
+      let membershipChanged = false
       const result = await store.run(async (state) => {
         const existing = state.workspaces[root]
         const currentMain = existing?.planningSessionId
@@ -1884,8 +1922,10 @@ export function createWorkspaceOperations(
               updatedAt: now,
             }
         state.workspaces[root] = record
+        membershipChanged = currentMain !== sessionId
         return { workspace: summarize(ctx, record) }
       })
+      if (membershipChanged) await notifyDomainLeadChangeListeners()
       await notifyBoundListeners(agent)
       return result
     },
@@ -1894,7 +1934,8 @@ export function createWorkspaceOperations(
       const agent = input.agent
       const root = await existingDirectory(input)
       const sessionId = String(agent.session.header.id)
-      return await store.run(async (state) => {
+      let membershipChanged = false
+      const result = await store.run(async (state) => {
         const record = state.workspaces[root]
         if (record === undefined) {
           throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${root}`)
@@ -1909,8 +1950,11 @@ export function createWorkspaceOperations(
         }
         delete record.planningSessionId
         record.updatedAt = new Date().toISOString()
+        membershipChanged = true
         return { workspace: summarize(ctx, record) }
       })
+      if (membershipChanged) await notifyDomainLeadChangeListeners()
+      return result
     },
 
     requireBoundMain: requireBoundMainImpl,
@@ -2458,6 +2502,26 @@ export function createWorkspaceOperations(
 
     async notifyBound(agent) {
       await notifyBoundListeners(agent)
+    },
+
+    async domainLeadSessionIds() {
+      const state = await store.read()
+      return [...new Set(
+        Object.values(state.workspaces)
+          .map(record => record.planningSessionId)
+          .filter((sessionId): sessionId is string => sessionId !== undefined),
+      )]
+    },
+
+    onDomainLeadChange(listener) {
+      domainLeadChangeListeners.add(listener)
+      return () => {
+        domainLeadChangeListeners.delete(listener)
+      }
+    },
+
+    async notifyDomainLeadChange() {
+      await notifyDomainLeadChangeListeners()
     },
   }
   return operations

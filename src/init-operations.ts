@@ -1260,6 +1260,7 @@ export function createInitOperations(
       const now = new Date().toISOString()
       let planningSessionId: string | undefined
       let newlyBoundAgent: Agent | undefined
+      let bindingChanged = false
       let title = ''
       await store.run(async (state) => {
         const record = state.workspaces[root]
@@ -1283,10 +1284,12 @@ export function createInitOperations(
           const created = await ctx.sessionController.create({ workspaceId: project.id })
           main = String(created.sessionId)
           record.planningSessionId = main
+          bindingChanged = true
           newlyBoundAgent = ctx.agents.get(created.sessionId)
         }
         planningSessionId = main
       })
+      if (bindingChanged) await workspaces.notifyDomainLeadChange()
       if (newlyBoundAgent !== undefined) {
         await workspaces.notifyBound(newlyBoundAgent)
       }

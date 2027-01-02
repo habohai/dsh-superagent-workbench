@@ -218,12 +218,15 @@ function grantIdFromMessages(messages) {
 export function scriptedMain({ mainRunArgs, worker, ctx }) {
   let emitted = false
   return async function* main(options) {
-    const toolNames = (options.tools ?? []).map(tool => tool.name)
     if (isWorkerRequest(options)) {
       yield* worker(options)
       return
     }
-    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
+    // The scripted main Session stands in for a delegated orchestrator. A
+    // production Domain Lead no longer sees the run tool, so the fixture's
+    // fake model must not depend on that tool appearing in its model-visible
+    // list; its Host call uses the explicitly provisioned orchestrator role.
+    if (mainRunArgs !== undefined && !emitted) {
       emitted = true
       if (ctx === undefined) {
         // No Host context was supplied: keep the legacy two-turn helper for

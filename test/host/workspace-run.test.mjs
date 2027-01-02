@@ -380,12 +380,14 @@ function grantIdFromMessages(messages) {
 function scriptedMain({ mainRunArgs, worker }) {
   let emitted = false
   return async function* main(options) {
-    const toolNames = (options.tools ?? []).map(tool => tool.name)
     if (parseWorkerPrompt(options).taskId !== undefined) {
       yield* worker(options)
       return
     }
-    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
+    // This scripted Session is a test-only stand-in for a delegated
+    // orchestrator. A production Domain Lead no longer sees the run tool, so
+    // the fake model drives the provisioned test orchestrator directly.
+    if (mainRunArgs !== undefined && !emitted) {
       emitted = true
       const target = ctx.agents.get(options.sessionId)
       const provisioned = await provisionTestOrchestrator(target, mainRunArgs.feature, mainRunArgs.plan ?? [])
@@ -457,12 +459,13 @@ test('the removed run commands are gone, workspace-dispatch is human-only, and a
       plan: [runPlan('demo', '01')],
     })
     assert.equal(rejected.isError, true)
+    assert.match(rejected.text, /Workspace Domain Lead/i)
     assert.match(rejected.text, /Portfolio Controller/i)
-    assert.match(rejected.text, /controller-authorization-required/i)
+    assert.match(rejected.text, /Run Orchestrator/i)
     const rejectedIssue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
     assert.equal(rejectedIssue.isError, true, 'a Domain Lead cannot issue a run grant')
+    assert.match(rejectedIssue.text, /Workspace Domain Lead/i)
     assert.match(rejectedIssue.text, /Portfolio Controller/i)
-    assert.match(rejectedIssue.text, /controller-authorization-required/i)
     assert.equal(started.length, 0, 'no Worker starts without the human invocation')
     assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'the ticket is untouched')
     assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
@@ -500,6 +503,7 @@ test('a human /workspace-dispatch invocation in a Domain Lead still cannot autho
 
   const issue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(issue.isError, true, 'the dispatch skill in a Domain Lead does not grant run authority')
+  assert.match(issue.text, /Workspace Domain Lead/i)
   assert.match(issue.text, /Portfolio Controller/i)
   const start = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -507,7 +511,8 @@ test('a human /workspace-dispatch invocation in a Domain Lead still cannot autho
     plan: [],
   })
   assert.equal(start.isError, true, 'the Domain Lead still cannot start a run')
-  assert.match(start.text, /controller-authorization-required/i)
+  assert.match(start.text, /Portfolio Controller/i)
+  assert.match(start.text, /Run Orchestrator/i)
 
   // The controller-only portfolio tool also refuses the Domain Lead, and
   // no batch record appears: the command is effective only in the controller.
@@ -516,7 +521,8 @@ test('a human /workspace-dispatch invocation in a Domain Lead still cannot autho
     items: [{ workspace, feature: 'demo' }],
   })
   assert.equal(authorize.isError, true)
-  assert.match(authorize.text, /Only the Portfolio Controller Session/i)
+  assert.match(authorize.text, /Workspace Domain Lead/i)
+  assert.match(authorize.text, /Portfolio Controller/i)
 
   const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
   assert.equal(Object.keys((await new RunGrantStore().read()).grants).length, 0,
@@ -790,7 +796,7 @@ test('re-dispatches a non-done Task once with a pre-authorized bounded repair, t
   const rejectedAgain = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(rejectedAgain.isError, true, 'a Domain Lead never issues a run grant')
   assert.match(rejectedAgain.text, /Portfolio Controller/i)
-  assert.match(rejectedAgain.text, /controller-authorization-required/i)
+  assert.match(rejectedAgain.text, /action "issue" is not allowed/i)
 })
 
 test('re-dispatches a blocked non-done Task once with a pre-authorized repair and completes it when the retry returns done', async () => {
@@ -1633,9 +1639,8 @@ test('refuses recovery and overlapping starts while a live run is active, withou
 
   await followupUser(agent, 'run this feature')
   const duplicate = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(duplicate.isError, true, 'a Domain Lead cannot issue another grant')
+  assert.equal(duplicate.isError, true, 'the provisioned test orchestrator cannot issue another grant')
   assert.match(duplicate.text, /Portfolio Controller/i)
-  assert.match(duplicate.text, /controller-authorization-required/i)
   const overlapping = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',

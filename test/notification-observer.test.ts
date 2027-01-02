@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -13,7 +13,7 @@ import {
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from '../src/human-decisions.js'
-import type { HumanDecisionRequest } from '../src/human-decisions.js'
+import type { HumanDecisionOption, HumanDecisionRequest } from '../src/human-decisions.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotificationTicketViewLike } from '../src/notification-events.js'
 import {
@@ -204,6 +204,10 @@ async function harness(): Promise<Harness> {
         whyNow: overrides.whyNow ?? 'The ticket stopped because the write scope is too narrow.',
         recommendation: overrides.recommendation ?? 'Widen the write scope and rerun the ticket.',
         howToReply: overrides.howToReply ?? 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        ...(overrides.options === undefined ? {} : { options: overrides.options }),
+        ...(overrides.recommendedOptionId === undefined
+          ? {}
+          : { recommendedOptionId: overrides.recommendedOptionId }),
         source: { kind: 'needs-decision', task },
         details: { execution: 'needs-decision' },
         at: new Date(NOW).toISOString(),
@@ -224,6 +228,10 @@ async function harness(): Promise<Harness> {
         recommendation: overrides.recommendation
           ?? 'Open one repair ticket and keep this feature closed.',
         howToReply: overrides.howToReply ?? 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+        ...(overrides.options === undefined ? {} : { options: overrides.options }),
+        ...(overrides.recommendedOptionId === undefined
+          ? {}
+          : { recommendedOptionId: overrides.recommendedOptionId }),
         source: { kind: 'conversation', topic },
         ...(overrides.details === undefined ? {} : { details: overrides.details }),
         at: new Date(NOW).toISOString(),
@@ -355,7 +363,7 @@ async function harness(): Promise<Harness> {
   return h
 }
 
-test('buildObservation assembles tickets, run, review and the orchestrator failure record', async () => {
+test('buildObservation assembles tickets, run, review and the orchestrator failure record, and the failure notifies nothing', async () => {
   const h = await harness()
   try {
     h.tickets = [ticketView({
@@ -401,9 +409,8 @@ test('buildObservation assembles tickets, run, review and the orchestrator failu
       orchestrator: 'orch-1',
     })
 
-    const kinds = detectNotificationEvents(observation).map(event => event.kind).sort()
-    assert.deepEqual(kinds, ['run.orchestrator-failed'],
-      'a blocked ticket and a verification streak are Domain-Lead-owned; only the orchestrator failure notifies')
+    assert.deepEqual(detectNotificationEvents(observation), [],
+      'a blocked ticket, a verification streak and an orchestrator failure are all silent now')
   } finally {
     await h.close()
   }
@@ -475,7 +482,9 @@ test('an observer-built observation with done + dropped tickets and a pass revie
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## 交付完成$/mu)
+    assert.equal(h.sent[0].text, 'Delivered: 交付完成\n把改动交付并验证通过。',
+      'the delivery is exactly two plain-text lines: prefix + written title, then the written summary verbatim')
+    assert.doesNotMatch(h.sent[0].text, /^##|\*\*|交付了什么|结果如何|是否需要人操作|What was delivered|The result|Do you need to do anything/u)
     assert.doesNotMatch(h.sent[0].text, /06-dropped|01-ticket|\.scratch\//u,
       'the delivery text never names a ticket or an internal path')
   } finally {
@@ -692,7 +701,7 @@ test('an observer-built blocked ticket produces no notification', async () => {
   }
 })
 
-test('an observer-built failed Worker report produces only the run-stop milestone, not a ticket alarm', async () => {
+test('an observer-built failed Worker report produces no notification and only leaves workbench progress', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -711,22 +720,16 @@ test('an observer-built failed Worker report produces only the run-stop mileston
       executionEntries: [{ execution: 4, status: 'failed', summary: 'Invalid structured Report: Worker stopped with reason aborted.' }],
     })]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
-      'a failed Worker report is the Domain Lead retry decision; only the run stop is a key milestone')
-    assert.equal(observed.events[0].lifecycle?.phase, 'stopped')
-    assert.equal(observed.events[0].lifecycle?.stopReason, 'no-progressable-work')
-    assert.deepEqual(observed.events[0].tickets, [])
-    assert.equal(observed.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /What happened:/u)
-    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/51/u,
-      'no ticket id leaks into the milestone')
+    assert.deepEqual(observed.events, [], 'a failed Worker report and the run stop are both Domain-Lead-owned progress')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('an observer observation of 44 blocked plus 51 failed sends one run-stop milestone, not ticket alarms', async () => {
+test('an observer observation of 44 blocked plus 51 failed sends nothing at all', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -753,11 +756,10 @@ test('an observer observation of 44 blocked plus 51 failed sends one run-stop mi
       }),
     ]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(observed.events.length, 1, 'one interrupt for the run, never one per ticket')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1, 'the host stays silent about the Domain-Lead-owned tickets themselves')
-    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/44|model-distillation-v2\/51/u)
+    assert.deepEqual(observed.events, [], 'Domain-Lead-owned tickets and the run stop never become a notification')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
@@ -859,7 +861,7 @@ test('a batch advance re-observes the passed feature and emits no batch notifica
   }
 })
 
-test('review findings send one immediate button-less interrupt and drafts still produce nothing', async () => {
+test('review findings and drafts produce no notification, no card and no pending snapshot', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -881,27 +883,15 @@ test('review findings send one immediate button-less interrupt and drafts still 
     })
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
-      'the findings conclusion and the run reaching needs-decision are one interrupt, not two')
-    assert.equal(observed.events[0].lifecycle?.phase, 'findings')
-    assert.equal(observed.events[0].lifecycle?.cycle, 3)
-    assert.equal(observed.events[0].stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(observed.events[0].tickets, [])
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    const message = h.sent[0]!
-    assert.match(message.text, /overall review findings/u)
-    assert.match(message.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
-    assert.match(message.text, /Domain Lead is handling it/u)
-    assert.match(message.text, /separate decision card with the context will follow/u)
-    assert.equal(message.text.includes('"tag"'), false, 'plain Markdown, never a card')
-    assert.equal(message.text.includes('"behaviors"'), false, 'no button callbacks')
-    assert.equal(message.card, undefined, 'the findings interrupt carries no interactive card')
-    assert.equal((await h.store.read()).pending.length, 0, 'an interrupt never enters the coalescing window')
+    assert.deepEqual(observed.events, [], 'findings stay on the workbench; neither the review nor the run stop notifies')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0, 'no button-less interrupt card is sent any more')
+    assert.equal((await h.store.read()).pending.length, 0, 'and nothing enters the coalescing window')
 
     const ticked = await h.tick(NOW + 10 * MINUTE)
     assert.equal(ticked.sent.length, 0)
-    assert.equal(h.sent.length, 1)
+    assert.equal(ticked.digests.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
@@ -935,7 +925,7 @@ test('an escalated decision request now waits for the morning digest during quie
   }
 })
 
-test('findings notify once per review cycle even without a run; restarts are silent, a new cycle notifies again and a pass is silent', async () => {
+test('review findings never notify on any cycle, restart, run state or pass', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -944,74 +934,35 @@ test('findings notify once per review cycle even without a run; restarts are sil
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
     ]
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-    // No run record at all: the review conclusion itself is the authority.
     h.runs = {}
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(first.events[0]!.tickets, [])
-    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /overall review findings/u)
-    assert.match(h.sent[0]!.text, /overall review \(cycle 3\) for feature `demo` recorded findings/u)
+    for (const verdict of ['findings', 'findings', 'pass'] as const) {
+      h.reviews[reviewKey] = reviewRecord(h.workspace, {
+        verdict,
+        cycle: verdict === 'pass' ? 6 : 3,
+        reviewedTaskIds: ['01-first'],
+      })
+      const observed = await h.restart().observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `${verdict}: a review conclusion never becomes a push notification`)
+      assert.deepEqual(observed.results, [])
+    }
+    assert.equal(h.sent.length, 0)
     assert.equal((await h.store.read()).pending.length, 0)
 
-    // Repeated observations and a Host restart re-derive the same version and
-    // never send the same findings cycle again.
-    const repeated = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(repeated.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).pending.length, 0)
-
-    // A new recorded findings cycle is a new interrupt.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 5,
-      reviewedTaskIds: ['01-first'],
-    })
-    const nextCycle = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(nextCycle.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(nextCycle.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-5')
-    assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /overall review \(cycle 5\) for feature `demo` recorded findings/u)
-
-    // A pass supersedes the findings conclusion: no findings interrupt, and
-    // with unfinished tickets there is no delivery either.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'pass',
-      cycle: 6,
-      reviewedTaskIds: ['01-first'],
-    })
-    const passed = await h.restart().observe(h.workspace, FEATURE)
-    assert.deepEqual(passed.events, [], 'a pass never emits a findings interrupt')
-    assert.deepEqual(passed.results, [])
-    assert.equal(h.sent.length, 2)
-
-    // Finalising the draft cannot resurrect a findings notification or queue one.
     h.tickets = [
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
     ]
     const after = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(after.events, [])
-    assert.equal((await h.store.read()).pending.length, 0)
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
-    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('observer keeps the current findings cycle buffered in quiet hours, retracts a superseded cycle and sends the current one once at dawn', async () => {
+test('findings stay silent during quiet hours and leave nothing buffered for dawn', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1024,68 +975,34 @@ test('observer keeps the current findings cycle buffered in quiet hours, retract
     ]
     h.runs = {}
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      findings: ['the follow-up is still a draft'],
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'quiet hours buffer the findings interrupt')
-    assert.equal((await h.store.read()).pending[0]!.reason, 'quiet-hours')
-    assert.deepEqual(h.retracts.at(-1), {
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [],
-      keepFindings: ['run-lifecycle:review:findings:cycle-3'],
-    }, 'the current findings cycle is in the keep set')
-
-    // Replaying the same observation and cycle keeps the pending snapshot.
-    const replay = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(replay.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    const kept = (await h.store.read()).pending
-    assert.equal(kept.length, 1)
-    assert.equal(kept[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(kept[0]!.reason, 'quiet-hours')
-
-    // A newer findings cycle supersedes the buffered snapshot of cycle 3.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 4,
-      reviewedTaskIds: ['01-first'],
-    })
-    const next = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(next.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-4')
-    assert.deepEqual(h.retracts.at(-1)?.keepFindings, ['run-lifecycle:review:findings:cycle-4'])
-    const superseded = (await h.store.read()).pending
-    assert.deepEqual(superseded.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-4'],
-      'only the current findings cycle remains buffered')
-    assert.equal(h.sent.length, 0, 'nothing leaves during quiet hours')
-
+    for (const cycle of [3, 4]) {
+      h.reviews[reviewKey] = reviewRecord(h.workspace, {
+        verdict: 'findings',
+        findings: ['the follow-up is still a draft'],
+        cycle,
+        reviewedTaskIds: ['01-first'],
+      })
+      const observed = await h.observer.observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `cycle ${cycle}: findings never become an event, day or night`)
+      assert.deepEqual(observed.results, [])
+      assert.equal(h.sent.length, 0, 'quiet hours have nothing to buffer for findings')
+      assert.deepEqual((await h.store.read()).pending, [])
+      assert.deepEqual(h.retracts.at(-1), {
+        workspace: h.workspace,
+        feature: FEATURE,
+        keep: [],
+        keepFindings: [],
+      }, 'no findings version is kept any more')
+    }
     const dawn = await h.tick(morning)
-    assert.equal(dawn.digests.length, 1, 'the still-current findings cycle leaves in the morning digest')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /overall review \(cycle 4\) for this feature recorded findings/u)
-    assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the superseded findings snapshot is never sent')
-    assert.deepEqual((await h.store.read()).pending, [])
-
-    // The same cycle replayed after the digest is already sent stays silent.
-    const afterDawn = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(afterDawn.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-    const later = await h.tick(morning + 60 * MINUTE)
-    assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1, 'the current findings cycle is sent exactly once')
+    assert.equal(dawn.sent.length + dawn.digests.length, 0, 'the morning digest carries no findings notice')
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('observer retracts buffered findings snapshots after a pass and after a run.completed delivery', async () => {
+test('old findings snapshots are retracted while a later delivery still queues and sends as run.completed', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1094,55 +1011,50 @@ test('observer retracts buffered findings snapshots after a pass and after a run
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
     h.tickets = [ticketView({ id: '01-first', execution: 'done' })]
     h.runs = {}
-    // No delivery text yet: a pass alone produces no run.completed delivery.
-    await writeFile(h.deliverySummaries.path(), JSON.stringify({ version: 1, summaries: {} }), 'utf8')
-
-    // Night: cycle 3 findings are buffered.
     h.setNow(night)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-    await h.observer.observe(h.workspace, FEATURE)
-    let pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(pending[0]!.reason, 'quiet-hours')
 
-    // A pass without a delivery summary produces no event at all; the old
-    // findings snapshot is retracted and the morning tick sends nothing.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'pass',
-      cycle: 4,
-      reviewedTaskIds: ['01-first'],
-    })
-    const passed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
-    assert.deepEqual(h.retracts.at(-1), {
+    // An older Host could have queued a findings interrupt. It is not a keep
+    // candidate any more, so an observation with no findings drops it.
+    const legacyEvent = {
+      kind: 'run.lifecycle' as const,
       workspace: h.workspace,
       feature: FEATURE,
-      keep: [],
-      keepFindings: [],
-    }, 'the pass leaves no current findings version to keep')
-    pending = (await h.store.read()).pending
-    assert.equal(pending.length, 0, 'the buffered findings snapshot is retracted by the pass observation')
-    const quietDawn = await h.tick(morning)
-    assert.equal(quietDawn.sent.length + quietDawn.digests.length, 0)
-    assert.equal(h.sent.length, 0)
-
-    // A fresh findings cycle is buffered again; the later pass with written
-    // delivery text produces run.completed and retracts that stale snapshot on
-    // the same observation.
-    h.setNow(night)
+      stateVersion: 'run-lifecycle:review:findings:cycle-3',
+      itemKey: 'run-lifecycle:review:findings:cycle-3',
+      tickets: [],
+      lifecycle: { phase: 'findings' as const, cycle: 3 },
+    }
+    await h.store.run((state) => {
+      state.pending.push({
+        chatId: CHAT,
+        threadId: THREAD,
+        workspace: h.workspace,
+        feature: FEATURE,
+        eventKind: 'run.lifecycle',
+        stateVersion: legacyEvent.stateVersion,
+        createdAt: new Date(night).toISOString(),
+        dueAt: new Date(morning).toISOString(),
+        event: legacyEvent,
+        reason: 'quiet-hours',
+      })
+    })
     h.reviews[reviewKey] = reviewRecord(h.workspace, {
       verdict: 'findings',
       cycle: 5,
       reviewedTaskIds: ['01-first'],
     })
-    await h.observer.observe(h.workspace, FEATURE)
-    pending = (await h.store.read()).pending
-    assert.deepEqual(pending.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
+    const findings = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(findings.events, [], 'a findings review produces no event any more')
+    assert.deepEqual(h.retracts.at(-1), {
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: [],
+    }, 'no findings snapshot is kept')
+    assert.deepEqual((await h.store.read()).pending, [], 'the old findings snapshot is removed from the queue')
+
+    // The later pass with written delivery text still produces run.completed
+    // and queues it for the morning as its own delivery message.
     await h.deliverySummaries.upsert({
       workspace: h.workspace,
       feature: FEATURE,
@@ -1158,25 +1070,18 @@ test('observer retracts buffered findings snapshots after a pass and after a run
     })
     const completed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
-    assert.deepEqual(h.retracts.at(-1), {
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [],
-      keepFindings: [],
-    })
-    pending = (await h.store.read()).pending
+    let pending = (await h.store.read()).pending
     assert.deepEqual(pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
       ['run.completed', 'completed:review-6', 'quiet-hours'],
-    ], 'only the current delivery waits; the old findings snapshot is gone')
+    ], 'the delivery waits untouched and no findings snapshot remains')
     assert.equal(h.sent.length, 0)
 
     const dawn = await h.tick(morning)
-    assert.equal(dawn.sent.length, 1, 'the delivery leaves as its own three-line message')
+    assert.equal(dawn.sent.length, 1, 'the delivery leaves as its own two-line text message')
     assert.equal(dawn.digests.length, 0)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /交付完成/u)
-    assert.doesNotMatch(h.sent[0]!.text, /overall review findings|recorded findings/u,
-      'the superseded findings snapshot is never sent')
+    assert.equal(h.sent[0]!.text, 'Delivered: 交付完成\n把改动交付并验证通过。')
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
@@ -1226,6 +1131,87 @@ test('an open major repair request is one delivered four-line message, deduped b
     assert.equal(repairMessages().length, 2)
     await h.observer.observe(h.workspace, FEATURE)
     assert.equal(repairMessages().length, 2, 'the new version is sent once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a repair request written with structured options carries them on the delivered event; changing a choice bumps and resends once', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const options: HumanDecisionOption[] = [
+      { id: 'opt-widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+      { id: 'opt-keep', label: '保持原边界', role: 'decline' },
+      { id: 'opt-hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+    ]
+    const human = {
+      title: 'Allow the extra write scope',
+      decide: 'May this repair touch code outside the ticket write scope?',
+      whyNow: 'Without it the rerun is refused again.',
+      recommendation: 'Widen this one scope, then let the Domain Lead close it.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options,
+      recommendedOptionId: 'opt-widen',
+      version: 1,
+    }
+    const request = await h.recordRepair({ human })
+    assert.equal(request.risk, 'major')
+    assert.equal(request.human?.version, 1)
+    assert.deepEqual(request.human?.options, options, 'requestRepair stores the structured choices on the human block')
+    assert.equal(request.human?.recommendedOptionId, 'opt-widen')
+
+    /** The delivered messages that carry the written repair request. */
+    const repairMessages = (): NotifyTransportMessage[] => h.sent.filter(
+      message => message.text.includes('Allow the extra write scope'),
+    )
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    const firstEvent = first.events.find(event => event.majorRepair !== undefined)
+    assert.ok(firstEvent)
+    assert.equal(firstEvent.stateVersion, `needs-human:repair:${request.id}@v1`)
+    assert.deepEqual(firstEvent.majorRepair?.options, options,
+      'the observed event keeps the structured choices unchanged from the ledger')
+    assert.equal(firstEvent.majorRepair?.recommendedOptionId, 'opt-widen')
+    /** The delivery outcomes of the repair event alone. */
+    const repairOutcomes = (observed: typeof first): string[] => observed.results
+      .filter(result => result.event.majorRepair?.id === request.id)
+      .map(result => result.outcome)
+    assert.deepEqual(repairOutcomes(first), ['sent'])
+    assert.equal(repairMessages().length, 1)
+    const delivered = repairMessages()[0]!.text
+    for (const technical of ['opt-widen', 'opt-keep', 'opt-hold', 'controller-session', 'TypeError', 'superagent_task']) {
+      assert.equal(delivered.includes(technical), false, `${technical} is never written into the human message`)
+    }
+
+    // Rewriting the same choices is not a new version and sends nothing.
+    const replay = await h.recordRepair({ human: { ...human, options: options.map(option => ({ ...option })) } })
+    assert.equal(replay.human?.version, 1)
+    const observedReplay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(repairOutcomes(observedReplay), ['suppressed'])
+    assert.equal(repairMessages().length, 1)
+
+    // Changing a label and moving the recommendation bumps the repair human
+    // version; the event state version follows and exactly one new message is sent.
+    const revised: HumanDecisionOption[] = [
+      { ...options[0]!, label: '扩大这张票的写范围' },
+      options[1]!,
+      options[2]!,
+    ]
+    const changed = await h.recordRepair({ human: { ...human, options: revised, recommendedOptionId: 'opt-keep' } })
+    assert.equal(changed.human?.version, 2)
+    assert.deepEqual(changed.human?.options, revised)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    const nextEvent = next.events.find(event => event.majorRepair !== undefined)
+    assert.ok(nextEvent)
+    assert.equal(nextEvent.stateVersion, `needs-human:repair:${request.id}@v2`)
+    assert.deepEqual(nextEvent.majorRepair?.options, revised)
+    assert.equal(nextEvent.majorRepair?.recommendedOptionId, 'opt-keep')
+    assert.deepEqual(repairOutcomes(next), ['sent'])
+    assert.equal(repairMessages().length, 2, 'a changed choice notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(repairOutcomes(afterChange), ['suppressed'])
+    assert.equal(repairMessages().length, 2)
   } finally {
     await h.close()
   }
@@ -1358,6 +1344,15 @@ test('an unauthorized feature that needs a run sends one authorization decision 
     assert.equal(record.source.kind, 'authorization')
     assert.deepEqual(record.details?.scope, ['01-first'])
     assert.equal(record.title, '“First ticket” needs a run — authorize?')
+    assert.deepEqual(record.options?.map(option => ({ id: option.id, label: option.label, role: option.role })), [
+      { id: 'authorize', label: 'Authorize this run', role: 'act' },
+      { id: 'decline', label: "Don't authorize", role: 'decline' },
+      { id: 'hold', label: 'Leave it for now', role: 'hold' },
+    ], 'the stored authorization request carries the concrete options in the Host language')
+    assert.equal(record.recommendedOptionId, 'authorize')
+    assert.deepEqual(observed.events[0].humanDecision?.options, record.options,
+      'the observed authorization event keeps the generated options')
+    assert.equal(observed.events[0].humanDecision?.recommendedOptionId, 'authorize')
 
     // Re-observing the same need is suppressed, and observing an authorized
     // feature produces no event at all.
@@ -1513,7 +1508,7 @@ test('an authorization request waits for the morning digest during quiet hours a
 
 // --- feishu-human-loop/01: run lifecycle through the real observer/policy/sender ---
 
-test('a run start is one windowed milestone; waiting states, repeats and a Host restart never resend it', async () => {
+test('run starts, waiting states, repeats and restarts never produce or queue a notification', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1523,63 +1518,29 @@ test('a run start is one windowed milestone; waiting states, repeats and a Host 
     const startsAt = '2026-12-21T11:00:00.000Z'
     h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
 
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(first.events[0]!.lifecycle?.phase, 'started')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.deepEqual(first.events[0]!.tickets, [])
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'],
-      'the start notice is pure progress on the coalescing-window path')
-    assert.equal(h.sent.length, 0)
-    let pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]!.reason, 'coalesce-window')
-    assert.equal(pending[0]!.eventKind, 'run.lifecycle')
-    assert.equal(pending[0]!.dueAt, new Date(NOW + 10 * MINUTE).toISOString())
-
-    const repeated = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal(h.sent.length, 0)
-    assert.equal((await h.store.read()).pending.length, 1, 'a repeated observation adds no second start')
-
-    const restartedWhileRunning = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(restartedWhileRunning.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal((await h.store.read()).pending.length, 1, 'a Host restart while running adds no second start')
-    assert.equal(h.sent.length, 0)
-
-    for (const status of ['waiting-integration', 'waiting-review'] as const) {
-      h.runs[key] = runRecord(h.workspace, { status, grantId: 'grant-run-1', startedAt: startsAt })
-      const waiting = await h.observer.observe(h.workspace, FEATURE)
-      assert.deepEqual(waiting.events, [], `${status} is not a milestone`)
-      assert.deepEqual(waiting.results, [])
-      assert.equal(h.sent.length, 0)
-      assert.equal((await h.store.read()).pending.length, 1, 'the start stays buffered across wait transitions')
+    const runs: Array<Partial<WorkspaceRunRecord>> = [
+      { status: 'running', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'waiting-integration', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'waiting-review', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'running', grantId: 'grant-run-1', startedAt: startsAt },
+    ]
+    for (const run of runs) {
+      h.runs[key] = runRecord(h.workspace, run)
+      const observed = await h.restart().observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `${run.status} is progress on the workbench, never an event`)
+      assert.deepEqual(observed.results, [])
     }
-
-    // Returning from waiting to running with the same run identity is the same
-    // start state version, not a second start.
-    h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
-    const resumed = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(resumed.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal((await h.store.read()).pending.length, 1)
     assert.equal(h.sent.length, 0)
-
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /run started/u)
-    assert.match(h.sent[0]!.text, /Domain Lead is handling it/u)
     assert.deepEqual((await h.store.read()).pending, [])
-
-    const replayAfterSend = await h.restart().observe(h.workspace, FEATURE)
-    assert.deepEqual(replayAfterSend.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the delivered start version is never sent again')
+    const ticked = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(ticked.sent.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('a stopped run sends its interrupt at once while the buffered start of the same run still leaves once', async () => {
+test('a run that starts and then stops for the Domain Lead sends and buffers nothing', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1587,7 +1548,8 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
     h.tickets = [ticketView({ execution: 'failed' })]
     const key = workspaceRunStateKey(h.workspace, FEATURE)
     h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-2' })
-    await h.observer.observe(h.workspace, FEATURE)
+    const started = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(started.events, [])
     assert.equal(h.sent.length, 0)
 
     h.runs[key] = runRecord(h.workspace, {
@@ -1597,29 +1559,19 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
       stopMessage: 'ticket 01 failed and needs the Domain Lead',
     })
     const stopped = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(stopped.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(stopped.events[0]!.lifecycle?.phase, 'stopped')
-    assert.equal(stopped.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:stopped')
-    assert.deepEqual(stopped.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /run stopped/u)
-    assert.match(h.sent[0]!.text, /no-progressable-work/u)
-    assert.match(h.sent[0]!.text, /Domain Lead is handling/u)
-    assert.match(h.sent[0]!.text, /decision card/u)
-    const pendingAfterStop = (await h.store.read()).pending
-    assert.equal(pendingAfterStop.length, 1, 'the earlier start remains buffered and is not overwritten')
-    assert.equal(pendingAfterStop[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:started')
-
+    assert.deepEqual(stopped.events, [], 'a stop is progress the Domain Lead owns, never a push notification')
+    assert.deepEqual(stopped.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [], 'neither the start nor the stop is buffered')
     const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 2, 'both the start and the stop are delivered, each once')
-    assert.equal(h.sent.some(message => /run started/u.test(message.text)), true)
+    assert.equal(due.sent.length + due.digests.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('needs-decision is an immediate run interrupt and legacy startedAt-only records still dedupe by identity', async () => {
+test('a needs-decision run record and legacy startedAt-only records neither notify nor alarm', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1633,21 +1585,14 @@ test('needs-decision is an immediate run interrupt and legacy startedAt-only rec
     })
     delete h.runs[key]!.grantId
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(observed.events[0]!.lifecycle?.phase, 'needs-decision')
-    assert.equal(observed.events[0]!.stateVersion,
-      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision',
-      'a legacy record without grantId falls back to startedAt')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /needs a decision/u)
-    assert.equal((await h.store.read()).pending.length, 0)
+    assert.deepEqual(observed.events, [], 'a ticket state or run stop alone never asks a person; only a written decision does')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [])
 
     const replay = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(replay.events[0]!.stateVersion,
-      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision')
-    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the legacy-run milestone is not sent twice after a restart')
+    assert.deepEqual(replay.events, [])
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
@@ -1680,7 +1625,7 @@ test('a legacy run record with no identity is observed safely and produces no mi
   }
 })
 
-test('an open orchestrator failure already expressing the stop suppresses the generic lifecycle interrupt', async () => {
+test('an open orchestrator failure and the run stop it explains produce no notification', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1701,12 +1646,14 @@ test('an open orchestrator failure already expressing the stop suppresses the ge
       grantId: 'grant-run-failed',
     }]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.orchestrator-failed'],
-      'only the existing short alert is sent for the same terminal fact')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /orchestrator/u)
-    assert.doesNotMatch(h.sent[0]!.text, /run stopped/u)
+    assert.deepEqual(observed.events, [], 'orchestrator failures are handled by the owner on the workbench')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [])
+
+    const replay = await h.restart().observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.events, [])
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
@@ -1871,6 +1818,313 @@ test('observe, buildObservation and observeBatchAdvance skip archived features b
       { feature: FEATURE, keep: [] },
     ], 'an active observation still retracts stale deferred notifications')
     assert.equal(h.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+
+/* ------------------------------------------------------------------------- *
+ * Optional spec display title (notification-readability/01)
+ * ------------------------------------------------------------------------- */
+
+/** The real `.scratch/<feature>/spec.md` path of one harness workspace. */
+function specPathOf(h: Harness): string {
+  return join(h.workspace, '.scratch', FEATURE, 'spec.md')
+}
+
+test('observe reads the optional display title from the real feature spec.md header and carries it on events', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const spec = [
+      '# demo',
+      '',
+      '**Display title:**   飞书通知更清楚，更像给人看的消息   ',
+      '',
+      'Status: draft',
+      '',
+      '**Depends on:** 无',
+      '',
+      '## Problem Statement',
+      '',
+      '**Display title:** 正文里的这一行不是标题',
+      '',
+    ].join('\n')
+    await writeFile(specPathOf(h), spec, 'utf8')
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(observation.displayTitle, '飞书通知更清楚，更像给人看的消息',
+      'the observer carries the trimmed header title on the observation')
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(observed.error, undefined)
+    assert.equal(observed.events.length, 1)
+    const [event] = observed.events
+    assert.equal(event!.kind, 'run.completed')
+    assert.equal(event!.displayTitle, '飞书通知更清楚，更像给人看的消息',
+      'the detected event carries the title on to the policy and renderer')
+    assert.equal(event!.delivery?.title, '交付完成', 'the written delivery title stays untouched')
+    assert.equal(event!.stateVersion, 'completed:review-1',
+      'the display title does not enter the state version')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+    assert.deepEqual(h.warnings, [], 'a readable spec header warns about nothing')
+    assert.equal(await readFile(specPathOf(h), 'utf8'), spec,
+      'reading the title never rewrites, trims or normalizes spec.md on disk')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a missing spec, a spec without the field and a blank or multi-line field keep displayTitle absent and notifications flowing', async () => {
+  const variants: Array<[string, string | undefined]> = [
+    ['no spec.md at all', undefined],
+    ['a spec without the field', '# demo\n\nStatus: draft\n\n**Depends on:** 无\n\n## Problem Statement\n\nNothing yet.\n'],
+    ['a spec with a blank display title', '# demo\n\n**Display title:**    \n\nStatus: draft\n\n## Problem Statement\n'],
+    ['a spec whose title label is blank with a following line', '# demo\n\n**Display title:**\n飞书通知更清楚\n\nStatus: draft\n\n## Problem Statement\n'],
+    ['a display title only in the body', '# demo\n\nStatus: draft\n\n## Problem Statement\n\n**Display title:** 正文里的行\n'],
+  ]
+  for (const [label, content] of variants) {
+    const h = await harness()
+    try {
+      await h.subscribe()
+      if (content !== undefined) await writeFile(specPathOf(h), content, 'utf8')
+
+      const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+      assert.equal(Object.hasOwn(observation, 'displayTitle'), false,
+        `${label}: the observation has no displayTitle property`)
+
+      const observed = await h.observer.observe(h.workspace, FEATURE)
+      assert.equal(observed.error, undefined, `${label}: observation still succeeds`)
+      assert.equal(observed.events.length, 1, `${label}: the notification is still produced`)
+      const [event] = observed.events
+      assert.equal(event!.kind, 'run.completed', label)
+      assert.equal(Object.hasOwn(event!, 'displayTitle'), false,
+        `${label}: the event has no displayTitle property`)
+      assert.equal(event!.delivery?.title, '交付完成', `${label}: the written delivery title is unchanged`)
+      assert.equal(event!.stateVersion, 'completed:review-1',
+        `${label}: the state version is exactly the title-less version`)
+      assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
+        `${label}: the notification is still sent`)
+      assert.equal(h.sent.length, 1, `${label}: exactly one message`)
+      assert.deepEqual(h.warnings, [], `${label}: an absent or blank title is silent`)
+
+      if (content === undefined) {
+        await assert.rejects(readFile(specPathOf(h), 'utf8'), { code: 'ENOENT' },
+          `${label}: observing never creates a spec.md`)
+      } else {
+        assert.equal(await readFile(specPathOf(h), 'utf8'), content,
+          `${label}: observing never edits spec.md`)
+      }
+    } finally {
+      await h.close()
+    }
+  }
+})
+
+test('an unreadable spec.md only logs a readable warning; observation and sending continue without a display title', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    // A directory where the spec file would be makes readFile fail (EISDIR).
+    await mkdir(specPathOf(h), { recursive: true })
+
+    const observation = await h.observer.buildObservation(h.workspace, FEATURE)
+    assert.equal(Object.hasOwn(observation, 'displayTitle'), false,
+      'a read failure leaves the observation without a display title')
+    assert.equal(observation.tickets.length, 1, 'all other facts are still observed')
+
+    const observed = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(observed.error, undefined, 'the read failure never fails observation or detection')
+    assert.equal(observed.events.length, 1)
+    const [event] = observed.events
+    assert.equal(event!.kind, 'run.completed')
+    assert.equal(Object.hasOwn(event!, 'displayTitle'), false)
+    assert.equal(event!.delivery?.title, '交付完成')
+    assert.equal(event!.stateVersion, 'completed:review-1')
+    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'],
+      'the notification is still delivered despite the unreadable spec')
+    assert.equal(h.sent.length, 1)
+
+    const titleWarnings = h.warnings.filter(warning => warning.includes('display title'))
+    assert.equal(titleWarnings.length, 2,
+      'each observation (buildObservation, then observe) logs exactly one readable warning for the failed read')
+    for (const warning of titleWarnings) {
+      assert.match(warning, /reading the display title of feature demo failed/u)
+      assert.match(warning, /observed without a display title/u)
+    }
+    assert.equal(h.warnings.length, titleWarnings.length,
+      'the failed display-title read does not disturb any other part of observation or delivery')
+  } finally {
+    await h.close()
+  }
+})
+
+test('displayTitle is display-only: changing or removing it keeps the state version, dedupe and notification count unchanged', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const specWith = (title: string): string => `# demo\n\n**Display title:** ${title}\n\nStatus: draft\n`
+
+    await writeFile(specPathOf(h), specWith('第一版可读标题'), 'utf8')
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(first.events.length, 1)
+    assert.equal(first.events[0]!.displayTitle, '第一版可读标题')
+    assert.equal(first.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(h.sent.length, 1)
+
+    // Editing the display title changes only the display hint: same version, no second message.
+    await writeFile(specPathOf(h), specWith('第二版可读标题'), 'utf8')
+    const second = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(second.events.length, 1)
+    assert.equal(second.events[0]!.displayTitle, '第二版可读标题')
+    assert.equal(second.events[0]!.stateVersion, 'completed:review-1',
+      'a different display title derives the exact same state version')
+    assert.equal(h.sent.length, 1, 'a changed display title never sends an extra notification')
+
+    // Removing the field changes only the display hint again: same version, still no second message.
+    await writeFile(specPathOf(h), '# demo\n\nStatus: draft\n', 'utf8')
+    const third = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(third.events.length, 1)
+    assert.equal(Object.hasOwn(third.events[0]!, 'displayTitle'), false)
+    assert.equal(third.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(third.events[0]!.delivery?.title, '交付完成')
+    assert.equal(h.sent.length, 1, 'removing the display title never re-sends the notification')
+
+    // A fresh observer over the same durable state (Host restart) stays silent as well.
+    const restarted = h.restart()
+    const fourth = await restarted.observe(h.workspace, FEATURE)
+    assert.equal(fourth.events[0]!.stateVersion, 'completed:review-1')
+    assert.equal(h.sent.length, 1, 'the title never affects dedupe across a restart')
+    assert.deepEqual(h.warnings, [])
+  } finally {
+    await h.close()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Structured options and recommendation (notification-experience/07)         */
+/* -------------------------------------------------------------------------- */
+
+test('structured options flow from the stored request to the event; a choice change is one new version, an audit refresh is silent', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [ticketView({
+      execution: 'needs-decision',
+      executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
+    })]
+    h.reviews = {}
+    h.runs = {}
+    const options: HumanDecisionOption[] = [
+      { id: 'widen-scope', label: '扩大写范围', role: 'act', consequence: '允许改动 src/outside-scope.ts 后重跑。' },
+      { id: 'keep-scope', label: '保持原范围', role: 'hold' },
+    ]
+
+    const written = await h.escalate({ options, recommendedOptionId: 'widen-scope' })
+    assert.equal(written.version, 1)
+    assert.deepEqual(written.options, options)
+    assert.equal(written.recommendedOptionId, 'widen-scope')
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.deepEqual(first.events[0]!.humanDecision?.options, options,
+      'the observer adapter keeps options and the recommendation instead of only re-listing the four lines')
+    assert.equal(first.events[0]!.humanDecision?.recommendedOptionId, 'widen-scope')
+    assert.equal(first.events[0]!.stateVersion, `needs-human:${written.id}@v1`)
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+
+    // Re-observing the same record and version is suppressed.
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    // Refreshing only audit detail data keeps the version and sends nothing new.
+    const audited = await h.escalate({
+      options,
+      recommendedOptionId: 'widen-scope',
+      details: { execution: 'needs-decision', note: '只进详情的补充说明' },
+    })
+    assert.equal(audited.version, 1)
+    const afterAudit = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterAudit.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'an audit-only refresh never re-notifies')
+
+    // Changing a consequence/label and moving the recommendation bumps the record
+    // version, so the event state version moves and exactly one new message is sent.
+    const revised: HumanDecisionOption[] = [
+      { ...options[0]!, label: '扩大这张票的写范围', consequence: '允许改动 src/outside-scope.ts 后重跑一次。' },
+      options[1]!,
+    ]
+    const changed = await h.escalate({ options: revised, recommendedOptionId: 'keep-scope' })
+    assert.equal(changed.version, 2)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0]!.stateVersion, `needs-human:${written.id}@v2`)
+    assert.deepEqual(next.events[0]!.humanDecision?.options, revised)
+    assert.equal(next.events[0]!.humanDecision?.recommendedOptionId, 'keep-scope')
+    assert.deepEqual(next.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2, 'a changed choice notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterChange.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a conversation question carrying structured options and a recommendation flows through the observer and moves the state version when only the recommendation changes', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {}
+    const options: HumanDecisionOption[] = [
+      { id: 'open-repair', label: '另开修复票', role: 'act', consequence: '把集成脚本的修复放进单独的修复票。' },
+      { id: 'skip-repair', label: '关闭本需求', role: 'decline' },
+      { id: 'hold', label: '先放着', role: 'hold', consequence: '暂不决定，保持现状。' },
+    ]
+    const written = await h.converse({ options, recommendedOptionId: 'open-repair' })
+    assert.equal(written.version, 1)
+    assert.deepEqual(written.options, options)
+    assert.equal(written.recommendedOptionId, 'open-repair')
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0]!.humanDecision?.sourceKind, 'conversation')
+    assert.equal(first.events[0]!.humanDecision?.task, undefined)
+    assert.deepEqual(first.events[0]!.humanDecision?.options, options,
+      'the observer event reads the saved conversation options through the shared 07 adapter')
+    assert.equal(first.events[0]!.humanDecision?.recommendedOptionId, 'open-repair')
+    assert.equal(first.events[0]!.stateVersion, `needs-human:${written.id}@v1`)
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    // Only the recommendation of the same conversation question moves; the
+    // stored version bumps and the event state version follows with one send.
+    const moved = await h.converse({
+      options,
+      recommendedOptionId: 'hold',
+      details: { note: '只进详情的补充说明' },
+    })
+    assert.equal(moved.id, written.id, 'the same topic keeps the request id')
+    assert.equal(moved.version, 2)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0]!.stateVersion, `needs-human:${written.id}@v2`)
+    assert.deepEqual(next.events[0]!.humanDecision?.options, options)
+    assert.equal(next.events[0]!.humanDecision?.recommendedOptionId, 'hold')
+    assert.deepEqual(next.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2, 'a moved recommendation notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterChange.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 2)
   } finally {
     await h.close()
   }

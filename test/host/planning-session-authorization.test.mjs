@@ -84,6 +84,12 @@ test('a Domain Lead cannot authorize a run or dispatch Workers, while its defini
   installDirector()
   const { workspace, agent } = await createBoundWorkspaceWithRepos('planning-auth', ['repo-a'], 'harness-fake')
   await seedReadyFeature(workspace, 'demo')
+  const visiblePluginTools = ctx.tools.getAll(agent)
+    .map(tool => tool.name)
+    .filter(name => name.startsWith('superagent_'))
+  for (const forbidden of [RUN_TOOL, WORKER_TOOL, 'superagent_portfolio']) {
+    assert.equal(visiblePluginTools.includes(forbidden), false, `the Domain Lead tool list hides ${forbidden}`)
+  }
 
   const delegate = await rawCallTool(agent, RUN_TOOL, {
     action: 'delegate',
@@ -91,14 +97,12 @@ test('a Domain Lead cannot authorize a run or dispatch Workers, while its defini
     plan: [runPlan('demo', '01')],
   })
   assert.equal(delegate.isError, true, 'a Domain Lead cannot delegate a run')
-  assert.equal(errorCode(delegate), 'controller-authorization-required')
-  assert.match(delegate.text, /Portfolio Controller/i, 'the refusal points at the Portfolio Controller')
-  assert.match(delegate.text, /Domain Lead/i)
+  assert.equal(errorCode(delegate), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
+  assert.match(delegate.text, /Workspace Domain Lead/i)
 
   const issue = await rawCallTool(agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(issue.isError, true, 'a Domain Lead cannot issue a run grant')
-  assert.equal(errorCode(issue), 'controller-authorization-required')
-  assert.match(issue.text, /Portfolio Controller/i)
+  assert.equal(errorCode(issue), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
 
   const start = await rawCallTool(agent, RUN_TOOL, {
     action: 'start',
@@ -107,15 +111,15 @@ test('a Domain Lead cannot authorize a run or dispatch Workers, while its defini
     plan: [],
   })
   assert.equal(start.isError, true, 'a Domain Lead cannot start a run, even with a grant id')
-  assert.equal(errorCode(start), 'controller-authorization-required')
+  assert.equal(errorCode(start), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
 
   const dispatched = await rawCallTool(agent, WORKER_TOOL, {
     ...runPlan('demo', '01'),
     feature: 'demo',
   })
   assert.equal(dispatched.isError, true, 'a Domain Lead cannot call superagent_worker')
-  assert.equal(errorCode(dispatched), 'PLANNING_WORKER_FORBIDDEN')
-  assert.match(dispatched.text, /Domain Lead/i)
+  assert.equal(errorCode(dispatched), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
+  assert.match(dispatched.text, /Workspace Domain Lead/i)
 
   const grants = await new grantModule.RunGrantStore().read()
   assert.equal(Object.keys(grants.grants).length, 0, 'the refused calls produced no run grant')

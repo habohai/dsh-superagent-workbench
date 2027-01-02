@@ -86,6 +86,13 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /会话里拍板/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /不碰任何票、run 或授权/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /只在对话里说一遍不会发飞书/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /直接写出要人决定的问题的卡片标题/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /2–3 个具体选项/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /recommendedOptionId（推荐项的 id/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /四个文本行仍然全部必填/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /不提供 options 与推荐项时旧调用照常有效/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /绝不要求或替调用方补造选项/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /标题、四行、结构化选项或推荐项变化才再发一条/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /运行授权、needs-decision 票、重大修复请求等持久人类决定仍走这条入口或现有的飞书授权卡\/决策卡与总控/u,
     'request_human_decision is the explicit entry for persistent human decisions, with the existing Feishu cards and controller')
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /显式决策提问双通道/u,
@@ -186,6 +193,17 @@ test('the Chinese superagent_portfolio description documents the major repair hu
   assert.match(repair, /routine 请求永远不通知/u)
   assert.match(repair, /结算或关闭后不再通知/u)
   assert.match(repair, /绝不等于批准/u)
+  assert.match(repair, /options/u, 'the repair description exposes the optional structured choices')
+  assert.match(repair, /recommendedOptionId/u, 'the repair description exposes the optional recommendation')
+  assert.match(repair, /humanTitle 直接写要人决定的问题/u, 'humanTitle is the direct question the person decides')
+  assert.match(repair, /决策卡标题/u, 'humanTitle is described as the decision card title')
+  assert.match(repair, /2–3 个具体选项/u, 'the decision card asks for 2–3 concrete options')
+  assert.match(repair, /推荐/u, 'the structured choices name a recommended option')
+  assert.match(repair, /不传 options 时旧四行契约照常可用/u, 'omitting options keeps the legacy four-line contract')
+  assert.match(repair, /只读卡降级/u, 'a card without options degrades to read-only')
+  assert.match(repair, /routine 请求永远不通知，也不带选项/u, 'routine requests never carry options')
+  assert.match(repair, /不会把 id、role 这类技术字段写进人话正文/u,
+    'the structured fields stay technical data and never enter the human message')
   assert.match(PORTFOLIO_TOOL_DESCRIPTION_ZH, /delegate/u, 'the base description still documents the scheduling actions')
 })
 

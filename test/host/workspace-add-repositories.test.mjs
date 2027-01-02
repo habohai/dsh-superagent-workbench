@@ -574,7 +574,7 @@ test('a failed migration row rolls the whole apply back: no new Workspace, no ta
   })
   assert.equal(applied.isError, true, applied.text)
   assert.match(applied.text, /Migration row 4/u)
-  assert.match(applied.text, /"z-broken"/u)
+  assert.match(applied.text, /z-broken/u)
   assert.match(applied.text, /could not be fetched/u)
   assert.match(applied.text, /was removed/u)
   assert.match(applied.text, /old Workbench directory was not modified/u)
@@ -589,4 +589,68 @@ test('a failed migration row rolls the whole apply back: no new Workspace, no ta
   assert.equal(await pathExists(join(target, 'api')), false)
   assert.equal(await pathExists(join(target, 'WORKSPACE.md')), false)
   assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the old directory is byte-identical after the rollback')
+})
+
+test('a rollback after Domain Lead binding removes that Session from the Domain Lead tool surface', async () => {
+  const { base, oldRoot, target, agent } = await createMigratableWorkbench('migrate-rollback-role')
+  const preview = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'migrate', path: oldRoot, target })
+  assert.equal(preview.isError, false, preview.text)
+
+  const { WorkspaceStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-store.js')).href)
+  const store = new WorkspaceStore()
+  const knownRoots = new Set(Object.keys((await store.read()).workspaces))
+  const originalRead = WorkspaceStore.prototype.read
+  let failOnce = true
+  // Fail the first read after resolveDomainLead has durably bound a new Domain
+  // Lead and the role listener has applied its tools. This is the window where
+  // rollback deletes the binding but the live Session still carries its mask.
+  WorkspaceStore.prototype.read = async function patchedRead() {
+    const state = await originalRead.call(this)
+    // Trigger the failure at migrateApply's own post-binding read, not at a
+    // concurrent handover/context read whose error a listener would absorb.
+    if (failOnce && new Error().stack?.includes('migrateApply') === true) {
+      const record = Object.values(state.workspaces)
+        .find(candidate => !knownRoots.has(candidate.root) && candidate.planningSessionId !== undefined)
+      const lead = record === undefined ? undefined : ctx.agents.get(record.planningSessionId)
+      if (lead !== undefined && ctx.tools.getAll(lead).some(tool => tool.name.startsWith('superagent_'))) {
+        failOnce = false
+        throw new Error('injected read failure after Domain Lead binding')
+      }
+    }
+    return state
+  }
+
+  const initialAgentIds = new Set(ctx.agents.list().map(entry => String(entry.id)))
+  let applied
+  try {
+    applied = await callTool(ctx, agent, WORKSPACE_TOOL, {
+      action: 'migrate',
+      path: oldRoot,
+      target,
+      confirmed: true,
+      approvalToken: preview.result.value.migration.approvalToken,
+    })
+  } finally {
+    WorkspaceStore.prototype.read = originalRead
+  }
+  assert.equal(applied.isError, true, applied.text)
+  assert.match(applied.text, /injected read failure after Domain Lead binding/u)
+
+  const rolledBack = Object.values((await new WorkspaceStore().read()).workspaces)
+    .find(record => record.root === target)
+  assert.equal(rolledBack, undefined, 'the rolled-back record no longer binds any Domain Lead')
+
+  const rolledBackLead = ctx.agents.list()
+    .find(entry => !initialAgentIds.has(String(entry.id)) && entry.session.header.origin !== 'subagent')
+  assert.ok(rolledBackLead, 'the binding rollback leaves the created Session live for role cleanup')
+  assert.deepEqual(
+    ctx.tools.getAll(rolledBackLead).map(tool => tool.name).filter(name => name.startsWith('superagent_')),
+    [],
+    'rollback returns the created Session to the ordinary unbound tool surface',
+  )
+  const denied = await callTool(ctx, rolledBackLead, 'superagent_status', {})
+  assert.equal(denied.isError, true)
+  assert.equal(denied.result.error?.info?.code, 'ORDINARY_SESSION_PLUGIN_TOOL_FORBIDDEN')
+  assert.equal(await pathExists(join(target, 'WORKSPACE.md')), false)
+  assert.equal(await realpath(ctx.workingDirectory.get(agent.session)), await realpath(base))
 })

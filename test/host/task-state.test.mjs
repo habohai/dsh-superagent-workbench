@@ -614,12 +614,12 @@ test('only the bound Domain Lead can use Task tools; Worker and non-Domain Leads
   const other = await newAgent('auth-other', workspace)
   const otherList = await callTask(other, { action: 'list', feature: 'demo' })
   assert.equal(otherList.isError, true)
-  assert.match(otherList.text, /not-main-session|Domain Lead/i)
+  assert.match(otherList.text, /ordinary unbound Session/i)
   const otherSet = await callTask(other, {
     action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-1',
   })
   assert.equal(otherSet.isError, true)
-  assert.match(otherSet.text, /not-main-session|Domain Lead/i)
+  assert.match(otherSet.text, /ordinary unbound Session/i)
   assert.equal(await readFile(ticketPath, 'utf8'), before)
 
   const listed = await callTask(mainAgent, { action: 'list', feature: 'demo' })

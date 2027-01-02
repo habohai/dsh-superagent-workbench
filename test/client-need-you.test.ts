@@ -587,10 +587,20 @@ test('a Workspace with no Domain Lead shows no dead button and points at the Wor
       'a Workspace that has a Domain Lead keeps its jump',
     )
     assert.deepEqual(opened, [], 'nothing is opened and no Domain Lead is auto-created')
+    assert.equal(container.querySelector('[data-controller-feishu-binding]'), null, 'no Feishu channel editor is rendered')
+    assert.equal(container.querySelector('[data-quiet-hours]'), null, 'no quiet-hours editor is rendered')
     assert.deepEqual(
       parsedRequests().map(request => request.action),
-      ['overview', 'need-you', 'controller-feishu-binding-status', 'notify-quiet-hours'],
-      'the panel only reads; it never creates a Domain Lead',
+      ['overview', 'need-you'],
+      'the panel only reads overview and need-you; it never creates a Domain Lead',
+    )
+    assert.equal(
+      parsedRequests().some(request => (
+        String(request.action).startsWith('controller-feishu-binding-')
+        || String(request.action).startsWith('notify-quiet-hours')
+      )),
+      false,
+      'the controller workbench sends neither old Feishu binding nor quiet-hours request',
     )
   })
 })

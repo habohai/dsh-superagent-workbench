@@ -25,7 +25,11 @@ import {
   resolveQuietHours,
   validateQuietHoursSettings,
 } from '../src/notification-quiet-hours.js'
-import { createNotificationPolicy, normalizeNotifyConfig } from '../src/notification-policy.js'
+import {
+  createNotificationPolicy,
+  normalizeNotifyConfig,
+  NOTIFY_POLICY_SERVICE_NAME,
+} from '../src/notification-policy.js'
 import type { NotificationPolicy, NotifyConfigInput } from '../src/notification-policy.js'
 import { createNotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
@@ -92,7 +96,11 @@ interface Harness {
   close: () => Promise<void>
 }
 
-async function harness(options: { config?: NotifyConfigInput; clock?: number } = {}): Promise<Harness> {
+async function harness(options: {
+  config?: NotifyConfigInput
+  clock?: number
+  cards?: { isReady: () => boolean }
+} = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-quiet-hours-'))
   const workspace = join(root, 'workspace')
   const directory = createMemoryConversationDirectory([
@@ -121,6 +129,7 @@ async function harness(options: { config?: NotifyConfigInput; clock?: number } =
     operations,
     transport,
     language: 'en',
+    ...(options.cards === undefined ? {} : { cards: options.cards }),
     warn: message => warnings.push(message),
   })
   const quietHoursStore = new NotificationQuietHoursStore(join(root, 'notification-quiet-hours.json'))
@@ -180,9 +189,12 @@ function ticket(feature: string, id: string, execution = 'done'): NotifyEvent['t
 /**
  * One delivery-complete event carrying the Domain Lead's written title + summary.
  *
- * A delivery message is the two written values plus two fixed lines
- * (human-friendly-notifications/04), so the event carries no ticket fact and
- * is always sent as its own message.
+ * A single delivery message is exactly two plain-text lines,
+ * `Delivered: <title>` and the written summary verbatim
+ * (notification-experience/03), so the event carries no ticket fact. Several
+ * deliveries held by the same quiet-hours batch merge into one plain-text
+ * summary, where every item keeps that two-line form
+ * (notification-experience/04).
  */
 function completedEvent(
   workspace: string,
@@ -205,45 +217,73 @@ function completedEvent(
 }
 
 /**
- * A hand-built deferred needs-human state.
+ * A deferred written decision request.
  *
- * Detection no longer produces one (human-friendly-notifications/01 retired the
- * draft / review-findings triggers), but the policy still routes `deferred`
- * through the coalescing window and quiet hours, so the daytime-window tests
- * keep a literal event.
+ * No observation sets the reserved `deferred` flag any more, but the policy
+ * still routes it through the coalescing window and quiet hours. Using a real
+ * written decision keeps that path covered without a retired ticket snapshot.
  */
 function deferredHumanEvent(workspace: string, version: string): NotifyEvent {
+  const id = `hd-${version}`
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
     stateVersion: version,
-    tickets: [{
-      id: '02-draft',
-      title: 'Draft follow-up',
-      execution: 'draft',
-      file: `.scratch/${FEATURE}/issues/02-draft.md`,
-    }],
-    review: { verdict: 'findings', cycle: 3 },
+    itemKey: `decision:${id}`,
+    tickets: [],
     deferred: true,
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${FEATURE}/03-decide`,
+      title: `Deferred decision ${version}`,
+      decide: 'Should this written decision wait for a later window?',
+      whyNow: 'The Domain Lead wrote this request for the person to decide.',
+      recommendation: 'Keep the current scope until the person replies.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
   }
 }
 
-function needsHumanEvent(
+/** One written human decision request, the active immediate needs-human source. */
+function writtenDecisionEvent(
   workspace: string,
   feature: string,
   id: string,
-  version: string,
+  version = 'needs-human:written@v1',
 ): NotifyEvent {
   return {
     kind: 'run.needs-human',
     workspace,
     feature,
     stateVersion: version,
-    tickets: [ticket(feature, id, 'blocked')],
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${feature}/03-decide`,
+      title: `${id} decision`,
+      decide: `What should happen about ${id}?`,
+      whyNow: 'The Domain Lead stopped and wrote this request for the person.',
+      recommendation: 'Approve the suggested option and continue.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      options: [
+        { id: 'approve', label: 'Approve the suggested option', role: 'act' },
+        { id: 'decline', label: 'Keep the current state', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'approve',
+    },
   }
 }
 
+/** A retired orchestrator-failure event, kept to check it is never sent. */
 function orchestratorFailedEvent(workspace: string, feature: string, version: string): NotifyEvent {
   return {
     kind: 'run.orchestrator-failed',
@@ -259,18 +299,21 @@ function orchestratorFailedEvent(workspace: string, feature: string, version: st
   }
 }
 
+/** Count the top-level event items of a human-readable summary. */
 function bulletLines(text: string): number {
-  return text.split('\n').filter(line => line.startsWith('- [')).length
+  return text.split('\n').filter(line => line.startsWith('- **')).length
 }
 
+/** Count the top-level event items listed under one requirement's `###` headings. */
 function featureBulletLines(text: string, feature: string): number {
-  const lines = text.split('\n')
-  const start = lines.findIndex(line => line.startsWith(`feature ${feature} (`))
-  if (start < 0) return 0
   let count = 0
-  for (let index = start + 1; index < lines.length; index += 1) {
-    if (lines[index].startsWith('feature ')) break
-    if (lines[index].startsWith('- [')) count += 1
+  let inside = false
+  for (const line of text.split('\n')) {
+    if (line.startsWith('### ') || line.startsWith('**')) {
+      inside = line.startsWith('### ') && line.includes(`requirement \`${feature}\``)
+      continue
+    }
+    if (inside && line.startsWith('- **')) count += 1
   }
   return count
 }
@@ -387,20 +430,20 @@ test('per-chat overrides change only the named chat and inherit omitted fields',
     'the global switch cannot be re-enabled per chat')
 })
 
-test('at night nothing is delivered; every kind waits for the morning digest', async () => {
+test('at night both active kinds wait for the morning digest while a retired failure is suppressed', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
-    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    const human = await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     assert.equal(human.outcome, 'buffered', 'the old needs-human night exception is gone')
     const failed = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
-    assert.equal(failed.outcome, 'buffered')
+    assert.equal(failed.outcome, 'suppressed', 'orchestrator failures are no longer sent or buffered')
     const completed = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
     assert.equal(completed.outcome, 'buffered')
     assert.equal(h.sent.length, 0, 'no notification kind goes out at night')
 
     const pending = await h.pending()
-    assert.equal(pending.length, 3)
+    assert.equal(pending.length, 2)
     for (const entry of pending) {
       assert.equal(entry.reason, 'quiet-hours')
       assert.equal(entry.dueAt, new Date(AT_0800).toISOString())
@@ -408,60 +451,59 @@ test('at night nothing is delivered; every kind waits for the morning digest', a
     assert.deepEqual(pending.map(entry => entry.eventKind).sort(), [
       'run.completed',
       'run.needs-human',
-      'run.orchestrator-failed',
     ])
   } finally {
     await h.close()
   }
 })
 
-test('at 08:00 exactly one digest goes out, grouped by feature with at most two lines each', async () => {
+test('at 08:00 every night-held written decision leaves as its own card, never one digest', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
       await h.subscribe(CHAT, feature)
     }
-    const events: NotifyEvent[] = [
-      needsHumanEvent(h.workspace, 'feature-a', 'a1', 'needs-human:a1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a2', 'needs-human:a2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a3', 'needs-human:a3@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a4', 'needs-human:a4@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-b', 'b1', 'needs-human:b1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-b', 'b2', 'needs-human:b2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-c', 'c1', 'needs-human:c1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd1', 'needs-human:d1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd2', 'needs-human:d2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd3', 'needs-human:d3@blocked#1'),
+    const decisions: Array<[string, string]> = [
+      ['feature-a', 'a1'], ['feature-a', 'a2'], ['feature-a', 'a3'], ['feature-a', 'a4'],
+      ['feature-b', 'b1'], ['feature-b', 'b2'],
+      ['feature-c', 'c1'],
+      ['feature-d', 'd1'], ['feature-d', 'd2'], ['feature-d', 'd3'],
     ]
-    for (const event of events) await h.policy.submit(event)
+    for (const [feature, id] of decisions) {
+      await h.policy.submit(writtenDecisionEvent(h.workspace, feature, id, `needs-human:${id}@blocked#1`))
+    }
     assert.equal(h.sent.length, 0, 'ten night events produce no message')
     assert.equal((await h.pending()).length, 10)
 
     const early = await h.policy.tick({ now: AT_0759 })
     assert.equal(early.sent.length, 0, 'nothing goes out one minute early')
+    assert.equal(early.digests.length, 0)
     assert.equal(h.sent.length, 0)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning emits exactly one digest')
-    assert.equal(h.sent.length, 1)
-    const text = h.sent[0].text
-    assert.match(text, /\[Superagent event digest\]/u)
-    assert.match(text, /10 more event\(s\) were folded into this single digest/u)
-    assert.match(text, /feature feature-a \(4\):/u)
-    assert.match(text, /feature feature-d \(3\):/u)
-    assert.equal(bulletLines(text), 7, 'two lines for each of four features, two of them capped')
-    for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
-      assert.ok(featureBulletLines(text, feature) <= 2, `${feature} shows at most two lines`)
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the morning folds no written decision into a digest')
+    assert.equal(morning.sent.length, 10, 'ten held decisions leave as ten independent messages')
+    assert.equal(h.sent.length, 10)
+    for (const [index, [feature, id]] of decisions.entries()) {
+      const text = h.sent[index].text
+      assert.match(text, new RegExp(`^## ${id} decision$`, 'mu'), `${id} of ${feature} keeps its written title as its own heading`)
+      assert.ok(text.includes(`What should happen about ${id}?`), `${id} keeps its written decision line`)
+      assert.match(text, /^\*\*Why this needs you now:\*\* /mu)
+      assert.match(text, /^\*\*My recommendation:\*\* /mu)
+      assert.match(text, /^\*\*You can reply like this:\*\* |^\*\*How you can reply:\*\* /mu)
+      assert.doesNotMatch(text, /Progress summary|Recent progress|Needs your decision or action/u,
+        `${id} is never merged into a digest or grouped message`)
+      for (const [otherFeature, otherId] of decisions) {
+        if (otherId === id) continue
+        assert.equal(text.includes(`${otherId} decision`), false,
+          `${id} of ${feature} does not carry ${otherId} of ${otherFeature}`)
+      }
     }
-    assert.equal(featureBulletLines(text, 'feature-a'), 2)
-    assert.equal(featureBulletLines(text, 'feature-d'), 2)
-    assert.match(text, /2 more event\(s\) of this feature were folded/u)
-    assert.match(text, /1 more event\(s\) of this feature were folded/u)
 
     assert.equal((await h.pending()).length, 0)
     const state = await h.store.read()
-    assert.equal(Object.keys(state.lastSent).length, 4,
-      'one run.needs-human dedupe slot per feature is recorded')
+    assert.equal(Object.keys(state.lastSent).length, 10,
+      'one run.needs-human dedupe slot per written decision request is recorded')
   } finally {
     await h.close()
   }
@@ -473,9 +515,9 @@ test('cross-midnight submissions at 02:00 and 05:00 share the 08:00 digest, whil
     await h.subscribe(CHAT, 'night-early')
     await h.subscribe(CHAT, 'night-late')
     await h.subscribe(CHAT, 'morning')
-    await h.policy.submit(needsHumanEvent(h.workspace, 'night-early', 'e1', 'needs-human:e1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'night-early', 'e1', 'needs-human:e1@blocked#1'))
     h.setNow(AT_0500)
-    await h.policy.submit(needsHumanEvent(h.workspace, 'night-late', 'l1', 'needs-human:l1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'night-late', 'l1', 'needs-human:l1@blocked#1'))
     let pending = await h.pending()
     assert.equal(pending.length, 2)
     assert.deepEqual(pending.map(entry => entry.reason), ['quiet-hours', 'quiet-hours'])
@@ -483,7 +525,7 @@ test('cross-midnight submissions at 02:00 and 05:00 share the 08:00 digest, whil
       [new Date(AT_0800).toISOString(), new Date(AT_0800).toISOString()])
 
     h.setNow(AT_0900)
-    await h.policy.submit(needsHumanEvent(h.workspace, 'morning', 'm1', 'needs-human:m1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'morning', 'm1', 'needs-human:m1@blocked#1'))
     pending = await h.pending()
     const morning = pending.find(entry => entry.feature === 'morning')
     assert.equal(morning, undefined, '09:00 is not quiet; a needs-human event is immediate again')
@@ -513,56 +555,214 @@ test('the boundaries: 22:00 is quiet and 08:00 is not', async () => {
     const sent = await end.policy.submit(completedEvent(end.workspace, FEATURE, 'completed:review-2', ['01-first']))
     assert.equal(sent.outcome, 'sent', '08:00 exactly is outside the exclusive end')
     assert.equal(end.sent.length, 1)
-    assert.match(end.sent[0].text, /^## demo delivery$/mu)
+    assert.equal(end.sent[0].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.deepEqual(await end.pending(), [])
   } finally {
     await end.close()
   }
 })
 
-test('allow: [] suppresses every kind at night and still emits one digest in the morning', async () => {
+test('allow: [] holds both active kinds at night and releases an independent decision card plus the delivery in the morning', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    const retired = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    assert.equal(retired.outcome, 'suppressed')
     assert.equal(h.sent.length, 0, 'an empty allow list lets nothing through')
-    assert.equal((await h.pending()).length, 3)
+    assert.equal((await h.pending()).length, 2)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.digests.length, 1, 'the two non-delivery events are one digest')
-    assert.equal(digest.sent.length, 1, 'the delivery result is its own three-line message')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the written decision is never folded into a digest')
+    assert.equal(morning.sent.length, 2, 'the written decision and the delivery result each leave as their own message')
     assert.equal(h.sent.length, 2)
-    assert.ok(h.sent.some(message => /needs a human/u.test(message.text)))
-    assert.ok(h.sent.some(message => /^## demo delivery$/mu.test(message.text)))
+    const decisionMessage = h.sent.find(message => /^## 01-first decision$/mu.test(message.text))
+    assert.ok(decisionMessage, 'the written decision leaves as its own message with its written title')
+    assert.match(decisionMessage.text, /^\*\*What you need to decide:\*\* What should happen about 01-first\?$/mu,
+      'the written decision line stays on the independent card')
+    assert.match(decisionMessage.text, /^\*\*Why this needs you now:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*My recommendation:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*How you can reply:\*\* /mu)
+    assert.doesNotMatch(decisionMessage.text,
+      /Progress summary|Recent progress|Needs your decision or action|\[Superagent|folded|`model-error`|demo delivery/u,
+      'the decision card is neither a digest nor mixed with the delivery summary or a retired failure alert')
+    const deliveryMessage = h.sent.find(message => message.text === 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
+    assert.ok(deliveryMessage, 'the delivery result is still its own two-line plain-text message')
+    assert.equal(deliveryMessage.text.split('\n').length, 2, 'exactly the prefix + written title and the written summary')
+    assert.equal(deliveryMessage.text.includes('01-first decision'), false, 'the delivery summary carries no decision')
     const state = await h.store.read()
-    assert.equal(Object.keys(state.lastSent).length, 3, 'all three suppressed kinds are still recorded')
+    assert.equal(Object.keys(state.lastSent).length, 2, 'the two active kinds are recorded')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('the retired failed allow spelling lets nothing through', async () => {
+test('at 08:00 several quiet-held deliveries merge into one plain-text summary while the decision card stays independent', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    assert.equal((await h.policy.submit(decision)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(login)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(exportCenter)).outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'the decision and both deliveries wait at night')
+    const held = await h.pending()
+    assert.equal(held.length, 3)
+    assert.ok(held.every(entry => entry.reason === 'quiet-hours' && entry.dueAt === new Date(AT_0800).toISOString()))
+
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'nothing enters a progress digest')
+    assert.equal(morning.sent.length, 2, 'one independent decision card plus one merged delivery summary')
+    assert.equal(h.sent.length, 2)
+    const decisionMessage = h.sent.find(message => /^## d1 decision$/mu.test(message.text))
+    assert.ok(decisionMessage, 'the written decision is still its own message with its written title')
+    assert.match(decisionMessage.text, /^\*\*What you need to decide:\*\* What should happen about d1\?$/mu)
+    assert.match(decisionMessage.text, /^\*\*Why this needs you now:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*My recommendation:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*How you can reply:\*\* /mu)
+    for (const forbidden of ['登录改造已完成', '导出中心支持断点续传', '新的登录流程已经上线', '大文件导出中断后', 'Delivered:']) {
+      assert.equal(decisionMessage.text.includes(forbidden), false, `the decision card carries no delivery content: ${forbidden}`)
+    }
+    assert.doesNotMatch(decisionMessage.text, /Progress summary|Recent progress|Needs your decision or action/u)
+
+    const summary = h.sent.find(message => message.text.includes('Delivered: 登录改造已完成'))
+    assert.ok(summary, 'the two deliveries leave as one delivery summary')
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'each delivery keeps its own Delivered line and written summary verbatim')
+    assert.equal(summary.text.split('Delivered: ').length - 1, 2, 'both deliveries are present exactly once')
+    assert.equal(summary.card, undefined, 'the summary is plain text')
+    for (const forbidden of ['d1 decision', 'What should happen about d1', 'Reply 1 to agree', '**', '## ', 'Progress summary', 'Recent progress']) {
+      assert.equal(summary.text.includes(forbidden), false, `the delivery summary carries no decision or digest content: ${forbidden}`)
+    }
+    assert.equal(h.sent.some(message => message.text === 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。'), false,
+      'the merged deliveries do not also go out separately')
+    const state = await h.store.read()
+    assert.equal((await h.pending()).length, 0)
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'only the merged summary spends a token; the decision card spends none')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'needs-human:d1@needs-decision#1',
+    ], 'both deliveries and the independent decision are recorded exactly once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('one quiet-held delivery in a mixed morning queue still leaves as the unchanged 03 two-line message', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    assert.equal((await h.policy.submit(writtenDecisionEvent(h.workspace, 'demo', 'd2', 'needs-human:d2@needs-decision#1'))).outcome, 'buffered')
+    assert.equal((await h.policy.submit(completedEvent(h.workspace, 'login-flow', 'completed:review-2'))).outcome, 'buffered')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0)
+    assert.equal(morning.sent.length, 2, 'one decision card and one delivery, never merged together')
+    const delivery = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(delivery)
+    assert.deepEqual(delivery.text.split('\n'), [
+      'Delivered: login-flow delivery',
+      'Delivered the login-flow change and verified it end to end.',
+    ], 'a single delivery keeps exactly the two-line format')
+    assert.equal(delivery.text.includes('d2 decision'), false, 'the lone delivery never absorbs the decision')
+    assert.equal(h.sent.some(message => message.text.includes('Delivered: login-flow delivery\nDelivered the login-flow change') && message.text.includes('d2 decision')), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a saved quiet-hours change recalculates a delivery batch at once: still held until the new end, merged there', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    await h.policy.submit(login)
+    await h.policy.submit(exportCenter)
+    assert.equal((await h.pending()).length, 2)
+
+    // At 08:01 the old 08:00 end has passed, but the saved setting now ends
+    // at 09:00: the save's immediate recalculation must keep the whole batch
+    // waiting and move it to the new end, without waiting for a tick.
+    h.setNow(AT_0801)
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const deferred = await h.policy.recalculate()
+    assert.equal(deferred.sent.length + deferred.digests.length, 0)
+    assert.equal(h.sent.length, 0, 'a delivery batch never leaks out during the extended quiet hours')
+    let pending = await h.pending()
+    assert.equal(pending.length, 2)
+    for (const entry of pending) {
+      assert.equal(entry.reason, 'quiet-hours')
+      assert.equal(entry.dueAt, new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString())
+    }
+    // A tick before the new end still sends nothing: the batch waits for 09:00.
+    const early = await h.policy.tick({ now: Date.parse('2026-12-22T08:30:00+08:00') })
+    assert.equal(early.sent.length + early.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.pending()).length, 2)
+
+    h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
+    const released = await h.policy.tick()
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.sent.length, 1, 'at the new end the whole batch leaves as one summary')
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    pending = await h.pending()
+    assert.equal(pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the retired failed allow spelling lets nothing extra through', async () => {
   const h = await harness({
     clock: AT_2330,
     config: { quietHours: { allow: ['needs-human', 'failed'] } },
   })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    assert.equal(h.sent.length, 1, 'only needs-human is allowed now; failed names no event any more')
+    assert.equal(h.sent.length, 1, 'only the active written needs-human is allowed now; failed names no event any more')
     const pending = await h.pending()
-    assert.equal(pending.length, 2)
+    assert.equal(pending.length, 1)
     assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.deepEqual(pending.map(entry => entry.eventKind).sort(),
-      ['run.completed', 'run.orchestrator-failed'])
+    assert.deepEqual(pending.map(entry => entry.eventKind), ['run.completed'])
 
     await h.policy.tick({ now: AT_0800 })
-    assert.equal(h.sent.length, 3, 'the digest plus the delivery result leave in the morning')
+    assert.equal(h.sent.length, 2, 'the delivery result leaves in the morning and no retired failure joins it')
   } finally {
     await h.close()
   }
@@ -593,7 +793,7 @@ test('a perChat override affects only that chat; an uncovered chat keeps the glo
     await h.policy.tick({ now: AT_0800 })
     assert.equal(h.sent.length, 2)
     assert.equal(h.sent[1].chatId, CHAT.chatId, 'the quiet chat gets its delivery result in the morning')
-    assert.match(h.sent[1].text, /^## demo delivery$/mu)
+    assert.equal(h.sent[1].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
@@ -608,7 +808,7 @@ test('a perChat allow override lets needs-human through for that chat only', asy
   try {
     await h.subscribe(CHAT)
     await h.subscribe(OTHER)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
     assert.equal(h.sent.length, 1)
     assert.equal(h.sent[0].chatId, CHAT.chatId, 'only the chat that explicitly allows needs-human is sent')
     const pending = await h.pending()
@@ -628,11 +828,12 @@ test('enabled: false uses the daytime rules and creates no quiet-hours pending',
   const h = await harness({ clock: AT_2330, config: { quietHours: { enabled: false } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
-    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    const retired = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    assert.equal(retired.outcome, 'suppressed')
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['01-first']))
-    assert.equal(h.sent.length, 4, 'the daytime rules apply: every immediate kind goes out')
+    assert.equal(h.sent.length, 3, 'the daytime rules apply: both active immediate kinds go out and the retired kind does not')
     const pending = await h.pending()
     assert.equal(pending.length, 0, 'no quiet-hours entry is created while the window is off')
     assert.ok(pending.every(entry => entry.reason !== 'quiet-hours'))
@@ -678,25 +879,47 @@ test('events queued at night are not sent again after the digest records their v
   }
 })
 
-test('a daytime window that comes due after 22:00 is deferred to the morning digest', async () => {
+test('an old queued coalesce-window decision that comes due after 22:00 waits for the morning card', async () => {
   const h = await harness({ clock: AT_2155 })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(deferredHumanEvent(h.workspace, 'review-findings-3'))
+    h.setNow(AT_2155)
+    const event = deferredHumanEvent(h.workspace, 'review-findings-3')
+    // An older Host left this written decision waiting in the coalescing window.
+    await h.store.run((state) => {
+      state.pending.push({
+        chatId: CHAT.chatId,
+        threadId: CHAT.threadId,
+        workspace: h.workspace,
+        feature: FEATURE,
+        eventKind: event.kind,
+        stateVersion: event.stateVersion,
+        createdAt: new Date(AT_2155).toISOString(),
+        dueAt: new Date(AT_2155 + 10 * 60_000).toISOString(),
+        event,
+        reason: 'coalesce-window',
+      })
+    })
     let pending = await h.pending()
     assert.equal(pending[0].reason, 'coalesce-window')
     assert.equal(pending[0].dueAt, new Date(AT_2155 + 10 * 60_000).toISOString())
 
     const quietTick = await h.policy.tick({ now: AT_2155 + 10 * 60_000 })
     assert.equal(quietTick.sent.length, 0, 'the window expired inside quiet hours, so nothing is sent')
+    assert.equal(quietTick.digests.length, 0)
     pending = await h.pending()
     assert.equal(pending.length, 1)
     assert.equal(pending[0].reason, 'quiet-hours')
     assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
 
-    await h.policy.tick({ now: AT_0800 })
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the old window entry is never folded into a digest')
+    assert.equal(morning.sent.length, 1, 'the old queued decision leaves as its own card')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.match(h.sent[0].text, /^## Deferred decision review-findings-3$/mu, 'the written title is the card heading')
+    assert.match(h.sent[0].text, /^\*\*What you need to decide:\*\* Should this written decision wait for a later window\?$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$|Recent progress|folded|\[Superagent/u,
+      'the card is neither a digest nor a grouped summary')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
@@ -816,18 +1039,15 @@ test('a saved quiet-hours setting is used by the next submit without restarting 
   try {
     await h.subscribe(CHAT)
     h.setNow(AT_2330)
-    // 23:30 is outside 01:00–05:00, so a completed event takes the normal
-    // coalescing window instead of becoming a quiet-hours entry.
+    // 23:30 is outside 01:00–05:00, so a written decision leaves immediately
+    // instead of becoming a quiet-hours entry.
     await h.quietHoursStore.save({ enabled: true, start: '01:00', end: '05:00' })
     const submitted = await h.policy.submit(deferredHumanEvent(h.workspace, 'saved-day-1'))
-    assert.equal(submitted.outcome, 'buffered')
+    assert.equal(submitted.outcome, 'sent', 'outside the saved window the written decision is an immediate card')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## Deferred decision saved-day-1$/mu)
     let pending = await h.pending()
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]?.reason, 'coalesce-window')
-
-    h.setNow(AT_2330 + 11 * 60_000)
-    const tick = await h.policy.tick()
-    assert.equal(tick.sent.length, 1, 'the window expires eleven minutes later and the message goes out')
+    assert.equal(pending.length, 0, 'no pending entry is created outside the saved quiet window')
 
     // Saving the default night window back makes the next event wait for the
     // morning digest, still without rebuilding the policy.
@@ -838,19 +1058,22 @@ test('a saved quiet-hours setting is used by the next submit without restarting 
     const night = pending.find(entry => entry.event?.stateVersion === 'saved-night-2')
     assert.equal(night?.reason, 'quiet-hours')
     assert.equal(night?.dueAt, new Date(AT_0800).toISOString())
+    assert.equal(h.sent.length, 1, 'nothing leaves while the saved setting holds it at night')
 
     // Turning quiet hours off is picked up by the next submit as well.
     await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
     const third = await h.policy.submit(deferredHumanEvent(h.workspace, 'saved-off-3'))
-    assert.equal(third.outcome, 'buffered')
+    assert.equal(third.outcome, 'sent', 'with quiet hours turned off the next written decision leaves at once')
+    assert.equal(h.sent.length, 2)
     pending = await h.pending()
-    assert.equal(pending.find(entry => entry.event?.stateVersion === 'saved-off-3')?.reason, 'coalesce-window')
+    assert.equal(pending.some(entry => entry.event?.stateVersion === 'saved-off-3'), false,
+      'the third decision never enters pending')
   } finally {
     await h.close()
   }
 })
 
-test('a tick re-reads the saved quiet-hours window before sending due entries', async () => {
+test('recalculating a saved quiet-hours window moves a quiet-held decision to the new end at once', async () => {
   const h = await harness()
   try {
     await h.subscribe(CHAT)
@@ -858,11 +1081,12 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
     await h.policy.submit(deferredHumanEvent(h.workspace, 'tick-quiet-1'))
     assert.equal((await h.pending())[0]?.reason, 'quiet-hours')
 
-    // At 08:01 the default window would release the digest, but the saved
-    // setting now ends at 09:00: the same tick must keep it waiting.
+    // At 08:01 the old 08:00 end has passed, but the saved setting now ends
+    // at 09:00: the save's immediate recalculation moves the waiting card to
+    // the new end without waiting for a tick.
     h.setNow(AT_0801)
     await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
-    const deferred = await h.policy.tick()
+    const deferred = await h.policy.recalculate()
     assert.equal(deferred.sent.length + deferred.digests.length, 0)
     assert.equal(h.sent.length, 0)
     let pending = await h.pending()
@@ -873,12 +1097,16 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
       new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString(),
       'the saved end is the new digest time',
     )
+    // A tick before the new end keeps it waiting; the old 08:00 time is gone.
+    assert.equal(h.sent.length, 0)
 
     h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
     const released = await h.policy.tick()
-    assert.equal(released.digests.length, 1, 'the still-quiet deferred state leaves in one digest')
-    assert.equal(released.sent.length, 0)
+    assert.equal(released.digests.length, 0, 'the held written decision leaves no digest')
+    assert.equal(released.sent.length, 1, 'the held written decision leaves as its own card')
     assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## Deferred decision tick-quiet-1$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$/mu)
     pending = await h.pending()
     assert.equal(pending.length, 0)
   } finally {
@@ -890,6 +1118,8 @@ interface QuietHoursCommandFixture {
   settingsFile: string
   controllerAgent: Agent
   domainLeadAgent: Agent
+  /** Host services resolved through `ctx.get(name)` while the command runs. */
+  services: Map<string, unknown>
   runAs(agent: Agent, rawInput: string): Promise<{ kind: string; text: string }>
   cleanup(): Promise<void>
 }
@@ -921,9 +1151,11 @@ async function quietHoursCommandFixture(label: string): Promise<QuietHoursComman
   } as unknown as WorkspaceOperations
 
   let handler: ((invocation: unknown) => Promise<{ kind: string; text?: string }>) | undefined
+  const services = new Map<string, unknown>()
   const commandCtx = {
     logger: { warn() {} },
     reflect: { get: () => undefined },
+    get: (name: string) => services.get(name),
     commands: {
       register(spec: { handler: (invocation: unknown) => Promise<{ kind: string; text?: string }> }) {
         handler = spec.handler
@@ -953,6 +1185,7 @@ async function quietHoursCommandFixture(label: string): Promise<QuietHoursComman
     settingsFile: notificationQuietHoursPath(),
     controllerAgent,
     domainLeadAgent,
+    services,
     async runAs(agent, rawInput) {
       assert.ok(handler, 'the workspace command registered a handler')
       const result = await handler({ rawInput, agent, signal: new AbortController().signal })
@@ -1075,7 +1308,7 @@ function decisionEvent(
   }
 }
 
-test('an escalated decision request waits for the morning digest by default', async () => {
+test('an escalated decision request waits for quiet hours by default and leaves at dawn as its own card', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1087,18 +1320,21 @@ test('an escalated decision request waits for the morning digest by default', as
     assert.equal(pending[0].reason, 'quiet-hours')
     assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
 
-    await h.policy.tick({ now: AT_0800 })
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the morning folds no decision into a digest')
+    assert.equal(morning.sent.length, 1, 'the held decision leaves as its own message')
     assert.equal(h.sent.length, 1)
     const text = h.sent[0].text
-    assert.match(text, /Choose the write scope/u)
-    assert.match(text, /Allow src\/outside-scope\.ts\?/u)
+    assert.match(text, /^## Choose the write scope$/mu)
+    assert.match(text, /^\*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
     assert.equal(text.includes('03-decide'), false)
   } finally {
     await h.close()
   }
 })
 
-test('a decision request held back by an empty allow list waits for the morning digest with its four lines', async () => {
+test('a decision request held back by an empty allow list waits for the morning and leaves as its own card with its four lines', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
@@ -1112,15 +1348,17 @@ test('a decision request held back by an empty allow list waits for the morning 
 
     h.setNow(AT_0800)
     const ticked = await h.policy.tick({ now: AT_0800 })
-    assert.equal(ticked.sent.length + ticked.digests.length, 1,
-      'the morning digest carries exactly one message')
+    assert.equal(ticked.digests.length, 0, 'the morning carries no digest')
+    assert.equal(ticked.sent.length, 1, 'the morning carries the decision as its own message')
     const text = h.sent[0].text
-    assert.match(text, /Choose the write scope/u)
+    assert.match(text, /^## Choose the write scope$/mu)
     assert.match(text, /Allow src\/outside-scope\.ts\?/u)
     assert.match(text, /The ticket stopped because the write scope is too narrow\./u)
     assert.match(text, /Widen the write scope and rerun the ticket\./u)
     assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
-    assert.equal(text.includes('03-decide'), false, 'the digest still keeps ticket facts out')
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u,
+      'the independent card is not a progress summary')
+    assert.equal(text.includes('03-decide'), false, 'the card still keeps ticket facts out')
     assert.deepEqual(await h.pending(), [])
   } finally {
     await h.close()
@@ -1155,7 +1393,7 @@ function repairEvent(
   }
 }
 
-test('a major repair request waits for the morning digest and keeps its four lines', async () => {
+test('a major repair request waits for the morning and leaves as its own card with its four lines', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1170,14 +1408,16 @@ test('a major repair request waits for the morning digest and keeps its four lin
 
     h.setNow(AT_0800)
     const ticked = await h.policy.tick({ now: AT_0800 })
-    assert.equal(ticked.sent.length + ticked.digests.length, 1, 'one morning message carries the request')
+    assert.equal(ticked.digests.length, 0, 'the morning carries no digest')
+    assert.equal(ticked.sent.length, 1, 'one independent morning card carries the request')
     const text = h.sent[0].text
-    assert.match(text, /Allow the extra write scope/u)
+    assert.match(text, /^## Allow the extra write scope$/mu)
     assert.match(text, /May this repair touch code outside the ticket write scope\?/u)
     assert.match(text, /Without it the rerun is refused again\./u)
     assert.match(text, /Widen this one scope, then let the Domain Lead close it\./u)
     assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
-    assert.equal(text.includes('06'), false, 'no ticket id reaches the digest')
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
+    assert.equal(text.includes('06'), false, 'no ticket id reaches the card')
   } finally {
     await h.close()
   }
@@ -1207,7 +1447,7 @@ function authorizationEvent(workspace: string, feature: string, version: number)
   }
 }
 
-test('an authorization request obeys quiet hours, carries its four lines into the digest and never repeats', async () => {
+test('an authorization request obeys quiet hours, leaves as its own card with its four lines and never repeats', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1226,19 +1466,21 @@ test('an authorization request obeys quiet hours, carries its four lines into th
     assert.equal(replay.buffered, 0, 'the waiting entry is not duplicated')
     assert.equal((await h.pending()).length, 1)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning carries exactly one message')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the authorization request is never folded into a digest')
+    assert.equal(morning.sent.length, 1, 'the morning carries exactly one independent message')
     const text = h.sent[0].text
-    assert.match(text, /Run authorization needed/u)
+    assert.match(text, /^## Run authorization needed$/mu)
     assert.match(text, /Should I authorize one run for this work now\?/u)
     assert.match(text, /The work is ready, but no run authorization covers it/u)
     assert.match(text, /authorize one run so the ready work can start/u)
     assert.match(text, /Act on the suggestion/u)
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
     assert.deepEqual(await h.pending(), [])
 
     const later = await h.policy.tick({ now: AT_0900 })
     assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1, 'nothing nags after the digest')
+    assert.equal(h.sent.length, 1, 'nothing nags after the morning card')
   } finally {
     await h.close()
   }
@@ -1280,49 +1522,579 @@ test('lifecycle and run.lifecycle are accepted allow spellings and resolve to th
   assert.deepEqual(normalizeQuietHoursAllow(['bogus']), [])
 })
 
-test('the default allow list keeps run.lifecycle interrupts inside quiet hours until the morning digest', async () => {
+test('retired run.lifecycle phases are suppressed at night even with the default allow list', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
-    const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
-    assert.equal(stopped.outcome, 'buffered')
-    const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
-    assert.equal(needsDecision.outcome, 'buffered')
-    assert.equal(h.sent.length, 0, 'no lifecycle interrupt bypasses the default empty allow list')
-
-    const pending = await h.pending()
-    assert.equal(pending.length, 2)
-    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_0800).toISOString()))
+    for (const phase of ['stopped', 'needs-decision', 'started', 'completed'] as const) {
+      const result = await h.policy.submit(runLifecycleEvent(h.workspace, phase))
+      assert.equal(result.outcome, 'suppressed', phase)
+    }
+    assert.equal(h.sent.length, 0, 'no lifecycle notice is sent or buffered')
+    assert.deepEqual(await h.pending(), [], 'nothing waits for the morning digest')
   } finally {
     await h.close()
   }
 })
 
-test('an explicit lifecycle allow delivers interrupts immediately at night while progress still waits', async () => {
+test('an explicit lifecycle allow no longer delivers or buffers retired lifecycle phases', async () => {
   const allowLists: Array<Array<'lifecycle' | 'run.lifecycle'>> = [['lifecycle'], ['run.lifecycle']]
   for (const allow of allowLists) {
     const h = await harness({ clock: AT_2330, config: { quietHours: { allow } } })
     try {
       await h.subscribe(CHAT)
-      const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
-      assert.equal(stopped.outcome, 'sent', allow.join(','))
-      const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
-      assert.equal(needsDecision.outcome, 'sent', allow.join(','))
-      assert.equal(h.sent.length, 2)
+      for (const phase of ['stopped', 'needs-decision', 'started', 'completed'] as const) {
+        const result = await h.policy.submit(runLifecycleEvent(h.workspace, phase))
+        assert.equal(result.outcome, 'suppressed', `${allow.join(',')} / ${phase}`)
+      }
+      assert.equal(h.sent.length, 0, 'no lifecycle notice is delivered at night')
+      assert.deepEqual(await h.pending(), [], 'no lifecycle notice waits for the digest')
 
-      const started = await h.policy.submit(runLifecycleEvent(h.workspace, 'started'))
-      assert.equal(started.outcome, 'buffered', 'progress stays quiet even when lifecycle is allowed')
-      assert.equal(h.sent.length, 2, 'no progress notice is delivered at night')
+      // The old lifecycle allow does not unlock the active written decision
+      // either: needs-human keeps its own allow spelling.
+      const decision = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
+      assert.equal(decision.outcome, 'buffered')
       const pending = await h.pending()
       assert.equal(pending.length, 1)
       assert.equal(pending[0].reason, 'quiet-hours')
-      assert.equal(pending[0].eventKind, 'run.lifecycle')
-      assert.ok(pending[0].event?.lifecycle?.phase === 'started')
-      assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString(),
-        'progress waits for the digest time, not the ten-minute window')
+      assert.equal(pending[0].eventKind, 'run.needs-human')
+      assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
     } finally {
       await h.close()
     }
+  }
+})
+
+/* ------------------------------------------------------------------ */
+/* notification-experience/05: quiet-hours changes recalculate at once */
+/* ------------------------------------------------------------------ */
+
+const AT_2345 = Date.parse('2026-12-21T23:45:00+08:00')
+const AT_0900_CHINA = Date.parse('2026-12-22T09:00:00+08:00')
+
+test('recalculate releases quiet-held decisions and merged deliveries immediately when a saved window is shortened or turned off', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual(
+      (await h.pending()).map(entry => entry.dueAt),
+      [AT_0800, AT_0800, AT_0800].map(ms => new Date(ms).toISOString()),
+      'the default 22:00–08:00 window initially holds all three until 08:00',
+    )
+
+    // Shorten the window to 23:00–23:45 while it is still quiet at 23:30. The
+    // running policy is told by recalculate() and moves every held entry to
+    // the new end right away, without waiting for a tick.
+    await h.quietHoursStore.save({ enabled: true, start: '23:00', end: '23:45' })
+    const moved = await h.policy.recalculate()
+    assert.equal(moved.error, undefined)
+    assert.equal(moved.sent.length + moved.digests.length, 0, 'still inside the new window, nothing goes out yet')
+    assert.equal(moved.pending, 3)
+    assert.equal(h.sent.length, 0)
+    let pending = await h.pending()
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.deepEqual(
+      pending.map(entry => entry.dueAt),
+      [AT_2345, AT_2345, AT_2345].map(ms => new Date(ms).toISOString()),
+      'every held entry is moved to the new 23:45 end instead of the old 08:00',
+    )
+
+    // Turning quiet hours off recalculates immediately: the written decision
+    // leaves as its own card, the two deliveries merge into one summary (04).
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.digests.length, 0, 'neither the decision nor the delivery summary becomes a digest')
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 2, 'one independent decision card plus one merged delivery summary')
+    assert.equal(h.sent.length, 2)
+    const cardMessage = h.sent.find(message => message.text.includes('d1 decision'))
+    assert.ok(cardMessage, 'the decision card is one of the immediately sent messages')
+    assert.match(cardMessage.text, /^## d1 decision$/mu)
+    assert.equal(cardMessage.chatId, CHAT.chatId)
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'the released quiet-held deliveries still merge per notification-experience/04')
+    assert.equal(summary.text.includes('d1 decision'), false, 'the decision never joins the delivery summary')
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'the merged summary spends one token; the decision card spends none')
+    assert.equal(Object.keys(state.lastSent).length, 3, 'each released state version is marked sent once')
+    const sentVersions = JSON.stringify(state.lastSent)
+
+    // Repeated recalculation with the same (now disabled) setting sends
+    // nothing again and leaves every already-sent record untouched.
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0, 'a repeated save recalculates without resending')
+    assert.equal(repeated.pending, 0)
+    const afterRepeat = await h.store.read()
+    assert.equal(h.sent.length, 2)
+    assert.equal(afterRepeat.bucket[CHAT.chatId].tokens, 29)
+    assert.equal(JSON.stringify(afterRepeat.lastSent), sentVersions, 'already-sent versions are not rewritten or cleared')
+    assert.deepEqual(afterRepeat.pending, [])
+
+    // Neither a later tick nor a replay of the same events duplicates or loses anything.
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
+    }
+    assert.equal(h.sent.length, 2)
+    const nextWindow = await h.policy.tick({ now: AT_2345 })
+    assert.equal(nextWindow.sent.length + nextWindow.digests.length, 0)
+    const dawn = await h.policy.tick({ now: AT_0800 })
+    assert.equal(dawn.sent.length + dawn.digests.length, 0)
+    assert.equal(h.sent.length, 2, 'no duplicate and no lost message after the recalculation')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate moves still-covered entries to the new end and releases them at once once the new window does not cover now', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const delivery = completedEvent(h.workspace, 'login-flow', 'completed:review-2')
+    assert.equal((await h.policy.submit(decision)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(delivery)).outcome, 'buffered')
+    assert.equal((await h.pending()).length, 2)
+
+    // 08:01 is past the old 08:00 end, but the saved window is extended to
+    // 09:00. recalculate() alone (no tick) keeps both waiting and moves them
+    // to the new end.
+    h.setNow(AT_0801)
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const extended = await h.policy.recalculate()
+    assert.equal(extended.error, undefined)
+    assert.equal(extended.sent.length + extended.digests.length, 0)
+    assert.equal(extended.pending, 2)
+    assert.equal(h.sent.length, 0)
+    let pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.deepEqual(
+      pending.map(entry => entry.dueAt),
+      [AT_0900_CHINA, AT_0900_CHINA].map(ms => new Date(ms).toISOString()),
+      'the extended end 09:00 replaces the old 08:00 due time',
+    )
+
+    // Saving the very same setting again is idempotent: no send, no duplicate,
+    // the same two entries still wait for the same end.
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0)
+    assert.equal(repeated.pending, 2)
+    pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_0900_CHINA).toISOString()))
+    assert.equal(h.sent.length, 0)
+
+    // Changing the window to 23:00–07:30 no longer covers 08:01: the newly
+    // allowed entry leaves immediately. A lone delivery keeps the 03 two-line
+    // message; the decision leaves as its own card.
+    await h.quietHoursStore.save({ enabled: true, start: '23:00', end: '07:30' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 2)
+    assert.equal(h.sent.length, 2)
+    assert.ok(h.sent.some(message => /^## d1 decision$/mu.test(message.text)))
+    const lone = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(lone)
+    assert.deepEqual(lone.text.split('\n'), [
+      'Delivered: login-flow delivery',
+      'Delivered the login-flow change and verified it end to end.',
+    ], 'a lone quiet-held delivery released by recalculation still uses the two-line 03 format')
+    assert.deepEqual(await h.pending(), [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate applies a changed time zone to held entries without rewriting Config allow / perChat or the saved setting', async () => {
+  const h = await harness({
+    clock: AT_2330,
+    config: {
+      quietHours: {
+        allow: ['needs-human'],
+        perChat: { [OTHER.chatId]: { allow: [] } },
+      },
+    },
+  })
+  try {
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    await h.subscribe(OTHER, 'demo')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    // run.completed is not in allow: both deliveries wait for the morning.
+    assert.equal((await h.policy.submit(login)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(exportCenter)).outcome, 'buffered')
+    // A decision for OTHER is held by its perChat allow: [] override...
+    const otherDecision = writtenDecisionEvent(h.workspace, 'demo', 'd-other', 'needs-human:d-other@needs-decision#1')
+    assert.equal((await h.policy.submit(otherDecision)).outcome, 'buffered')
+    // ...while CHAT follows the Config allow and lets needs-human straight through.
+    const allowed = writtenDecisionEvent(h.workspace, 'login-flow', 'd-allowed', 'needs-human:d-allowed@needs-decision#1')
+    assert.equal((await h.policy.submit(allowed)).outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.pending()).length, 3)
+
+    // A new time zone arrives on the running instance. In Asia/Tokyo 23:30
+    // Shanghai is 00:30, still inside 22:00–08:00; the next end is 08:00
+    // Tokyo, which is 07:00 Shanghai.
+    const tokyoEnd = Date.parse('2026-12-22T08:00:00+09:00')
+    assert.equal(tokyoEnd, Date.parse('2026-12-21T23:00:00.000Z'))
+    const tokyo = await h.policy.recalculate({ quietHours: { timeZone: 'Asia/Tokyo' } })
+    assert.equal(tokyo.error, undefined)
+    assert.equal(tokyo.sent.length + tokyo.digests.length, 0)
+    assert.equal(tokyo.pending, 3)
+    let pending = await h.pending()
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(pending.every(entry => entry.dueAt === new Date(tokyoEnd).toISOString()),
+      'the held entries are moved to the end computed in the new time zone')
+    assert.equal(await h.quietHoursStore.read(), undefined, 'the time-zone change is not persisted as a saved setting')
+
+    // Config allow / perChat still apply under the new zone: a decision for
+    // CHAT passes at night, one for OTHER keeps waiting.
+    const allowedInTokyo = writtenDecisionEvent(h.workspace, 'login-flow', 'd-tokyo', 'needs-human:d-tokyo@needs-decision#1')
+    assert.equal((await h.policy.submit(allowedInTokyo)).outcome, 'sent', 'the Config allow is unchanged')
+    const heldForOther = writtenDecisionEvent(h.workspace, 'demo', 'd-other-2', 'needs-human:d-other-2@needs-decision#1')
+    assert.equal((await h.policy.submit(heldForOther)).outcome, 'buffered', 'the perChat allow override is unchanged')
+    assert.equal(h.sent.length, 2)
+
+    // Switching the running instance to UTC makes 15:30 local daytime: every
+    // held entry is allowed now and leaves immediately.
+    const utc = await h.policy.recalculate({ quietHours: { timeZone: 'UTC' } })
+    assert.equal(utc.error, undefined)
+    assert.equal(utc.digests.length, 0)
+    assert.equal(utc.pending, 0)
+    assert.equal(utc.sent.length, 3, 'two independent decisions for OTHER plus the merged CHAT delivery summary')
+    assert.equal(h.sent.length, 5)
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.chatId, CHAT.chatId)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    assert.equal(summary.text.includes('decision'), false, 'decisions never enter the delivery summary')
+    for (const title of ['d-other decision', 'd-other-2 decision']) {
+      const card = h.sent.filter(message => message.chatId === OTHER.chatId && message.text.includes(title))
+      assert.equal(card.length, 1, `${title}: released as its own message`)
+    }
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'only the merged delivery summary spends a token')
+    assert.equal(state.bucket[OTHER.chatId], undefined, 'decision cards never create a bucket record')
+    assert.equal(await h.quietHoursStore.read(), undefined, 'recalculation itself never writes a saved setting')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculated decision cards stay independent and clickable while quiet-held deliveries still merge per 04', async () => {
+  const h = await harness({ clock: AT_2330, cards: { isReady: () => true } })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const first = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const second = writtenDecisionEvent(h.workspace, 'demo', 'd2', 'needs-human:d2@needs-decision#2')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [first, second, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(h.sent.length, 0)
+
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.error, undefined)
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 3, 'two independent decision cards plus one delivery summary')
+    assert.equal(h.sent.length, 3)
+
+    const cardMessages = h.sent.filter(message => message.card !== undefined)
+    assert.equal(cardMessages.length, 2, 'each recalculated decision is its own clickable card')
+    const titles = ['d1 decision', 'd2 decision']
+    for (const title of titles) {
+      const message = cardMessages.find((candidate) => {
+        const card = candidate.card as { header?: { title?: { content?: string } } }
+        return card.header?.title?.content === title
+      })
+      assert.ok(message, `${title}: one independent interactive card`)
+      const card = message.card as { schema?: string; header?: { title?: { content?: string } } }
+      assert.equal(card.schema, '2.0')
+      const serialized = JSON.stringify(card)
+      assert.equal(serialized.includes('"tag":"button"'), true, `${title}: the card stays clickable`)
+      assert.equal(message.text.includes('Progress summary'), false)
+      for (const other of titles) {
+        if (other !== title) assert.equal(serialized.includes(other), false, `${title}: no other decision is merged in`)
+      }
+    }
+
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary, 'the quiet-held delivery batch leaves as one plain-text summary')
+    assert.equal(summary.card, undefined, 'the delivery summary never becomes a card alongside the decisions')
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    assert.equal(summary.text.includes('d1 decision') || summary.text.includes('d2 decision'), false)
+
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'the merged summary spends one token; both cards spend none')
+    assert.equal(Object.keys(state.cardActions).length, 2, 'each recalculated decision card records its own clickable action mapping')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate keeps delivery rate limiting: a decision card leaves immediately while a quiet-held delivery batch waits for the next token', async () => {
+  // Explicit one-token-per-ten-minutes bucket so the assertion below checks
+  // the wait for exactly one refill token, independent of the default cadence.
+  const h = await harness({ clock: AT_2330, config: { bucket: { capacity: 1, refillMs: 600_000 } } })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    await h.store.run((state) => {
+      state.bucket[CHAT.chatId] = { tokens: 0, updatedAt: new Date(AT_2330).toISOString() }
+    })
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal((await h.pending()).length, 3)
+
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.error, undefined)
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.sent.length, 1, 'the decision card goes out as its own message; it never needs a token')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## d1 decision$/mu)
+    assert.equal(h.sent[0].chatId, CHAT.chatId)
+    const nextWindow = AT_2330 + 10 * 60_000
+    let state = await h.store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 0, 'the empty bucket stays empty: the decision card spends no token')
+    assert.equal(state.pending.length, 2, 'both deliveries stay pending, none is lost')
+    assert.ok(state.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(state.pending.every(entry => entry.dueAt === new Date(nextWindow).toISOString()),
+      'the whole quiet batch stays together for the next token window')
+
+    // Recalculating again while the bucket is still empty sends nothing more
+    // and keeps the batch waiting together.
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0)
+    assert.equal(repeated.pending, 2)
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.pending()).length, 2)
+
+    // Once a token refills, the batch still leaves as one merged summary:
+    // one send, one token, both state versions recorded.
+    const refilled = await h.policy.tick({ now: nextWindow })
+    assert.equal(refilled.digests.length, 0)
+    assert.equal(refilled.sent.length, 1)
+    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent[1].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = await h.store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 0, 'the single merged summary spent the one refilled token')
+    assert.deepEqual(state.pending, [])
+    assert.equal(Object.keys(state.lastSent).length, 3, 'the decision and both deliveries are recorded exactly once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('the controller save command recalculates the running policy immediately without the next tick', async () => {
+  const f = await quietHoursCommandFixture('quiet-hours-recalc-command')
+  try {
+    const clock = { now: AT_2330 }
+    const store = new NotificationStore(join(dirname(f.settingsFile), 'notifications.json'))
+    const directory = createMemoryConversationDirectory([{
+      conversation: { chatId: CHAT.chatId, threadId: CHAT.threadId },
+      sessionId: CHAT.sessionId,
+    }])
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'recording',
+      async send(message) {
+        sent.push(message)
+        return { delivered: true }
+      },
+    }
+    const operations = createNotifyOperations({ store, directory, language: 'en', now: () => clock.now })
+    const sender = createNotificationSender({ store, operations, transport, language: 'en', warn: () => undefined })
+    const quietHoursStore = new NotificationQuietHoursStore(f.settingsFile)
+    const policy = createNotificationPolicy({
+      store,
+      operations,
+      sender,
+      quietHoursStore,
+      now: () => clock.now,
+      warn: () => undefined,
+    })
+    f.services.set(NOTIFY_POLICY_SERVICE_NAME, policy)
+    const workspace = join(dirname(f.settingsFile), 'workspace')
+    await store.run((state) => {
+      setWorkspaceSwitch(state, { workspace, enabled: true })
+      for (const feature of ['demo', 'login-flow', 'export-center']) {
+        subscribe(state, {
+          chatId: CHAT.chatId,
+          threadId: CHAT.threadId,
+          workspace,
+          feature,
+          by: 'human',
+          at: new Date(clock.now).toISOString(),
+        })
+      }
+    })
+    const decision = writtenDecisionEvent(workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(sent.length, 0)
+    assert.equal((await store.read()).pending.length, 3)
+
+    // Save a shorter window while still quiet: the command itself moves the
+    // held entries to the new end, before any tick runs.
+    const shortened = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: true, start: '23:00', end: '23:45',
+    }))
+    assert.equal(shortened.kind, 'success', shortened.text)
+    const shortenedBody = JSON.parse(shortened.text) as {
+      settings: unknown
+      digestAt: string
+      stored: boolean
+      recalculated: { sent: number; digests: number; pending: number; error?: string }
+    }
+    assert.deepEqual(shortenedBody.settings, { enabled: true, start: '23:00', end: '23:45' })
+    assert.equal(shortenedBody.digestAt, '23:45')
+    assert.equal(shortenedBody.stored, true)
+    assert.deepEqual(shortenedBody.recalculated, { sent: 0, digests: 0, pending: 3 })
+    assert.equal(sent.length, 0)
+    let pending = (await store.read()).pending
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_2345).toISOString()),
+      'the running policy took the new 23:45 end from the saved setting at once')
+
+    // Disabling quiet hours through the command releases the held entries
+    // immediately: independent decision card + merged delivery summary.
+    const disabled = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(disabled.kind, 'success', disabled.text)
+    const disabledBody = JSON.parse(disabled.text) as {
+      settings: unknown
+      recalculated: { sent: number; digests: number; pending: number }
+    }
+    assert.deepEqual(disabledBody.settings, { enabled: false, start: '22:00', end: '08:00' })
+    assert.deepEqual(disabledBody.recalculated, { sent: 2, digests: 0, pending: 0 })
+    assert.equal(sent.length, 2)
+    const cardMessage = sent.find(message => message.text.includes('d1 decision'))
+    assert.ok(cardMessage)
+    assert.match(cardMessage.text, /^## d1 decision$/mu)
+    const summary = sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    let state = await store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29)
+    const sentRecords = JSON.stringify(state.lastSent)
+
+    // Saving again changes nothing: no resend, no duplicate, no loss.
+    const repeated = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(repeated.kind, 'success', repeated.text)
+    assert.deepEqual((JSON.parse(repeated.text) as {
+      recalculated: { sent: number; digests: number; pending: number }
+    }).recalculated, { sent: 0, digests: 0, pending: 0 })
+    assert.equal(sent.length, 2)
+    state = await store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29)
+    assert.equal(JSON.stringify(state.lastSent), sentRecords)
+    assert.deepEqual(state.pending, [])
+    const later = await policy.tick({ now: AT_0800 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(sent.length, 2)
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await policy.submit(event)).outcome, 'suppressed')
+    }
+    assert.equal(sent.length, 2, 'a repeated save and later ticks never duplicate a recalculated message')
+  } finally {
+    await f.cleanup()
   }
 })
