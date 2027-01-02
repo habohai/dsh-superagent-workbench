@@ -10,16 +10,22 @@ import {
 } from '../src/notification-render.js'
 import {
   HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
-  HUMAN_DECISION_CARD_LABELS,
+  HUMAN_DECISION_RECOMMENDED_LABELS,
   NEEDS_HUMAN_CARD_ACTION_KIND,
   createCardRoutingNotifyTransport,
   createLarkCliCardMessageUpdater,
   createLarkCliInteractiveCardTransport,
   displayCardHeaderTemplate,
   humanDecisionCardAction,
+  humanDecisionActionOptions,
+  isReadOnlyHumanDecisionAction,
   isDisplayOnlyCardEvent,
+  rebuildActiveHumanDecisionCard,
+  rebuildHumanDecisionCard,
   renderDisplayCard,
   renderDisplayOnlyCard,
+  renderInvalidatedHumanDecisionCard,
+  renderSupersededHumanDecisionCard,
   larkCliMessageChatId,
   larkCliSentMessageId,
   humanDecisionChoiceSemantics,
@@ -152,34 +158,25 @@ function buttons(card: FeishuCardJson): CardButton[] {
 }
 
 /**
- * Assert the 2×2 decision grid is two explicit equal-width `column_set` rows
- * (Card 2.0, `flex_mode: 'none'`, both columns `weighted` with weight 1) whose
- * buttons each carry `width: 'fill'`, and return the columns. Both rows must
- * have the same column definition.
+ * Assert the one responsive option row: a single Card 2.0 `column_set` with
+ * `flex_mode: 'flow'`, one `auto` column per offered option and one direct
+ * natural-width button in each column. No device or source branch exists.
  */
-function assertDecisionGrid(card: FeishuCardJson, message: string): CardColumn[][] {
+function assertOptionRow(card: FeishuCardJson, message: string, expectedCount?: number): CardColumn[] {
   const rows = elements(card).filter(element => element.tag === 'column_set')
-  assert.equal(rows.length, 2, `${message}: two button rows`)
+  assert.equal(rows.length, 1, `${message}: one responsive option row`)
   assert.equal(elements(card).some(element => element.tag === 'action'), false, `${message}: no action + bisected rows`)
-  for (const row of rows) {
-    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
-    assert.equal(row.columns?.length, 2, `${message}: two columns each`)
-    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'], `${message}: weighted columns`)
-    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], `${message}: equal column weights`)
-    assert.deepEqual(
-      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
-      [['button'], ['button']],
-      `${message}: one direct button per column`,
-    )
-    assert.deepEqual(
-      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
-      [['fill'], ['fill']],
-      `${message}: every button fills its equal-width column`,
-    )
+  const row = rows[0]
+  const columns = row.columns ?? []
+  assert.equal(row.flex_mode, 'flow', `${message}: columns flow and auto-wrap when the available width is narrow`)
+  if (expectedCount !== undefined) assert.equal(columns.length, expectedCount, `${message}: one column per real option`)
+  for (const column of columns) {
+    assert.equal(column.width, 'auto', `${message}: columns size to their option button`)
+    assert.equal(column.weight, undefined, `${message}: no weighted grid or device branch`)
+    assert.deepEqual((column.elements ?? []).map(element => element.tag), ['button'], `${message}: one direct button per column`)
+    assert.equal(column.elements?.[0]?.width, 'default', `${message}: natural button width so the row can wrap`)
   }
-  const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
-  assert.deepEqual(layout[1], layout[0], `${message}: both rows share the same column edges`)
-  return rows.map(row => row.columns ?? [])
+  return columns
 }
 
 function headerTitle(card: FeishuCardJson): string {
@@ -491,6 +488,7 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     kind: 'run.needs-human',
     workspace: '/workspace/demo',
     feature: FEATURE,
+    displayTitle: '登录改造',
     stateVersion: 'needs-human:hd-aaa@v1',
     itemKey: 'decision:hd-aaa',
     tickets: [],
@@ -504,12 +502,20 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act', consequence: 'The ticket can rerun.' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
     ...overrides,
   }
 }
 
-test('a decision card is the written title plus the four written lines, exactly', () => {
+const DECISION_LABELS = ['Widen the write scope', 'Keep the current scope', 'Decide later'] as const
+
+test('a written decision card is the question plus at most two sentences naming the requirement and why now', () => {
   const source = decisionEvent()
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
@@ -517,55 +523,162 @@ test('a decision card is the written title plus the four written lines, exactly'
     assert.equal(headerTitle(card), 'Choose the write scope')
     assert.equal(card.schema, '2.0')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    const labels = humanDecisionLineLabels(language)
-    assert.deepEqual(markdownText(card).split('\n'), [
-      `**${labels.decide}** Allow src/outside-scope.ts?`,
-      `**${labels.whyNow}** The ticket stopped because the write scope is too narrow.`,
-      `**${labels.recommendation}** Widen the write scope and rerun the ticket.`,
-      `**${labels.howToReply}** Reply 1 to widen it / 2 to keep it / 3 to hold.`,
-    ], `${language}: exactly the four written lines`)
+    const body = markdownText(card)
+    assert.equal(body, language === 'zh'
+      ? '「登录改造」需要你决定。The ticket stopped because the write scope is too narrow.'
+      : 'You need to decide about “登录改造”. The ticket stopped because the write scope is too narrow.',
+    `${language}: sentence one names the readable requirement, sentence two is the existing whyNow`)
+    assert.equal(body.split('\n').length, 1, `${language}: one short body paragraph`)
+    assert.equal((body.match(/[。.!?！？]/gu) ?? []).length, 2, `${language}: at most two sentences`)
     assert.equal(elements(card).filter(element => element.tag === 'markdown').length, 1)
     assert.equal(elements(card)[0]?.tag, 'markdown')
     assert.equal(hasMarkdownTable(markdownText(card)), false, `${language}: no table`)
+    for (const oldLabel of [
+      '要你决定什么', '为什么现在需要你', '我的建议', '你可以怎么回',
+      'What you need to decide', 'Why this needs you now', 'My recommendation', 'How you can reply',
+    ]) {
+      assert.equal(body.includes(oldLabel), false, `${language}: the old four-line labels are gone`)
+    }
   }
 })
 
-test('the decision card buttons are two rows of two, short labels, solid recommendation and no red', () => {
+test('without a usable readable requirement name the body is only the shorter whyNow, never the feature slug', () => {
+  for (const displayTitle of [undefined, '', '   ', FEATURE]) {
+    const source = decisionEvent({ displayTitle })
+    for (const language of ['zh', 'en'] as const) {
+      const card = renderNeedsHumanCard(source, language, CHAT).card
+      const body = markdownText(card)
+      assert.equal(body, 'The ticket stopped because the write scope is too narrow.')
+      assert.equal(body.includes(FEATURE), false, 'no feature slug is substituted for a missing name')
+      assert.equal(body.includes('需要你决定'), false, 'no empty first sentence is invented')
+      assert.equal((body.match(/[。.!?！？]/gu) ?? []).length, 1, 'the shorter body stays one sentence')
+    }
+  }
+})
+
+test('the decision card shows only the real option labels in one responsive flow row, recommended marker by option id', () => {
   const source = decisionEvent()
   for (const language of ['zh', 'en'] as const) {
     const rendered = renderNeedsHumanCard(source, language, CHAT)
-    assertDecisionGrid(rendered.card, language)
-    const labels = HUMAN_DECISION_CARD_LABELS[language]
-    assert.deepEqual(buttons(rendered.card).map(button => button.text.content), [
-      labels.act, labels.detail, labels.decline, labels.hold,
+    assertOptionRow(rendered.card, language, 3)
+    const buttonsList = buttons(rendered.card)
+    const suffix = language === 'zh' ? '（推荐）' : ' (Recommended)'
+    assert.deepEqual(buttonsList.map(button => button.text.content), [
+      `${DECISION_LABELS[0]}${suffix}`,
+      DECISION_LABELS[1],
+      DECISION_LABELS[2],
     ])
-    assert.deepEqual(buttons(rendered.card).map(button => button.text.content), language === 'zh'
-      ? ['按建议办', '看详情', '我有其他想法', '先放着']
-      : ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now'])
-    const [act, detail, decline, hold] = buttons(rendered.card)
-    assert.equal(act.type, 'primary', 'only the recommendation is solid')
-    for (const button of [detail, decline, hold]) assert.equal(button.type, 'default')
-    for (const button of buttons(rendered.card)) {
+    assert.equal(buttonsList[0].type, 'primary', 'the recommended option is the solid button')
+    for (const button of buttonsList.slice(1)) assert.equal(button.type, 'default')
+    for (const button of buttonsList) {
       assert.notEqual(button.type, 'danger', 'no red button on the card')
       assert.equal(button.text.tag, 'plain_text')
-      assert.equal(button.width, 'fill', 'every decision button fills its equal-width column')
+      assert.equal(button.width, 'default')
       assert.equal(button.behaviors?.[0]?.type, 'callback', 'Card 2.0 buttons use callback behaviors')
       assert.equal(button.value.actionId, rendered.actions[0].actionId)
-    }
-    assert.equal(detail.value.kind, HUMAN_DECISION_CARD_DETAIL_ACTION_KIND)
-    assert.equal(detail.value.kind, 'superagent-human-decision-detail')
-    assert.deepEqual(Object.keys(detail.value).sort(), ['actionId', 'kind'], 'a detail click is not a choice')
-    assert.deepEqual(buttons(rendered.card).slice(0, 1).concat(buttons(rendered.card).slice(2))
-      .map(button => button.value.choice), ['act', 'decline', 'hold'])
-    for (const button of [act, decline, hold]) {
       assert.equal(button.value.kind, NEEDS_HUMAN_CARD_ACTION_KIND)
       assert.equal(button.disabled, undefined, 'a fresh card is clickable')
     }
-    // A label is a short action only: no feature name and no ticket number.
-    for (const button of buttons(rendered.card)) {
+    assert.deepEqual(buttonsList.map(button => button.value.choice), ['act', 'decline', 'hold'],
+      'each real option maps to exactly one existing callback role')
+    assert.deepEqual(buttonsList.map(button => Object.keys(button.value).sort()),
+      [['actionId', 'choice', 'kind'], ['actionId', 'choice', 'kind'], ['actionId', 'choice', 'kind']])
+    assert.equal(buttonsList.some(button => button.value.kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND), false,
+      'no secondary see-details decision button remains')
+    const serialized = JSON.stringify(rendered.card)
+    for (const generic of [
+      '按建议办', '看详情', '我有其他想法', '先放着', '按建议处理',
+      'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+    ]) {
+      assert.equal(serialized.includes(generic), false, `${language}: generic button label ${generic} is gone`)
+    }
+    assert.deepEqual(rendered.actions[0].choiceLabels, {
+      act: DECISION_LABELS[0], decline: DECISION_LABELS[1], hold: DECISION_LABELS[2],
+    }, 'the action record keeps the raw real labels without the recommended marker')
+    // A label is the written short option itself: no added feature or ticket.
+    for (const button of buttonsList) {
       assert.equal(button.text.content.includes(FEATURE), false)
       assert.equal(button.text.content.includes('03-decide'), false)
     }
+  }
+})
+
+test('recommended style and marker follow recommendedOptionId, not the act role', () => {
+  const base = decisionEvent()
+  const decision = base.humanDecision as NonNullable<NotifyEvent['humanDecision']>
+  const recommendedHold = renderNeedsHumanCard({
+    ...base,
+    humanDecision: { ...decision, recommendedOptionId: 'later' },
+  }, 'en', CHAT)
+  assert.deepEqual(buttons(recommendedHold.card).map(button => button.type), ['default', 'default', 'primary'])
+  assert.equal(buttons(recommendedHold.card)[2].text.content, 'Decide later (Recommended)')
+  assert.equal(buttons(recommendedHold.card)[0].text.content, 'Widen the write scope')
+  assert.equal(recommendedHold.actions[0].recommendedOptionId, 'later')
+  assert.deepEqual(recommendedHold.actions[0].choiceLabels, {
+    act: DECISION_LABELS[0], decline: DECISION_LABELS[1], hold: DECISION_LABELS[2],
+  })
+
+  const noRecommendation = renderNeedsHumanCard({
+    ...base,
+    humanDecision: { ...decision, recommendedOptionId: 'missing-option' },
+  }, 'en', CHAT)
+  assert.deepEqual(buttons(noRecommendation.card).map(button => button.type), ['default', 'default', 'default'])
+  assert.equal(JSON.stringify(noRecommendation.card).includes('Recommended'), false)
+  assert.equal(noRecommendation.actions[0].recommendedOptionId, undefined)
+})
+
+test('a two-option decision renders only its two real options and rejects malformed option data as read-only', () => {
+  const base = decisionEvent()
+  const decision = base.humanDecision as NonNullable<NotifyEvent['humanDecision']>
+  const two = renderNeedsHumanCard({
+    ...base,
+    humanDecision: {
+      ...decision,
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'later',
+    },
+  }, 'en', CHAT)
+  assertOptionRow(two.card, 'two options', 2)
+  assert.deepEqual(buttons(two.card).map(button => button.text.content), [
+    'Widen the write scope', 'Decide later (Recommended)',
+  ])
+  assert.deepEqual(buttons(two.card).map(button => button.value.choice), ['act', 'hold'])
+  assert.deepEqual(two.actions[0].options?.map(option => option.role), ['act', 'hold'])
+  assert.deepEqual(two.actions[0].choiceLabels, {
+    act: 'Widen the write scope',
+    decline: 'Not offered for this decision',
+    hold: 'Decide later',
+  }, 'only offered roles hold real labels; no label is fabricated for an unoffered role')
+
+  for (const options of [
+    [{ id: 'only', label: 'Only one', role: 'act' }],
+    [
+      { id: 'same', label: 'First', role: 'act' },
+      { id: 'same', label: 'Second', role: 'hold' },
+    ],
+    [
+      { id: 'one', label: 'First', role: 'act' },
+      { id: 'two', label: 'Second', role: 'act' },
+    ],
+    [
+      { id: 'one', label: 'First', role: 'act' },
+      { id: 'two', label: '', role: 'hold' },
+    ],
+    [
+      { id: 'one', label: 'First', role: 'act' },
+      { id: 'two', label: 'Second', role: 'unknown' },
+    ],
+  ]) {
+    const malformed = renderNeedsHumanCard({
+      ...base,
+      humanDecision: { ...decision, options: options as NonNullable<typeof decision.options> },
+    }, 'en', CHAT)
+    assert.equal(buttons(malformed.card).length, 0)
+    assert.equal(isReadOnlyHumanDecisionAction(malformed.actions[0]), true)
+    assert.equal(JSON.stringify(malformed.card).includes('callback'), false)
   }
 })
 
@@ -598,7 +711,7 @@ test('a decision card never shows a ticket, a feature, a Worker, a UUID, a path 
   }
 })
 
-test('one decision request has one action mapping with its complete detail payload', () => {
+test('one decision request has one action mapping with real labels, role metadata and its complete detail payload', () => {
   const source = decisionEvent()
   const decision = source.humanDecision
   assert.ok(decision !== undefined)
@@ -611,7 +724,20 @@ test('one decision request has one action mapping with its complete detail paylo
   assert.equal(action.itemLabel, 'Choose the write scope')
   assert.equal(action.ticketId, undefined, 'the card record does not need the ticket id')
   assert.equal(action.threadId, THREAD)
-  assert.deepEqual(action.choiceLabels, { act: '按建议办', decline: '我有其他想法', hold: '先放着' })
+  assert.deepEqual(action.choiceLabels, {
+    act: 'Widen the write scope',
+    decline: 'Keep the current scope',
+    hold: 'Decide later',
+  }, 'the three offered roles map to their real option labels')
+  assert.deepEqual(action.options, [
+    { id: 'widen', label: 'Widen the write scope', role: 'act', consequence: 'The ticket can rerun.' },
+    { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+    { id: 'later', label: 'Decide later', role: 'hold' },
+  ])
+  assert.equal(action.recommendedOptionId, 'widen')
+  assert.equal(action.readOnly, undefined)
+  assert.equal(isReadOnlyHumanDecisionAction(action), false)
+  assert.deepEqual(humanDecisionActionOptions(action), action.options)
   assert.deepEqual(action.choiceSemantics, humanDecisionChoiceSemantics(decision, 'zh'))
   assert.ok(action.choiceSemantics.act.includes(decision.recommendation))
   assert.match(action.choiceSemantics.hold, /不改票/u)
@@ -643,6 +769,130 @@ test('one decision request has one action mapping with its complete detail paylo
     decision,
   }, 'zh', CHAT, THREAD)])
   assert.deepEqual(renderNeedsHumanCard(source, 'zh', CHAT, THREAD).actions, needsHumanCardActions(source, 'zh', CHAT, THREAD))
+})
+
+test('a written decision without usable options degrades to a grey read-only card with no buttons or callback and no invented choice', () => {
+  const base = decisionEvent()
+  const decision = base.humanDecision as NonNullable<NotifyEvent['humanDecision']>
+  for (const source of [
+    { ...base, humanDecision: { ...decision, options: undefined, recommendedOptionId: undefined } },
+    { ...base, humanDecision: { ...decision, options: [] as typeof decision.options, recommendedOptionId: undefined } },
+  ]) {
+    for (const language of ['zh', 'en'] as const) {
+      const rendered = renderNeedsHumanCard(source, language, CHAT)
+      assert.equal(headerTitle(rendered.card), 'Choose the write scope')
+      assert.equal((rendered.card.header as { template?: string }).template, 'grey')
+      assertOptionRowFree(rendered.card, language)
+      assert.equal(buttons(rendered.card).length, 0, 'no option button is generated')
+      const serialized = JSON.stringify(rendered.card)
+      for (const forbidden of ['behaviors', 'callback', 'superagent-needs-human', 'actionId', 'superagent-human-decision-detail']) {
+        assert.equal(serialized.includes(forbidden), false, `${language}: a read-only card carries no ${forbidden}`)
+      }
+      assert.equal(markdownText(rendered.card), language === 'zh'
+        ? '「登录改造」需要你决定。The ticket stopped because the write scope is too narrow.'
+        : 'You need to decide about “登录改造”. The ticket stopped because the write scope is too narrow.')
+      assert.equal(rendered.actions.length, 1, 'the sender keeps one inert bookkeeping record to attach the card and track its message id')
+      const [action] = rendered.actions
+      assert.equal(action.readOnly, true)
+      assert.equal(action.options, undefined)
+      assert.equal(action.recommendedOptionId, undefined)
+      assert.equal(isReadOnlyHumanDecisionAction(action), true)
+      assert.equal(humanDecisionActionOptions(action), undefined)
+      assert.equal(action.detail?.requestId, 'hd-aaa')
+      for (const generic of [
+        '按建议办', '看详情', '我有其他想法', '先放着',
+        'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+      ]) {
+        assert.equal(serialized.includes(generic), false)
+        assert.equal(Object.values(action.choiceLabels).includes(generic), false,
+          'even the inert record never invents a generic or real choice label')
+        assert.equal(Object.values(action.choiceSemantics).includes(generic), false)
+      }
+    }
+  }
+})
+
+function assertOptionRowFree(card: FeishuCardJson, label: string): void {
+  const rows = elements(card).filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 0, `${label}: no button row at all`)
+  assert.deepEqual(elements(card).map(element => element.tag), ['markdown'], `${label}: only the short body is rendered`)
+  assert.equal(elements(card).some(element => element.tag === 'button' || element.tag === 'action'), false)
+}
+
+test('the superseded card helper returns a button-less terminal state and never sends, revokes or touches storage', () => {
+  for (const language of ['zh', 'en'] as const) {
+    const card = renderSupersededHumanDecisionCard({ title: 'Choose the write scope', requirementName: '登录改造', language })
+    assert.equal(headerTitle(card), 'Choose the write scope', 'the old question stays as the header')
+    assert.equal(card.schema, '2.0')
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal((card.header as { template?: string }).template, 'grey')
+    assert.deepEqual(elements(card).map(element => element.tag), ['markdown'])
+    assert.equal(buttons(card).length, 0)
+    const body = markdownText(card)
+    assert.ok(body.includes('登录改造'))
+    assert.match(body, language === 'zh' ? /旧卡已失效/u : /no longer active/u)
+    assert.match(body, language === 'zh' ? /最新发出的决策卡/u : /latest decision card/u)
+    const serialized = JSON.stringify(card)
+    for (const forbidden of ['behaviors', 'callback', 'actionId', 'superagent-needs-human', 'button']) {
+      assert.equal(serialized.includes(forbidden), false, `${language}: no ${forbidden} in the superseded card`)
+    }
+    assert.deepEqual(renderInvalidatedHumanDecisionCard({ title: 'Choose the write scope', requirementName: '登录改造', language }), card)
+    const withoutName = renderSupersededHumanDecisionCard({ title: 'Choose the write scope', language })
+    assert.equal(markdownText(withoutName).includes('登录改造'), false)
+    assert.equal(markdownText(withoutName).includes(FEATURE), false)
+    assert.equal(buttons(withoutName).length, 0)
+  }
+})
+
+test('the rebuild helper keeps the original actionId and real option semantics while refreshing the active card content', () => {
+  const original = renderNeedsHumanCard(decisionEvent(), 'zh', CHAT, THREAD)
+  const oldAction = original.actions[0]
+  const base = decisionEvent()
+  const decision = base.humanDecision as NonNullable<NotifyEvent['humanDecision']>
+  const updatedDecision = {
+    ...decision,
+    version: 2,
+    title: 'Choose the write scope now',
+    whyNow: 'A new clarification changes the explanation only.',
+    options: [
+      { id: 'widen', label: 'Widen the scope a little', role: 'act' as const },
+      { id: 'keep', label: 'Keep exactly as is', role: 'decline' as const },
+      { id: 'later', label: 'Revisit tomorrow', role: 'hold' as const },
+    ],
+    recommendedOptionId: 'keep',
+  }
+  const source = {
+    workspace: base.workspace,
+    feature: base.feature,
+    stateVersion: base.stateVersion,
+    decision: updatedDecision,
+    requirementName: '登录改造',
+    actionId: oldAction.actionId,
+  }
+  const rebuilt = rebuildHumanDecisionCard(source, 'zh', CHAT, THREAD)
+  assert.deepEqual(rebuilt, rebuildActiveHumanDecisionCard(source, 'zh', CHAT, THREAD))
+  const [newAction] = rebuilt.actions
+  assert.equal(newAction.actionId, oldAction.actionId, 'the original actionId is preserved for in-place update')
+  assert.equal(newAction.detail?.requestId, oldAction.detail?.requestId)
+  assert.equal(newAction.detail?.version, 2, 'the refreshed record tracks the updated decision version')
+  assert.equal(newAction.stateVersion, base.stateVersion)
+  assert.equal(newAction.recommendedOptionId, 'keep')
+  assert.deepEqual(newAction.options?.map(option => option.label), [
+    'Widen the scope a little', 'Keep exactly as is', 'Revisit tomorrow',
+  ])
+  assert.deepEqual(newAction.choiceLabels, {
+    act: 'Widen the scope a little', decline: 'Keep exactly as is', hold: 'Revisit tomorrow',
+  }, 'the same role semantics now carry the updated real labels')
+  assert.equal(headerTitle(rebuilt.card), 'Choose the write scope now')
+  assert.ok(markdownText(rebuilt.card).includes('A new clarification changes the explanation only.'))
+  assert.deepEqual(buttons(rebuilt.card).map(button => button.text.content), [
+    'Widen the scope a little', 'Keep exactly as is（推荐）', 'Revisit tomorrow',
+  ])
+  assert.deepEqual(buttons(rebuilt.card).map(button => button.value.choice), ['act', 'decline', 'hold'])
+  assert.deepEqual(buttons(rebuilt.card).map(button => button.type), ['default', 'primary', 'default'])
+  for (const button of buttons(rebuilt.card)) {
+    assert.equal(button.value.actionId, oldAction.actionId, 'every rebuilt option still uses the original actionId')
+  }
 })
 
 test('two decision requests are never merged into one card', () => {
@@ -1364,7 +1614,7 @@ function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): Notif
   }
 }
 
-test('the authorization card names the concrete ready work and spells out every button consequence', () => {
+test('the authorization card uses its real option labels and the short written body, never generic buttons', () => {
   const source = authorizationDecisionEvent()
   const written = source.humanDecision
   assert.ok(written)
@@ -1384,25 +1634,22 @@ test('the authorization card names the concrete ready work and spells out every 
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     assert.equal(headerTitle(rendered.card), '「修复登录超时」需要运行，是否授权？')
     assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
-    const labels = humanDecisionLineLabels(language)
-    assert.deepEqual(markdownText(rendered.card).split('\n'), [
-      `**${labels.decide}** ${written.decide}`,
-      `**${labels.whyNow}** ${written.whyNow}`,
-      `**${labels.recommendation}** ${written.recommendation}`,
-      `**${labels.howToReply}** ${written.howToReply}`,
-    ], `${language}: exactly the four written lines, with the context intact`)
     const body = markdownText(rendered.card)
-    for (const visible of [FEATURE, '修复登录超时', '补齐回归测试', '2 项就绪工作', '授权这一次运行']) {
-      assert.equal(body.includes(visible), true, `${language}: ${visible} is visible without opening see-details`)
-    }
+    assert.equal(body, '当前需求还没有运行授权，所以我不能开始。',
+      `${language}: no readable requirement name was supplied, so the shorter reason uses neutral wording instead of the feature slug`)
+    assert.equal(body.includes(FEATURE), false, 'the generated authorization reason never exposes the feature directory name')
     assert.equal(body.includes('先改范围'), false, 'the old misleading "change the scope first" wording is gone')
+    assert.equal(body.includes('看详情'), false, 'the old how-to-reply prose with the detail button is not on the card')
 
-    assertDecisionGrid(rendered.card, language)
+    assertOptionRow(rendered.card, language, 3)
     const buttonsList = buttons(rendered.card)
-    assert.deepEqual(buttonsList.map(button => button.text.content), language === 'zh'
-      ? ['按建议办', '看详情', '我有其他想法', '先放着']
-      : ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now'])
+    const suffix = language === 'zh' ? '（推荐）' : ' (Recommended)'
+    assert.deepEqual(buttonsList.map(button => button.text.content), [
+      `授权这次运行${suffix}`, '暂不授权', '先放着',
+    ], 'only the real authorization option labels are shown; no generic action or detail button remains')
     assert.equal(buttonsList[0].type, 'primary')
+    assert.deepEqual(buttonsList.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.equal(buttonsList.some(button => button.value.kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND), false)
     for (const button of buttonsList) assert.notEqual(button.type, 'danger')
 
     // By product decision the authorization card names the feature and the
@@ -1430,7 +1677,10 @@ test('the authorization card records one action with its request id, version and
   assert.equal(action.detail?.requestId, 'hd-auth')
   assert.equal(action.detail?.version, 1)
   assert.equal(action.detail?.task, FEATURE, 'the recorded fallback names the feature, not a fake ticket')
-  assert.deepEqual(action.choiceLabels, { act: '按建议办', decline: '我有其他想法', hold: '先放着' })
+  assert.deepEqual(action.choiceLabels, { act: '授权这次运行', decline: '暂不授权', hold: '先放着' },
+    'the real authorization option labels are recorded under their existing callback roles')
+  assert.deepEqual(action.options, AUTHORIZATION_COPY.options)
+  assert.equal(action.recommendedOptionId, 'authorize')
   // The choice semantics are the card's only effect: a click tells the
   // controller what the person said and nothing authorizes by itself.
   assert.deepEqual(action.choiceSemantics, humanDecisionChoiceSemantics(decision, 'zh'))
@@ -1443,6 +1693,7 @@ function repairEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
     kind: 'run.needs-human',
     workspace: '/workspace/demo',
     feature: FEATURE,
+    displayTitle: '授权范围调整',
     stateVersion: 'needs-human:repair:rr-aaa@v1',
     itemKey: 'repair:rr-aaa',
     tickets: [],
@@ -1455,12 +1706,18 @@ function repairEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
       whyNow: '不扩大范围，这次修复重跑仍会被拒绝。',
       recommendation: '先扩大这一处授权范围，再由领域主责收尾。',
       howToReply: '回复 1 同意扩大 / 2 保持现状 / 3 先挂起',
+      options: [
+        { id: 'widen', label: '扩大授权范围', role: 'act' },
+        { id: 'keep', label: '保持现状', role: 'decline' },
+        { id: 'hold', label: '先挂起', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
     ...overrides,
   }
 }
 
-test('a major repair request reuses the decision card: written title, four lines, two rows of four buttons', () => {
+test('a major repair request reuses the unified card: question title, two-sentence body and its real option buttons', () => {
   const source = repairEvent({
     tickets: [ticket({ id: '06-major', lastExecutionSummary: 'worker-session: 9c1 failed in src/a.test.ts' })],
   })
@@ -1468,17 +1725,23 @@ test('a major repair request reuses the decision card: written title, four lines
     const rendered = renderNeedsHumanCard(source, language, CHAT)
     assert.equal(headerTitle(rendered.card), '这处改动要不要扩大授权范围')
     assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
-    const labels = humanDecisionLineLabels(language)
-    assert.deepEqual(markdownText(rendered.card).split('\n'), [
-      `**${labels.decide}** 是否允许把这次修复改到授权边界之外的代码？`,
-      `**${labels.whyNow}** 不扩大范围，这次修复重跑仍会被拒绝。`,
-      `**${labels.recommendation}** 先扩大这一处授权范围，再由领域主责收尾。`,
-      `**${labels.howToReply}** 回复 1 同意扩大 / 2 保持现状 / 3 先挂起`,
+    assert.equal(markdownText(rendered.card), language === 'zh'
+      ? '「授权范围调整」需要你决定。不扩大范围，这次修复重跑仍会被拒绝。'
+      : 'You need to decide about “授权范围调整”. 不扩大范围，这次修复重跑仍会被拒绝。')
+    assertOptionRow(rendered.card, language, 3)
+    const suffix = language === 'zh' ? '（推荐）' : ' (Recommended)'
+    assert.deepEqual(buttons(rendered.card).map(button => button.text.content), [
+      `扩大授权范围${suffix}`, '保持现状', '先挂起',
     ])
-    assertDecisionGrid(rendered.card, language)
+    assert.deepEqual(buttons(rendered.card).map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.deepEqual(buttons(rendered.card).map(button => button.type), ['primary', 'default', 'default'])
     assert.equal(rendered.actions.length, 1, 'one request per card')
     assert.equal(rendered.actions[0].itemKind, 'human-decision')
     assert.equal(rendered.actions[0].itemKey, 'repair:rr-aaa')
+    assert.deepEqual(rendered.actions[0].choiceLabels, {
+      act: '扩大授权范围', decline: '保持现状', hold: '先挂起',
+    })
+    assert.equal(rendered.actions[0].recommendedOptionId, 'widen')
     assert.equal(rendered.actions[0].detail?.requestId, 'rr-aaa')
     assert.equal(rendered.actions[0].detail?.version, 1)
     assert.equal(rendered.actions[0].detail?.task, 'demo/06', 'the detail view names the ticket once')

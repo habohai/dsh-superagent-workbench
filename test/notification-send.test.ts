@@ -94,32 +94,29 @@ interface DecisionColumnSet {
 }
 
 /**
- * Assert a decision card's 2×2 grid is two explicit equal-width `column_set`
- * rows of direct buttons (Card 2.0, `flex_mode: 'none'`, weight 1 each) and
- * every button fills its column (`width: 'fill'`).
+ * Assert a written decision card's single responsive option row: Card 2.0
+ * `column_set` with `flex_mode: 'flow'`, one `auto` column per real option and
+ * one direct natural-width (`default`) button per column.
  */
-function assertEqualColumnGrid(elements: readonly DecisionColumnSet[], message: string): DecisionColumn[][] {
+function assertOptionFlowRow(
+  elements: readonly DecisionColumnSet[],
+  message: string,
+  expectedOptions: number,
+): DecisionColumn[][] {
   const rows = elements.filter(element => element.tag === 'column_set')
-  assert.equal(rows.length, 2, `${message}: two button rows`)
+  assert.equal(rows.length, 1, `${message}: one responsive option row`)
   assert.equal(elements.some(element => element.tag === 'action'), false, `${message}: no legacy action + bisected rows`)
-  for (const row of rows) {
-    assert.equal(row.flex_mode, 'none', `${message}: weighted widths stay in effect`)
-    assert.deepEqual(row.columns?.map(column => column.width), ['weighted', 'weighted'], `${message}: weighted columns`)
-    assert.deepEqual(row.columns?.map(column => column.weight), [1, 1], `${message}: equal column weights`)
-    assert.deepEqual(
-      row.columns?.map(column => (column.elements ?? []).map(element => element.tag)),
-      [['button'], ['button']],
-      `${message}: one direct button per column`,
-    )
-    assert.deepEqual(
-      row.columns?.map(column => (column.elements ?? []).map(element => element.width)),
-      [['fill'], ['fill']],
-      `${message}: every button fills its equal-width column`,
-    )
+  const row = rows[0]
+  assert.equal(row.flex_mode, 'flow', `${message}: columns flow side by side and auto-wrap when narrow`)
+  const columns = row.columns ?? []
+  assert.equal(columns.length, expectedOptions, `${message}: one column per real option`)
+  for (const column of columns) {
+    assert.equal(column.width, 'auto', `${message}: column sizes to its button`)
+    assert.equal(column.weight, undefined, `${message}: no weighted or device-specific layout`)
+    assert.deepEqual((column.elements ?? []).map(element => element.tag), ['button'], `${message}: one direct button per column`)
+    assert.equal(column.elements?.[0]?.width, 'default', `${message}: natural button width for responsive wrapping`)
   }
-  const layout = rows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`))
-  assert.deepEqual(layout[1], layout[0], `${message}: both rows share the same column edges`)
-  return rows.map(row => row.columns ?? [])
+  return [columns]
 }
 
 function columnButtons(columns: DecisionColumn[][]): DecisionButton[] {
@@ -2081,6 +2078,12 @@ function decisionEvent(
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act', consequence: 'The ticket can rerun.' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 }
@@ -2120,7 +2123,7 @@ test('each escalated request is its own message and keeps its own dedupe slot', 
   }
 })
 
-test('a decision card keeps the four-line text, the 2×2 buttons and its detail payload', async () => {
+test('a decision card sends the short body with its real options in a responsive flow row and keeps the four-line text fallback', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -2132,7 +2135,7 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
       language: 'en',
       cards: { isReady: () => true },
     })
-    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const event = { ...decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope'), displayTitle: '登录改造' }
     const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
     assert.equal(result.outcome, 'sent')
     assert.equal(transport.sent.length, 1)
@@ -2146,14 +2149,22 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
     }
     assert.equal(card.header.title.content, 'Choose the write scope')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    const columns = assertEqualColumnGrid(card.body?.elements ?? card.elements, 'decision card')
+    const cardElements = card.body?.elements ?? card.elements
+    assert.equal((cardElements[0] as { content?: string }).content, 'You need to decide about “登录改造”. The ticket stopped because the write scope is too narrow.')
+    const columns = assertOptionFlowRow(cardElements, 'decision card', 3)
     const buttons = columnButtons(columns)
     assert.deepEqual(buttons.map(button => button.text.content), [
-      'Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now',
+      'Widen the write scope (Recommended)', 'Keep the current scope', 'Decide later',
     ])
     assert.equal(buttons[0].type, 'primary')
+    assert.deepEqual(buttons.slice(1).map(button => button.type), ['default', 'default'])
     assert.equal(buttons.some(button => button.type === 'danger'), false, 'no red button')
-    assert.equal(buttons.filter(button => button.value.kind === 'superagent-human-decision-detail').length, 1)
+    assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    assert.equal(buttons.some(button => button.value.kind === 'superagent-human-decision-detail'), false,
+      'no detail button is rendered on the new card')
+    for (const generic of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(JSON.stringify(card).includes(generic), false, `the card does not render generic label ${generic}`)
+    }
 
     assert.equal(message.text, renderNotification(event, 'en'), 'the four-line text stays the fallback')
     assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
@@ -2172,7 +2183,11 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
     assert.equal(records[0].itemKey, 'decision:hd-aaa')
     assert.equal(records[0].detail?.task, 'demo/03-decide')
     assert.equal(records[0].detail?.version, 1)
-    assert.equal(records[0].detail?.label, 'See details')
+    assert.deepEqual((records[0] as unknown as { choiceLabels?: unknown }).choiceLabels, {
+      act: 'Widen the write scope', decline: 'Keep the current scope', hold: 'Decide later',
+    }, 'the persisted action maps each role to its real option label for a later real-label receipt')
+    assert.equal((records[0] as unknown as { recommendedOptionId?: unknown }).recommendedOptionId, 'widen')
+    assert.equal(records[0].detail?.label, 'See details', 'legacy detail metadata stays available without a rendered detail button')
     assert.equal(records[0].consumed, undefined)
     assert.equal(records[0].detail?.sends, undefined)
   } finally {
@@ -2180,7 +2195,7 @@ test('a decision card keeps the four-line text, the 2×2 buttons and its detail 
   }
 })
 
-test('a conversation decision card records no ticket number and stays a four-line message', async () => {
+test('a conversation decision without structured options is delivered as a button-less read-only card and records no ticket number', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -2212,17 +2227,90 @@ test('a conversation decision card records no ticket number and stays a four-lin
     const message = transport.sent[0]
     assert.equal(message.text, renderNotification(event, 'en'))
     assert.equal(message.text.trimEnd().split('\n').length, 6, 'a heading, a blank line and four lines')
-    assert.ok(message.card !== undefined, 'the four-line card is still offered')
+    assert.ok(message.card !== undefined, 'the old no-options record still degrades to a read-only card')
+    const card = message.card as { header: { template?: string }; body?: { elements?: DecisionColumnSet[] } }
+    assert.equal(card.header.template, 'grey')
+    assert.deepEqual((card.body?.elements ?? []).map(element => element.tag), ['markdown'],
+      'only the short body renders: no buttons, no detail button and no callback row')
+    assert.equal((card.body?.elements?.[0] as { content?: string }).content, 'The repair would touch the integration script, outside this feature.')
     const serialized = JSON.stringify(message.card)
     for (const technical of ['open-repair-ticket', 'conversation', 'demo', '.scratch/', '/Users/']) {
       assert.equal(serialized.includes(technical), false, `${technical} stays off the conversation card`)
     }
+    for (const forbidden of ['behaviors', 'callback', 'superagent-needs-human', 'superagent-human-decision-detail', 'button']) {
+      assert.equal(serialized.includes(forbidden), false, `a read-only card contains no ${forbidden}`)
+    }
     const state = await h.store.read()
     const record = Object.values(state.cardActions)[0]
     assert.equal(record.itemKind, 'human-decision')
+    assert.equal((record as unknown as { readOnly?: unknown }).readOnly, true, 'only an inert bookkeeping record exists')
     assert.equal(record.detail?.requestId, 'hd-conv')
     assert.equal(record.detail?.version, 1)
     assert.equal(record.detail?.task, undefined, 'a conversation card records no ticket number')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a previously written request with no options is delivered as a grey read-only card, with only an inert id record for later invalidation', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_readonly_old' })
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const base = decisionEvent(h.workspace, 'hd-old', 1, 'Choose the old write scope')
+    const old = {
+      ...base,
+      humanDecision: {
+        id: 'hd-old',
+        version: 1,
+        source: 'needs-decision' as const,
+        task: '03-decide',
+        title: 'Choose the old write scope',
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped on an older request with no structured options.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      },
+    }
+    const result = await notifications.send(old, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    const message = transport.sent[0]
+    assert.ok(message.card !== undefined, 'the old record still produces a card rather than being dropped')
+    const card = message.card as {
+      header: { template?: string }
+      body?: { elements?: Array<{ tag: string; content?: string }> }
+    }
+    assert.equal(card.header.template, 'grey')
+    assert.deepEqual((card.body?.elements ?? []).map(element => element.tag), ['markdown'])
+    assert.equal(card.body?.elements?.[0].content, 'The ticket stopped on an older request with no structured options.')
+    const serialized = JSON.stringify(card)
+    for (const forbidden of ['behaviors', 'callback', 'superagent-needs-human', 'superagent-human-decision-detail', 'button', 'Widen the write scope']) {
+      assert.equal(serialized.includes(forbidden), false, `a read-only card never invents ${forbidden}`)
+    }
+    assert.equal(message.text, renderNotification(old, 'en'), 'the readable four-line text fallback is unchanged')
+
+    const state = await h.store.read()
+    const actions = Object.values(state.cardActions)
+    assert.equal(actions.length, 1)
+    const record = actions[0] as unknown as Record<string, unknown>
+    assert.equal(record.readOnly, true)
+    assert.equal(record.options, undefined)
+    assert.equal(record.recommendedOptionId, undefined)
+    assert.equal('consumed' in record, false)
+    assert.equal(state.decisionCards.length, 1, 'the delivered read-only card still records its real message id for invalidation')
+    assert.equal(state.decisionCards[0].messageId, 'om_readonly_old')
+    assert.equal(state.decisionCards[0].actionId, record.actionId)
+    assert.equal('options' in state.decisionCards[0].snapshot, false)
+    assert.equal('recommendedOptionId' in state.decisionCards[0].snapshot, false)
+    assert.equal('requirementName' in state.decisionCards[0].snapshot, false)
   } finally {
     await h.close()
   }
@@ -2386,6 +2474,12 @@ function repairEvent(workspace: string, id: string, version: number, title: stri
       whyNow: 'Without it the rerun is refused again.',
       recommendation: 'Widen this one scope, then let the Domain Lead close it.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Extend the repair scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 }
@@ -2409,11 +2503,17 @@ function authorizationEvent(workspace: string, version: number): NotifyEvent {
       recommendation: 'My recommendation: authorize one run so the ready work can start.',
       howToReply: 'Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
         + '"Leave it for now" to hold.',
+      options: [
+        { id: 'authorize', label: 'Authorize this run', role: 'act', consequence: 'Start the ready work.' },
+        { id: 'decline', label: "Don't authorize", role: 'decline' },
+        { id: 'hold', label: 'Leave it for now', role: 'hold' },
+      ],
+      recommendedOptionId: 'authorize',
     },
   }
 }
 
-test('an authorization request is sent as its four-line card and deduped by id and version', async () => {
+test('an authorization request is sent as the unified real-options card and deduped by id and version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -2438,14 +2538,18 @@ test('an authorization request is sent as its four-line card and deduped by id a
     }
     const elements = card.body?.elements ?? card.elements
     assert.equal(card.header.title.content, 'Run authorization needed')
-    assert.deepEqual(elements[0].content?.split('\n'), [
-      '**What you need to decide:** Should I authorize one run for this work now?',
-      '**Why this needs you now:** The work is ready, but no run authorization covers it, so I cannot start yet.',
-      '**My recommendation:** My recommendation: authorize one run so the ready work can start.',
-      '**How you can reply:** Tap "Act on the suggestion" to agree; "I have another idea" to change the scope; '
-        + '"Leave it for now" to hold.',
+    assert.equal(elements[0].content, 'The work is ready, but no run authorization covers it, so I cannot start yet.',
+      'without a readable requirement name the body is the shorter whyNow, not four labelled lines')
+    const columns = assertOptionFlowRow(elements, 'authorization card', 3)
+    const buttons = columnButtons(columns)
+    assert.deepEqual(buttons.map(button => button.text.content), [
+      'Authorize this run (Recommended)', "Don't authorize", 'Leave it for now',
     ])
-    assertEqualColumnGrid(elements, 'authorization card')
+    assert.deepEqual(buttons.map(button => button.type), ['primary', 'default', 'default'])
+    assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    for (const generic of ['Act on the suggestion', 'See details', 'I have another idea']) {
+      assert.equal(JSON.stringify(card).includes(generic), false, `the authorization card renders no generic ${generic}`)
+    }
     for (const technical of [FEATURE, '.scratch/', '/workspace/', 'superagent_', 'demo/']) {
       assert.equal(JSON.stringify(card).includes(technical), false, `${technical} stays off the card`)
     }
@@ -2455,6 +2559,10 @@ test('an authorization request is sent as its four-line card and deduped by id a
     assert.equal(records.length, 1)
     assert.equal(records[0].itemKind, 'human-decision')
     assert.equal(records[0].itemKey, 'decision:hd-auth')
+    assert.deepEqual((records[0] as unknown as { choiceLabels?: unknown }).choiceLabels, {
+      act: 'Authorize this run', decline: "Don't authorize", hold: 'Leave it for now',
+    })
+    assert.equal((records[0] as unknown as { recommendedOptionId?: unknown }).recommendedOptionId, 'authorize')
 
     // Repeating the same version sends nothing; a rewritten request (a new
     // version) sends exactly one more message.
@@ -2474,7 +2582,7 @@ test('an authorization request is sent as its four-line card and deduped by id a
     await h.close()
   }
 })
-test('a major repair request is one card plus its four-line text with its own click slot', async () => {
+test('a major repair request is one real-options card plus its four-line text fallback with its own click slot', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -2500,7 +2608,19 @@ test('a major repair request is one card plus its four-line text with its own cl
     }
     assert.equal(card.header.title.content, 'Allow the extra write scope')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    assertEqualColumnGrid(card.body?.elements ?? card.elements, 'the same 2x2 equal-width layout')
+    const cardElements = card.body?.elements ?? card.elements as Array<{ tag: string; content?: string }>
+    assert.equal((cardElements[0] as { content?: string }).content, 'Without it the rerun is refused again.',
+      'no readable requirement name was supplied, so no first sentence is invented')
+    const columns = assertOptionFlowRow(cardElements, 'the same responsive option row', 3)
+    const buttons = columnButtons(columns)
+    assert.deepEqual(buttons.map(button => button.text.content), [
+      'Extend the repair scope (Recommended)', 'Keep the current scope', 'Decide later',
+    ])
+    assert.deepEqual(buttons.map(button => button.type), ['primary', 'default', 'default'])
+    assert.deepEqual(buttons.map(button => button.value.choice), ['act', 'decline', 'hold'])
+    for (const generic of ['Act on the suggestion', 'See details', 'I have another idea', 'Leave it for now']) {
+      assert.equal(JSON.stringify(card).includes(generic), false, `the repair card renders no generic ${generic}`)
+    }
     assert.equal(message.text, renderNotification(event, 'en'))
     assert.equal(message.text.trimEnd().split('\n').length, 6)
     // Opaque action ids are a digest of the event identity; a short task
@@ -2514,6 +2634,10 @@ test('a major repair request is one card plus its four-line text with its own cl
     assert.equal(records.length, 1)
     assert.equal(records[0].itemKind, 'human-decision')
     assert.equal(records[0].itemKey, 'repair:rr-aaa', 'the repair source keeps its own dedupe slot')
+    assert.deepEqual((records[0] as unknown as { choiceLabels?: unknown }).choiceLabels, {
+      act: 'Extend the repair scope', decline: 'Keep the current scope', hold: 'Decide later',
+    })
+    assert.equal((records[0] as unknown as { recommendedOptionId?: unknown }).recommendedOptionId, 'widen')
     assert.equal(records[0].detail?.requestId, 'rr-aaa')
     assert.equal(records[0].detail?.task, 'demo/06')
     assert.equal(
@@ -2803,7 +2927,7 @@ test('a new decision version keeps the previous card snapshot usable and answers
   }
 })
 
-test('authorization and major repair written requests persist their own main-card snapshots without invented options', async () => {
+test('authorization and major repair written requests persist their own main-card snapshots with only their real options and recommendation', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -2829,16 +2953,28 @@ test('authorization and major repair written requests persist their own main-car
     assert.equal(auth.snapshot.title, 'Run authorization needed')
     assert.equal(auth.snapshot.decisionVersion, 1)
     assert.equal(isNotificationDecisionCardAnswered(state, auth), false)
-    assert.equal('options' in auth.snapshot, false, 'an old request without options records none')
-    assert.equal('recommendedOptionId' in auth.snapshot, false)
+    assert.deepEqual(auth.snapshot.options, [
+      { id: 'authorize', label: 'Authorize this run', role: 'act', consequence: 'Start the ready work.' },
+      { id: 'decline', label: "Don't authorize", role: 'decline' },
+      { id: 'hold', label: 'Leave it for now', role: 'hold' },
+    ], 'the authorization snapshot records exactly the rendered real options')
+    assert.equal(auth.snapshot.recommendedOptionId, 'authorize')
     assert.equal('requirementName' in auth.snapshot, false, 'no readable requirement name is invented')
     assert.equal(state.cardActions[auth.actionId].itemKey, 'decision:hd-auth')
+    assert.deepEqual((state.cardActions[auth.actionId] as unknown as { options?: unknown }).options, auth.snapshot.options)
+    assert.equal((state.cardActions[auth.actionId] as unknown as { recommendedOptionId?: string }).recommendedOptionId, 'authorize')
 
     const repairRecord = state.decisionCards[1]
     assert.equal(repairRecord.snapshot.title, 'Allow the extra write scope')
     assert.equal(repairRecord.snapshot.stateVersion, repair.stateVersion)
     assert.equal(repairRecord.snapshot.recommendation, 'Widen this one scope, then let the Domain Lead close it.')
     assert.equal(state.cardActions[repairRecord.actionId].itemKey, 'repair:rr-aaa')
+    assert.deepEqual(repairRecord.snapshot.options, [
+      { id: 'widen', label: 'Extend the repair scope', role: 'act' },
+      { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+      { id: 'later', label: 'Decide later', role: 'hold' },
+    ])
+    assert.equal(repairRecord.snapshot.recommendedOptionId, 'widen')
     assert.deepEqual(findNotificationDecisionCards(state, { decisionId: 'rr-aaa', chatId: CHAT }).map(entry => entry.messageId), ['om_repair_card'])
   } finally {
     await h.close()

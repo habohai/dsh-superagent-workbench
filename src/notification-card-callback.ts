@@ -34,13 +34,22 @@
  * open_id is never shown in the card body, only in the audit message and
  * the `consumed.operatorId` record.
  *
- * A human decision card (human-friendly-notifications/03) adds a second action
- * kind, `superagent-human-decision-detail`: clicking "see details" sends the
- * detailed version (ticket number, reason, handling record) into the same chat
- * instead of injecting a reply. That send is idempotent per card action and
- * per callback event id, and it is refused once the request text moved on
- * (`action-superseded`), so an old card can never answer or describe a newer
- * request.
+ * Unified written decision cards (notification-experience/10) offer one
+ * enabled button per real structured option only; their callback carries the
+ * existing `act` / `decline` / `hold` role, and an unoffered role is refused
+ * as `unknown-choice`. A read-only fallback card has no button or callback at
+ * all, so a fabricated click on its inert bookkeeping record is refused as
+ * `read-only-card`. An answered options-bearing card keeps its real labels
+ * disabled; already-delivered old records without options metadata keep their
+ * original generic 2×2 update.
+ *
+ * The second action kind, `superagent-human-decision-detail`, is retained for
+ * already-delivered old cards (and the persisted detail metadata). Clicking
+ * it sends the detailed version (ticket number, reason, handling record) into
+ * the same chat instead of injecting a reply. That send is idempotent per
+ * card action and per callback event id, and it is refused once the request
+ * text moved on (`action-superseded`), so an old card can never answer or
+ * describe a newer request. Read-only records refuse it as `read-only-card`.
  *
  * authorization-card-run/02 adds one Host handoff for the "act" choice of a
  * current authorization request: when the stored request is the one this card
@@ -59,8 +68,12 @@ import type { Readable, Writable } from 'node:stream'
 import {
   HUMAN_DECISION_CARD_DETAIL_ACTION_KIND,
   NEEDS_HUMAN_CARD_ACTION_KIND,
+  buildActiveHumanDecisionCardJson,
   humanDecisionCardElements,
+  humanDecisionActionOptions,
+  isReadOnlyHumanDecisionAction,
   invokeLarkCli,
+  recommendedHumanDecisionOptionId,
   renderHumanDecisionDetailCard,
 } from './notification-card.js'
 import type { FeishuCardJson } from './notification-card.js'
@@ -472,6 +485,7 @@ export function createNeedsHumanCardCallbackHandler(
   ): Promise<NeedsHumanCardCallbackOutcome> => {
     const record = await readRecord(event.actionId)
     if (record === undefined) return ignored(event, 'unknown-action')
+    if (isReadOnlyHumanDecisionAction(record)) return ignored(event, 'read-only-card')
     const detail = record.detail
     if (detail === undefined) return ignored(event, 'action-is-not-a-detail-button')
     if (record.chatId !== event.chatId) return ignored(event, 'chat-does-not-match-action')
@@ -611,6 +625,13 @@ export function createNeedsHumanCardCallbackHandler(
           const expiresAt = Date.parse(record.expiresAt)
           if (!Number.isFinite(expiresAt) || expiresAt <= now()) {
             return { kind: 'ignored', reason: 'expired-action' }
+          }
+          if (isReadOnlyHumanDecisionAction(record)) {
+            return { kind: 'ignored', reason: 'read-only-card' }
+          }
+          const offeredOptions = humanDecisionActionOptions(record)
+          if (offeredOptions !== undefined && !offeredOptions.some(option => option.role === event.choice)) {
+            return { kind: 'ignored', reason: 'unknown-choice' }
           }
           if (typeof record.choiceSemantics[event.choice] !== 'string') {
             return { kind: 'ignored', reason: 'unknown-choice' }
@@ -890,9 +911,6 @@ export function renderNeedsHumanCardSelected(
     ?? (zh ? '你' : 'you')
   const detail = record.detail
   if (detail !== undefined) {
-    // A Card 2.0 human decision card keeps its two-column layout after a click:
-    // all four buttons stay where the person saw them, disabled, and the
-    // chosen one is marked.
     const selectedBody = zh
       ? `**已选择：** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
         + `操作人：${operatorName} · ${selection.at}\n`
@@ -900,6 +918,28 @@ export function renderNeedsHumanCardSelected(
       : `**Selected:** ${label}\n${record.choiceSemantics[selection.choice]}\n\n`
         + `Operator: ${operatorName} · ${selection.at}\n`
         + "This card's buttons are disabled; the same choice will not be injected into the controller session again."
+    const options = humanDecisionActionOptions(record)
+    if (options !== undefined) {
+      // An options-bearing card keeps its real labels and responsive row after
+      // a click: each offered option stays where the person saw it, disabled,
+      // with the chosen one marked and the recommended style unchanged.
+      const recommendedOptionId = recommendedHumanDecisionOptionId(
+        options,
+        (record as NotificationCardActionRecord & { recommendedOptionId?: unknown }).recommendedOptionId,
+      )
+      return buildActiveHumanDecisionCardJson({
+        title: record.title,
+        body: selectedBody,
+        actionId: record.actionId,
+        options,
+        ...(recommendedOptionId === undefined ? {} : { recommendedOptionId }),
+        language: record.language,
+        selected: selection.choice,
+        disabled: true,
+      })
+    }
+    // An already-delivered legacy record keeps its original 2×2 generic-button
+    // update shape when it is answered; its old callback protocol is unchanged.
     return {
       schema: '2.0',
       config: { update_multi: true, width_mode: 'default' },

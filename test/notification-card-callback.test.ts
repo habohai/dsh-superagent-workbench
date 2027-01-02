@@ -54,6 +54,12 @@ const OTHER_CHAT = 'oc_other_chat'
 const OPERATOR = 'ou_operator_1'
 const NOW = Date.parse('2026-12-29T10:00:00.000Z')
 
+type TestCardActionRecord = NotificationCardActionRecord & {
+  options?: Array<{ id: string; label: string; role: 'act' | 'decline' | 'hold'; consequence?: string }>
+  recommendedOptionId?: string
+  readOnly?: true
+}
+
 /**
  * Return a human-decision card's buttons for either the legacy 2x2 `action`
  * rows or the weighted `column_set` grid introduced by
@@ -79,6 +85,23 @@ function decisionCardButtons(card: unknown, label: string): Array<Record<string,
   }>
   assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
   if (gridRows.length > 0) {
+    if (gridRows.length === 1 && gridRows[0].flex_mode === 'flow') {
+      const row = gridRows[0]
+      assert.ok((row.columns?.length ?? 0) >= 2, `${label}: one column per real option`)
+      assert.deepEqual((row.columns ?? []).map(column => column.width), (row.columns ?? []).map(() => 'auto'),
+        `${label}: option columns size to their button and flow-wrap`)
+      assert.deepEqual(
+        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
+        (row.columns ?? []).map(() => ['button']),
+        `${label}: one direct button per option column`,
+      )
+      assert.deepEqual(
+        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
+        (row.columns ?? []).map(() => ['default']),
+        `${label}: buttons keep their natural width for the responsive flow row`,
+      )
+      return (row.columns ?? []).flatMap(column => column.elements ?? []).map(button => withButtonValue(button))
+    }
     assert.equal(gridRows.length, 2, `${label}: two button rows`)
     for (const row of gridRows) {
       assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
@@ -195,7 +218,7 @@ interface Harness {
   warnings: string[]
   prompts: NeedsHumanCardPromptRequest[]
   updates: UpdateCall[]
-  actions: NotificationCardActionRecord[]
+  actions: TestCardActionRecord[]
   handle: (raw: unknown) => Promise<Awaited<ReturnType<ReturnType<typeof createNeedsHumanCardCallbackHandler>['handleEvent']>>>
   callback: (actionId: string, choice?: NotificationCardChoice, overrides?: Record<string, unknown>) => Record<string, unknown>
   detailCallback: (actionId: string, overrides?: Record<string, unknown>) => Record<string, unknown>
@@ -225,6 +248,12 @@ function decisionEvent(overrides: Partial<NotifyEvent> = {}): NotifyEvent {
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act', consequence: 'The ticket can rerun.' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
     ...overrides,
   }
@@ -271,6 +300,12 @@ function authorizationDecisionEvent(overrides: Partial<NotifyEvent> = {}): Notif
       id: 'hd-auth',
       source: 'authorization',
       task: 'authorization',
+      options: [
+        { id: 'authorize', label: 'Authorize this run', role: 'act', consequence: 'The ready work can start.' },
+        { id: 'decline', label: "Don't authorize", role: 'decline' },
+        { id: 'later', label: 'Leave it for now', role: 'hold' },
+      ],
+      recommendedOptionId: 'authorize',
     },
     ...overrides,
   }
@@ -330,7 +365,7 @@ async function createHarness(options: {
   const rendered = renderNeedsHumanCard(source, language, CHAT)
   const createdAt = new Date(NOW).toISOString()
   const expiresAt = new Date(NOW + (options.expired === true ? -1_000 : NEEDS_HUMAN_CARD_ACTION_TTL_MS)).toISOString()
-  const records: NotificationCardActionRecord[] = rendered.actions.map(action => ({
+  const records: TestCardActionRecord[] = rendered.actions.map(action => ({
     ...action,
     createdAt,
     expiresAt,
@@ -1091,7 +1126,7 @@ test('a stale card cannot answer or describe a newer version of the request', as
   }
 })
 
-test('a decision choice injects the answer and updates the card in the same 2×2 layout', async () => {
+test('a decision choice injects the real option label and updates the same responsive options disabled', async () => {
   const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'zh' })
   try {
     const action = h.actions[0]
@@ -1100,7 +1135,8 @@ test('a decision choice injects the answer and updates the card in the same 2×2
     assert.equal(h.prompts.length, 1, 'the three choice buttons still inject a conversation reply')
     const text = h.prompts[0].content[0].text
     assert.match(text, /^\[Superagent 飞书卡片选择\]/u)
-    assert.match(text, /按建议办/u)
+    assert.match(text, /选择了「Widen the write scope」（choice=act）/u)
+    assert.equal(text.includes('按建议办'), false, 'no generic legacy label appears in the answer')
     assert.match(text, /choice=act/u)
     assert.match(text, /决定「Choose the write scope」/u)
     assert.match(text, /票号 demo\/03-decide/u)
@@ -1119,10 +1155,107 @@ test('a decision choice injects the answer and updates the card in the same 2×2
     assert.match(updated.body.elements[0].content ?? '', /已选择/u)
     assert.ok((updated.body.elements[0].content ?? '').includes(action.choiceSemantics.act))
     const cardButtons = decisionCardButtons(updated, 'answered card')
-    assert.equal(cardButtons.length, 4, 'the answered card keeps all four buttons')
+    assert.equal(cardButtons.length, 3, 'the answered card keeps only the three real option buttons')
     assert.equal(cardButtons.every(button => button.disabled === true), true)
     assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
-    assert.match(JSON.stringify(cardButtons), /✓ 按建议办/u)
+    assert.deepEqual(cardButtons.map(button => (button.text as { content: string }).content), [
+      '✓ Widen the write scope（推荐）',
+      'Keep the current scope',
+      'Decide later',
+    ], 'the real labels stay, the chosen recommended option is marked and no generic or detail label is added')
+    assert.equal(cardButtons.some(button => (button.value as { kind?: unknown }).kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a read-only no-options card has no clickable decision: fabricated choice or detail callbacks are ignored', async () => {
+  const base = decisionEvent()
+  const written = { ...(base.humanDecision as NonNullable<NotifyEvent['humanDecision']>) }
+  delete written.options
+  delete written.recommendedOptionId
+  const h = await createHarness({ event: { ...base, humanDecision: written } })
+  try {
+    const record = h.actions[0]
+    assert.equal(record.readOnly, true)
+    assert.equal(record.options, undefined)
+    for (const choice of ['act', 'decline', 'hold'] as const) {
+      const outcome = await h.handle(h.callback(record.actionId, choice))
+      assert.equal(outcome.outcome, 'ignored')
+      if (outcome.outcome === 'ignored') assert.equal(outcome.reason, 'read-only-card')
+    }
+    const detail = await h.handle(h.detailCallback(record.actionId))
+    assert.equal(detail.outcome, 'ignored')
+    if (detail.outcome === 'ignored') assert.equal(detail.reason, 'read-only-card')
+    assert.equal(h.prompts.length, 0)
+    assert.equal(h.updates.length, 0)
+    assert.equal(h.details.length, 0)
+    assert.equal((await h.store.read()).cardActions[record.actionId].consumed, undefined)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a role the two real options do not offer is refused even if it has the shared callback kind', async () => {
+  const base = decisionEvent()
+  const written = {
+    ...(base.humanDecision as NonNullable<NotifyEvent['humanDecision']>),
+    options: [
+      { id: 'widen', label: 'Widen the write scope', role: 'act' as const },
+      { id: 'later', label: 'Decide later', role: 'hold' as const },
+    ],
+    recommendedOptionId: 'later',
+  }
+  const h = await createHarness({ event: { ...base, humanDecision: written }, latestDecision: decisionRequest() })
+  try {
+    const record = h.actions[0]
+    assert.equal(record.readOnly, undefined)
+    assert.deepEqual(record.options?.map(option => option.role), ['act', 'hold'])
+    assert.equal(record.recommendedOptionId, 'later')
+    const refused = await h.handle(h.callback(record.actionId, 'decline'))
+    assert.equal(refused.outcome, 'ignored')
+    if (refused.outcome === 'ignored') assert.equal(refused.reason, 'unknown-choice')
+    assert.equal(h.prompts.length, 0)
+    assert.equal((await h.store.read()).cardActions[record.actionId].consumed, undefined)
+
+    const accepted = await h.handle(h.callback(record.actionId, 'hold'))
+    assert.equal(accepted.outcome, 'injected')
+    assert.match(h.prompts[0].content[0].text, /I chose "Decide later" \(choice=hold\)/u)
+    const buttons = decisionCardButtons(h.updates[0].card, 'two-option answered card')
+    assert.deepEqual(buttons.map(button => (button.text as { content: string }).content), [
+      'Widen the write scope',
+      '✓ Decide later (Recommended)',
+    ])
+    assert.deepEqual(buttons.map(button => button.type), ['default', 'primary'],
+      'recommended style follows recommendedOptionId (hold here), never the act role')
+  } finally {
+    await h.close()
+  }
+})
+
+test('an already-delivered legacy generic decision card still answers and updates in its old 2×2 protocol', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'en' })
+  try {
+    const newRecord = h.actions[0]
+    const legacyRecord: NotificationCardActionRecord = {
+      ...newRecord,
+      choiceLabels: { act: 'Act on the suggestion', decline: 'I have another idea', hold: 'Leave it for now' },
+    }
+    delete (legacyRecord as NotificationCardActionRecord & { options?: unknown }).options
+    delete (legacyRecord as NotificationCardActionRecord & { recommendedOptionId?: unknown }).recommendedOptionId
+    delete (legacyRecord as NotificationCardActionRecord & { readOnly?: unknown }).readOnly
+    legacyRecord.detail = { ...newRecord.detail!, label: 'See details' }
+    await h.store.run((state) => {
+      state.cardActions[legacyRecord.actionId] = legacyRecord
+    })
+    const outcome = await h.handle(h.callback(legacyRecord.actionId, 'act'))
+    assert.equal(outcome.outcome, 'injected')
+    assert.match(h.prompts[0].content[0].text, /I chose "Act on the suggestion" \(choice=act\)/u)
+    const buttons = decisionCardButtons(h.updates[0].card, 'already-delivered legacy answered card')
+    assert.equal(buttons.length, 4, 'the old record still updates its original four-button layout')
+    assert.equal(buttons.every(button => button.disabled === true), true)
+    assert.match(JSON.stringify(buttons), /✓ Act on the suggestion/u)
+    assert.ok(buttons.some(button => (button.value as { kind?: unknown }).kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND))
   } finally {
     await h.close()
   }
@@ -1152,7 +1285,8 @@ test('an authorization act click relays one Host handoff and never injects a use
 
     assert.equal(h.updates.length, 1, 'the selected authorization card is still updated')
     const updatedCard = JSON.stringify(h.updates[0].card)
-    assert.match(updatedCard, /✓ Act on the suggestion/u)
+    assert.match(updatedCard, /✓ Authorize this run/u)
+    assert.equal(updatedCard.includes('Act on the suggestion'), false, 'the authorization card never falls back to the generic label')
     const record = (await h.store.read()).cardActions[action.actionId]
     assert.equal(record?.consumed?.injected, true, 'injected is set only after the evidence card was delivered')
     assert.equal(record?.consumed?.cardUpdated, true)
@@ -1287,6 +1421,12 @@ test('only a readable, matching authorization act click is relayed; other source
       whyNow: 'The rerun is refused without it.',
       recommendation: 'Widen this one scope and rerun.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Widen the repair scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 
