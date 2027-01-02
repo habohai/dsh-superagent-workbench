@@ -1616,8 +1616,8 @@ function assertNoInteractivity(card: FeishuCardJson, label: string): void {
   }
 }
 
-test('only delivery, orchestrator failure and the three lifecycle interrupts are display-only card events', () => {
-  assert.equal(isDisplayOnlyCardEvent(deliveryEvent()), true)
+test('only orchestrator failure and the three lifecycle interrupts are display-only card events; a completed delivery is never a card', () => {
+  assert.equal(isDisplayOnlyCardEvent(deliveryEvent()), false, 'run.completed is sent as two-line text, not a display card')
   assert.equal(isDisplayOnlyCardEvent(failureEvent()), true)
   for (const phase of ['stopped', 'needs-decision', 'findings'] as const) {
     assert.equal(isDisplayOnlyCardEvent(lifecycleEvent(phase)), true, phase)
@@ -1626,44 +1626,24 @@ test('only delivery, orchestrator failure and the three lifecycle interrupts are
     assert.equal(isDisplayOnlyCardEvent(lifecycleEvent(phase)), false, `${phase} stays pure progress`)
   }
   assert.equal(isDisplayOnlyCardEvent(event()), false, 'run.needs-human keeps its actionable card path')
+  assert.throws(() => renderDisplayOnlyCard(deliveryEvent(), 'zh'), /not rendered as a display-only card/u)
+  assert.throws(() => renderDisplayOnlyCard(deliveryEvent(), 'en'), /not rendered as a display-only card/u)
+  assert.throws(() => renderDisplayCard(deliveryEvent(), 'zh'), /not rendered as a display-only card/u)
   assert.throws(() => renderDisplayOnlyCard(event(), 'en'), /not rendered as a display-only card/u)
   assert.throws(() => renderDisplayOnlyCard(lifecycleEvent('started'), 'en'), /not rendered as a display-only card/u)
   assert.throws(() => renderDisplayOnlyCard(lifecycleEvent('completed'), 'en'), /not rendered as a display-only card/u)
-  assert.equal(displayCardHeaderTemplate(deliveryEvent()), 'green')
   assert.equal(displayCardHeaderTemplate(failureEvent()), 'red')
   assert.equal(displayCardHeaderTemplate(lifecycleEvent('stopped')), 'orange')
   assert.equal(displayCardHeaderTemplate(lifecycleEvent('needs-decision')), 'orange')
   assert.equal(displayCardHeaderTemplate(lifecycleEvent('findings')), 'orange')
 })
 
-test('the delivery card is the Domain Lead title plus the three fixed lines, green and button-less', () => {
+test('a completed delivery has no display-card rendering in either language, so the old three-label delivery card cannot be emitted', () => {
   const source = deliveryEvent({ displayTitle: '不应覆盖交付标题' })
-  const zh = renderDisplayOnlyCard(source, 'zh')
-  assert.equal(zh.schema, '2.0')
-  assert.deepEqual(zh.config, { update_multi: true, width_mode: 'default' })
-  assert.equal((zh.header as { template: string }).template, 'green')
-  assert.equal(headerTitle(zh), '登录改造已完成', 'the written delivery title owns the header')
-  assert.equal(markdownText(zh), [
-    '**交付了什么：** 新的登录流程已经上线，旧入口仍然可用。',
-    '**结果如何：** 整体验收通过。',
-    '**是否需要人操作：** 无需处理。',
-  ].join('\n'), 'exactly the three fixed delivery facts')
-  assert.equal(elements(zh).length, 1, 'a delivery has no technical details panel')
-  assert.equal(markdownText(zh).includes('demo'), false)
-  assert.equal(markdownText(zh).includes('不应覆盖交付标题'), false, 'the optional feature display title never overrides the delivery title')
-  assert.equal(hasMarkdownTable(markdownText(zh)), false)
-  assertNoInteractivity(zh, 'delivery/zh')
-
-  const en = renderDisplayOnlyCard(source, 'en')
-  assert.equal((en.header as { template: string }).template, 'green')
-  assert.equal(headerTitle(en), '登录改造已完成')
-  assert.equal(markdownText(en), [
-    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
-    '**The result:** the overall review passed.',
-    '**Do you need to do anything:** nothing to do.',
-  ].join('\n'))
-  assertNoInteractivity(en, 'delivery/en')
-  assert.deepEqual(renderDisplayCard(source, 'en'), en, 'the simple display-card alias is the same pure render')
+  for (const language of ['zh', 'en'] as const) {
+    assert.throws(() => renderDisplayOnlyCard(source, language), /not rendered as a display-only card/u)
+    assert.throws(() => renderDisplayCard(source, language), /not rendered as a display-only card/u)
+  }
 })
 
 test('lifecycle interrupts are orange card 2.0 notices led by a readable what-happened sentence', () => {
@@ -1808,9 +1788,8 @@ test('every orchestrator failure kind is a red button-less card with a readable 
   }
 })
 
-test('delivery and alert cards both stay pure JSON with no action buttons or records', () => {
+test('alert cards stay pure JSON with no action buttons or records', () => {
   const cards = [
-    renderDisplayOnlyCard(deliveryEvent(), 'zh'),
     renderDisplayOnlyCard(lifecycleEvent('stopped', { lifecycle: { phase: 'stopped', stopReason: 'task-blocked' } }), 'en'),
     renderDisplayOnlyCard(lifecycleEvent('needs-decision'), 'zh'),
     renderDisplayOnlyCard(lifecycleEvent('findings', { lifecycle: { phase: 'findings', cycle: 2 } }), 'en'),

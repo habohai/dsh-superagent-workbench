@@ -170,6 +170,8 @@
 
 ### 交付三行、DL 交付摘要与编排者短告警（human-friendly-notifications/04）
 
+> **更新（notification-experience/03）**：交付版式已改为文末「交付结果只发两行纯文本」的现行规则：`run.completed` 不再渲染为绿色无按钮 Card 2.0，也不再用「交付了什么 / 结果如何 / 是否需要人操作」三项固定文案；正文固定为 `已交付：<delivery.title>`（en：`Delivered: <delivery.title>`）与 `delivery.summary` 原文两行。下文及下方旧更新说明中关于三行 / 四行交付、交付卡、绿色标题栏与卡片降级的句子是历史记录；一次交付只发一条、只由 DL 写入、立即 / 独立发送、不合并 / 不并入 digest 等其余规则继续有效。
+
 > 本节替换 progress-notify/05 里「夜间放行 needs-human」和 progress-notify/03 里「`run.completed` 进合并窗口 / 进 digest」的旧规则。
 >
 > **更新（notification-readability/02、03）**：本节「交付只发一条」「只发独立消息、不并入合并 / digest」「标题与说明只由 DL 写入」的事实和勿扰、缓冲、重试、写入入口都不变；版式与编排者失败告警文案已被文末新节改写：交付默认是绿色无按钮 Card 2.0（Card 2.0 默认宽度，标题仍是 DL 写入的交付标题，正文仍是「交付了什么 / 结果如何 / 是否需要人操作」三项固定结果），文本降级才是四行 Markdown `post`，不再要求线上交付正文一定是 `## <标题>` 的 Markdown。`run.orchestrator-failed` 默认是红色无按钮卡片（发生了什么 / 接下来 / 需要你操作吗），文本降级是可读 `post` 短告警；旧文案 `## [Superagent 编排者失败]`、`**出了什么事：**` 不再出现。交付在早间仍作为独立消息发出，现在是卡片。下文旧文案与「三行 / 两行告警」描述是本节当时状态。
@@ -789,6 +791,8 @@ session-host-notifications/03 把编排者通道改成 Host 通知卡后，固�
 
 ### 通知可读性：无按钮信息卡片、可读 post 与 spec 显示标题（notification-readability/01、02、03）
 
+> **更新（notification-experience/03）**：本节涉及 `run.completed` 交付的出口与版式已由文末「交付结果只发两行纯文本：不再用信息卡片」取代：交付不再是信息卡片，没有绿色标题栏、三项固定标签、交付卡或四行 Markdown 降级；它始终是两行纯文本并直接走文本出口。`run.needs-human` 可操作卡片的出口、标题优先级与显示标题的其余说明不变。下文交付卡相关句子保留为历史记录。
+
 > 本节是通知展示层的现行规则（notification-readability/01–03 落地）。它只覆盖版式、出口分流与可选显示标题：通知事件种类、触发条件、即时 / 暂存分类、合并窗口、摘要、勿扰、去重、幂等、重试、订阅、授权、按钮回调与调度规则都没有改。早于本节、与版式或出口矛盾的旧段落保留为历史记录，以本节为准。
 
 - **只改展示层，事件多一个可选展示字段**：`NotifyEvent` / `NotificationObservation` 新增可选 `displayTitle`（来自 feature 的 spec，见下）；它只供渲染，不进入 `stateVersion`、`itemKey`、去重键、触发条件、即时 / 暂存分类、合并或摘要的分组去重、订阅、授权或任何调度判定，缺省时事件形状与以前一致。`src/notification-events.ts` 负责纯检测与 `parseDisplayTitle`，`src/notification-observer.ts` 只读地读取 spec。通知事件仍是四类，闭集、触发条件与 `run.lifecycle` 的五个阶段与 feishu-human-loop/01、/02 相同。
@@ -844,3 +848,18 @@ session-host-notifications/03 把编排者通道改成 Host 通知卡后，固�
 - **勿扰与 `allow` 不变**：默认 `22:00–08:00`（`Asia/Shanghai`）、`allow: []`、`perChat` 与 `digestAt` 规则保持原样。夜间到达的书面决策（含带 `deferred` 标记者）若其类型不被该群 `allow` 显式放行，仍进入 `reason: quiet-hours` 的 pending，`dueAt` 为下一个 `digestAt`，夜里不发。到 `digestAt` 后的 tick 逐张发出：每张都是独立消息，带卡片能力时是含标题、四行与按钮的独立可点击 Card 2.0；未 ready 或卡片不可用时仍按既有规则降级为干净四行文本。多条决策各发各的，不互相合并，也不与同日早间的交付结果或交付摘要混在同一消息里；交付结果仍按自己的规则独立发出。显式把 `needs-human` 写进 `allow`（或 `perChat` 覆盖）的群仍可夜间立即收到独立决策卡；旧 `rate-limit` / 窗口决策在夜里到达时也遵守同一 `allow` 判定，不放行就改为等到 `digestAt`。若 tick 在 `digestAt` 之后仍处于勿扰时段（例如 Host 长时间停机后错过早间），暂存决策继续等到下一个 `digestAt`，不会在夜里漏出。
 - **实现位置**：`src/notification-policy.ts` 的 `isDecisionCardEvent` / 提交分流（`deliverDecisionCards`，不触碰 `store.bucket` 与 `pending`）与 `flush`（`isDecisionPendingEntry` 识别旧队列决策，逐张 `sendMany([event], target, { mode: 'coalesced' })`，不扣 token；旧 `rate-limit` / 窗口决策在到期筛选中直接视为可发）。渲染层、sender 的卡片与降级逻辑、勿扰计算、配置默认值均未改；`src/notification-send.ts` 仍保证单条 `run.needs-human` 走可点击卡片，多条决策不会被策略层打包成一次 `sendMany`。
 - **测试**：`test/notification-policy.test.ts` 覆盖连续决策超过桶容量仍逐张发送且不产生桶记录、空桶下连续决策全部发出且桶保持不变、决策与交付混合时只有交付受限流并可重试、旧 `rate-limit` / `coalesce-window` 决策下一次 tick 即独立发出、旧队列三类原因在早间各自成为可点击卡且不扣令牌、勿扰暂存决策在 `digestAt` 作为独立可点击卡发出、`deferred` 标记不再进入合并窗口、已退役快照仍不发不摘要，以及调度节流 tick 对到期暂存卡的投递；`test/notification-quiet-hours.test.ts` 覆盖夜间逐张成卡而非一条 digest、`allow: []` 早间独立决策卡加独立交付、显式 `needs-human` allow 仍即时放行、保存的勿扰设置下次提交 / tick 立即生效、旧窗口关联决策遇勿扰等到早间成卡，以及升级 / 授权 / 重大修复请求的早间独立卡片；`test/host/progress-notify.test.mjs` 用真实 Host 覆盖连续 / 带 `deferred` 的书面决定逐条独立送达、不再出现合并消息或限流摘要、夜间暂存决策在 08:00 独立发出并与交付各自成条、会话提问夜间同样独立成卡文本；`test/host/notification-card.test.mjs` 继续覆盖真实 Host 的可点击决策卡、回调与卡片更新。
+
+### 交付结果只发两行纯文本：不再用信息卡片（notification-experience/03）
+
+> 本节是 `run.completed` 交付版式与出口的现行规则。它取代前文（含 human-friendly-notifications/04、notification-readability/02、03、notification-experience/01、02 与各勿扰章节）中「交付是绿色无按钮 Card 2.0」「三行 / 四行固定结果」「**交付了什么：** / **结果如何：** / **是否需要人操作：** 三项固定标签」「交付卡无按钮 / 无技术详情」「卡片渲染失败时降级为四行 Markdown」等冲突旧规则；那些句子只保留为历史记录。一次交付只发一条、由 DL 写入标题与说明、缺记录不产生事件、立即发送、不合并、不并入 digest、消耗令牌桶、限流 / 勿扰 / 重试 / 去重等策略都不变。`run.needs-human` 决策卡与旧消息完全不受影响。
+
+- **固定两行纯文本**：`renderDeliveryNotification` 对现行 `run.completed` 只返回两行、无结尾换行：
+  - 中文：第一行 `已交付：<delivery.title>`，第二行 `<delivery.summary>` 原文；
+  - 英文：第一行 `Delivered: <delivery.title>`，第二行仍为 `<delivery.summary>` 原文（不翻译、不改写）。
+  没有 `##` 标题、`**加粗**` 标签、Markdown 表格、项目符号、按钮、链接或卡片 JSON，也没有「交付了什么 / 结果如何 / 是否需要人操作」三项固定文案、固定 `整体验收通过。` / `无需处理。` 结果行、动作行或任何会写入 `cardActions` 的动作。Host 不调用模型总结，不自动摘票、不添加推断出的结果或下一步；交付正文只有前缀 + 写入的标题与写入的一句说明。
+- **不再进入信息卡片路径**：`src/notification-card.ts` 的 `isDisplayOnlyCardEvent` 不再接受 `run.completed`，`displayCardHeaderTemplate` 不再为交付返回绿色 `green`，`renderDisplayOnlyCard` / `renderDisplayCard` 对交付事件抛错。`DisplayCardHeaderTemplate` 中的 `green` 只保留给历史形状兼容。sender 无需为交付尝试卡片、检查 `cardCallbacks` 或回调消费者是否 ready、记 warning、降级或写 `cardActions`：即使卡片能力已启用且 ready，交付仍直接走纯文本路径，`card` 始终为 `undefined`，`state.cardActions` 保持为空。`src/notification-send.ts` 的卡片分支只由 `isDisplayOnlyCardEvent` 决定，因此本次不改 sender。
+- **默认 `lark-cli` 与 tool 出口**：默认 `lark-cli` 通道把两行作为 `post` 的 Markdown 正文发送，`--msg-type post`、`--content -`、`zh_cn.title` 为空字符串（第一行没有 `#` 标题），正文为上述两行原文且没有卡片字段；它不再发送 `--msg-type interactive` 或 `schema: '2.0'`。`notify.larkCli.transport: 'tool'` 的网关 tool transport 收到完全相同的两行纯文本，不出现卡片 JSON、按钮、`cardActions` 或卡片降级 warning。`splitPostMarkdown` 对无标题文本保持正文不变的既有行为在此复用。
+- **缺失字段仍不发、缺记录不编造**：`renderNotification` / `renderDeliveryNotification` 对 `run.completed` 的 `delivery.title` / `delivery.summary` 缺失、空白仍抛错，不生成占位文字、固定默认句或模型摘要；事件检测仍只在整体评审 `pass`、全部非 dropped 票 done、评审覆盖每张票且 DL 已写入交付标题与说明时产生 `run.completed`，没有写入记录时不产生事件，也不退回成进度 / findings 消息。
+- **策略、勿扰、限流、去重不变**：交付仍是 `run.completed` 的独立消息，白天立即发、不合并、不进入 coalesced / digest 分组；消耗每群令牌桶，桶空时进 `reason: rate-limit` 的 `pending` 并重试；勿扰时段仍按既有 `allow` / `perChat` 规则暂存和放行，早间 `digestAt` 仍作为独立消息而非摘要条目发出，不并入摘要；同一 `stateVersion` 仍去重、重试幂等键规则与重试语义不变。变化的只有渲染文本、卡片分流与默认 / tool 出口的实际消息形态。合并与摘要规则不由本节改变。
+- **历史卡片与旧消息保留**：只影响之后产生和发送的 `run.completed`。已经发到聊天里的旧交付卡片不改写、不撤回、不重发；存储解析、历史事件形状与历史卡片协议保留。为了继续覆盖共享的无按钮渲染 / 降级路径，历史告警类（`run.orchestrator-failed`、`stopped` / `needs-decision` / `findings` 等）的无按钮信息卡片渲染与相关历史测试仍保留；它们不再由现行来源产生，不是当前交付出口。`run.needs-human` 可操作决策卡 / 按钮 / 回调 / 降级语义全部不变。
+- **实现与测试位置**：两行模板、`NotificationDeliveryContent`（只含 `title`、`summary`）与 `renderDeliveryNotification` 在 `src/notification-render.ts`；卡片移除交付分支在 `src/notification-card.ts`。`test/notification-render.test.ts` 覆盖 zh / en 精确两行、无尾换行、无旧标签 / 卡片标记、缺字段与错误事件类型抛错，并断言派生交付内容只有 `title` / `summary`；`test/notification-card.test.ts` 覆盖 `run.completed` 不再算信息卡片、两个卡片渲染入口对 zh / en 交付均抛错、历史告警卡仍为纯 JSON；`test/notification-send.test.ts` 覆盖纯文本不含 Markdown 标记、tool / 默认 `lark-cli` 的 `post` 两行与空标题、卡片关闭 / 未 ready / ready 三种情况均无卡片与动作记录、`sendMany` 单条交付仍为两行文本（coalesced），历史告警卡片及其文本降级继续覆盖；`test/notification-policy.test.ts`、`test/notification-observer.test.ts`、`test/notification-quiet-hours.test.ts` 覆盖立即发送、独立早间消息、限流重试、去重与真实 observer 文案均为两行纯文本；真实 Host 的 `test/host/progress-notify.test.mjs` 与 `test/host/workspace-delivery-summary.test.mjs` 覆盖真实 `ctx.subprocess` / fake `lark-cli` 的 `post`、空标题、两行正文、无卡片 JSON / warning / 动作记录，以及缺记录不发、写入后只发一次。

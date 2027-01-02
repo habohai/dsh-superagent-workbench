@@ -180,9 +180,9 @@ function ticket(feature: string, id: string, execution = 'done'): NotifyEvent['t
 /**
  * One delivery-complete event carrying the Domain Lead's written title + summary.
  *
- * A delivery message is the two written values plus two fixed lines
- * (human-friendly-notifications/04), so the event carries no ticket fact and
- * is always sent as its own message.
+ * A delivery message is exactly two plain-text lines, `Delivered: <title>` and
+ * the written summary verbatim (notification-experience/03), so the event
+ * carries no ticket fact and is always sent as its own message.
  */
 function completedEvent(
   workspace: string,
@@ -537,7 +537,7 @@ test('the boundaries: 22:00 is quiet and 08:00 is not', async () => {
     const sent = await end.policy.submit(completedEvent(end.workspace, FEATURE, 'completed:review-2', ['01-first']))
     assert.equal(sent.outcome, 'sent', '08:00 exactly is outside the exclusive end')
     assert.equal(end.sent.length, 1)
-    assert.match(end.sent[0].text, /^## demo delivery$/mu)
+    assert.equal(end.sent[0].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.deepEqual(await end.pending(), [])
   } finally {
     await end.close()
@@ -569,8 +569,9 @@ test('allow: [] holds both active kinds at night and releases an independent dec
     assert.doesNotMatch(decisionMessage.text,
       /Progress summary|Recent progress|Needs your decision or action|\[Superagent|folded|`model-error`|demo delivery/u,
       'the decision card is neither a digest nor mixed with the delivery summary or a retired failure alert')
-    const deliveryMessage = h.sent.find(message => /^## demo delivery$/mu.test(message.text))
-    assert.ok(deliveryMessage, 'the delivery result is still its own three-line message')
+    const deliveryMessage = h.sent.find(message => message.text === 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
+    assert.ok(deliveryMessage, 'the delivery result is still its own two-line plain-text message')
+    assert.equal(deliveryMessage.text.split('\n').length, 2, 'exactly the prefix + written title and the written summary')
     assert.equal(deliveryMessage.text.includes('01-first decision'), false, 'the delivery summary carries no decision')
     const state = await h.store.read()
     assert.equal(Object.keys(state.lastSent).length, 2, 'the two active kinds are recorded')
@@ -628,7 +629,7 @@ test('a perChat override affects only that chat; an uncovered chat keeps the glo
     await h.policy.tick({ now: AT_0800 })
     assert.equal(h.sent.length, 2)
     assert.equal(h.sent[1].chatId, CHAT.chatId, 'the quiet chat gets its delivery result in the morning')
-    assert.match(h.sent[1].text, /^## demo delivery$/mu)
+    assert.equal(h.sent[1].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()

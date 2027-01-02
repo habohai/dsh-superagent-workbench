@@ -2,13 +2,13 @@
  * Real Host acceptance for the Domain-Lead-only delivery-summary entry
  * (human-friendly-notifications/04).
  *
- * The delivery notification is exactly three lines: what was delivered, the
- * result (the overall review passed) and whether a human must act. The first
- * line is the Domain Lead's own sentence, persisted through
- * `superagent_workspace` `set-delivery-summary`; the Host never writes it, never
- * summarizes tickets and never calls a model. Without that record a passing
- * review produces no delivery event at all, so no fallback message can leak an
- * internal directory name, a ticket id or a statistic.
+ * The delivery notification is exactly two plain-text lines: `已交付：<title>`
+ * (en: `Delivered: <title>`) and the Domain Lead's own one-sentence summary
+ * verbatim. Both values are persisted through `superagent_workspace`
+ * `set-delivery-summary`; the Host never writes them, never summarizes tickets,
+ * never adds fixed result/action labels and never calls a model. Without that
+ * record a passing review produces no delivery event at all, so no fallback
+ * message can leak an internal directory name, a ticket id or a statistic.
  */
 
 import assert from 'node:assert/strict'
@@ -168,7 +168,7 @@ test('only the bound Domain Lead can write it; every other Session is refused wi
   assert.equal(await storedSummary(workspace), undefined)
 })
 
-test('a passing review without the written record produces no delivery event; with it, exactly the three lines in text and display card', async () => {
+test('a passing review without the written record produces no delivery event; with it, exactly two plain-text lines and never a display card', async () => {
   const { workspace, lead } = await boundWorkspace('delivery-event')
   const observation = {
     workspace,
@@ -195,35 +195,26 @@ test('a passing review without the written record produces no delivery event; wi
   assert.deepEqual(events[0].tickets, [], 'the delivery event carries no ticket fact')
 
   const text = modules.render.renderNotification(events[0], 'zh')
-  assert.equal(text, [
-    `## ${TITLE}`,
-    '',
-    `**交付了什么：** ${SUMMARY}`,
-    '**结果如何：** 整体验收通过。',
-    '**是否需要人操作：** 无需处理。',
-    '',
-  ].join('\n'))
+  assert.equal(text, `已交付：${TITLE}\n${SUMMARY}`)
+  assert.equal(text.split('\n').length, 2, 'exactly two lines: 已交付 + written title, then the written summary verbatim')
+  assert.equal(text.split('\n')[0], `已交付：${TITLE}`)
+  assert.equal(text.split('\n')[1], SUMMARY)
+  assert.equal(text.endsWith('\n'), false, 'no trailing newline or blank third line')
+  assert.doesNotMatch(text, /^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理|"schema"|"tag"|button|behaviors|actionId/u,
+    'no heading, bold three fixed labels, placeholder, card JSON, button or action')
+  assert.equal(modules.render.renderNotification(events[0], 'en'), `Delivered: ${TITLE}\n${SUMMARY}`,
+    'English keeps the same two-line structure: delivered prefix + written title, then the written summary verbatim')
   assert.equal(text.includes(FEATURE), false, 'the internal feature directory never appears')
   assert.equal(text.includes('01-first'), false, 'no ticket id appears')
 
-  // notification-readability/03: the same event renders as a button-less
-  // Card 2.0 with the Domain Lead's delivery title and the three fixed lines.
-  assert.equal(modules.card.isDisplayOnlyCardEvent(events[0]), true)
-  const card = modules.card.renderDisplayOnlyCard(events[0], 'zh')
-  assert.equal(card.schema, '2.0')
-  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-  assert.equal(card.header.template, 'green')
-  assert.equal(card.header.title.content, TITLE, 'the Domain Lead-written delivery title is the card header')
-  const cardElements = card.body.elements
-  assert.deepEqual(cardElements.map(element => element.tag), ['markdown'], 'a delivery card has no technical details panel')
-  assert.equal(cardElements[0].content, [
-    `**交付了什么：** ${SUMMARY}`,
-    '**结果如何：** 整体验收通过。',
-    '**是否需要人操作：** 无需处理。',
-  ].join('\n'))
-  const serialized = JSON.stringify(card)
-  for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', FEATURE, '01-first', '.scratch/']) {
-    assert.equal(serialized.includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+  // notification-experience/03: a completed delivery is never a display-only
+  // or interactive card; only the two-line text renderer accepts it.
+  assert.equal(modules.card.isDisplayOnlyCardEvent(events[0]), false,
+    'run.completed is no longer on the button-less display-card path')
+  for (const language of ['zh', 'en']) {
+    assert.throws(() => modules.card.renderDisplayOnlyCard(events[0], language), /not rendered as a display-only card/u,
+      `${language}: the delivery cannot be rendered as a Card 2.0`)
+    assert.throws(() => modules.card.renderDisplayCard(events[0], language), /not rendered as a display-only card/u)
   }
 })
 

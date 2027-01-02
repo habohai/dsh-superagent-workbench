@@ -448,23 +448,32 @@ test('needs-human notifications are Feishu post Markdown: heading, bold, list an
   }
 })
 
-test('the non-needs-human readable text fallbacks also keep Feishu post Markdown formatting', () => {
+test('a completed delivery is plain two-line text with no Markdown markers; historical alert fallbacks keep their Feishu post formatting', () => {
   const workspace = '/workspace/demo'
   const completed = completedEvent(workspace)
   const orchestrator = orchestratorFailedEvent(workspace)
-  const events: NotifyEvent[] = [completed, orchestrator]
 
-  for (const event of events) {
-    for (const language of ['zh', 'en'] as const) {
-      const label = `${event.kind}/${language}`
-      const text = renderNotification(event, language)
-      const markers = gatewayMarkdownMarkers(text)
-      assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
-      assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
-      assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
-      assert.equal(gatewayReplyKind(text), 'post', `${label}: the gateway routes this to a post`)
-      assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
-    }
+  for (const language of ['zh', 'en'] as const) {
+    const label = `run.completed/${language}`
+    const text = renderNotification(completed, language)
+    assert.equal(text, language === 'zh'
+      ? '已交付：登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。'
+      : 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
+    assert.deepEqual(gatewayMarkdownMarkers(text), [], `${label}: no Markdown heading, bold, list or inline-code marker`)
+    assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+    assert.equal(gatewayReplyKind(text), 'text', `${label}: the gateway routes it as plain text, never a post card body`)
+    assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\/|"schema"|"tag"|button|behaviors|actionId/u, `${label}: no local path or card JSON`)
+  }
+
+  for (const language of ['zh', 'en'] as const) {
+    const label = `${orchestrator.kind}/${language}`
+    const text = renderNotification(orchestrator, language)
+    const markers = gatewayMarkdownMarkers(text)
+    assert.ok(markers.includes('heading'), `${label}: a heading marker is present`)
+    assert.ok(markers.includes('bold'), `${label}: a bold marker is present`)
+    assert.equal(gatewayHasMarkdownTable(text), false, `${label}: no table syntax`)
+    assert.equal(gatewayReplyKind(text), 'post', `${label}: the historical alert fallback still routes as a post`)
+    assert.doesNotMatch(text, /\/workspace\/demo|\.scratch\//u, `${label}: no local path`)
   }
 
   for (const language of ['zh', 'en'] as const) {
@@ -627,28 +636,18 @@ test('coalesced and digest templates reuse the concise ticket line, next step an
   }
 })
 
-test('the delivery template is three lines built from the written title and summary', () => {
+test('the delivery template is exactly two plain-text lines built from the written title and summary', () => {
   const zh = renderNotification(completedEvent('/workspace/demo'), 'zh')
-  assert.equal(zh, [
-    '## 登录改造已完成',
-    '',
-    '**交付了什么：** 新的登录流程已经上线，旧入口仍然可用。',
-    '**结果如何：** 整体验收通过。',
-    '**是否需要人操作：** 无需处理。',
-    '',
-  ].join('\n'))
-  assert.doesNotMatch(zh, /回复选项|Reply options|demo|01-first|\.scratch\//u,
-    'no reply options, no feature directory and no ticket id')
+  assert.equal(zh, '已交付：登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
+  assert.equal(zh.split('\n').length, 2, 'exactly two lines, no heading, blank lines or trailing newline')
+  assert.doesNotMatch(zh, /回复选项|Reply options|demo|01-first|\.scratch\/|^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理/u,
+    'no reply options, fixed three labels, heading, bold, feature directory or ticket id')
 
   const en = renderNotification(completedEvent('/workspace/demo'), 'en')
-  assert.equal(en, [
-    '## 登录改造已完成',
-    '',
-    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
-    '**The result:** the overall review passed.',
-    '**Do you need to do anything:** nothing to do.',
-    '',
-  ].join('\n'))
+  assert.equal(en, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
+  assert.equal(en.split('\n').length, 2, 'English keeps the same two-line structure')
+  assert.doesNotMatch(en, /^#|\*\*|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do|reply options|demo|01-first|\.scratch\//u,
+    'no heading, three fixed labels, reply options, feature directory or ticket id')
 })
 
 test('the orchestrator-failed template is a short alert: what happened and what you need to do', () => {
@@ -760,8 +759,8 @@ test('a subscribed event is sent once and recorded in the dedupe table', async (
     assert.equal(transport.sent.length, 1)
     assert.equal(transport.sent[0].chatId, CHAT)
     assert.equal(transport.sent[0].threadId, THREAD)
-    assert.match(transport.sent[0].text, /^## 登录改造已完成$/mu)
-    assert.match(transport.sent[0].text, /^\*\*What was delivered:\*\*/mu)
+    assert.equal(transport.sent[0].card, undefined, 'a completed delivery is never attached as a card')
+    assert.equal(transport.sent[0].text, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
     assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
   } finally {
     await h.close()
@@ -968,7 +967,10 @@ test('a failed display-card transport falls back to readable text, logs warnings
     const warnings: string[] = []
     const notifications = sender(h, transport.transport, { warnings })
 
-    const event = completedEvent(h.workspace)
+    // A historical button-less display event keeps the existing card fallback
+    // semantics; a completed delivery no longer takes this path.
+    const event = orchestratorFailedEvent(h.workspace)
+    const eventKey = key(h, { eventKind: 'run.orchestrator-failed' })
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'failed')
     assert.equal(first.results[0].code, 'transport-unavailable')
@@ -981,14 +983,14 @@ test('a failed display-card transport falls back to readable text, logs warnings
     assert.equal(warnings.length, 2, 'one warning for the card fallback and one for the failed delivery')
     assert.match(warnings[0] ?? '', /display card/u)
     assert.match(warnings[0] ?? '', /Sending the readable text instead/u)
-    assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), true)
+    assert.equal(await h.operations.needsSend(eventKey, event.stateVersion), true)
 
     transport.state.delivered = true
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'sent')
     assert.ok(transport.sent[2].card !== undefined, 'a retry of the same version asks for the display card again')
     assert.equal(transport.sent[2].idempotencyKey, transport.sent[0].idempotencyKey)
-    assert.equal(await h.operations.needsSend(key(h), 'completed:review-2'), false)
+    assert.equal(await h.operations.needsSend(eventKey, event.stateVersion), false)
   } finally {
     await h.close()
   }
@@ -1020,16 +1022,18 @@ test('a failed display card falls back to the readable text in the same delivery
         warnings.push(message)
       },
     })
-    const event = completedEvent(h.workspace)
+    // A historical button-less display event keeps the existing card fallback
+    // semantics; a completed delivery no longer takes this path.
+    const event = orchestratorFailedEvent(h.workspace)
     const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
     assert.equal(result.outcome, 'sent')
     assert.equal(sent.length, 2, 'one failed card attempt plus one readable text fallback')
     assert.ok(sent[0].card !== undefined, 'the first attempt is the display card')
     assert.equal(sent[1].card, undefined, 'the fallback carries no card payload')
-    assert.equal(sent[1].text, renderNotification(event, 'en'), 'the fallback is the readable delivery text')
-    assert.match(sent[1].text, /^\*\*What was delivered:\*\*/mu)
-    assert.match(sent[1].text, /^\*\*The result:\*\*/mu)
-    assert.match(sent[1].text, /^\*\*Do you need to do anything:\*\*/mu)
+    assert.equal(sent[1].text, renderNotification(event, 'en'), 'the fallback is the readable alert text')
+    assert.match(sent[1].text, /^## The automated work did not complete$/mu)
+    assert.match(sent[1].text, /^\*\*What happened:\*\* /mu)
+    assert.match(sent[1].text, /^\*\*What you need to do:\*\* /mu)
     assert.equal(sent[1].idempotencyKey, `${sent[0].idempotencyKey}:text`)
     assert.equal(sent[1].chatId, CHAT)
     assert.equal(sent[1].threadId, THREAD)
@@ -1458,12 +1462,19 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   assert.equal(gatewayCalls, 0, 'the default path never calls feishu_send_to_chat')
   assert.equal(fake.calls.length, 1)
   assert.equal(fake.calls[0].argv.includes('+messages-send'), true)
-  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'interactive',
-    'the default transport routes a delivery to the interactive card channel without a callback consumer')
-  assert.equal(cardHeaderTitle(larkCard(fake.calls[0])), '登录改造已完成')
+  assert.equal(larkFlag(fake.calls[0].argv, '--msg-type'), 'post',
+    'the default transport routes a completed delivery as a text post, never an interactive card')
+  const deliveryPost = larkPost(fake.calls[0])
+  assert.equal(deliveryPost.zh_cn.title, '', 'no heading becomes a post title')
+  assert.deepEqual(deliveryPost.zh_cn.content, [[{
+    tag: 'md',
+    text: 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。',
+  }]], 'the delivery body is exactly the two plain-text lines')
+  assert.equal(larkBody(fake.calls[0]).includes('"schema":"2.0"'), false, 'no card JSON is sent')
+  assert.equal(larkBody(fake.calls[0]).includes('interactive'), false)
 })
 
-test('a written decision stays a four-line post while a delivery routes to an interactive display card', async () => {
+test('a written decision stays a four-line post while a delivery routes to a two-line text post, never an interactive display card', async () => {
   const fake = new RecordingLarkSubprocess()
   const notifications = simpleSender(larkCardRoutingTransport(fake))
   const workspace = '/workspace/demo'
@@ -1493,29 +1504,25 @@ test('a written decision stays a four-line post while a delivery routes to an in
   assert.equal(deliverySpec.argv.includes('+messages-send'), true)
   assert.equal(larkFlag(deliverySpec.argv, '--as'), 'bot')
   assert.equal(larkFlag(deliverySpec.argv, '--chat-id'), CHAT)
-  assert.equal(larkFlag(deliverySpec.argv, '--msg-type'), 'interactive',
-    'the delivery display card goes out on the interactive channel')
+  assert.equal(larkFlag(deliverySpec.argv, '--msg-type'), 'post',
+    'the completed delivery stays on the text post channel, not the interactive card channel')
   assert.equal(larkFlag(deliverySpec.argv, '--content'), '-')
   assert.equal(deliverySpec.argv.includes('--markdown'), false)
   const key = larkFlag(deliverySpec.argv, '--idempotency-key')
   assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-  const card = larkCard(deliverySpec)
-  assert.equal(card.schema, '2.0')
-  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-  assert.equal(cardHeaderTitle(card), '登录改造已完成')
-  assert.equal((card.header as { template: string }).template, 'green')
-  const serialized = JSON.stringify(card)
-  assert.equal(serialized.includes('"tag":"button"'), false, 'the delivery card has no button')
-  assert.equal(serialized.includes('"tag":"action"'), false, 'the delivery card has no action row')
-  assert.equal(serialized.includes('behaviors'), false, 'the delivery card has no callback behavior')
-  assert.equal(serialized.includes('actionId'), false, 'the delivery card has no action value')
-  const delivery = larkCard(deliverySpec)
-  assert.deepEqual(cardMarkdown(delivery).split('\n'), [
-    '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
-    '**The result:** the overall review passed.',
-    '**Do you need to do anything:** nothing to do.',
-  ], 'the delivery card keeps exactly the three fixed lines')
-  assert.equal(JSON.stringify(delivery).includes('demo'), false, 'the slug stays out of the delivery card')
+  const deliveryPost = larkPost(deliverySpec)
+  const expected = splitPostMarkdown(renderNotification(completed, 'en'))
+  assert.equal(deliveryPost.zh_cn.title, '', 'the delivery has no Markdown heading to lift into a title')
+  assert.deepEqual(deliveryPost.zh_cn.content, [[{ tag: 'md', text: expected.body }]])
+  assert.deepEqual(deliveryPost.zh_cn.content[0][0].text.split('\n'), [
+    'Delivered: 登录改造已完成',
+    '新的登录流程已经上线，旧入口仍然可用。',
+  ], 'the text post carries exactly the two plain-text lines: prefix + written title, then the written summary')
+  assert.equal(deliveryPost.zh_cn.content[0][0].text, renderNotification(completed, 'en'))
+  const serialized = larkBody(deliverySpec)
+  for (const forbidden of ['"schema":"2.0"', '"tag":"button"', '"tag":"action"', 'behaviors', 'actionId', 'What was delivered', 'The result:', 'Do you need to do anything', '交付了什么', '结果如何', '是否需要人操作', 'demo']) {
+    assert.equal(serialized.includes(forbidden), false, `the delivery text carries no ${forbidden}`)
+  }
 })
 
 test('a written decision without a ready callback consumer stays a plain post on the card-routing transport', async () => {
@@ -1536,15 +1543,27 @@ test('a written decision without a ready callback consumer stays a plain post on
   assert.match(payload.zh_cn.content[0][0].text, /^\*\*How you can reply:\*\*/mu)
 })
 
-test('a single display event delivered through sendMany as its own message is a card; merged groups and digests stay post', async () => {
+test('a single historical display event delivered through sendMany as its own message is a card; a completed delivery stays two-line text and merged groups and digests stay post', async () => {
   const singleFake = new RecordingLarkSubprocess()
   const single = simpleSender(larkCardRoutingTransport(singleFake))
-  const completed = completedEvent('/workspace/demo')
-  const singleResult = await single.sendMany([completed], { chatId: CHAT }, { mode: 'coalesced' })
+  const failure = orchestratorFailedEvent('/workspace/demo')
+  const singleResult = await single.sendMany([failure], { chatId: CHAT }, { mode: 'coalesced' })
   assert.equal(singleResult.outcome, 'sent')
   assert.equal(larkFlag(singleFake.calls[0].argv, '--msg-type'), 'interactive',
-    'the quiet-hours morning delivery leaves as its own display card')
-  assert.equal(cardHeaderTitle(larkCard(singleFake.calls[0])), '登录改造已完成')
+    'a single historical display event still leaves as its own display card')
+  assert.equal(cardHeaderTitle(larkCard(singleFake.calls[0])), 'The automated work did not complete')
+
+  const deliveryFake = new RecordingLarkSubprocess()
+  const deliverySender = simpleSender(larkCardRoutingTransport(deliveryFake))
+  const completed = completedEvent('/workspace/demo')
+  const deliveryResult = await deliverySender.sendMany([completed], { chatId: CHAT }, { mode: 'coalesced' })
+  assert.equal(deliveryResult.outcome, 'sent')
+  assert.equal(larkFlag(deliveryFake.calls[0].argv, '--msg-type'), 'post',
+    'a completed delivery delivered through sendMany stays on the text post channel')
+  const deliveryBody = larkPost(deliveryFake.calls[0]).zh_cn.content[0][0].text
+  assert.equal(deliveryBody, renderNotification(completed, 'en'))
+  assert.equal(deliveryBody.split('\n').length, 2, 'exactly two plain-text lines')
+  assert.equal(larkBody(deliveryFake.calls[0]).includes('"schema":"2.0"'), false, 'never interactive card JSON')
 
   const mergedEvents = [
     decisionEvent('/workspace/demo', 'hd-merged-a', 1, 'Choose the write scope'),
@@ -1572,7 +1591,7 @@ test('a single display event delivered through sendMany as its own message is a 
   assert.equal(larkPost(digestFake.calls[0]).zh_cn.title, 'Progress summary')
 })
 
-test('the tool transport keeps the readable text fallback for display events it cannot send as cards', async () => {
+test('the tool transport keeps readable text for a historical display event and for a completed delivery, with no card JSON or warnings', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1587,15 +1606,26 @@ test('the tool transport keeps the readable text fallback for display events it 
     })
     const warnings: string[] = []
     const notifications = sender(h, transport, { warnings })
+    const failure = orchestratorFailedEvent(h.workspace)
+    const failed = await notifications.publish(failure)
+    assert.equal(failed.results[0].outcome, 'sent')
+    assert.equal(calls.length, 1)
+    const failureBody = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
+    assert.equal(failureBody.chat, THREAD)
+    assert.equal(failureBody.text, renderNotification(failure, 'en'),
+      'the gateway receives the readable alert text for the historical display event, never card JSON')
+    assert.equal(failureBody.text.includes('"schema"'), false)
+    assert.match(failureBody.text, /^## The automated work did not complete$/mu)
+
     const event = completedEvent(h.workspace)
     const result = await notifications.publish(event)
     assert.equal(result.results[0].outcome, 'sent')
-    assert.equal(calls.length, 1)
-    const body = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
+    assert.equal(calls.length, 2)
+    const body = JSON.parse(calls[1].calls[0].arguments) as { chat: string; text: string }
     assert.equal(body.chat, THREAD)
-    assert.equal(body.text, renderNotification(event, 'en'), 'the gateway receives the readable text, never card JSON')
+    assert.equal(body.text, renderNotification(event, 'en'), 'the gateway receives the readable two-line text, never card JSON')
+    assert.equal(body.text, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
     assert.equal(body.text.includes('"schema"'), false)
-    assert.match(body.text, /^\*\*What was delivered:\*\*/mu)
     assert.equal(warnings.length, 0, 'the tool channel is a normal text fallback, not a warning')
     assert.deepEqual((await h.store.read()).cardActions, {})
   } finally {
@@ -1809,7 +1839,7 @@ test('a not-ready card consumer falls back to the 04 Markdown with 1/2/3 options
   }
 })
 
-test('with cards disabled no warning is logged; needs-human stays text while display cards still send without actions', async () => {
+test('with cards disabled no warning is logged; needs-human stays text while a completed delivery is always two-line text, never a display card', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1830,12 +1860,13 @@ test('with cards disabled no warning is logged; needs-human stays text while dis
     assert.match(transport.sent[0].text, /^\*\*Reply options\*\*/mu)
     assert.equal(warnings.length, 0, 'cards disabled is the normal 04 text path, not a fallback warning')
 
-    // A display-only card needs no callback consumer at all: with `cards`
-    // absent or not ready it is still attached, while the readable text stays
-    // in the message as the transport fallback.
+    // A completed delivery never depends on a card callback consumer at all:
+    // whether `cards` is absent, not ready or ready, it is sent as exactly two
+    // plain-text lines and never attached as a card payload or action record.
     for (const [label, cards] of [
       ['not injected', undefined],
       ['not ready', { isReady: () => false }],
+      ['ready', { isReady: () => true }],
     ] as const) {
       const displayTransport = recordingTransport()
       const displayWarnings: string[] = []
@@ -1850,14 +1881,18 @@ test('with cards disabled no warning is logged; needs-human stays text while dis
         ...(cards === undefined ? {} : { cards }),
       })
       const done = completedEvent(h.workspace, {
-        stateVersion: label === 'not injected' ? 'completed:review-5' : 'completed:review-6',
+        stateVersion: label === 'not injected'
+          ? 'completed:review-5'
+          : label === 'not ready' ? 'completed:review-6' : 'completed:review-7',
       })
       const doneResult = await displaySender.send(done, { chatId: CHAT, threadId: THREAD })
       assert.equal(doneResult.outcome, 'sent', label)
-      const card = displayTransport.sent[0].card as Record<string, unknown>
-      assert.equal(card?.schema, '2.0', `${label}: run.completed goes out as a display Card 2.0`)
-      assert.equal(displayTransport.sent[0].text, renderNotification(done, 'en'), `${label}: readable text stays alongside`)
-      assert.equal(displayWarnings.length, 0, `${label}: no callback-not-ready warning for a button-less card`)
+      assert.equal(displayTransport.sent.length, 1, `${label}: one text message, no card attempt or fallback retry`)
+      assert.equal(displayTransport.sent[0].card, undefined, `${label}: run.completed never carries a card payload`)
+      assert.equal(displayTransport.sent[0].text, renderNotification(done, 'en'), `${label}: the message is the readable text`)
+      assert.equal(displayTransport.sent[0].text, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
+      assert.equal(displayTransport.sent[0].text.split('\n').length, 2, `${label}: exactly two plain-text lines`)
+      assert.equal(displayWarnings.length, 0, `${label}: no card warning or callback-not-ready warning for a delivery`)
       assert.deepEqual((await h.store.read()).cardActions, {}, `${label}: no action record is written`)
     }
   } finally {

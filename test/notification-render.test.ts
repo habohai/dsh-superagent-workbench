@@ -5,6 +5,7 @@ import {
   humanDecisionLineLabels,
   notificationFieldLabels,
   renderCoalescedNotification,
+  renderDeliveryNotification,
   renderDigestNotification,
   renderHumanDecisionDetail,
   renderNotification,
@@ -342,33 +343,25 @@ function orchestratorFailedEvent(overrides: Partial<NotifyEvent> = {}): NotifyEv
   }
 }
 
-test('a delivery is exactly three lines built from the written title and summary', () => {
+test('a delivery is exactly two plain-text lines: 已交付 / Delivered plus the written title, then the written summary verbatim', () => {
   const zh = renderNotification(completedEvent(), 'zh')
   const en = renderNotification(completedEvent(), 'en')
-  assert.equal(zh, [
-    `## ${DELIVERY_TITLE}`,
-    '',
-    `**交付了什么：** ${DELIVERY_SUMMARY}`,
-    '**结果如何：** 整体验收通过。',
-    '**是否需要人操作：** 无需处理。',
-    '',
-  ].join('\n'))
-  assert.equal(en, [
-    `## ${DELIVERY_TITLE}`,
-    '',
-    `**What was delivered:** ${DELIVERY_SUMMARY}`,
-    '**The result:** the overall review passed.',
-    '**Do you need to do anything:** nothing to do.',
-    '',
-  ].join('\n'))
+  assert.equal(zh, `已交付：${DELIVERY_TITLE}\n${DELIVERY_SUMMARY}`)
+  assert.equal(en, `Delivered: ${DELIVERY_TITLE}\n${DELIVERY_SUMMARY}`)
   for (const [label, text] of [['zh', zh], ['en', en]] as const) {
     // The internal feature directory, a ticket id, a status list and a count
     // must all stay out of a delivery message.
     assert.doesNotMatch(text, /model-distillation-v2|45|\b2\b|done|round|轮|张票/u, `${label}: no internal fact`)
     assertNoLocalPathsOrEntry(text, label)
-    assert.equal(text.split('\n').filter(line => line.trim() !== '').length, 4,
-      `${label}: a heading plus the three result lines`)
+    assert.equal(text.endsWith('\n'), false, `${label}: no trailing newline`)
+    const lines = text.split('\n')
+    assert.equal(lines.length, 2, `${label}: exactly two lines`)
+    assert.equal(lines[1], DELIVERY_SUMMARY, `${label}: the Domain Lead summary is the second line verbatim`)
+    assert.doesNotMatch(text, /^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do|"tag"|button|behaviors|actionId/u,
+      `${label}: no heading, bold fixed labels, card JSON, button or action`)
   }
+  assert.equal(zh.split('\n')[0], `已交付：${DELIVERY_TITLE}`)
+  assert.equal(en.split('\n')[0], `Delivered: ${DELIVERY_TITLE}`)
 })
 
 test('a delivery event without a written summary is never rendered', () => {
@@ -381,6 +374,16 @@ test('a delivery event without a written summary is never rendered', () => {
   assert.throws(
     () => renderNotification(completedEvent({ delivery: { title: '  ', summary: 'x' } }), 'en'),
     /non-empty delivery title/u,
+  )
+  assert.throws(
+    () => renderNotification(completedEvent({ delivery: { title: '登录改造已完成', summary: '  ' } }), 'zh'),
+    /non-empty delivery summary/u,
+    'a missing summary never produces invented content',
+  )
+  assert.throws(
+    () => renderDeliveryNotification(needsHumanEvent(), 'en'),
+    /requires a run.completed event/u,
+    'only a completed delivery uses the two-line template',
   )
 })
 
@@ -1239,7 +1242,7 @@ test('displayTitle is preferred for the human heading and the slug stays a secon
 
   // A written delivery title always wins over displayTitle.
   const delivery = renderNotification(completedEvent({ displayTitle: '不该覆盖交付标题' }), 'zh')
-  assert.equal(delivery.split('\n')[0], `## ${DELIVERY_TITLE}`)
+  assert.equal(delivery.split('\n')[0], `已交付：${DELIVERY_TITLE}`)
   assert.equal(delivery.includes('不该覆盖交付标题'), false)
 
   // Failure alerts also prefer the human title; the slug stays out of the post.
@@ -1291,8 +1294,8 @@ test('the shared derivation gives cards the same title, summary, next step and t
     assert.equal(delivery.technicalDetails.length, 0)
     assert.equal(delivery.delivery?.title, DELIVERY_TITLE)
     assert.equal(delivery.delivery?.summary, DELIVERY_SUMMARY)
-    assert.equal(delivery.delivery?.result, zh ? '整体验收通过。' : 'the overall review passed.')
-    assert.equal(delivery.delivery?.action, zh ? '无需处理。' : 'nothing to do.')
+    assert.deepEqual(Object.keys(delivery.delivery ?? {}).sort(), ['summary', 'title'],
+      `${language}: derived delivery content carries only the written title and summary, no fixed result/action lines`)
 
     const started = deriveNotificationContent(lifecycleEvent('started'), language)
     assert.equal(started.tone, 'info')

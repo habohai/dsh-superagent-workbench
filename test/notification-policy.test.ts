@@ -120,8 +120,9 @@ async function harness(options: {
  * One delivery-complete event with the Domain Lead's written title + summary.
  *
  * `tickets` is accepted so older call sites keep their shape, but a delivery
- * result carries no ticket fact: the message is the two written values plus two
- * fixed lines (human-friendly-notifications/04).
+ * result carries no ticket fact: the message is exactly two plain-text lines,
+ * `Delivered: <title>` and the written summary verbatim
+ * (notification-experience/03).
  */
 function completedEvent(
   workspace: string,
@@ -255,7 +256,7 @@ test('the Host tick refills an existing bucket even when nothing is pending', as
   }
 })
 
-test('a delivery result is sent immediately as its own three-line message and never coalesced', async () => {
+test('a delivery result is sent immediately as its own two-line plain-text message and never coalesced', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -263,12 +264,13 @@ test('a delivery result is sent immediately as its own three-line message and ne
     assert.equal(first.outcome, 'sent', 'a delivery result does not wait for the ten-minute window')
     assert.equal(first.buffered, 0)
     assert.equal(h.sent.length, 1)
-    const lines = h.sent[0].text.split('\n').filter(line => line.trim() !== '')
-    assert.equal(lines.length, 4, 'a heading plus the three result lines')
-    assert.match(h.sent[0].text, /^## demo delivery$/mu)
-    assert.match(h.sent[0].text, /^\*\*What was delivered:\*\* Delivered the demo change/mu)
-    assert.match(h.sent[0].text, /^\*\*The result:\*\* the overall review passed\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*Do you need to do anything:\*\* nothing to do\.$/mu)
+    assert.equal(h.sent[0].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
+    assert.deepEqual(h.sent[0].text.split('\n'), [
+      'Delivered: demo delivery',
+      'Delivered the demo change and verified it end to end.',
+    ], 'exactly the delivery prefix + written title, then the written summary verbatim')
+    assert.doesNotMatch(h.sent[0].text, /^##|\*\*|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do/u,
+      'no heading, bold fixed labels or fixed result/action lines')
     assert.doesNotMatch(h.sent[0].text, /01-first|\.scratch\/|\/Users\//u,
       'no ticket id and no local path appears in the delivery message')
 
@@ -378,7 +380,7 @@ test('non-decision deliveries still obey the per-chat token bucket and retry as 
     assert.equal(retry.sent.length, 1, 'the held delivery retries as its own message once a token is refilled')
     assert.equal(retry.digests.length, 0, 'a delivery is never folded into a digest')
     assert.equal(h.sent.length, 3)
-    assert.match(h.sent[2].text, /^## demo delivery$/mu)
+    assert.equal(h.sent[2].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.doesNotMatch(h.sent[2].text, /Progress summary|Recent progress/u)
     state = await h.store.read()
     assert.equal(state.pending.length, 0)
@@ -456,7 +458,7 @@ test('a Config-overridden bucket capacity constrains only deliveries, never deci
     assert.equal(retry.sent.length, 1, 'only the held delivery retries after a token is refilled')
     assert.equal(retry.digests.length, 0)
     assert.equal(h.sent.length, 4)
-    assert.match(h.sent[3].text, /^## demo delivery$/mu)
+    assert.equal(h.sent[3].text, 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()

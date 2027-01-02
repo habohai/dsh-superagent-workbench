@@ -43,10 +43,12 @@
  * name.
  *
  * notification-readability/03 adds the opposite kind of card: a button-less
- * display Card 2.0 for delivery, lifecycle interrupts and orchestrator
- * failures (`renderDisplayOnlyCard`). It reuses the shared human content of
+ * display Card 2.0 for lifecycle interrupts and orchestrator failures
+ * (`renderDisplayOnlyCard`). It reuses the shared human content of
  * `notification-render.ts`, carries no button / action value / action record
- * and is independent of the callback consumer.
+ * and is independent of the callback consumer. notification-experience/03
+ * removes the completed delivery from that path: `run.completed` is sent as
+ * exactly two plain-text lines and is never a display or interactive card.
  */
 
 import { createHash } from 'node:crypto'
@@ -609,9 +611,12 @@ export type DisplayCardHeaderTemplate = 'green' | 'orange' | 'red'
  * Whether an event is delivered as a button-less display Card 2.0
  * (notification-readability/03).
  *
- * Exactly four informational notifications become cards: a completed delivery,
- * a run lifecycle interrupt (`stopped` / `needs-decision` / `findings`) and an
- * orchestrator failure. Pure-progress lifecycle phases (`started` /
+ * Only the historical informational notices become button-less cards: a run
+ * lifecycle interrupt (`stopped` / `needs-decision` / `findings`) and an
+ * orchestrator failure (both retired as active sources by
+ * notification-experience/01, still rendered here for old events). A completed
+ * delivery (`run.completed`) is never a card (notification-experience/03): it
+ * is exactly two plain-text lines. Pure-progress lifecycle phases (`started` /
  * `completed`), the actionable `run.needs-human` decision cards and grouped
  * summaries keep their own paths.
  * @param event - the detected notification event.
@@ -619,7 +624,6 @@ export type DisplayCardHeaderTemplate = 'green' | 'orange' | 'red'
  */
 export function isDisplayOnlyCardEvent(event: NotifyEvent): boolean {
   switch (event.kind) {
-    case 'run.completed':
     case 'run.orchestrator-failed':
       return true
     case 'run.lifecycle': {
@@ -634,26 +638,15 @@ export function isDisplayOnlyCardEvent(event: NotifyEvent): boolean {
 /**
  * The semantic header colour of a display-only card.
  *
- * A delivery is a success (`green`), a lifecycle interrupt is a reminder
- * (`orange`) and an orchestrator failure is the strongest alert (`red`).
+ * A lifecycle interrupt is a reminder (`orange`) and an orchestrator failure is
+ * the strongest alert (`red`). `green` belongs to the retired delivery card
+ * (notification-experience/03): `run.completed` is no longer accepted here.
  * @param event - an event accepted by {@link isDisplayOnlyCardEvent}.
  * @returns the Card 2.0 header template name.
  */
 export function displayCardHeaderTemplate(event: NotifyEvent): DisplayCardHeaderTemplate {
-  if (event.kind === 'run.completed') return 'green'
   if (event.kind === 'run.orchestrator-failed') return 'red'
   return 'orange'
-}
-
-/** The fixed delivery body labels shared with the readable post and fallback. */
-function displayDeliveryLabels(language: HostLanguage): {
-  delivered: string
-  result: string
-  action: string
-} {
-  return language === 'zh'
-    ? { delivered: '交付了什么：', result: '结果如何：', action: '是否需要人操作：' }
-    : { delivered: 'What was delivered:', result: 'The result:', action: 'Do you need to do anything:' }
 }
 
 /**
@@ -663,15 +656,16 @@ function displayDeliveryLabels(language: HostLanguage): {
  * The renderer is pure and reuses {@link deriveNotificationContent}: the
  * same human title, summary, next step and technical details as the readable
  * texts, only laid out as a card with a semantic header colour and short
- * labelled paragraphs. A delivery card is the Domain Lead's written delivery
- * title plus the three fixed lines. An interrupt or failure card leads with
- * "what happened", then "next" and "do you need to do anything". Raw stop
- * reasons, Worker details, failure kinds and the feature slug appear only in
- * an optional, default-collapsed technical-details panel.
+ * labelled paragraphs. An interrupt or failure card leads with "what
+ * happened", then "next" and "do you need to do anything". Raw stop reasons,
+ * Worker details, failure kinds and the feature slug appear only in an
+ * optional, default-collapsed technical-details panel. A completed delivery
+ * (`run.completed`) is never rendered here: it is the two-line text from
+ * `renderDeliveryNotification`.
  *
  * The card carries no buttons, no callback behaviors, no action values and no
  * action records, so sending it never depends on the callback consumer.
- * @param event - a delivery, lifecycle interrupt or orchestrator-failure event.
+ * @param event - a lifecycle interrupt or orchestrator-failure event.
  * @param language - Host output language.
  * @returns the Card 2.0 JSON.
  */
@@ -683,22 +677,11 @@ export function renderDisplayOnlyCard(event: NotifyEvent, language: HostLanguage
   }
   const content = deriveNotificationContent(event, language)
   const labels = notificationFieldLabels(language)
-  const delivery = content.delivery
-  let body: string
-  if (delivery !== undefined) {
-    const deliveryLabels = displayDeliveryLabels(language)
-    body = [
-      `**${deliveryLabels.delivered}** ${delivery.summary}`,
-      `**${deliveryLabels.result}** ${delivery.result}`,
-      `**${deliveryLabels.action}** ${delivery.action}`,
-    ].join('\n')
-  } else {
-    body = [
-      `**${labels.whatHappened}** ${content.summary}`,
-      `**${labels.next}** ${content.nextStep}`,
-      `**${labels.needYouAction}** ${content.action}`,
-    ].join('\n')
-  }
+  const body = [
+    `**${labels.whatHappened}** ${content.summary}`,
+    `**${labels.next}** ${content.nextStep}`,
+    `**${labels.needYouAction}** ${content.action}`,
+  ].join('\n')
   const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: body }]
   if (content.technicalDetails.length > 0) {
     elements.push({
@@ -734,7 +717,7 @@ export function renderDisplayOnlyCard(event: NotifyEvent, language: HostLanguage
 /**
  * Alias of {@link renderDisplayOnlyCard} for callers that name the card family
  * simply "display card".
- * @param event - a delivery, lifecycle interrupt or orchestrator-failure event.
+ * @param event - a lifecycle interrupt or orchestrator-failure event.
  * @param language - Host output language.
  * @returns the Card 2.0 JSON.
  */
