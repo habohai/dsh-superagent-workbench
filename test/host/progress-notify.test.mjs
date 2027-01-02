@@ -78,7 +78,9 @@ class FakeLarkCliProcess {
   constructor() {
     this.spawns = []
     this.messages = []
+    this.updates = []
     this.sendFailure = undefined
+    this.updateFailure = undefined
     this.threadCounter = 0
   }
 
@@ -139,6 +141,30 @@ class FakeLarkCliProcess {
         exitCode = this.sendFailure.exitCode ?? 1
         stderr = this.sendFailure.stderr ?? ''
       }
+    } else if (argv.includes('im') && argv.includes('messages') && argv.includes('patch')) {
+      // notification-experience/15: the by-message-id card update capability
+      // runs `im messages patch --as bot --message-id <id> --data -`, with
+      // `{ content: "<serialized card JSON>" }` on stdin. Record the patch
+      // separately from new-message sends: an update never adds a message.
+      const stdin = spec.stdio.stdin
+      const raw = typeof stdin === 'object' ? stdin.data : ''
+      const body = JSON.parse(raw)
+      const patch = {
+        argv: [...argv],
+        messageId: hostFlagValue(argv, '--message-id'),
+        as: hostFlagValue(argv, '--as'),
+        profile: hostFlagValue(argv, '--profile'),
+        raw,
+        body,
+        card: JSON.parse(body.content),
+      }
+      this.updates.push(patch)
+      if (this.updateFailure !== undefined) {
+        exitCode = this.updateFailure.exitCode ?? 1
+        stderr = this.updateFailure.stderr ?? ''
+      } else {
+        stdout = JSON.stringify({ ok: true, identity: 'bot', data: {} })
+      }
     }
     const stdoutReader = { readFrom: () => ({ text: stdout }) }
     const stderrReader = { readFrom: () => ({ text: stderr }) }
@@ -186,6 +212,10 @@ async function createRuntime(workspace, options = {}) {
     transport,
     language: 'en',
     ...(options.cards === undefined ? {} : { cards: options.cards }),
+    // Mirrors the composition root (notification-experience/15): the real
+    // lark-cli by-message-id updater is wired as the optional updateCard
+    // dependency alongside the same transport options.
+    updateCard: modules.card.createLarkCliCardMessageUpdater(larkOptions),
     warn: message => warnings.push(message),
   })
   const policy = modules.policy.createNotificationPolicy({
@@ -3138,6 +3168,106 @@ test('the card-routing lark-cli sender persists a delivered written decision car
     assert.equal(modules.store.isNotificationDecisionCardAnswered(afterSecond, previous), false,
       'the old card is not marked answered by a new version')
     assert.equal('answered' in afterSecond.decisionCards[0], false)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a substantively new written decision card invalidates the previous unanswered card through the real lark-cli patch updater, and a rejected patch only warns', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-invalidate-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const decision = (version, title) => ({
+      kind: 'run.needs-human',
+      workspace,
+      feature: FEATURE,
+      displayTitle: '登录改造',
+      stateVersion: `needs-human:hd-host-supersede@v${version}`,
+      itemKey: 'decision:hd-host-supersede',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-supersede',
+        version,
+        source: 'needs-decision',
+        task: '03-decide',
+        title,
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped because the write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply in the conversation if you want another option.',
+        options: [
+          { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+          { id: 'keep', label: 'Keep the scope', role: 'hold' },
+        ],
+        recommendedOptionId: 'widen',
+      },
+    })
+
+    // Version 1: the first delivered card has no previous card to invalidate.
+    const first = await runtime.sender.send(decision(1, 'Should the write scope be widened?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 0)
+    assert.deepEqual(runtime.warnings, [])
+
+    // Version 2 changes the question title (substantive): new card first, then
+    // the real updater patches the old message id to the button-less terminal card.
+    const second = await runtime.sender.send(decision(2, 'Should the write scope be widened now?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(second.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2, 'only the new card is a new message')
+    assert.equal(runtime.fakeLark.updates.length, 1, 'the old card is updated in place once')
+    const patch = runtime.fakeLark.updates[0]
+    assert.equal(patch.messageId, 'om_host_card_1', 'the patch targets the previous card message id')
+    assert.equal(patch.as, 'bot')
+    const patchFlag = patch.argv.indexOf('--message-id')
+    assert.ok(patchFlag > 0)
+    assert.equal(patch.argv[patchFlag + 1], 'om_host_card_1')
+    assert.deepEqual(patch.argv.slice(patchFlag + 2), ['--data', '-'])
+    assert.deepEqual(Object.keys(patch.body), ['content'], 'lark-cli patch receives the documented content envelope')
+    assert.deepEqual(
+      patch.card,
+      modules.card.renderSupersededHumanDecisionCard({
+        title: 'Should the write scope be widened?',
+        requirementName: '登录改造',
+        language: 'en',
+      }),
+    )
+    assert.equal(patch.card.header.template, 'grey')
+    const invalidatedText = JSON.stringify(patch.card)
+    assert.doesNotMatch(invalidatedText, /"button"|behaviors|callback|column_set|superagent-needs-human/u)
+    assert.match(invalidatedText, /no longer active/iu)
+    assert.match(invalidatedText, /登录改造/u)
+    assert.deepEqual(runtime.warnings, [])
+    // The new card itself is still the normal clickable decision card.
+    assert.equal(runtime.calls[1].card.header.template, 'blue')
+    assert.equal(runtime.calls[1].card.header.title.content, 'Should the write scope be widened now?')
+    assert.equal(runtime.calls[1].card.body.elements.some(element => element.tag === 'column_set'), true)
+    const afterSecond = await runtime.store.read()
+    assert.deepEqual(afterSecond.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    assert.equal(afterSecond.decisionCards[0].snapshot.title, 'Should the write scope be widened?')
+    assert.deepEqual(Object.values(afterSecond.lastSent), ['needs-human:hd-host-supersede@v2'])
+
+    // Version 3 changes the recommendation (substantive), but the provider refuses
+    // the patch for version 2's card: the new card stays sent and only a warning is logged.
+    runtime.fakeLark.updateFailure = { exitCode: 1, stderr: 'patch permission denied' }
+    const thirdEvent = decision(3, 'Should the write scope be widened now?')
+    thirdEvent.humanDecision.recommendedOptionId = 'keep'
+    const third = await runtime.sender.send(thirdEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(third.outcome, 'sent', 'the rejected old-card update never rolls back the delivered new card')
+    assert.equal(runtime.calls.length, 3, 'the new card is not re-sent and no replacement message is added')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates[1].messageId, 'om_host_card_2')
+    assert.equal(runtime.warnings.length, 1)
+    assert.match(runtime.warnings[0], /om_host_card_2/u)
+    assert.match(runtime.warnings[0], /patch permission denied|command-failed/u)
+    assert.match(runtime.warnings[0], /not re-sent/u)
+    const afterThird = await runtime.store.read()
+    assert.deepEqual(afterThird.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2', 'om_host_card_3'])
+    assert.deepEqual(Object.values(afterThird.lastSent), ['needs-human:hd-host-supersede@v3'])
+    assert.equal(runtime.calls.every(message => message.shortcut === '+messages-send' || message.shortcut === '+messages-reply'), true,
+      'invalidating an old card never recalls a message or sends a second replacement')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
