@@ -350,40 +350,27 @@ test('the cannot-archive group and Go handle copy is localized in zh and en', ()
   assert.match(en['schedulability.unreviewed.hint'], /overall review/)
 })
 
-test('the controller Feishu channel binding entry and all of its states are localized in zh and en', () => {
+test('the old controller-panel quiet-hours and Feishu binding copy is removed from both dictionaries', () => {
+  const legacyPrefixes = ['quietHours.', 'feishuBinding.'] as const
+  for (const key of Object.keys(en)) {
+    for (const prefix of legacyPrefixes) {
+      assert.equal(key.startsWith(prefix), false, `en no longer carries the old panel key ${key}`)
+    }
+  }
+  for (const key of Object.keys(zh)) {
+    for (const prefix of legacyPrefixes) {
+      assert.equal(key.startsWith(prefix), false, `zh no longer carries the old panel key ${key}`)
+    }
+  }
+  // The Settings page is the only visible editor and keeps its own settings.* copy.
+  for (const key of ['settings.feishu.title', 'settings.quietHours.title'] as const) {
+    assert.ok(key in en, `en keeps ${key}`)
+    assert.ok(key in zh, `zh keeps ${key}`)
+  }
+})
+
+test('the response-validation errors for the legacy controller Feishu binding commands stay localized in zh and en', () => {
   const keys = [
-    'feishuBinding.title',
-    'feishuBinding.hint',
-    'feishuBinding.loading',
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.reload',
-    'feishuBinding.reloading',
-    'feishuBinding.current',
-    'feishuBinding.boundChat',
-    'feishuBinding.boundProfile',
-    'feishuBinding.boundAt',
-    'feishuBinding.source.initial',
-    'feishuBinding.source.manual',
-    'feishuBinding.unbound',
-    'feishuBinding.state.unset',
-    'feishuBinding.state.unbound',
-    'feishuBinding.state.unusable',
-    'feishuBinding.reason',
-    'feishuBinding.candidates',
-    'feishuBinding.candidatesHint',
-    'feishuBinding.candidateAria',
-    'feishuBinding.candidatesError',
-    'feishuBinding.noCandidates',
-    'feishuBinding.currentMark',
-    'feishuBinding.bind',
-    'feishuBinding.rebind',
-    'feishuBinding.unbind',
-    'feishuBinding.binding',
-    'feishuBinding.unbinding',
-    'feishuBinding.boundNotice',
-    'feishuBinding.reboundNotice',
-    'feishuBinding.unboundNotice',
     'error.unexpectedControllerFeishuBindingStatus',
     'error.unexpectedControllerFeishuBindingBind',
     'error.unexpectedControllerFeishuBindingUnbind',
@@ -393,80 +380,39 @@ test('the controller Feishu channel binding entry and all of its states are loca
     assert.ok(key in zh, `zh has ${key}`)
     assert.notEqual(en[key], '', `en ${key} is not empty`)
     assert.notEqual(zh[key], '', `zh ${key} is not empty`)
-  }
-  for (const key of [
-    'feishuBinding.title',
-    'feishuBinding.hint',
-    'feishuBinding.loading',
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.current',
-    'feishuBinding.unbound',
-    'feishuBinding.candidates',
-    'feishuBinding.candidatesError',
-    'feishuBinding.noCandidates',
-    'feishuBinding.bind',
-    'feishuBinding.rebind',
-    'feishuBinding.unbind',
-    'feishuBinding.boundNotice',
-    'feishuBinding.reboundNotice',
-    'feishuBinding.unboundNotice',
-    'error.unexpectedControllerFeishuBindingStatus',
-  ] as const) {
     assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
   }
-
-  // The title is exactly the requested 「飞书通道」 entry, not a notification label.
-  assert.equal(zh['feishuBinding.title'], '飞书通道')
-  assert.equal(en['feishuBinding.title'], 'Feishu channel')
-  // The three actions and the unbound state use the acceptance vocabulary.
-  assert.equal(zh['feishuBinding.unbound'], '未绑定')
-  assert.equal(en['feishuBinding.unbound'], 'Not bound')
-  assert.equal(zh['feishuBinding.bind'], '绑定')
-  assert.equal(zh['feishuBinding.rebind'], '重新绑定')
-  assert.equal(zh['feishuBinding.unbind'], '解绑')
-  assert.equal(en['feishuBinding.bind'], 'Bind')
-  assert.equal(en['feishuBinding.rebind'], 'Rebind')
-  assert.equal(en['feishuBinding.unbind'], 'Unbind')
-
-  // Read / writer failure copy is readable in both languages.
-  assert.match(zh['feishuBinding.readError'], /读取飞书通道绑定失败/)
-  assert.match(en['feishuBinding.readError'], /Could not read the Feishu channel binding/)
-  assert.match(zh['feishuBinding.writeError'], /修改飞书通道绑定失败/)
-  assert.match(en['feishuBinding.writeError'], /Could not change the Feishu channel binding/)
-  assert.match(zh['feishuBinding.candidatesError'], /专用机器人私聊候选失败/)
-  assert.match(en['feishuBinding.candidatesError'], /dedicated bot p2p chats/)
-  assert.match(zh['feishuBinding.noCandidates'], /私聊候选/)
-  assert.match(en['feishuBinding.noCandidates'], /No dedicated-bot p2p chat/)
-
-  // Every message that embeds a Host value carries the matching placeholder.
-  for (const key of [
-    'feishuBinding.readError',
-    'feishuBinding.writeError',
-    'feishuBinding.candidatesError',
-    'feishuBinding.reason',
-  ] as const) {
-    assert.match(en[key], /\{message\}/, `en ${key} embeds the Host message`)
-    assert.match(zh[key], /\{message\}/, `zh ${key} embeds the Host message`)
-  }
-  assert.match(en['feishuBinding.boundChat'], /\{chatId\}/)
-  assert.match(zh['feishuBinding.boundChat'], /\{chatId\}/)
-  assert.match(en['feishuBinding.boundProfile'], /\{profile\}/)
-  assert.match(zh['feishuBinding.boundProfile'], /\{profile\}/)
-  assert.match(en['feishuBinding.boundAt'], /\{at\}/)
-  assert.match(en['feishuBinding.boundAt'], /\{source\}/)
-  assert.match(zh['feishuBinding.boundAt'], /\{at\}/)
-  assert.match(zh['feishuBinding.boundAt'], /\{source\}/)
-  assert.match(en['feishuBinding.candidateAria'], /\{chatId\}/)
-  assert.match(zh['feishuBinding.candidateAria'], /\{chatId\}/)
-
   assert.equal(
-    createTranslator(zh)('feishuBinding.readError', { message: 'Host 说明' }),
-    '读取飞书通道绑定失败：Host 说明',
+    en['error.unexpectedControllerFeishuBindingStatus'],
+    'Unexpected response from the controller Feishu binding status operation.',
   )
   assert.equal(
-    createTranslator(en)('feishuBinding.writeError', { message: 'Host reason' }),
-    'Could not change the Feishu channel binding: Host reason',
+    en['error.unexpectedControllerFeishuBindingBind'],
+    'Unexpected response from the controller Feishu binding bind operation.',
+  )
+  assert.equal(
+    en['error.unexpectedControllerFeishuBindingUnbind'],
+    'Unexpected response from the controller Feishu binding unbind operation.',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingStatus'],
+    '飞书通道绑定状态读取返回了无法识别的结果。',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingBind'],
+    '飞书通道绑定操作返回了无法识别的结果。',
+  )
+  assert.equal(
+    zh['error.unexpectedControllerFeishuBindingUnbind'],
+    '飞书通道解绑操作返回了无法识别的结果。',
+  )
+  assert.equal(
+    createTranslator(en)('error.unexpectedControllerFeishuBindingBind'),
+    'Unexpected response from the controller Feishu binding bind operation.',
+  )
+  assert.equal(
+    createTranslator(zh)('error.unexpectedControllerFeishuBindingUnbind'),
+    '飞书通道解绑操作返回了无法识别的结果。',
   )
 })
 
