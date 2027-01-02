@@ -18,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const REPOSITORY_TOOL_NAME = 'superagent_repository'
 
 /** Chinese text for the `superagent_repository` tool description. */
-export const REPOSITORY_TOOL_DESCRIPTION_ZH = "移除绑定 Workspace 仓库表里的一个仓库 worktree。开发仓、契约仓、参考仓用同一套护栏：有 running / review 的 Task 引用它，或 worktree 有未提交改动，就以清晰错误拒绝并完整保留现场；两者都通过时删除 worktree 并只移除 WORKSPACE.md 里该仓库的表行，其它仓库与表行不受影响。面板与 Agent 工具共用同一 Host 操作。只有绑定 Workspace 的领域主责可以调用；Worker、总控与编排者被禁用。"
+export const REPOSITORY_TOOL_DESCRIPTION_ZH = "移除已绑定 Workspace 仓库表里的一个仓库 worktree。开发仓、契约仓与参考仓共用同一护栏：有 running / review 的 Task 引用它，或 worktree 有未提交改动时，以清晰错误拒绝并完整保留现场；通过则删除 worktree 并只移除 WORKSPACE.md 中该仓库的表行。只有绑定 Workspace 的领域主责可调用；Worker、总控与编排者不可用。"
 
 const REPOSITORY_RESULT_SCHEMA = {
   type: 'object',
@@ -46,11 +46,7 @@ export function registerRepositoryTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: REPOSITORY_TOOL_NAME,
-    description: localizeHostText(
-      ctx,
-      'Remove one repository worktree from the bound Workspace repository table. Development, contract, and reference repositories all use the same guard: refuse with a clear explanation when a running or review Task still references the repository or when its worktree has uncommitted changes, preserving the worktree, its changes, and the table row; otherwise delete the worktree and remove only its WORKSPACE.md table row without touching other repositories or rows. The panel and this tool share the same Host operation. Only the Domain Lead bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are denied.',
-      REPOSITORY_TOOL_DESCRIPTION_ZH,
-    ),
+    description: localizeHostText(ctx, "Remove one repository worktree from the bound Workspace repository table. Development, contract and reference repositories use the same guard: refuse with a clear reason and keep the scene intact when a running/review Task references it or the worktree has uncommitted changes. Otherwise remove the worktree and only that repository's row from WORKSPACE.md. Only the bound Domain Lead may call it; Workers, the Portfolio Controller and orchestrators cannot.", REPOSITORY_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',

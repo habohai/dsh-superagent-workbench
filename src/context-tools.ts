@@ -12,7 +12,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const CONTEXT_TOOL_NAME = 'superagent_context'
 
 /** Chinese text for the `superagent_context` tool description. */
-export const CONTEXT_TOOL_DESCRIPTION_ZH = "向已绑定 Workspace 的上下文台账（docs/notes/context.md）追加持久的上下文记录。只有已绑定的领域主责可以写入。使用 supersedes 可在同一次写入中原子地将较早记录标记为已取代；历史记录永不删除。Agent 推断的记录不能被确认，也不能取代已确认的记录。"
+export const CONTEXT_TOOL_DESCRIPTION_ZH = "向已绑定 Workspace 的上下文台账追加持久记录；用 supersedes 原子标记旧记录为已取代，历史永不删除。Agent 推断记录不能确认或取代已确认记录。只有已绑定的领域主责可写。"
 
 function scopeSchema(ctx: Context) {
   return {
@@ -54,7 +54,7 @@ const CONTEXT_RESULT_SCHEMA = {
 export function registerContextTools(ctx: Context, operations: ContextOperations): void {
   registerHostTool(ctx, defineTool({
     name: CONTEXT_TOOL_NAME,
-    description: localizeHostText(ctx, 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound Domain Lead may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede a confirmed record.', CONTEXT_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede confirmed records. Only the bound Domain Lead may write.", CONTEXT_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: () => true,
     parameters: {
       id: {

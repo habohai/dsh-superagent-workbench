@@ -19,7 +19,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const BRANCH_TOOL_NAME = 'superagent_git'
 
 /** Chinese text for the `superagent_git` tool description. */
-export const BRANCH_TOOL_DESCRIPTION_ZH = "仓库分支能力（带严格主干边界）。`status` 只读返回每个仓库槽位的主干分支（仓库 remote HEAD 记录的分支加上 main / master 保留字）、已分配分支与需求分支；`push` 把已分配分支推到远端；`create_pr` 为已分配分支创建 PR，目标可以是任意分支（包括 main / master）；`merge` 只把中间分支合进该槽位自己的 feat 分支（WORKSPACE.md 记录的分支）。任何会让主干前进的动作（merge / rebase / cherry-pick / push 到主干）都会被拒绝并返回 trunk-advance-forbidden；在主干上打 tag 不算推进内容。主干合并、最终 PR 审核始终由人决定。只有绑定 Workspace 的领域主责可以调用；Worker 与总控被禁用，编排者也不在白名单内。"
+export const BRANCH_TOOL_DESCRIPTION_ZH = "仓库分支能力（带严格主干边界）。status 只读返回主干分支、已分配分支与需求分支；push 推送已分配分支；create_pr 为已分配分支创建 PR（目标可为任意分支，包括 main/master）；merge 只把中间分支合进该槽位自己的 feat 分支。任何推进主干的动作（merge / rebase / cherry-pick / push 到主干）都会被拒绝；主干合并与最终 PR 审核由人决定。只有绑定 Workspace 的领域主责可调用；Worker、总控与编排者不可用。"
 
 const BRANCH_REPOSITORY_STATUS_SCHEMA = {
   type: 'object',
@@ -69,11 +69,7 @@ const BRANCH_RESULT_SCHEMA = {
 export function registerBranchTools(ctx: Context, operations: BranchOperations): void {
   registerHostTool(ctx, defineTool({
     name: BRANCH_TOOL_NAME,
-    description: localizeHostText(
-      ctx,
-      'Repository branch capability with a strict trunk boundary. `status` is read-only and reports each repository slot\'s trunk branches (the repository\'s recorded remote HEAD branch plus the reserved main/master names), assigned branches, and requirement branch. `push` pushes an assigned branch. `create_pr` opens a pull request for an assigned branch; its target may be any branch including main/master. `merge` merges an intermediate branch into the slot\'s own feature branch (the branch recorded in WORKSPACE.md). Any action that would advance the trunk (merge, rebase, cherry-pick or push to a trunk branch) is refused with trunk-advance-forbidden and a clear message; tagging on the trunk does not advance content. Trunk merges and the final pull request review are always left to a human. Only a Domain Lead bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are not in its allowlist.',
-      BRANCH_TOOL_DESCRIPTION_ZH,
-    ),
+    description: localizeHostText(ctx, "Repository branch capability with a strict trunk boundary. status is read-only and reports each slot's trunk branches, assigned branches and requirement branch. push pushes an assigned branch. create_pr creates a pull request for an assigned branch to any target, including main/master. merge only merges an intermediate branch into that slot's own feature branch. Any trunk-advancing action (merge, rebase, cherry-pick or push to a trunk) is refused; trunk merges and final PR review remain human decisions. Only the bound Domain Lead may call it; Workers, the Portfolio Controller and orchestrators cannot.", BRANCH_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: args => args.action === 'status',
     parameters: {
       action: {

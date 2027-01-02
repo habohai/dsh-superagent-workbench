@@ -18,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const INIT_TOOL_NAME = 'superagent_init'
 
 /** Chinese text for the `superagent_init` tool description. */
-export const INIT_TOOL_DESCRIPTION_ZH = "解析已绑定 Workspace 的 Superagent 工作台初始化范围。以 action \"prepare\" 调用可继续 workspace 初始化：仅当尚未选择范围时，才向用户询问固定的范围问题（以及范围 2 的固定可选需求来源问题），并返回遵循 workspace-init skill 的固定指令。以 action \"execute\" 调用可执行选定范围：对于范围 1，本工具负责固定的五问访谈以及探测得到的启动命令确认，只填充可填充的 AGENTS.md 槽位，并追加初始化上下文记录。对于范围 2，它执行相同的固定访谈和 AGENTS.md 补全，然后仅在缺失时起草 docs/prd.md 和 docs/design.md（已有文件绝不覆盖，并报告为已跳过），把已记录的需求来源或 待补 写入缺失的草稿和范围 2 的初始化上下文记录，将未知项标记为 待补，且不提出额外的需求问题。执行范围 1 和 2 时，它还会从真实文件（package.json scripts、Makefile、CI 配置、README）探测每个 WORKSPACE.md 仓库槽位的验证命令候选，请人为每个尚未配置的槽位确认一条命令，并且只在人确认后通过共享的 verify-config 写入口写入 .scratch/verify-config.json；绝不覆盖已有槽位，探测不到时明说。在 verify 命令探测后，它还会只读每个仓库的 .mise.toml、uv.lock、pyproject.toml、package.json 的 packageManager 与仓库本地 dev 文档，给出环境搭建约定候选，用固定 ask_user_question 卡片让每个尚未配置 setup 的槽位由人确认，并且只在人确认后通过同一 verify-config 写入口写入 repos[slot].setup；跳过不写、已有 setup 不覆盖、探测不到时明说不编造。不得通过任何其他工具询问初始化范围、需求来源或需求访谈，也不得自行选择范围或自行编写需求来源/PRD/design。Action \"recon\" 执行选定的范围 3 侦察：读取现有仓库和文档，写入一份唯一的、带日期的现状笔记，并追加范围 3 的初始化上下文记录；它不提出访谈问题，也绝不更改 PRD 或 design。Action \"status\" 报告已记录的状态。"
+export const INIT_TOOL_DESCRIPTION_ZH = "解析并执行已绑定 Workspace 的 Superagent 工作台初始化范围。prepare 仅在尚未选择范围时询问固定的范围问题（范围 2 还问固定的可选需求来源问题），并返回 workspace-init skill 的固定指令。execute 执行选定范围：范围 1 / 2 运行固定访谈并只补全可填充的 AGENTS.md 槽位；范围 2 仅在缺失时起草 docs/prd.md 与 docs/design.md（已有文件绝不覆盖），把已记录的需求来源或 待补 写入缺失草稿与范围 2 上下文记录，并标记未知项 待补。执行范围 1 / 2 时还探测每个 WORKSPACE.md 仓库槽位的验证命令与环境搭建候选，只在人确认后写入 .scratch/verify-config.json，绝不覆盖已有槽位。recon 执行范围 3：写一份唯一带日期的现状笔记并追加范围 3 上下文记录，不问访谈问题，也绝不改 PRD 或 design。status 报告已记录状态。不得通过其它工具询问初始化问题，也不得自行选择范围、需求来源、PRD 或 design。"
 
 const INIT_RESULT_SCHEMA = {
   type: 'object',
@@ -205,21 +205,7 @@ function render(result: InitToolResult): string {
 export function registerInitTools(ctx: Context, operations: InitOperations): void {
   registerHostTool(ctx, defineTool({
     name: INIT_TOOL_NAME,
-    description: localizeHostText(ctx, 'Resolve the Superagent Workbench initialization range for the bound Workspace. '
-      + 'Call with action "prepare" to continue workspace initialization: it asks the user the fixed range question '
-      + '(and the fixed optional requirement source question for range 2) only when no range is selected, and returns '
-      + 'the fixed instruction to follow the workspace-init skill. Call with action "execute" to run the selected '
-      + 'range: for range 1 the tool owns the fixed five-question interview plus the probed start-command '
-      + 'confirmation, fills only fillable AGENTS.md slots, and appends the initialization context record. For range '
-      + '2 it runs the same fixed interview and AGENTS.md completion, then drafts docs/prd.md and docs/design.md only '
-      + 'when they are missing (existing files are never overwritten and are reported skipped), writes the recorded '
-      + 'requirement source or 待补 into the missing drafts and the range-2 initialization context record, marks '
-      + 'unknown items 待补, and asks no extra requirements questions. During range 1 and 2 execution the tool also probes every WORKSPACE.md repository slot for verification-command candidates read from package.json scripts, Makefile, CI configuration, and README, asks the human to confirm one command for each slot that is not already configured, and writes .scratch/verify-config.json through the shared verify-config entry only after that confirmation. It never overwrites an existing slot, reports plainly when nothing is detected, and does not let the model author the command or the file. After that verification-command probe it also reads each repository local .mise.toml, uv.lock, pyproject.toml, package.json packageManager, and repository-local dev documentation for environment setup-convention candidates, asks the human through a fixed ask_user_question card for every slot that has no setup yet, and writes repos[slot].setup through the same verify-config entry only after that confirmation; a skip writes nothing, an existing setup is never overwritten, and it reports plainly instead of inventing a command when nothing is detected. Do not ask the initialization range, requirement source, '
-      + 'or requirements interview through any other tool and do '
-      + 'not choose a range yourself or write the source/PRD/design yourself. Action "recon" executes the selected range-3 '
-      + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
-      + 'range-3 initialization context record; it asks no interview questions and never changes PRD or design. '
-      + 'Action "status" reports the recorded state.', INIT_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Resolve and execute the Superagent Workbench initialization range for the bound Workspace. prepare asks the fixed range question (and, for range 2, the fixed optional requirement-source question) only when no range is selected, and returns the instruction for the workspace-init skill. execute runs the selected range: ranges 1 and 2 run the fixed interview and fill only fillable AGENTS.md slots; range 2 also drafts missing docs/prd.md and docs/design.md (never overwriting existing files) and writes the recorded requirement source or a pending marker, marking unknown items pending. During ranges 1 and 2 it probes verification-command and environment-setup candidates for each WORKSPACE.md repository slot and writes .scratch/verify-config.json only after the human confirms each slot; existing slots are never overwritten. recon writes one unique dated current-state note and appends the range-3 context record without changing PRD or design. status reports the recorded state. Do not ask initialization questions through other tools or choose the range, requirement source, PRD or design yourself.", INIT_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',

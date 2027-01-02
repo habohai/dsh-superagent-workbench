@@ -17,7 +17,7 @@ import { orchestratorScopes } from './orchestrator.js'
 export const WORKER_TOOL_NAME = 'superagent_worker'
 
 /** Chinese text for the `superagent_worker` tool description. */
-export const WORKER_TOOL_DESCRIPTION_ZH = "将已校验的 Superagent Task Packet 派发给一个新的临时 Worker。Worker 是新建的 spawn subagent（绝不是 fork），在 Task 根目录（只读 Task 则为 Workspace 根目录）执行，初始输入只接收 Task Packet，并且必须提交包含状态、产物、验证证据、未决问题/风险和延续信息的结构化 Report。本工具等待 Report，校验它，将其追加到 Task 票的 ## Executions 部分下，并推进 Task 执行状态（done Report -> review；blocked/needs-decision/failed 映射到各自状态）。无效或缺失的 Report 会被记为 failed，而不会伪造成功；此处绝不清理 worktree 或分支。只有总控委派、绑定该 grant 的 run 编排者可以调用本工具；领域主责不能派 Worker，Worker 及其辅助子代理也不能。"
+export const WORKER_TOOL_DESCRIPTION_ZH = "把已校验的 Task Packet 派发给新的临时 Worker：新 spawn subagent（绝不是 fork），在 Task 根目录（只读 Task 为 Workspace 根目录）执行，初始输入只含 Task Packet，并要求提交结构化 Report。工具等待、校验 Report，写入票的 Executions 并推进执行状态；无效或缺失记为 failed，绝不伪造成功，也不清理 worktree / 分支。只有总控委派、绑定该 grant 的 run 编排者可调用；领域主责与 Worker 不可用。"
 
 const REPORT_OUTPUT_SCHEMA = {
   type: 'object',
@@ -64,7 +64,7 @@ const WORKER_RESULT_SCHEMA = {
 export function registerWorkerTools(ctx: Context, operations: WorkerOperations): void {
   registerHostTool(ctx, defineTool({
     name: WORKER_TOOL_NAME,
-    description: localizeHostText(ctx, 'Dispatch a validated Superagent Task Packet to a fresh temporary Worker. The Worker is a new spawn subagent (never a fork), executes at the Task root (or the Workspace root for a read-only Task), receives only the Task Packet as initial input, and must submit a structured Report with status, artifacts, verification evidence, unresolved questions/risks, and continuation information. The tool waits for the Report, validates it, appends it under the Task ticket ## Executions section, and moves the Task execution state (done Report -> review; blocked/needs-decision/failed map to their states). Invalid or missing Reports are recorded as failed without faking success; worktrees and branches are never cleaned here. Only a run orchestrator delegated by the Portfolio Controller may call this tool; a Domain Lead cannot dispatch Workers, and Workers and their auxiliary subagents cannot.', WORKER_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Dispatch one validated Superagent Task Packet to a fresh temporary Worker: a new spawn subagent (never a fork) at the Task root (or the Workspace root for a read-only Task), with the Task Packet as its initial input and a structured Report as its required output. The tool waits, validates the Report, appends it to the ticket's Executions and advances execution; an invalid or missing Report is failed, never faked success, and worktrees and branches are kept. It never cleans up successful Tasks or integrates. Only the run orchestrator delegated by the Portfolio Controller with a grant bound to it may call it; Domain Lead and Worker cannot.", WORKER_TOOL_DESCRIPTION_ZH),
     parameters: taskPacketInputParameters(ctx),
     isConcurrencySafe: () => true,
     output: {

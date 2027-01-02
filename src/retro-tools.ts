@@ -51,7 +51,7 @@ import { RETRO_CANDIDATE_STATUSES } from './retro-ledger.js'
 export const RETRO_TOOL_NAME = 'superagent_retro'
 
 /** Chinese text for the `superagent_retro` tool description. */
-export const RETRO_TOOL_DESCRIPTION_ZH = "读写 Workspace 级 retro 台账，供人类显式调用的 /workspace-retro 流程使用；只有绑定 Workspace 的领域主责可以调用。`read`（默认）读取复盘窗口与台账：默认自 `lastRetroAt` 以来、全部 feature（`since` 可覆盖起点，`feature` 只看一个 feature，`all` 忽略游标看全部历史，`show` 连同已决定的候选与状态一起看），返回 `{ lastRetroAt, since, feature, retro, features, dueFeatures, candidates, counts }`；`features` 列出窗口内 feature 的 stage、当前 pass 评审的 `doneAt` 与最近记录时间，`dueFeatures` 是其中 stage 为 done 且变 done 晚于起点的名字。`record` 记一条候选（`fingerprint` = 落点 + 主题、`evidence`、`landing`、`cost`、`instances`）：`status` 为 accepted / rejected 时必须带 `reason`；同一个 fingerprint 已有决定且 `instances` 没有新实例时返回 `outcome: \"duplicate\"` 且不新增候选，出现新实例时返回 `outcome: \"re-raised\"` 并带上上次决定的 `status` / `reason` / `time`，以 `reRaisedFrom` 关联新候选；同一 fingerprint 还有未决定的 open 候选时就地更新。`finish` 把所有候选决定记完之后把 `lastRetroAt` 置为当前时间。它只在 `retro.json` 里写状态与游标，不改任何其他文件、不读 session 日志。Worker、子代理、编排者、总控与只读评审者都不可用。"
+export const RETRO_TOOL_DESCRIPTION_ZH = "读写 Workspace 级 retro 台账，供人类显式调用的 /workspace-retro 流程使用；只有绑定 Workspace 的领域主责可调用。read（默认）按 lastRetroAt 窗口读取台账与候选，支持 since、feature、all、show；record 记录候选（fingerprint = 落点 + 主题、evidence、landing、cost、instances），accepted / rejected 须带 reason；同 fingerprint 已有决定且无新实例时返回 duplicate，有新实例时返回 re-raised 并带上一次决定；同一 fingerprint 的 open 候选就地更新。finish 在候选都决定后把 lastRetroAt 置为当前。它只写 retro.json，不读 session 日志；Worker、子代理、编排者、总控与只读评审者不可用。"
 
 const RETRO_COUNTS_SCHEMA = {
   type: 'object',
@@ -694,18 +694,7 @@ export function registerRetroTools(
   const operations = createRetroOperations(ctx, deps)
   registerHostTool(ctx, defineTool({
     name: RETRO_TOOL_NAME,
-    description: localizeHostText(
-      ctx,
-      'Read and maintain the Workspace retro ledger for the human-invoked /workspace-retro flow; only the Workspace-bound Domain Lead may call it. '
-        + 'action read (the default) reads the review window and the ledger: by default from lastRetroAt across all features, since overrides the window start, feature narrows it to one feature, all ignores the cursor and reads the full history, and show includes decided candidates with their status. '
-        + 'It returns { lastRetroAt, since, feature, retro, features, dueFeatures, candidates, counts }; each feature carries its stage, the current pass review doneAt and the latest record time, and dueFeatures names the ones whose stage turned done after the window start. '
-        + 'action record records one candidate (fingerprint = landing + topic, evidence, landing, cost, instances); accepted / rejected requires a non-empty reason. '
-        + 'When the same fingerprint already has a decision and instances add no new instance the result is outcome "duplicate" and no candidate is added; with a new instance the result is outcome "re-raised" and carries the previous decision status / reason / time linked through reRaisedFrom. '
-        + 'A still-open candidate with the same fingerprint is updated in place. '
-        + 'action finish sets lastRetroAt to now after all candidate decisions are recorded. '
-        + 'It writes only retro.json: no other file changes and session logs are never read. Workers, subagents, the orchestrator, the Portfolio Controller and read-only reviewers never get this tool.',
-      RETRO_TOOL_DESCRIPTION_ZH,
-    ),
+    description: localizeHostText(ctx, "Read and maintain the Workspace retro ledger for the human-invoked /workspace-retro flow; only the bound Domain Lead may call it. read (default) uses the lastRetroAt window and supports since, feature, all and show. record stores one candidate (fingerprint = landing + topic, evidence, landing, cost, instances); accepted / rejected requires a reason. A decided fingerprint with no new instances returns duplicate; a new instance returns re-raised with the previous decision. An open candidate with the same fingerprint updates in place. finish sets lastRetroAt after all candidates are decided. It writes only retro.json and never reads session logs; Workers, subagents, the orchestrator, the Portfolio Controller and read-only reviewers never get it.", RETRO_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: args => args.action === 'read',
     parameters: {
       workspace: {
