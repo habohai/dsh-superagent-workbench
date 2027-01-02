@@ -87,6 +87,7 @@ const EXPECTED_DEPLOYMENT = {
 async function installFakeLarkCli(home, options) {
   const dir = await mkdtemp(join(home, 'fake-lark-settings-route-'))
   const scriptPath = join(dir, 'lark-cli.mjs')
+  const logPath = join(dir, 'invocations.jsonl')
   const chats = options.chats.map(chat => ({
     chat_id: chat.chatId,
     chat_mode: 'p2p',
@@ -97,7 +98,12 @@ async function installFakeLarkCli(home, options) {
   }))
   await writeFile(scriptPath, [
     '#!/usr/bin/env node',
+    "import { appendFileSync, readFileSync } from 'node:fs'",
     'const args = process.argv.slice(2)',
+    `const logPath = ${JSON.stringify(logPath)}`,
+    "let stdin = ''",
+    "if (args.includes('--content')) stdin = readFileSync(0, 'utf8')",
+    'appendFileSync(logPath, JSON.stringify({ args, stdin }) + "\\n")',
     `const botOpenId = ${JSON.stringify(options.botOpenId)}`,
     `const chats = ${JSON.stringify(chats)}`,
     "if (args.includes('/open-apis/bot/v3/info')) {",
@@ -109,7 +115,7 @@ async function installFakeLarkCli(home, options) {
     '}',
   ].join('\n') + '\n', 'utf8')
   await chmod(scriptPath, 0o755)
-  return scriptPath
+  return { scriptPath, logPath }
 }
 
 /**
@@ -145,25 +151,36 @@ async function bootSettingsHost(options = {}) {
     ...(options.home === undefined ? {} : { home: options.home }),
     keepHome: options.keepHome === true,
   })
-  installTestAuthProvider(host.ctx)
-  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
-  const scriptPath = await installFakeLarkCli(host.home, {
-    botOpenId: BOT,
-    chats: [
-      { chatId: CHAT, name: 'First bot' },
-      { chatId: SECOND_CHAT, name: 'Second bot' },
-    ],
-  })
-  await host.ctx.plugin(pluginModule, pluginModule.Config(pluginConfig(scriptPath)))
-  const origin = host.ctx.webServer.getOrigin()
-  for (let attempt = 0; attempt < 150; attempt += 1) {
-    const response = await fetch(`${origin}${SETTINGS_PATH}`, { headers: OWNER })
-    await response.body?.cancel()
-    if (response.status !== 404) return { host, origin, scriptPath, pluginModule }
-    await new Promise(resolve => setTimeout(resolve, 20))
+  try {
+    installTestAuthProvider(host.ctx)
+    const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+    const { scriptPath, logPath } = await installFakeLarkCli(host.home, {
+      botOpenId: BOT,
+      chats: [
+        { chatId: CHAT, name: 'First bot' },
+        { chatId: SECOND_CHAT, name: 'Second bot' },
+      ],
+    })
+    const config = pluginConfig(scriptPath)
+    if (options.configureConfig !== undefined) options.configureConfig(config)
+    if (options.beforePlugin !== undefined) await options.beforePlugin(host)
+    await host.ctx.plugin(pluginModule, pluginModule.Config(config))
+    const origin = host.ctx.webServer.getOrigin()
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+      const response = await fetch(`${origin}${SETTINGS_PATH}`, { headers: OWNER })
+      await response.body?.cancel()
+      if (response.status !== 404) return { host, origin, scriptPath, logPath, pluginModule }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    throw new Error('the Superagent settings route was not registered on the WebServer')
+  } catch (error) {
+    try {
+      await host.close()
+    } catch {
+      // Best-effort cleanup when boot failed midway.
+    }
+    throw error
   }
-  await host.close()
-  throw new Error('the Superagent settings route was not registered on the WebServer')
 }
 
 async function http(origin, options = {}) {
@@ -207,6 +224,17 @@ async function readTextIfExists(path) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return undefined
     throw error
   }
+}
+
+async function readLarkInvocationLog(logPath) {
+  let text
+  try {
+    text = await readFile(logPath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+  return text.split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
 async function pathExists(path) {
@@ -544,5 +572,190 @@ test('a base-only Host without WebServer still loads the plugin and keeps the se
   } finally {
     for (const handle of handles.reverse()) await handle.dispose()
     await baseHost.close()
+  }
+})
+
+test('real Host settings route: saving quiet hours recalculates the running policy immediately and reports the summary', async () => {
+  const FEATURE = 'demo'
+  const DELIVERY_TITLE = '登录改造已完成'
+  const DELIVERY_SUMMARY = '新的登录流程已经上线，旧入口仍然可用。'
+  const now = Date.now()
+  const localMinuteOfDay = new Date(now).getUTCHours() * 60 + new Date(now).getUTCMinutes()
+  const clock = minutes => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+  const start = clock((localMinuteOfDay - 120 + 1440) % 1440)
+  const shorterEnd = clock((localMinuteOfDay + 60) % 1440)
+  let host
+  try {
+    const booted = await bootSettingsHost({
+      configureConfig(config) {
+        // Quiet hours currently hold "now" in UTC, with no kind allowed through.
+        config.notify.quietHours = {
+          enabled: true,
+          start,
+          end: shorterEnd,
+          digestAt: shorterEnd,
+          allow: [],
+          timeZone: 'UTC',
+          perChat: {},
+        }
+        // The real lark-cli transport may send to the subscribed owner chat.
+        config.notify.larkCli.chatAllowlist = [CHAT]
+        config.notify.bucket = { capacity: 30, refillMs: 3_600_000 }
+      },
+      async beforePlugin(h) {
+        const dataDir = join(h.home, 'data', 'dsh-superagent-workbench')
+        await mkdir(dataDir, { recursive: true })
+        const workspace = join(h.home, 'workspace')
+        const at = '2026-12-22T00:00:00.000Z'
+        // A real subscribed chat/feature so policy.submit targets the owner p2p.
+        await writeFile(join(dataDir, 'notifications.json'), JSON.stringify({
+          version: 1,
+          subscriptions: [{ chatId: CHAT, workspace, feature: FEATURE, by: 'human', at }],
+          workspaceSwitches: [{ workspace, enabled: true, chatId: CHAT }],
+          featureSwitches: [],
+          lastSent: {},
+          bucket: {},
+          pending: [],
+        }), 'utf8')
+      },
+    })
+    const { origin, logPath, pluginModule } = booted
+    host = booted.host
+    const workspace = join(host.home, 'workspace')
+    const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+    const statePath = join(dataDir, 'notifications.json')
+    const quietPath = join(dataDir, 'notification-quiet-hours.json')
+    const policy = host.ctx.get(pluginModule.NOTIFY_POLICY_SERVICE_NAME)
+    assert.ok(policy, 'the real Host provides the running superagentNotifyPolicy service')
+
+    const decision = {
+      kind: 'run.needs-human',
+      workspace,
+      feature: FEATURE,
+      stateVersion: 'needs-human:hd-host-settings-recalc@needs-decision#1',
+      itemKey: 'decision:hd-host-settings-recalc',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-settings-recalc',
+        version: 1,
+        source: 'needs-decision',
+        sourceKind: 'needs-decision',
+        task: `${FEATURE}/03-decide`,
+        title: 'Host settings recalc decision',
+        decide: 'Should the held decision leave as soon as quiet hours allow it?',
+        whyNow: 'The saved quiet-hours window was changed in Settings.',
+        recommendation: 'Send the independent card immediately.',
+        howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      },
+    }
+    const delivery = (version, title, summary) => ({
+      kind: 'run.completed',
+      workspace,
+      feature: FEATURE,
+      stateVersion: version,
+      tickets: [],
+      review: { verdict: 'pass', cycle: 2 },
+      delivery: { title, summary },
+    })
+    const firstDelivery = delivery('completed:review-2', DELIVERY_TITLE, DELIVERY_SUMMARY)
+    const secondDelivery = delivery('completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    for (const event of [decision, firstDelivery, secondDelivery]) {
+      assert.equal((await policy.submit(event)).outcome, 'buffered', `${event.stateVersion} waits inside quiet hours`)
+    }
+    let state = JSON.parse(await readFile(statePath, 'utf8'))
+    assert.equal(state.pending.length, 3, 'the decision and both deliveries wait in pending')
+    assert.ok(state.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.equal((await readLarkInvocationLog(logPath)).filter(invocation => invocation.args.includes('--content')).length, 0,
+      'nothing is delivered while the window holds them')
+
+    // First Settings save: a narrower window that still contains "now". The
+    // running policy recalculates every held entry to the new end at once.
+    const moved = await http(origin, jsonRequest('owner', {
+      action: 'quiet-hours-set', enabled: true, start, end: shorterEnd,
+    }))
+    assert.equal(moved.status, 200, moved.text)
+    assert.equal(moved.value.action, 'quiet-hours-set')
+    assert.equal(moved.value.stored, true)
+    assert.equal(moved.value.digestAt, shorterEnd)
+    assert.deepEqual(moved.value.settings, { enabled: true, start, end: shorterEnd })
+    assert.deepEqual(moved.value.recalculated, { sent: 0, digests: 0, pending: 3 },
+      'the save result reports the recalculation summary of the running policy')
+    assert.match(moved.value.message, /recalculated immediately/)
+    state = JSON.parse(await readFile(statePath, 'utf8'))
+    assert.equal(state.pending.length, 3, 'still inside the new window, nothing leaves yet')
+    const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
+    const expectedEnd = new Date(quiet.nextDailyOccurrenceMs(now, shorterEnd, 'UTC')).toISOString()
+    assert.ok(state.pending.every(entry => entry.dueAt === expectedEnd),
+      'the running policy moved every held entry to the new end at once')
+    assert.equal((await readLarkInvocationLog(logPath)).filter(invocation => invocation.args.includes('--content')).length, 0,
+      'the moved entries are still held, not sent early')
+
+    // Second Settings save: turn quiet hours off. The running policy releases
+    // immediately: the decision as its own message and both deliveries as one
+    // merged plain-text summary, before any scheduler tick.
+    const released = await http(origin, jsonRequest('owner', {
+      action: 'quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(released.status, 200, released.text)
+    assert.equal(released.value.stored, true)
+    assert.deepEqual(released.value.settings, { enabled: false, start: '22:00', end: '08:00' })
+    assert.deepEqual(released.value.recalculated, { sent: 2, digests: 0, pending: 0 },
+      'turning quiet hours off releases the held messages at once, as the old command did')
+    assert.equal('error' in released.value.recalculated, false)
+    assert.deepEqual(JSON.parse(await readFile(quietPath, 'utf8')), { enabled: false, start: '22:00', end: '08:00' })
+    const sends = (await readLarkInvocationLog(logPath))
+      .filter(invocation => invocation.args.includes('--content') && invocation.args.includes('--msg-type'))
+    assert.equal(sends.length, 2, 'exactly two messages reached lark-cli immediately after the Settings save')
+    const decisionCall = sends.find(invocation => JSON.parse(invocation.stdin)?.zh_cn?.title === 'Host settings recalc decision')
+    assert.ok(decisionCall, 'the held written decision leaves as its own message with its written title')
+    const decisionBody = JSON.parse(decisionCall.stdin).zh_cn.content[0][0].text
+    assert.deepEqual(decisionBody.trimEnd().split('\n'), [
+      '**What you need to decide:** Should the held decision leave as soon as quiet hours allow it?',
+      '**Why this needs you now:** The saved quiet-hours window was changed in Settings.',
+      '**My recommendation:** Send the independent card immediately.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the released decision is the same four-line written-decision message as before')
+    for (const forbidden of [DELIVERY_TITLE, '导出中心支持断点续传', 'Delivered: ']) {
+      assert.equal(JSON.stringify(decisionCall.stdin).includes(forbidden), false,
+        `the released decision carries no delivery content: ${forbidden}`)
+    }
+    const summarySends = sends.filter(invocation => invocation !== decisionCall)
+    assert.equal(summarySends.length, 1, 'both held deliveries leave as one merged plain-text summary')
+    const summaryPayload = JSON.parse(summarySends[0].stdin)
+    assert.equal(summaryPayload.schema, undefined, 'the delivery summary is plain text, never a card')
+    assert.equal(summaryPayload.zh_cn.title, '')
+    assert.equal(summaryPayload.zh_cn.content[0][0].text, [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = JSON.parse(await readFile(statePath, 'utf8'))
+    assert.deepEqual(state.pending, [], 'the real Host pending buffer is empty after the immediate release')
+    assert.equal(Object.keys(state.lastSent).length, 2,
+      'one dedupe slot for the merged deliveries and one for the independent decision')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-3',
+      'needs-human:hd-host-settings-recalc@needs-decision#1',
+    ], 'every released state version is recorded as sent in the real Host state')
+    assert.equal(state.bucket[CHAT].tokens, 29, 'the merged summary spends one token; the decision spends none')
+
+    // Saving the same setting again recalculates once more and touches nothing
+    // already sent: a repeated save never duplicates or reorders messages.
+    const again = await http(origin, jsonRequest('owner', {
+      action: 'quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(again.status, 200, again.text)
+    assert.deepEqual(again.value.recalculated, { sent: 0, digests: 0, pending: 0 })
+    const sendsAfterRepeat = (await readLarkInvocationLog(logPath))
+      .filter(invocation => invocation.args.includes('--content') && invocation.args.includes('--msg-type'))
+    assert.equal(sendsAfterRepeat.length, 2, 'a repeated save never resends already-sent messages')
+    const stateAfterRepeat = JSON.parse(await readFile(statePath, 'utf8'))
+    assert.deepEqual(stateAfterRepeat.pending, [])
+    assert.equal(stateAfterRepeat.bucket[CHAT].tokens, 29)
+    assert.deepEqual(stateAfterRepeat.lastSent, state.lastSent)
+  } finally {
+    await host?.close()
   }
 })

@@ -27,6 +27,17 @@
  * **Compatibility.** Both files and their formats are reused as-is: nothing is
  * migrated or reset, an existing binding or saved quiet-hours value stays in
  * effect, and a save only replaces the `enabled` / `start` / `end` fields.
+ *
+ * **Immediate recalculation (superagent-settings/06).** A successful
+ * quiet-hours save reuses the immediate recalculation of the existing
+ * `notify-quiet-hours-set` command: after the store persisted the setting, the
+ * currently running notification policy (`superagentNotifyPolicy`) is looked
+ * up lazily and its `recalculate()` is called exactly once.  The save result
+ * carries the same `recalculated` summary shape as the old command
+ * (`sent` / `digests` / `pending`, plus a readable `error` when the
+ * recalculation failed).  A missing policy or one without `recalculate` is
+ * tolerated: the save still succeeds and omits `recalculated`.  A failed
+ * recalculation never rolls back or loses the saved setting.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -45,6 +56,8 @@ import {
 import type { NotificationQuietHoursSettings } from './notification-quiet-hours.js'
 import type { NotifySubprocessRuntime } from './notification-lark.js'
 import { NotificationQuietHoursStore } from './notification-store.js'
+import { NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
+import type { NotificationPolicy, NotificationPolicyTickResult } from './notification-policy.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
 
 /** Input accepted by a quiet-hours save; only these three fields are writable. */
@@ -69,6 +82,26 @@ export interface PluginQuietHoursView {
   message: string
 }
 
+/**
+ * The notification policy capability a quiet-hours save needs: the running
+ * policy's `recalculate` (notification-experience/05).  `recalculate` is
+ * optional so an older policy instance without it stays compatible.
+ */
+export type PluginQuietHoursPolicy = Partial<Pick<NotificationPolicy, 'recalculate'>>
+
+/**
+ * Summary of the immediate recalculation after a quiet-hours save.  Same
+ * shape as the `recalculated` field of the old `notify-quiet-hours-set`
+ * command: counts of sent batches, sent digests and still-pending entries,
+ * plus the policy's readable `error` when the recalculation failed.
+ */
+export interface PluginQuietHoursRecalculated {
+  sent: number
+  digests: number
+  pending: number
+  error?: string
+}
+
 /** Result of saving the global quiet-hours setting. */
 export interface PluginQuietHoursSaveResult {
   action: 'quiet-hours-set'
@@ -77,6 +110,12 @@ export interface PluginQuietHoursSaveResult {
   /** Always equal to `settings.end`. */
   digestAt: string
   stored: true
+  /**
+   * Immediate recalculation summary of the running policy.  Omitted when no
+   * policy is running or it has no `recalculate`; present with a readable
+   * `error` when the recalculation failed (the saved setting still stands).
+   */
+  recalculated?: PluginQuietHoursRecalculated
   message: string
 }
 
@@ -124,10 +163,49 @@ export interface PluginSettingsOperationsOptions {
   controllerSessionId?: ControllerFeishuBindingOwnerSettingsOptions['controllerSessionId']
   /** Injectable clock for deterministic binding timestamps. */
   now?: () => number | string | Date
+  /**
+   * Lazy reader of the currently running notification policy (its
+   * `recalculate`).  Called after each successful quiet-hours save, never when
+   * the operations are created: the Host provides `superagentNotifyPolicy`
+   * later in apply.  Returning undefined omits `recalculated` from the save
+   * result.
+   */
+  notifyPolicy?: () => PluginQuietHoursPolicy | undefined
+}
+
+function readableRecalculateError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.trim() === '' ? 'The notification policy recalculation failed.' : message
+}
+
+/**
+ * Call the running policy's `recalculate()` once and reduce its result to the
+ * summary shape shared with the old `notify-quiet-hours-set` command.  The
+ * policy reports its own failures as a readable `error`; an unexpected throw
+ * is also turned into a readable summary so the already-saved setting is
+ * never rolled back.
+ */
+async function recalculateAfterQuietHoursSave(
+  policy: PluginQuietHoursPolicy | undefined,
+): Promise<PluginQuietHoursRecalculated | undefined> {
+  if (policy === undefined || typeof policy.recalculate !== 'function') return undefined
+  let result: NotificationPolicyTickResult
+  try {
+    result = await policy.recalculate()
+  } catch (error) {
+    return { sent: 0, digests: 0, pending: 0, error: readableRecalculateError(error) }
+  }
+  return {
+    sent: result.sent.length,
+    digests: result.digests.length,
+    pending: result.pending,
+    ...(result.error === undefined ? {} : { error: result.error }),
+  }
 }
 
 function createPluginQuietHoursOperations(
   store: NotificationQuietHoursStore,
+  resolveNotifyPolicy: (() => PluginQuietHoursPolicy | undefined) | undefined,
 ): PluginQuietHoursOperations {
   return {
     async read() {
@@ -145,14 +223,26 @@ function createPluginQuietHoursOperations(
     },
 
     async save(input) {
+      // Validation happens inside `store.save` before any write: a refused
+      // setting throws there and never reaches the policy lookup below.
       const settings = await store.save(input)
+      // superagent-settings/06: reuse the old command's immediate
+      // recalculation. The policy is looked up on every save because the
+      // Host provides the running policy only later during apply.
+      const recalculated = await recalculateAfterQuietHoursSave(
+        resolveNotifyPolicy === undefined ? undefined : resolveNotifyPolicy(),
+      )
       return {
         action: 'quiet-hours-set',
         settings,
         digestAt: settings.end,
         stored: true,
-        message: `Quiet hours saved: ${settings.enabled ? 'enabled' : 'disabled'}, `
-          + `${settings.start}–${settings.end}; the next notification submit or tick uses them immediately.`,
+        ...(recalculated === undefined ? {} : { recalculated }),
+        message: recalculated === undefined
+          ? `Quiet hours saved: ${settings.enabled ? 'enabled' : 'disabled'}, `
+            + `${settings.start}–${settings.end}; the next notification submit or tick uses them immediately.`
+          : `Quiet hours saved: ${settings.enabled ? 'enabled' : 'disabled'}, `
+            + `${settings.start}–${settings.end}; held notifications were recalculated immediately.`,
       }
     },
   }
@@ -176,7 +266,7 @@ export function createPluginSettingsOperations(
   const quietHoursStore = options.quietHoursStore ?? new NotificationQuietHoursStore()
   const bindingStore = options.bindingStore ?? new ControllerFeishuBindingStore()
   return {
-    quietHours: createPluginQuietHoursOperations(quietHoursStore),
+    quietHours: createPluginQuietHoursOperations(quietHoursStore, options.notifyPolicy),
     feishuBinding: createControllerFeishuBindingOwnerSettings({
       store: bindingStore,
       profile: options.profile,
@@ -211,5 +301,12 @@ export function createHostSettingsOperations(ctx: Context | undefined): PluginSe
     ...(settings.command === undefined ? {} : { command: settings.command }),
     ...(subprocess === undefined ? {} : { subprocess }),
     controllerSessionId: async () => (await new PortfolioControllerStore().read()).controller?.sessionId,
+    // superagent-settings/06: the running notification policy is provided
+    // later in apply, so read the service lazily after each successful save
+    // instead of capturing whatever exists when the operations are built.
+    notifyPolicy: () => {
+      if (ctx === undefined || typeof ctx.get !== 'function') return undefined
+      return ctx.get(NOTIFY_POLICY_SERVICE_NAME) as PluginQuietHoursPolicy | undefined
+    },
   })
 }

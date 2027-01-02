@@ -11,6 +11,7 @@ import type {
   NotifySubprocessRuntime,
   NotifySubprocessSpawnSpec,
 } from '../src/notification-lark.js'
+import type { NotificationPolicyTickResult } from '../src/notification-policy.js'
 import { NotificationQuietHoursStore } from '../src/notification-store.js'
 import { createPluginSettingsOperations } from '../src/settings-operations.js'
 import type { PluginSettingsOperations, PluginSettingsOperationsOptions } from '../src/settings-operations.js'
@@ -645,6 +646,78 @@ test('POST quiet-hours-set rejects invalid values and unknown fields with stable
     assert.equal(tooLarge.status, 413, tooLarge.text)
     assert.equal(tooLarge.value.error.code, 'payload-too-large')
     assert.equal(await fileText(stores.quietFile), before)
+  } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+test('POST quiet-hours-set passes the recalculation summary through, including a readable error while keeping the saved setting', async () => {
+  const stores = await tempStores()
+  try {
+    let calls = 0
+    let mode: 'ok' | 'error' = 'ok'
+    const batches = (count: number): NotificationPolicyTickResult['sent'] =>
+      Array.from({ length: count }, () => ({})) as unknown as NotificationPolicyTickResult['sent']
+    const policy = {
+      async recalculate(): Promise<NotificationPolicyTickResult> {
+        calls += 1
+        return mode === 'ok'
+          ? { now: NOW, sent: batches(2), digests: batches(1), pending: 3, buckets: {} }
+          : { now: NOW, sent: [], digests: [], pending: 2, buckets: {}, error: 'lark-cli failed: rate limited' }
+      },
+    }
+    const operations = operationsFor(stores, discoverySubprocess(), { notifyPolicy: () => policy })
+
+    const ok = await route(operations, defaultDeployment(), quietSave(true, '2:05', '06:30'))
+    assert.equal(ok.status, 200, ok.text)
+    assert.equal(calls, 1)
+    assert.equal(ok.value.action, 'quiet-hours-set')
+    assert.deepEqual(ok.value.settings, { enabled: true, start: '02:05', end: '06:30' })
+    assert.equal(ok.value.stored, true)
+    assert.deepEqual(ok.value.recalculated, { sent: 2, digests: 1, pending: 3 },
+      'the route forwards the same recalculated summary as the old session command')
+    assert.equal('error' in ok.value.recalculated, false)
+    assert.match(ok.value.message, /recalculated immediately/)
+
+    // Invalid requests and unknown fields are refused before the operation,
+    // so they never trigger another recalculation or touch the file.
+    const before = await fileText(stores.quietFile)
+    for (const request of [
+      quietSave(true, '09:00', '09:00'),
+      quietSave(true, '25:00', '08:00'),
+      quietSave(true, '02:00', '08:00', { timeZone: 'UTC' }),
+      postRequest({ action: 'notify-quiet-hours-set', enabled: true, start: '02:00', end: '08:00' }),
+    ]) {
+      const refused = await route(operations, defaultDeployment(), request)
+      assert.equal(refused.status, 400, refused.text)
+    }
+    assert.equal(calls, 1, 'refused requests never call recalculate')
+    assert.equal(await fileText(stores.quietFile), before, 'refused requests leave the saved file untouched')
+
+    // A recalculation failure is readable in the 200 body; the saved setting
+    // stays persisted and the next GET reads it back.
+    mode = 'error'
+    const failedRecalc = await route(operations, defaultDeployment(), quietSave(false, '23:00', '07:00'))
+    assert.equal(failedRecalc.status, 200, failedRecalc.text)
+    assert.equal(calls, 2)
+    assert.equal(failedRecalc.value.action, 'quiet-hours-set')
+    assert.deepEqual(failedRecalc.value.settings, { enabled: false, start: '23:00', end: '07:00' })
+    assert.equal(failedRecalc.value.stored, true)
+    assert.deepEqual(failedRecalc.value.recalculated, {
+      sent: 0,
+      digests: 0,
+      pending: 2,
+      error: 'lark-cli failed: rate limited',
+    })
+    assert.deepEqual(JSON.parse(await fileText(stores.quietFile) ?? 'null'), {
+      enabled: false,
+      start: '23:00',
+      end: '07:00',
+    }, 'the saved setting is not rolled back by the recalculation error')
+    const read = await route(operations, defaultDeployment(), getRequest())
+    assert.equal(read.status, 200, read.text)
+    assert.deepEqual(read.value.quietHours.settings, { enabled: false, start: '23:00', end: '07:00' })
+    assert.equal(read.value.quietHours.stored, true)
   } finally {
     await rm(stores.root, { recursive: true, force: true })
   }
