@@ -33,6 +33,7 @@ import {
   needsHumanCardActions,
   renderNeedsHumanCard,
   renderNeedsHumanCardGroup,
+  renderHumanDecisionReceipt,
   renderHumanDecisionDetailCard,
 } from '../src/notification-card.js'
 import type { FeishuCardJson } from '../src/notification-card.js'
@@ -893,6 +894,51 @@ test('the rebuild helper keeps the original actionId and real option semantics w
   for (const button of buttons(rebuilt.card)) {
     assert.equal(button.value.actionId, oldAction.actionId, 'every rebuilt option still uses the original actionId')
   }
+})
+
+test('the answered-card receipt keeps only the question and chosen real label with no controls in zh and en', () => {
+  for (const [language, prefix] of [['zh', '**已选择：** '], ['en', '**Selected:** ']] as const) {
+    const receipt = renderHumanDecisionReceipt({
+      title: 'Choose the write scope',
+      selectedLabel: 'Keep the current scope',
+      language,
+    })
+    assert.equal(receipt.schema, '2.0')
+    assert.deepEqual(receipt.config, { update_multi: true, width_mode: 'default' })
+    const header = receipt.header as { template: string; title: { tag: string; content: string } }
+    assert.equal(header.template, 'grey')
+    assert.equal(header.title.tag, 'plain_text')
+    assert.equal(header.title.content, 'Choose the write scope')
+    const body = receipt.body as { padding: string; elements: Array<Record<string, unknown>> }
+    assert.equal(body.elements.length, 1, 'one markdown line only')
+    assert.deepEqual(body.elements[0], { tag: 'markdown', content: `${prefix}Keep the current scope` })
+    const serialized = JSON.stringify(receipt)
+    for (const gone of ['button', 'disabled', 'behaviors', 'callback', 'actionId', 'column_set', '✓', '推荐', 'Recommended']) {
+      assert.equal(serialized.includes(gone), false, `${language}: the receipt has no ${gone}`)
+    }
+  }
+})
+
+test('the receipt only adds legacy per-ticket item context when explicitly given', () => {
+  const legacy = renderHumanDecisionReceipt({
+    title: '[Superagent needs a human] demo',
+    selectedLabel: 'Decline',
+    language: 'en',
+    itemLabel: '01-first',
+  })
+  assert.equal(
+    (legacy.body as { elements: Array<{ content: string }> }).elements[0].content,
+    '**Selected:** Decline (01-first)',
+  )
+  const written = renderHumanDecisionReceipt({
+    title: 'Choose the write scope',
+    selectedLabel: 'Decide later',
+    language: 'en',
+  })
+  assert.equal(
+    (written.body as { elements: Array<{ content: string }> }).elements[0].content,
+    '**Selected:** Decide later',
+  )
 })
 
 test('two decision requests are never merged into one card', () => {

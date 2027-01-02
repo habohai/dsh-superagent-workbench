@@ -61,129 +61,52 @@ type TestCardActionRecord = NotificationCardActionRecord & {
 }
 
 /**
- * Return a human-decision card's buttons for either the legacy 2x2 `action`
- * rows or the weighted `column_set` grid introduced by
- * authorization-card-run/04 (whose buttons carry `width: 'fill'` so they span
- * the equal-width columns). The operator-name and authorization-handoff tests
- * stay green while the grid change is on its own task branch.
+ * Read an answered card's receipt: Card 2.0 at default width, a grey header
+ * keeping the original question and exactly one markdown body naming the
+ * selected option's real label. There are no action controls at all: no
+ * `button` (not even a grey `disabled` one), no callback behavior / value, no
+ * `column_set`, no action id and no Card 1.0 `open_ids`.
  */
-function decisionCardButtons(card: unknown, label: string): Array<Record<string, unknown>> {
-  const root = card as { elements?: unknown; body?: { elements?: unknown } }
-  const raw = root.elements ?? root.body?.elements
-  const elements = Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []
-  const actionRows = elements.filter(element => element.tag === 'action') as Array<{
-    layout?: string
-    actions?: Array<Record<string, unknown>>
-  }>
-  const gridRows = elements.filter(element => element.tag === 'column_set') as Array<{
-    flex_mode?: string
-    columns?: Array<{
-      width?: string
-      weight?: number
-      elements?: Array<Record<string, unknown>>
-    }>
-  }>
-  assert.equal(actionRows.length === 0 || gridRows.length === 0, true, `${label}: one button layout`)
-  if (gridRows.length > 0) {
-    if (gridRows.length === 1 && gridRows[0].flex_mode === 'flow') {
-      const row = gridRows[0]
-      assert.ok((row.columns?.length ?? 0) >= 2, `${label}: one column per real option`)
-      assert.deepEqual((row.columns ?? []).map(column => column.width), (row.columns ?? []).map(() => 'auto'),
-        `${label}: option columns size to their button and flow-wrap`)
-      assert.deepEqual(
-        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
-        (row.columns ?? []).map(() => ['button']),
-        `${label}: one direct button per option column`,
-      )
-      assert.deepEqual(
-        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
-        (row.columns ?? []).map(() => ['default']),
-        `${label}: buttons keep their natural width for the responsive flow row`,
-      )
-      return (row.columns ?? []).flatMap(column => column.elements ?? []).map(button => withButtonValue(button))
-    }
-    assert.equal(gridRows.length, 2, `${label}: two button rows`)
-    for (const row of gridRows) {
-      assert.equal(row.flex_mode, 'none', `${label}: weighted widths stay in effect`)
-      assert.deepEqual((row.columns ?? []).map(column => column.width), ['weighted', 'weighted'], `${label}: weighted columns`)
-      assert.deepEqual((row.columns ?? []).map(column => column.weight), [1, 1], `${label}: equal column weights`)
-      assert.deepEqual(
-        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
-        [['button'], ['button']],
-        `${label}: one direct button per column`,
-      )
-      assert.deepEqual(
-        (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
-        [['fill'], ['fill']],
-        `${label}: every button fills its equal-width column`,
-      )
-    }
-    assert.deepEqual(
-      gridRows.map(row => (row.columns ?? []).map(column => `${column.width}:${column.weight}`)),
-      [['weighted:1', 'weighted:1'], ['weighted:1', 'weighted:1']],
-      `${label}: all rows share the same column edges`,
-    )
-    return gridRows.flatMap(row => (row.columns ?? []).flatMap(column => column.elements ?? []))
-      .map(button => withButtonValue(button))
-  }
-  assert.equal(actionRows.length, 2, `${label}: two button rows`)
-  assert.deepEqual(actionRows.map(row => row.layout), ['bisected', 'bisected'], `${label}: two equal columns each`)
-  return actionRows.flatMap(row => row.actions ?? []).map(button => withButtonValue(button))
-}
-
-/** Card 2.0 buttons carry their callback payload in `behaviors[0].value`. */
-function withButtonValue(button: Record<string, unknown>): Record<string, unknown> {
-  if (button.value !== undefined) return button
-  const behaviors = Array.isArray(button.behaviors) ? button.behaviors as Array<{ value?: unknown }> : []
-  return { ...button, value: behaviors[0]?.value }
-}
-
-/**
- * Read a legacy per-ticket selected card: Card 2.0, default width, a markdown
- * body then one `column_set` row of three equal-weight columns with one
- * `width: 'fill'` button per column. The buttons carry their callback payload
- * in `behaviors[0].value` and the card no longer has the Card 1.0 `open_ids`.
- */
-function legacySelectedCard(card: FeishuCardJson): {
+function answeredReceipt(card: FeishuCardJson): {
+  title: string
   body: string
-  buttons: Array<Record<string, unknown>>
+  elements: Array<Record<string, unknown>>
 } {
   const root = card as Record<string, unknown>
   assert.equal(root.schema, '2.0')
   assert.deepEqual(root.config, { update_multi: true, width_mode: 'default' })
   assert.equal(root.open_ids, undefined, 'Card 2.0 no longer carries open_ids')
   assert.equal(root.elements, undefined, 'Card 2.0 elements live in body.elements')
+  const header = root.header as { template?: unknown; title?: { tag?: unknown; content?: unknown } }
+  assert.equal(header.template, 'grey', 'the answered receipt keeps the neutral header')
+  assert.equal(header.title?.tag, 'plain_text')
+  assert.equal(typeof header.title?.content, 'string')
   const elements = (root.body as { elements?: Array<Record<string, unknown>> } | undefined)?.elements ?? []
+  assert.equal(elements.length, 1, 'a receipt is only the selected-option line')
   assert.equal(elements[0]?.tag, 'markdown')
-  const rows = elements.filter(element => element.tag === 'column_set') as Array<{
-    flex_mode?: string
-    columns?: Array<{ width?: string; weight?: number; elements?: Array<Record<string, unknown>> }>
-  }>
-  assert.equal(rows.length, 1, 'one three-button row')
-  const row = rows[0]
-  assert.equal(row.flex_mode, 'none', 'weighted widths stay in effect')
-  assert.deepEqual((row.columns ?? []).map(column => column.width), ['weighted', 'weighted', 'weighted'])
-  assert.deepEqual((row.columns ?? []).map(column => column.weight), [1, 1, 1])
-  assert.deepEqual(
-    (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.tag)),
-    [['button'], ['button'], ['button']],
-    'one direct button per column',
-  )
-  assert.deepEqual(
-    (row.columns ?? []).map(column => (column.elements ?? []).map(element => element.width)),
-    [['fill'], ['fill'], ['fill']],
-    'every button fills its equal-width column',
-  )
-  const rawButtons = (row.columns ?? []).flatMap(column => column.elements ?? [])
-  assert.equal(rawButtons.length, 3)
-  for (const button of rawButtons) {
-    assert.equal(button.value, undefined, 'Card 2.0 buttons use behaviors instead of a top-level value')
-    const behaviors = button.behaviors as Array<{ type?: string; value?: unknown }> | undefined
-    assert.equal(behaviors?.[0]?.type, 'callback')
-    assert.notEqual(behaviors?.[0]?.value, undefined, 'callback payload lives in behaviors[0].value')
-    assert.equal(button.disabled, true)
+  assert.equal(typeof elements[0]?.content, 'string')
+  const serialized = JSON.stringify(card)
+  assert.equal(serialized.includes('"button"'), false, 'no button survives, not even a disabled one')
+  assert.equal(serialized.includes('"disabled"'), false, 'no disabled control is kept')
+  assert.equal(serialized.includes('behaviors'), false, 'no callback behavior is left on the receipt')
+  assert.equal(serialized.includes('column_set'), false, 'no button row is kept')
+  assert.equal(serialized.includes('"type":"callback"'), false, 'the receipt cannot call back')
+  assert.equal(/nh_[0-9a-f]{32}/u.test(serialized), false, 'the receipt carries no action id')
+  return { title: String(header.title?.content ?? ''), body: String(elements[0]?.content ?? ''), elements }
+}
+
+/** Assert a receipt carries none of the old long semantics or disabled-button note. */
+function assertShortReceipt(body: string, record: NotificationCardActionRecord): void {
+  for (const choice of ['act', 'decline', 'hold'] as const) {
+    const semantics = record.choiceSemantics[choice]
+    if (typeof semantics === 'string' && semantics !== '') {
+      assert.equal(body.includes(semantics), false, `the receipt omits the ${choice} semantics sentence`)
+    }
   }
-  return { body: String(elements[0]?.content ?? ''), buttons: rawButtons.map(withButtonValue) }
+  for (const old of ['按钮已禁用', 'buttons are disabled', '不会重复注入', 'will not be injected', '操作人：', 'Operator:']) {
+    assert.equal(body.includes(old), false, `the receipt omits the old note ${JSON.stringify(old)}`)
+  }
+  assert.equal(body.includes('✓'), false, 'the receipt is not the old checked disabled-button form')
 }
 
 function ticket(overrides: Partial<NotifyEventTicket> = {}): NotifyEventTicket {
@@ -578,31 +501,12 @@ test('a valid callback injects the choice semantics into the controller session 
     const update = h.updates[0]
     assert.equal(update.token, 'callback-token-1')
     assert.equal(update.operatorId, OPERATOR)
-    const updated = update.card
-    const legacySelected = legacySelectedCard(updated)
-    const body = legacySelected.body
-    assert.match(body, /Selected:/u)
-    assert.match(body, /Act on the suggestion/u)
-    assert.match(body, /Operator: you/u, 'without a resolved name the body uses the localized fallback')
-    assert.equal(body.includes(OPERATOR), false, 'the raw open_id never appears in the selected card body')
-    assert.equal(body.includes('operator_id'), false)
-    assert.ok(body.includes(action.choiceSemantics.act))
-    const buttons = legacySelected.buttons
-    assert.equal(buttons.length, 3)
-    for (const button of buttons) {
-      assert.equal(button.disabled, true)
-      assert.equal((button.value as Record<string, unknown>).kind, NEEDS_HUMAN_CARD_ACTION_KIND)
-      assert.equal((button.value as Record<string, unknown>).actionId, action.actionId)
-    }
-    assert.match(JSON.stringify(buttons), /✓/u)
-    assert.deepEqual(
-      buttons.map(button => (button.value as Record<string, unknown>).choice),
-      ['act', 'decline', 'hold'],
-      'the selected card keeps the three choices in order',
-    )
-    assert.equal((buttons[0].value as Record<string, unknown>).choice, 'act')
-    assert.equal(buttons[0].type, 'primary')
-    assert.deepEqual(buttons.slice(1).map(button => button.type), ['default', 'default'])
+    const receipt = answeredReceipt(update.card)
+    assert.equal(receipt.title, action.title, 'the receipt header keeps the original question')
+    assert.equal(receipt.body, '**Selected:** Act on the suggestion (01-first)',
+      'the receipt names only the chosen label, with the legacy item context')
+    assertShortReceipt(receipt.body, action)
+    assert.ok(h.updates.length === 1, 'one in-place update, never a second replacement message')
 
     const state = await h.store.read()
     const consumed = state.cardActions[action.actionId].consumed
@@ -841,7 +745,7 @@ test('dedupe survives a store reopen and a missing controller session does not p
   }
 })
 
-test('the injected message and selected card expose the full choice semantics', () => {
+test('the injected message carries the full choice semantics while the receipt shows only the selected label', () => {
   const record: NotificationCardActionRecord = {
     actionId: 'nh_0123456789abcdef0123456789abcdef',
     workspace: '/workspace/demo',
@@ -881,11 +785,10 @@ test('the injected message and selected card expose the full choice semantics', 
     operatorId: OPERATOR,
     at: '2026-12-29T10:01:00.000Z',
   })
-  const selectedCard = legacySelectedCard(selected)
-  const body = selectedCard.body
-  assert.ok(body.includes(record.choiceSemantics.decline))
-  const buttons = selectedCard.buttons
-  assert.equal(buttons.every(button => button.disabled === true), true)
+  const receipt = answeredReceipt(selected)
+  assert.equal(receipt.title, record.title)
+  assert.equal(receipt.body, '**Selected:** Decline (01-first)')
+  assertShortReceipt(receipt.body, record)
 })
 
 
@@ -1126,7 +1029,7 @@ test('a stale card cannot answer or describe a newer version of the request', as
   }
 })
 
-test('a decision choice injects the real option label and updates the same responsive options disabled', async () => {
+test('a decision choice injects the real option label and turns the same message into a button-less receipt', async () => {
   const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'zh' })
   try {
     const action = h.actions[0]
@@ -1144,26 +1047,14 @@ test('a decision choice injects the real option label and updates the same respo
     assert.match(text, /operator_id=ou_operator_1/u)
 
     assert.equal(h.updates.length, 1)
-    const updated = h.updates[0].card as {
-      schema?: unknown
-      config: Record<string, unknown>
-      body: { elements: Array<{ tag: string; content?: string }> }
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.title, 'Choose the write scope', 'the receipt header is the question itself')
+    assert.equal(receipt.body, '**已选择：** Widen the write scope',
+      'only the chosen option real label remains: no recommended suffix, grey buttons, check mark or generic label')
+    assertShortReceipt(receipt.body, action)
+    for (const gone of ['推荐', 'Keep the current scope', 'Decide later', '按建议办', '看详情']) {
+      assert.equal(JSON.stringify(h.updates[0].card).includes(gone), false, `${gone} is not part of the receipt`)
     }
-    assert.equal(updated.schema, '2.0')
-    assert.deepEqual(updated.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(updated.body.elements[0].tag, 'markdown')
-    assert.match(updated.body.elements[0].content ?? '', /已选择/u)
-    assert.ok((updated.body.elements[0].content ?? '').includes(action.choiceSemantics.act))
-    const cardButtons = decisionCardButtons(updated, 'answered card')
-    assert.equal(cardButtons.length, 3, 'the answered card keeps only the three real option buttons')
-    assert.equal(cardButtons.every(button => button.disabled === true), true)
-    assert.equal(cardButtons.every(button => button.type !== 'danger'), true)
-    assert.deepEqual(cardButtons.map(button => (button.text as { content: string }).content), [
-      '✓ Widen the write scope（推荐）',
-      'Keep the current scope',
-      'Decide later',
-    ], 'the real labels stay, the chosen recommended option is marked and no generic or detail label is added')
-    assert.equal(cardButtons.some(button => (button.value as { kind?: unknown }).kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND), false)
   } finally {
     await h.close()
   }
@@ -1221,19 +1112,20 @@ test('a role the two real options do not offer is refused even if it has the sha
     const accepted = await h.handle(h.callback(record.actionId, 'hold'))
     assert.equal(accepted.outcome, 'injected')
     assert.match(h.prompts[0].content[0].text, /I chose "Decide later" \(choice=hold\)/u)
-    const buttons = decisionCardButtons(h.updates[0].card, 'two-option answered card')
-    assert.deepEqual(buttons.map(button => (button.text as { content: string }).content), [
-      'Widen the write scope',
-      '✓ Decide later (Recommended)',
-    ])
-    assert.deepEqual(buttons.map(button => button.type), ['default', 'primary'],
-      'recommended style follows recommendedOptionId (hold here), never the act role')
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.title, 'Choose the write scope')
+    assert.equal(receipt.body, '**Selected:** Decide later',
+      'the receipt names the chosen real label without the recommended marker or the unoffered role')
+    assertShortReceipt(receipt.body, record)
+    for (const gone of ['Widen the write scope', 'Recommended', '✓', 'primary']) {
+      assert.equal(JSON.stringify(h.updates[0].card).includes(gone), false, `${gone} is not part of the receipt`)
+    }
   } finally {
     await h.close()
   }
 })
 
-test('an already-delivered legacy generic decision card still answers and updates in its old 2×2 protocol', async () => {
+test('an already-delivered legacy generic decision card still answers and updates to a button-less receipt', async () => {
   const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'en' })
   try {
     const newRecord = h.actions[0]
@@ -1251,11 +1143,67 @@ test('an already-delivered legacy generic decision card still answers and update
     const outcome = await h.handle(h.callback(legacyRecord.actionId, 'act'))
     assert.equal(outcome.outcome, 'injected')
     assert.match(h.prompts[0].content[0].text, /I chose "Act on the suggestion" \(choice=act\)/u)
-    const buttons = decisionCardButtons(h.updates[0].card, 'already-delivered legacy answered card')
-    assert.equal(buttons.length, 4, 'the old record still updates its original four-button layout')
-    assert.equal(buttons.every(button => button.disabled === true), true)
-    assert.match(JSON.stringify(buttons), /✓ Act on the suggestion/u)
-    assert.ok(buttons.some(button => (button.value as { kind?: unknown }).kind === HUMAN_DECISION_CARD_DETAIL_ACTION_KIND))
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.title, 'Choose the write scope', 'the old question stays the header')
+    assert.equal(receipt.body, '**Selected:** Act on the suggestion',
+      'the old generic label the person actually saw is the chosen option, with no 2×2 buttons left')
+    assertShortReceipt(receipt.body, legacyRecord)
+    for (const gone of ['See details', 'I have another idea', 'Leave it for now', '✓']) {
+      assert.equal(JSON.stringify(h.updates[0].card).includes(gone), false, `${gone} is not part of the receipt`)
+    }
+  } finally {
+    await h.close()
+  }
+})
+
+test('answering one old card updates only that card and never batch-rewrites another delivered request', async () => {
+  const h = await createHarness({ event: decisionEvent(), latestDecision: decisionRequest(), language: 'en' })
+  try {
+    const first = h.actions[0]
+    const second: NotificationCardActionRecord = {
+      ...first,
+      actionId: 'nh_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      itemKey: 'decision:hd-older',
+      stateVersion: 'needs-human:hd-older@v1',
+      title: 'Pick the release branch',
+      choiceLabels: { act: 'Ship it', decline: 'Wait for now', hold: 'Decide later' },
+      choiceSemantics: {
+        act: 'the older act semantics',
+        decline: 'the older decline semantics',
+        hold: 'the older hold semantics',
+      },
+      detail: {
+        ...first.detail!,
+        label: 'See details',
+        requestId: 'hd-older',
+        title: 'Pick the release branch',
+      },
+    }
+    await h.store.run((state) => {
+      state.cardActions[second.actionId] = structuredClone(second)
+    })
+    const secondBefore = structuredClone((await h.store.read()).cardActions[second.actionId])
+
+    const outcome = await h.handle(h.callback(first.actionId, 'decline'))
+    assert.equal(outcome.outcome, 'injected')
+    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
+    assert.equal(h.updates.length, 1, 'exactly one in-place update for the card that was answered')
+    assert.equal(h.updates[0].token, 'callback-token-1')
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.title, 'Choose the write scope', 'only the answered card header is kept')
+    assert.equal(receipt.body, '**Selected:** Keep the current scope')
+    assertShortReceipt(receipt.body, first)
+    for (const other of ['Pick the release branch', 'Ship it', 'Wait for now', 'Decide later', 'hd-older']) {
+      assert.equal(JSON.stringify(h.updates[0].card).includes(other), false, `${other} belongs to the untouched card`)
+    }
+    assert.equal(h.prompts.length, 1)
+    assert.match(h.prompts[0].content[0].text, /I chose "Keep the current scope" \(choice=decline\)/u)
+
+    const state = await h.store.read()
+    assert.equal(state.cardActions[first.actionId].consumed?.choice, 'decline')
+    assert.equal(state.cardActions[first.actionId].consumed?.cardUpdated, true)
+    assert.equal(state.cardActions[second.actionId].consumed, undefined, 'the other delivered card is not consumed')
+    assert.deepEqual(state.cardActions[second.actionId], secondBefore, 'the other delivered card record is untouched')
   } finally {
     await h.close()
   }
@@ -1285,8 +1233,12 @@ test('an authorization act click relays one Host handoff and never injects a use
 
     assert.equal(h.updates.length, 1, 'the selected authorization card is still updated')
     const updatedCard = JSON.stringify(h.updates[0].card)
-    assert.match(updatedCard, /✓ Authorize this run/u)
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.body, '**Selected:** Authorize this run', 'the receipt names the real chosen option')
+    assert.equal(updatedCard.includes('✓'), false, 'the answered authorization card has no checked disabled buttons')
+    assert.equal(updatedCard.includes('Recommended'), false, 'the receipt carries no recommended marker')
     assert.equal(updatedCard.includes('Act on the suggestion'), false, 'the authorization card never falls back to the generic label')
+    assertShortReceipt(receipt.body, h.actions[0])
     const record = (await h.store.read()).cardActions[action.actionId]
     assert.equal(record?.consumed?.injected, true, 'injected is set only after the evidence card was delivered')
     assert.equal(record?.consumed?.cardUpdated, true)
@@ -1725,19 +1677,14 @@ test('a consumer exit after ready reconnects and becomes ready again', async () 
 })
 
 /* -------------------------------------------------------------------------- */
-/* operator display name on the selected card                                 */
+/* answered cards become a short button-less receipt (notification-exp 11)    */
 /* -------------------------------------------------------------------------- */
 
-function selectedBody(card: FeishuCardJson): string {
-  const root = card as { elements?: unknown; body?: { elements?: unknown } }
-  const raw = root.body?.elements ?? root.elements
-  const elements = Array.isArray(raw) ? raw as Array<{ tag?: string; content?: string }> : []
-  return elements[0]?.content ?? ''
-}
-
-test('a valid click renders the resolved operator name on the English selected card and never the open_id', async () => {
+test('a valid click on a written decision card renders only the question and real chosen label, never operator metadata', async () => {
   const asked: string[] = []
   const h = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest(),
     language: 'en',
     resolveOperatorName: async (operatorId) => {
       asked.push(operatorId)
@@ -1749,47 +1696,64 @@ test('a valid click renders the resolved operator name on the English selected c
     const outcome = await h.handle(h.callback(action.actionId, 'act'))
     assert.equal(outcome.outcome, 'injected')
     if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
-    assert.deepEqual(asked, [OPERATOR], 'the display name is resolved from the clicking operator_id')
+    assert.deepEqual(asked, [], 'the receipt needs no contact +get-user display-name lookup')
 
     assert.equal(h.updates.length, 1)
     const update = h.updates[0]
-    assert.equal(update.operatorId, OPERATOR, 'the updater still receives the raw operator_id')
-    const legacySelected = legacySelectedCard(update.card)
-    const body = legacySelected.body
-    assert.match(body, /^Operator: Alice Example · 2026-12-29T10:00:00\.000Z$/mu)
-    assert.equal(body.includes(OPERATOR), false, 'the selected card body never shows the raw open_id')
-    assert.equal(body.includes('ou_'), false)
-    assert.equal(body.includes('operator_id'), false)
-    assert.ok(body.includes(action.choiceSemantics.act), 'the choice semantics are unchanged')
+    assert.equal(update.token, 'callback-token-1', 'the existing callback token updates the same message')
+    assert.equal(update.operatorId, OPERATOR, 'the updater and audit still receive the raw operator_id')
+    const receipt = answeredReceipt(update.card)
+    assert.equal(receipt.title, 'Choose the write scope', 'the header is the decision question')
+    assert.equal(receipt.body, '**Selected:** Widen the write scope',
+      'only the real selected label remains: no recommended suffix, semantics or operator line')
+    assertShortReceipt(receipt.body, action)
+    const serialized = JSON.stringify(update.card)
+    for (const gone of ['Alice Example', OPERATOR, 'ou_', 'operator_id', 'Operator:', 'Recommend', 'Widen the write scope (Recommended)']) {
+      assert.equal(serialized.includes(gone), false, `${gone} never appears in the receipt`)
+    }
 
     const text = h.prompts[0].content[0].text
     assert.match(text, /operator_id=ou_operator_1/u, 'the controller audit message still carries operator_id')
+    assert.ok(text.includes(action.choiceSemantics.act), 'the injected reply still carries the full choice semantics')
     const consumed = (await h.store.read()).cardActions[action.actionId].consumed
-    assert.equal(consumed?.operatorId, OPERATOR)
+    assert.equal(consumed?.operatorId, OPERATOR, 'the action consumption history keeps the operator')
+    assert.equal(consumed?.choice, 'act')
     assert.equal(consumed?.injected, true)
     assert.equal(consumed?.cardUpdated, true)
-    assert.equal(h.warnings.some(message => /display name/u.test(message)), false, 'a good lookup does not warn')
+    assert.equal(consumed?.messageId, 'om_card_1')
+    assert.equal(h.warnings.some(message => /display name/u.test(message)), false, 'no stale lookup warning is emitted')
   } finally {
     await h.close()
   }
 })
 
-test('a valid click renders the resolved operator name on the Chinese selected card and never the open_id', async () => {
-  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '海振国' })
+test('a Chinese written decision is answered with a short 已选择 receipt and never the resolved operator name', async () => {
+  const asked: string[] = []
+  const h = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest(),
+    language: 'zh',
+    resolveOperatorName: (operatorId) => {
+      asked.push(operatorId)
+      return '海振国'
+    },
+  })
   try {
     const action = h.actions[0]
     const outcome = await h.handle(h.callback(action.actionId, 'hold'))
     assert.equal(outcome.outcome, 'injected')
     if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
-    const update = h.updates[0]
-    legacySelectedCard(update.card)
-    assert.equal(update.operatorId, OPERATOR)
-    const body = selectedBody(update.card)
-    assert.match(body, /^操作人：海振国 · 2026-12-29T10:00:00\.000Z$/mu)
-    assert.equal(body.includes(OPERATOR), false)
-    assert.equal(body.includes('ou_'), false)
-    assert.equal(body.includes('operator_id'), false)
-    assert.ok(body.includes(action.choiceSemantics.hold))
+    assert.deepEqual(asked, [], 'the operator name is not resolved for the receipt')
+    assert.equal(h.updates.length, 1)
+    assert.equal(h.updates[0].operatorId, OPERATOR)
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.title, 'Choose the write scope')
+    assert.equal(receipt.body, '**已选择：** Decide later', 'the real chosen label, localized prefix and no operator or timestamp')
+    assertShortReceipt(receipt.body, action)
+    const serialized = JSON.stringify(h.updates[0].card)
+    for (const gone of ['海振国', '张伟', OPERATOR, 'ou_', 'operator_id', '操作人：', 'Recommend', '✓']) {
+      assert.equal(serialized.includes(gone), false, `${gone} never appears in the receipt`)
+    }
     assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
     const consumed = (await h.store.read()).cardActions[action.actionId].consumed
     assert.equal(consumed?.operatorId, OPERATOR)
@@ -1800,46 +1764,28 @@ test('a valid click renders the resolved operator name on the Chinese selected c
   }
 })
 
-test('an empty operator-name lookup warns and falls back to 你 without skipping the injection or card update', async () => {
-  const h = await createHarness({ language: 'zh', resolveOperatorName: () => '   ' })
-  try {
-    const action = h.actions[0]
-    const outcome = await h.handle(h.callback(action.actionId, 'act'))
-    assert.equal(outcome.outcome, 'injected')
-    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
-    assert.equal(h.prompts.length, 1, 'the controller injection still happened')
-    assert.equal(h.updates.length, 1, 'the card update was not skipped')
-    const body = selectedBody(h.updates[0].card)
-    assert.match(body, /^操作人：你 · 2026-12-29T10:00:00\.000Z$/mu)
-    assert.equal(body.includes(OPERATOR), false)
-    assert.ok(h.warnings.some(message => /display name/u.test(message) && /fallback/u.test(message)))
-    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
-    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
-    assert.equal(consumed?.injected, true)
-    assert.equal(consumed?.cardUpdated, true)
-  } finally {
-    await h.close()
-  }
-})
-
-test('a throwing operator-name lookup only warns and the card still updates with the you fallback', async () => {
+test('a supplied resolver that would throw or hang is never called and cannot delay or skip the receipt', async () => {
   const h = await createHarness({
+    event: decisionEvent(),
+    latestDecision: decisionRequest(),
     language: 'en',
+    operatorNameTimeoutMs: 20,
     resolveOperatorName: () => {
       throw new Error('contact permission denied')
     },
   })
   try {
     const action = h.actions[0]
+    const started = Date.now()
     const outcome = await h.handle(h.callback(action.actionId, 'decline'))
     assert.equal(outcome.outcome, 'injected')
     if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
-    assert.equal(h.prompts.length, 1)
+    assert.ok(Date.now() - started < 1_000, 'no lookup is awaited')
     assert.equal(h.updates.length, 1)
-    const body = selectedBody(h.updates[0].card)
-    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
-    assert.equal(body.includes(OPERATOR), false)
-    assert.ok(h.warnings.some(message => /contact permission denied/u.test(message)))
+    const receipt = answeredReceipt(h.updates[0].card)
+    assert.equal(receipt.body, '**Selected:** Keep the current scope')
+    assertShortReceipt(receipt.body, action)
+    assert.equal(h.warnings.some(message => /contact permission denied/u.test(message)), false, 'the old lookup warning is gone')
     assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
     const consumed = (await h.store.read()).cardActions[action.actionId].consumed
     assert.equal(consumed?.operatorId, OPERATOR)
@@ -1850,84 +1796,59 @@ test('a throwing operator-name lookup only warns and the card still updates with
   }
 })
 
-test('a hanging operator-name lookup times out, warns and falls back to you without blocking injection or update', async () => {
-  const h = await createHarness({
-    language: 'en',
-    operatorNameTimeoutMs: 20,
-    resolveOperatorName: () => new Promise<string>(() => undefined),
-  })
-  try {
-    const action = h.actions[0]
-    const started = Date.now()
-    const outcome = await h.handle(h.callback(action.actionId, 'act'))
-    assert.equal(outcome.outcome, 'injected')
-    if (outcome.outcome === 'injected') assert.equal(outcome.cardUpdated, true)
-    assert.ok(Date.now() - started < 2_000, 'the lookup timeout does not hang the handler')
-    assert.equal(h.prompts.length, 1)
-    assert.equal(h.updates.length, 1)
-    const body = selectedBody(h.updates[0].card)
-    assert.match(body, /^Operator: you · 2026-12-29T10:00:00\.000Z$/mu)
-    assert.equal(body.includes(OPERATOR), false)
-    assert.ok(h.warnings.some(message => /timed out/u.test(message)))
-    assert.match(h.prompts[0].content[0].text, /operator_id=ou_operator_1/u)
-    const consumed = (await h.store.read()).cardActions[action.actionId].consumed
-    assert.equal(consumed?.injected, true)
-    assert.equal(consumed?.cardUpdated, true)
-  } finally {
-    await h.close()
-  }
-})
-
-test('renderNeedsHumanCardSelected names the operator and falls back without ever exposing the open_id', async () => {
-  const h = await createHarness({ language: 'zh' })
+test('renderNeedsHumanCardSelected returns the same short receipt for zh and en and ignores operator metadata', async () => {
+  const h = await createHarness({ event: decisionEvent(), language: 'en' })
   try {
     const record = h.actions[0]
     const at = '2026-12-29T10:01:00.000Z'
-    const zh = renderNeedsHumanCardSelected(record, {
-      choice: 'act',
-      operatorId: OPERATOR,
-      operatorName: '张伟',
-      at,
-    })
-    assert.match(selectedBody(zh), /^操作人：张伟 · 2026-12-29T10:01:00\.000Z$/mu)
-    assert.equal(selectedBody(zh).includes(OPERATOR), false)
-    const zhSelected = legacySelectedCard(zh)
-    assert.equal(zh.schema, '2.0')
-    assert.deepEqual(zh.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(zh.open_ids, undefined)
-
-    const zhFallback = renderNeedsHumanCardSelected(record, { choice: 'act', operatorId: OPERATOR, at })
-    assert.match(selectedBody(zhFallback), /^操作人：你 · /mu)
-    assert.equal(selectedBody(zhFallback).includes(OPERATOR), false)
-
-    const zhOpenIdAsName = renderNeedsHumanCardSelected(record, {
-      choice: 'act',
-      operatorId: OPERATOR,
-      operatorName: OPERATOR,
-      at,
-    })
-    assert.match(selectedBody(zhOpenIdAsName), /^操作人：你 · /mu,
-      'an open_id passed as a name is refused and the fallback is used')
-    assert.equal(selectedBody(zhOpenIdAsName).includes(OPERATOR), false)
-
-    const enRecord: NotificationCardActionRecord = { ...record, language: 'en' }
-    const en = renderNeedsHumanCardSelected(enRecord, {
+    const en = renderNeedsHumanCardSelected(record, {
       choice: 'act',
       operatorId: OPERATOR,
       operatorName: 'Alice Example',
       at,
     })
-    assert.match(selectedBody(en), /^Operator: Alice Example · 2026-12-29T10:01:00\.000Z$/mu)
-    assert.equal(selectedBody(en).includes(OPERATOR), false)
-    const enFallback = renderNeedsHumanCardSelected(enRecord, { choice: 'act', operatorId: OPERATOR, at })
-    assert.match(selectedBody(enFallback), /^Operator: you · /mu)
-    legacySelectedCard(enFallback)
+    const enReceipt = answeredReceipt(en)
+    assert.equal(enReceipt.title, 'Choose the write scope')
+    assert.equal(enReceipt.body, '**Selected:** Widen the write scope')
+    assertShortReceipt(enReceipt.body, record)
+    assert.equal(JSON.stringify(en).includes(OPERATOR), false)
+    assert.equal(JSON.stringify(en).includes('Alice Example'), false)
 
-    const buttons = zhSelected.buttons
-    assert.equal(buttons.length, 3)
-    assert.equal(buttons.every(button => button.disabled === true), true)
-    assert.equal(buttons.every(button => (button.value as Record<string, unknown>).actionId === record.actionId), true)
-    assert.match(JSON.stringify(buttons), /✓/u)
+    const zhRecord: NotificationCardActionRecord = { ...record, language: 'zh' }
+    const zh = renderNeedsHumanCardSelected(zhRecord, {
+      choice: 'hold',
+      operatorId: OPERATOR,
+      operatorName: '张伟',
+      at,
+    })
+    const zhReceipt = answeredReceipt(zh)
+    assert.equal(zhReceipt.title, 'Choose the write scope')
+    assert.equal(zhReceipt.body, '**已选择：** Decide later')
+    assertShortReceipt(zhReceipt.body, record)
+    const serialized = JSON.stringify(zh)
+    for (const gone of ['张伟', OPERATOR, 'ou_', 'operator_id', '操作人：', '2026-12-29T10:01:00.000Z', '今日', '✓', '推荐']) {
+      assert.equal(serialized.includes(gone), false, `${gone} never enters the receipt`)
+    }
+    for (const choice of ['act', 'decline', 'hold'] as const) {
+      const card = renderNeedsHumanCardSelected(zhRecord, { choice })
+      const receipt = answeredReceipt(card)
+      assert.equal(receipt.title, 'Choose the write scope')
+      assert.ok(receipt.body.startsWith('**已选择：** '))
+      assertShortReceipt(receipt.body, record)
+    }
+    // A legacy generic 2×2 record keeps its compatibility path and also turns
+    // into a receipt with the label the person actually clicked.
+    const legacy: NotificationCardActionRecord = {
+      ...record,
+      choiceLabels: { act: 'Act on the suggestion', decline: 'I have another idea', hold: 'Leave it for now' },
+      language: 'zh',
+    }
+    delete (legacy as NotificationCardActionRecord & { options?: unknown }).options
+    delete (legacy as NotificationCardActionRecord & { recommendedOptionId?: unknown }).recommendedOptionId
+    const legacyReceipt = answeredReceipt(renderNeedsHumanCardSelected(legacy, { choice: 'decline' }))
+    assert.equal(legacyReceipt.title, 'Choose the write scope')
+    assert.equal(legacyReceipt.body, '**已选择：** I have another idea')
+    assertShortReceipt(legacyReceipt.body, record)
   } finally {
     await h.close()
   }
