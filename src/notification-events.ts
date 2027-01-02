@@ -55,8 +55,8 @@
  * modules and are not implemented here.
  */
 
-import { HUMAN_DECISION_SOURCE_KINDS } from './human-decisions.js'
-import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
+import { HUMAN_DECISION_SOURCE_KINDS, normalizeHumanDecisionOptions } from './human-decisions.js'
+import type { HumanDecisionOption, HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
 import { readRepairRequestHuman } from './repair-requests.js'
 import type { RepairRequest } from './repair-requests.js'
 import type { NotifyEventKind } from './notification-store.js'
@@ -194,6 +194,14 @@ export interface NotificationWrittenRequest {
   recommendation: string
   /** Line 4: how the person can reply. */
   howToReply: string
+  /**
+   * Optional structured choices (notification-experience/07). Carried through
+   * from the stored request when present; absent on legacy records and never
+   * invented for them. The card renderer of this ticket does not read it yet.
+   */
+  options?: readonly HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
 }
 
 /**
@@ -567,6 +575,7 @@ export function notificationHumanDecisionState(
     whyNow: requireText(request.whyNow, 'human decision why-now line'),
     recommendation: requireText(request.recommendation, 'human decision recommendation line'),
     howToReply: requireText(request.howToReply, 'human decision how-to-reply line'),
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 
@@ -655,6 +664,9 @@ function writtenValues(request: NotificationWrittenRequest): NotificationWritten
     whyNow: request.whyNow,
     recommendation: request.recommendation,
     howToReply: request.howToReply,
+    // Structured options and the recommendation are preserved, never dropped
+    // by the adapter only listing the legacy four lines. Absent on old records.
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 
@@ -678,6 +690,19 @@ export function notificationRepairRequestState(
   const workspace = typeof request.workspace === 'string' ? request.workspace.trim() : ''
   const feature = typeof request.feature === 'string' ? request.feature.trim() : ''
   if (workspace === '' || feature === '') return undefined
+  // The repair request's human block may grow `options` and
+  // `recommendedOptionId` (added to the repair writer in ticket 08). The
+  // shared reader above only lists the legacy title and four lines, so the
+  // optional fields are read from the stored block itself and passed through
+  // unchanged; until 08 writes them they are simply absent.
+  const rawHuman = request.human as {
+    options?: readonly HumanDecisionOption[]
+    recommendedOptionId?: string
+  } | undefined
+  const selection = normalizeHumanDecisionOptions(
+    rawHuman?.options,
+    rawHuman?.recommendedOptionId,
+  )
   return {
     id: requireText(request.id, 'repair request id'),
     version: requireDecisionVersion(human.version),
@@ -687,6 +712,7 @@ export function notificationRepairRequestState(
     whyNow: requireText(human.whyNow, 'repair request why-now line'),
     recommendation: requireText(human.recommendation, 'repair request recommendation line'),
     howToReply: requireText(human.howToReply, 'repair request how-to-reply line'),
+    ...selection,
   }
 }
 
@@ -838,6 +864,7 @@ function normalizeHumanDecision(
     whyNow: requireText(decision.whyNow, 'human decision why-now line'),
     recommendation: requireText(decision.recommendation, 'human decision recommendation line'),
     howToReply: requireText(decision.howToReply, 'human decision how-to-reply line'),
+    ...normalizeHumanDecisionOptions(decision.options, decision.recommendedOptionId),
   }
 }
 
@@ -853,6 +880,7 @@ function normalizeRepairRequest(
     whyNow: requireText(request.whyNow, 'repair request why-now line'),
     recommendation: requireText(request.recommendation, 'repair request recommendation line'),
     howToReply: requireText(request.howToReply, 'repair request how-to-reply line'),
+    ...normalizeHumanDecisionOptions(request.options, request.recommendedOptionId),
   }
 }
 
