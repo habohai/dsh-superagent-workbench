@@ -251,23 +251,34 @@ function completedEvent(workspace, version) {
 }
 
 /**
- * A hand-built deferred needs-human state; `deferred` still takes the
- * coalescing window even though detection produces no such event any more.
+ * A deferred written decision request.
+ *
+ * No observation sets the reserved `deferred` flag any more, but the policy
+ * still routes it through the coalescing window. A real written decision keeps
+ * that path covered without a retired ticket snapshot.
  */
 function deferredHumanEvent(workspace, cycle) {
+  const id = `hd-deferred-${cycle}`
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
-    stateVersion: `needs-human:review@findings@cycle-${cycle}`,
-    tickets: [{
-      id: '02-draft',
-      title: 'Draft follow-up',
-      execution: 'draft',
-      file: `.scratch/${FEATURE}/issues/02-draft.md`,
-    }],
-    review: { verdict: 'findings', cycle },
+    stateVersion: `needs-human:${id}@v1`,
+    itemKey: `decision:${id}`,
+    tickets: [],
     deferred: true,
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${FEATURE}/03-decide`,
+      title: `Deferred decision ${cycle}`,
+      decide: `Should follow-up ${cycle} wait for a later window?`,
+      whyNow: 'The Domain Lead wrote this request for the person to decide.',
+      recommendation: 'Keep the current scope until the person replies.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
   }
 }
 
@@ -657,7 +668,7 @@ async function registerFakeGateway(calls) {
   }))
 }
 
-test('a detected orchestrator failure reaches lark-cli urgently as a short human alert for all five kinds', async () => {
+test('a detected orchestrator failure is ignored by detection and never reaches a channel or the queue', async () => {
   const { workspace } = await createFeatureWorkspace('orchestrator-failed')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -666,63 +677,33 @@ test('a detected orchestrator failure reaches lark-cli urgently as a short human
     const kinds = ['launch-failed', 'run-start-failed', 'model-error', 'report-missing', 'contract-tag-missing']
     for (const [index, kind] of kinds.entries()) {
       const at = `2026-12-22T10:00:0${index}.000Z`
-      const events = modules.events.detectNotificationEvents({
+      const observation = {
         workspace,
         feature: FEATURE,
         tickets: [],
         orchestratorFailure: { kind, message: `the orchestrator failed with ${kind}`, at },
-      })
-      assert.deepEqual(events.map(event => event.kind), ['run.orchestrator-failed'], kind)
-      const result = await runtime.policy.submit(events[0])
-      assert.equal(result.outcome, 'sent', `${kind} is sent immediately`)
-    }
-    assert.equal(calls.length, kinds.length)
-    const summaries = {
-      'launch-failed': 'The assistant could not be launched.',
-      'run-start-failed': 'The assistant launched, but this work could not begin.',
-      'model-error': 'The assistant hit a model error and could not continue.',
-      'report-missing': 'The assistant ended without returning a result, so this work did not finish.',
-      'contract-tag-missing': 'A repository for this work has no contract tag yet, so it cannot start automatically.',
-    }
-    for (const [index, kind] of kinds.entries()) {
-      assert.equal(hostFlagValue(calls[index].argv, '--msg-type'), 'interactive',
-        `${kind}: the orchestrator failure is a display Card 2.0`)
-      assert.equal(calls[index].card.schema, '2.0', kind)
-      assert.equal(calls[index].card.header.template, 'red', `${kind}: the failure uses the alert colour`)
-      assert.equal(calls[index].title, 'The automated work did not complete')
-      assert.equal(calls[index].markdown.includes('demo'), false, 'the short alert names no feature directory')
-      assert.match(calls[index].markdown, new RegExp(`^\\*\\*What happened:\\*\\* ${summaries[kind].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'mu'),
-        `${kind}: the failure kind is mapped to one plain sentence`)
-      assert.match(calls[index].markdown, /^\*\*Next:\*\* /mu)
-      assert.match(calls[index].markdown, /^\*\*Do you need to do anything:\*\* Open "waiting for you"/mu)
-      assert.match(calls[index].markdown, /re-authorize or retry the run/u)
-      assert.equal(calls[index].markdown.includes(`the orchestrator failed with ${kind}`), false,
-        `${kind}: the raw failure message stays out of the card main text`)
-      assert.equal(calls[index].markdown.includes(kind), false, `${kind}: no raw kind token reaches the card main text`)
-      const panel = calls[index].card.body.elements.find(element => element.tag === 'collapsible_panel')
-      assert.ok(panel, `${kind}: raw facts are kept in the technical-details panel`)
-      assert.equal(panel.expanded, false, `${kind}: the technical details are collapsed by default`)
-      assert.ok(JSON.stringify(panel).includes(kind), `${kind}: the raw failure kind is only technical detail`)
-      const serialized = JSON.stringify(calls[index].card)
-      for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
-        assert.equal(serialized.includes(forbidden), false, `${kind}: display card never carries ${forbidden}`)
       }
+      assert.deepEqual(modules.events.detectNotificationEvents(observation), [],
+        `${kind}: an orchestrator failure is Domain-Lead-owned and produces no event`)
+      // Even a queued or hand-built retired alert is refused by the policy:
+      // no send, no pending entry and no dedupe record.
+      const retired = {
+        kind: 'run.orchestrator-failed',
+        workspace,
+        feature: FEATURE,
+        stateVersion: `orchestrator-failed:${kind}:${at}`,
+        tickets: [],
+        orchestratorFailure: observation.orchestratorFailure,
+      }
+      const result = await runtime.policy.submit(retired)
+      assert.equal(result.outcome, 'suppressed', kind)
     }
-    assert.equal(runtime.warnings.length, 0, 'the no-consumer default sends display cards without a callback warning')
-    assert.deepEqual((await runtime.store.read()).cardActions, {}, 'display cards write no action records')
-    const replay = modules.events.detectNotificationEvents({
-      workspace,
-      feature: FEATURE,
-      tickets: [],
-      orchestratorFailure: {
-        kind: 'contract-tag-missing',
-        message: 'the orchestrator failed with contract-tag-missing',
-        at: '2026-12-22T10:00:04.000Z',
-      },
-    })
-    const duplicate = await runtime.policy.submit(replay[0])
-    assert.equal(duplicate.outcome, 'suppressed')
-    assert.equal(calls.length, kinds.length, 'the same orchestrator-failure record is not sent twice')
+    assert.equal(calls.length, 0, 'no orchestrator failure reaches lark-cli')
+    assert.equal(runtime.warnings.length, 0)
+    const state = await runtime.store.read()
+    assert.deepEqual(state.pending, [], 'no retired alert waits for a window, digest or quiet hours')
+    assert.deepEqual(state.lastSent, {}, 'no dedupe slot is recorded for a suppressed retired alert')
+    assert.deepEqual(state.cardActions, {}, 'no display card or action record is created')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -747,18 +728,20 @@ test('the coalescing window sends one message containing every event of one feat
     assert.equal(calls.length, 1)
     assert.equal(calls[0].title, 'Recent progress', 'the coalesced heading is the human post title')
     assert.match(calls[0].markdown, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
-    assert.match(calls[0].markdown, /^### Some items need your attention · requirement `demo`$/mu,
+    assert.match(calls[0].markdown, /^### Deferred decision 2 · requirement `demo`$/mu,
       'the requirement heading is human and the slug stays a secondary identifier')
-    assert.match(calls[0].markdown, /^  - `02-draft` · Draft follow-up — draft: awaiting finalisation$/mu)
-    assert.match(calls[0].markdown, /^  - overall review findings \(cycle 3\)$/mu)
-    assert.match(calls[0].markdown, /^  - \*\*What you need to do:\*\* /mu)
-    assert.match(calls[0].markdown, /02-draft/u)
-    assert.doesNotMatch(calls[0].markdown, /\[Superagent|event\(s\)|folded|coalescing window|feature demo|has 2 event/u,
-      'no raw prefix, counts or scheduling wording survive')
+    assert.match(calls[0].markdown, /^- \*\*Deferred decision 2\*\*$/mu)
+    assert.match(calls[0].markdown, /^  - \*\*What you need to decide:\*\* Should follow-up 2 wait for a later window\?$/mu)
+    assert.match(calls[0].markdown, /^- \*\*Deferred decision 3\*\*$/mu)
+    assert.match(calls[0].markdown, /^  - \*\*What you need to decide:\*\* Should follow-up 3 wait for a later window\?$/mu)
+    assert.match(calls[0].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to agree \/ 2 to decline \/ 3 to hold\.$/mu)
+    assert.doesNotMatch(calls[0].markdown, /\[Superagent|event\(s\)|folded|coalescing window|feature demo|has 2 event|review findings|Draft follow-up/u,
+      'no raw prefix, counts, scheduling wording or retired findings content survives')
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
-    assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
+    assert.equal(Object.keys(state.lastSent).length, 2,
+      'each written decision request records its own dedupe version')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
@@ -776,13 +759,21 @@ test('the token bucket folds the seventh message into one digest delivered on th
         kind: 'run.needs-human',
         workspace,
         feature,
-        stateVersion: `needs-human:${feature}-ticket@needs-decision#1`,
-        tickets: [{
-          id: `${feature}-ticket`,
-          title: `${feature} ticket`,
-          execution: 'needs-decision',
-          file: `.scratch/${feature}/issues/${feature}-ticket.md`,
-        }],
+        stateVersion: `needs-human:${feature}-decision@v1`,
+        itemKey: `decision:${feature}-decision`,
+        tickets: [],
+        humanDecision: {
+          id: `${feature}-decision`,
+          version: 1,
+          source: 'needs-decision',
+          sourceKind: 'needs-decision',
+          task: `${feature}/03-decide`,
+          title: `${feature} decision`,
+          decide: `Should ${feature} proceed?`,
+          whyNow: 'The Domain Lead stopped and wrote this request for the person.',
+          recommendation: 'Approve the suggested option and continue.',
+          howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+        },
       })
     }
 
@@ -796,12 +787,13 @@ test('the token bucket folds the seventh message into one digest delivered on th
     assert.equal(calls.length, 7)
     assert.equal(calls[6].title, 'Progress summary')
     assert.match(calls[6].markdown, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.match(calls[6].markdown, /^### Some items need your attention · requirement `bucket-6`$/mu)
-    assert.match(calls[6].markdown, /^  - `bucket-6-ticket` · bucket-6 ticket — needs-decision: waiting for your decision$/mu)
-    assert.match(calls[6].markdown, /^  - \*\*What you need to do:\*\* answer the open question in this chat/mu)
-    assert.match(calls[6].markdown, /bucket-6-ticket/u)
-    assert.doesNotMatch(calls[6].markdown, /\[Superagent|folded|coalescing window|event\(s\)|feature bucket-6/u,
-      'the digest is human copy without scheduling jargon')
+    assert.match(calls[6].markdown, /^### bucket-6 decision · requirement `bucket-6`$/mu)
+    assert.match(calls[6].markdown, /^- \*\*bucket-6 decision\*\*$/mu)
+    assert.match(calls[6].markdown, /^  - \*\*What you need to decide:\*\* Should bucket-6 proceed\?$/mu)
+    assert.match(calls[6].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to agree \/ 2 to decline \/ 3 to hold\.$/mu)
+    assert.match(calls[6].markdown, /bucket-6 decision/u)
+    assert.doesNotMatch(calls[6].markdown, /\[Superagent|folded|coalescing window|event\(s\)|feature bucket-6|needs-decision|waiting for your decision/u,
+      'the digest is human copy without scheduling jargon or retired ticket wording')
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -821,7 +813,7 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 0, 'nothing is delivered at night')
 
     await runtime.policy.submit(completedEvent(workspace, 'completed:review-2'))
-    await runtime.policy.submit({
+    const retired = await runtime.policy.submit({
       kind: 'run.orchestrator-failed',
       workspace,
       feature: FEATURE,
@@ -833,9 +825,10 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
         at: '2026-12-21T15:30:00.000Z',
       },
     })
+    assert.equal(retired.outcome, 'suppressed', 'the retired failure alert is refused at night too')
 
     const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 3, 'a decision, a delivery and a failure all wait')
+    assert.equal(waiting.pending.length, 2, 'only the written decision and the delivery wait')
     assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
     assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
 
@@ -845,7 +838,7 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 0)
 
     const tick = await runtime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'one digest covers the decision and the failure')
+    assert.equal(tick.digests.length, 1, 'one digest covers the written decision')
     assert.equal(tick.sent.length, 1, 'the delivery result is its own message')
     assert.equal(calls.length, 2)
     assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
@@ -857,17 +850,15 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(JSON.stringify(calls[0].card).includes('"tag":"button"'), false, 'the delivery card is button-less')
     assert.equal(calls[1].title, 'Progress summary', 'the digest heading is the human post title')
     assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'post',
-      'the morning digest with the decision and the failure stays a post')
+      'the morning digest with the written decision stays a post')
     assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for the display card')
     assert.match(calls[1].markdown, /^\*\*Needs your decision or action\*\*$/mu)
     assert.match(calls[1].markdown, /^### Choose the write scope · requirement `demo`$/mu)
     assert.match(calls[1].markdown, /^- \*\*Choose the write scope\*\*$/mu)
     assert.match(calls[1].markdown, /^  - \*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
-    assert.match(calls[1].markdown, /^- \*\*The automated work did not complete\*\*$/mu)
-    assert.match(calls[1].markdown, /^  - \*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
-    assert.match(calls[1].markdown, /^  - \*\*What you need to do:\*\* Open "waiting for you"/mu)
-    assert.doesNotMatch(calls[1].markdown, /\[Superagent|needs a human|orchestrator failed|folded|feature demo|model-error|the orchestrator stopped/u,
-      'no raw template prefix, kind, technical reason or scheduling wording')
+    assert.match(calls[1].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\.$/mu)
+    assert.doesNotMatch(calls[1].markdown, /\[Superagent|needs a human|orchestrator failed|automated work did not complete|folded|feature demo|model-error|the orchestrator stopped/u,
+      'no raw template prefix, kind, retired failure content, technical reason or scheduling wording')
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -1541,27 +1532,15 @@ async function findingsWorkspace(label) {
   return { workspace, events: modules.events.detectNotificationEvents(observation) }
 }
 
-test('review findings produce one run.lifecycle findings interrupt and draft tickets produce no human decision notification on the real Host', async () => {
+test('review findings and draft tickets produce no notification on the real Host', async () => {
   const { workspace, events } = await findingsWorkspace('findings-silent')
-  assert.equal(events.length, 1,
-    'the new overall-review findings cycle is the one interrupt; the unfinalised draft adds none')
-  const [findings] = events
-  assert.equal(findings.kind, 'run.lifecycle')
-  assert.deepEqual(findings.lifecycle, { phase: 'findings', cycle: 3 },
-    'the findings interrupt is the fifth run.lifecycle phase, anchored to review cycle 3')
-  assert.equal(findings.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-  assert.equal(findings.itemKey, findings.stateVersion)
-  assert.deepEqual(findings.tickets, [],
-    'the unfinalised draft is Domain-Lead-owned and produces no human decision notification')
+  assert.deepEqual(events, [],
+    'a findings review cycle and an unfinalised draft are both silent now')
 
   const observer = host.ctx.get(modules.observer.NOTIFY_OBSERVER_SERVICE_NAME)
   const observed = await observer.observe(workspace, FEATURE)
-  assert.deepEqual(observed.events, events,
-    'the observer exposes the same single findings event with the same stable version')
-  assert.equal(observed.results.length, 1)
-  assert.deepEqual(observed.results[0].event, findings)
-  assert.equal(observed.results[0].outcome, 'suppressed',
-    'nobody is subscribed to this feature, so the interrupt is not delivered here')
+  assert.deepEqual(observed.events, [], 'the observer exposes no findings event either')
+  assert.deepEqual(observed.results, [], 'nothing is submitted, buffered or sent for findings')
 })
 
 test('a blocked ticket and draft churn produce no human notification on the real Host', async () => {
@@ -2494,7 +2473,27 @@ async function seedFindingsBufferHome(label, options = {}) {
     bucket: {
       [CHAT]: { tokens: options.tokens ?? 0, updatedAt: options.bucketUpdatedAt ?? at },
     },
-    pending: [],
+    pending: options.seedLegacyFindings === true
+      ? [{
+          chatId: CHAT,
+          workspace,
+          feature: FEATURE,
+          eventKind: 'run.lifecycle',
+          stateVersion: 'run-lifecycle:review:findings:cycle-3',
+          createdAt: at,
+          dueAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          reason: options.legacyReason ?? 'quiet-hours',
+          event: {
+            kind: 'run.lifecycle',
+            workspace,
+            feature: FEATURE,
+            stateVersion: 'run-lifecycle:review:findings:cycle-3',
+            itemKey: 'run-lifecycle:review:findings:cycle-3',
+            tickets: [],
+            lifecycle: { phase: 'findings', cycle: 3 },
+          },
+        }]
+      : [],
   }), 'utf8')
   const record = (cycle, verdict) => ({
     workspace,
@@ -2541,10 +2540,12 @@ async function seedFindingsBufferHome(label, options = {}) {
   return { home, workspace, dataDir, key, at, writeReview, writeSummary, readNotifications }
 }
 
-test('quiet hours retract buffered findings after a pass and after a run.completed delivery on the real Host', async () => {
+test('quiet hours drop a seeded retired findings snapshot on the real Host and still deliver a later run.completed at the morning tick', async () => {
   const seeded = await seedFindingsBufferHome('findings-quiet-retract', {
     tokens: 6,
     bucketUpdatedAt: '2026-12-22T00:00:00.000Z',
+    seedLegacyFindings: true,
+    legacyReason: 'quiet-hours',
   })
   const fakeLark = await installFakeLarkCli('findings-quiet-retract')
   const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
@@ -2579,42 +2580,36 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     assert.ok(observer)
     assert.ok(policy)
 
-    // Booting the real Host reconciles the feature and buffers the findings
-    // interrupt inside quiet hours; nothing reaches lark-cli.
+    // Booting the real Host reconciles the feature and discards the retired
+    // findings snapshot an older Host left in quiet hours. Nothing reaches
+    // lark-cli and nothing is kept for the morning digest.
     let state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 1, 'the boot observation buffers exactly one interrupt')
-    const held = state.pending[0]
-    assert.equal(held.eventKind, 'run.lifecycle')
-    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(held.reason, 'quiet-hours')
-    const digestAtMs = Date.parse(held.dueAt)
-    assert.ok(digestAtMs > Date.now(), 'the quiet-hours digest is still ahead')
+    assert.equal(state.pending.length, 0,
+      'the boot observation drops the retired findings snapshot before any digest')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
-      'quiet hours never send the buffered findings interrupt')
+      'retired findings snapshots never reach lark-cli')
 
-    // A pass alone (no delivery summary yet) produces no event and retracts
-    // the stale findings snapshot on the next observation.
+    // A pass alone (no delivery summary yet) produces no event and leaves no
+    // retired snapshot behind for a later digest.
     await seeded.writeReview(4, 'pass')
     const passed = await observer.observe(seeded.workspace, FEATURE)
     assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
     state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 0,
-      'the pass observation retracts the buffered findings snapshot before the digest tick')
+    assert.equal(state.pending.length, 0)
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // A fresh findings cycle is buffered again; adding the delivery summary and
-    // recording a pass makes run.completed appear and retracts that snapshot on
-    // the same observation.
+    // A fresh findings cycle is silent as well: it neither sends nor queues
+    // anything for the morning digest.
     await seeded.writeReview(5, 'findings')
     const findings = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(findings.events.map(event => event.stateVersion), [
-      'run-lifecycle:review:findings:cycle-5',
-    ])
+    assert.deepEqual(findings.events, [], 'a new findings cycle is not a human notification')
+    assert.deepEqual(findings.results, [])
     state = await seeded.readNotifications()
-    assert.deepEqual(
-      state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
-      [['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'quiet-hours']],
-    )
+    assert.equal(state.pending.length, 0, 'no findings snapshot is buffered again')
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
+
+    // Adding the written delivery summary with a pass produces the one active
+    // run.completed event, which waits inside the quiet hours window.
     await seeded.writeSummary()
     await seeded.writeReview(6, 'pass')
     const completed = await observer.observe(seeded.workspace, FEATURE)
@@ -2623,8 +2618,10 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     assert.deepEqual(
       state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]),
       [['run.completed', 'completed:review-6', 'quiet-hours']],
-      'the run.completed observation retracts the old findings snapshot and buffers only the delivery',
+      'the queued buffer holds only the active delivery completion',
     )
+    const digestAtMs = Date.parse(state.pending[0].dueAt)
+    assert.ok(digestAtMs > Date.now(), 'the quiet-hours digest is still ahead')
 
     const early = await policy.tick({ now: digestAtMs - 60_000 })
     assert.equal(early.sent.length + early.digests.length, 0)
@@ -2633,7 +2630,7 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
 
     const morning = await policy.tick({ now: digestAtMs + 1000 })
     assert.equal(morning.sent.length, 1, 'the morning tick sends only the delivery as its own message')
-    assert.equal(morning.digests.length, 0, 'no old findings digest is produced')
+    assert.equal(morning.digests.length, 0, 'no retired findings digest is produced')
     const invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const payload = JSON.parse(invocations[0].stdin)
@@ -2642,19 +2639,21 @@ test('quiet hours retract buffered findings after a pass and after a run.complet
     assert.equal(payload.schema, '2.0')
     assert.equal(payload.header.title.content, DELIVERY_TITLE)
     assert.equal(cardMainMarkdown(payload).trimEnd().split('\n').length, 3)
-    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5/u,
-      'the superseded findings snapshots never reach lark-cli')
+    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5|findings/iu,
+      'retired findings snapshots and cycles never reach lark-cli')
     assert.equal((await seeded.readNotifications()).pending.length, 0)
   } finally {
     await secondHost.close()
   }
 })
 
-test('rate limiting retracts superseded findings, keeps the still-current cycle and sends it exactly once on the real Host', async () => {
+test('rate limiting drops a seeded retired findings snapshot on the real Host while an active run.completed still leaves once', async () => {
   const bootNow = new Date().toISOString()
   const seeded = await seedFindingsBufferHome('findings-rate-limit-retract', {
     tokens: 0,
     bucketUpdatedAt: bootNow,
+    seedLegacyFindings: true,
+    legacyReason: 'rate-limit',
   })
   const fakeLark = await installFakeLarkCli('findings-rate-limit-retract')
   const secondHost = await openRealHost({
@@ -2679,81 +2678,64 @@ test('rate limiting retracts superseded findings, keeps the still-current cycle 
     assert.ok(observer)
     assert.ok(policy)
 
-    // The token bucket starts empty: the boot observation folds the findings
-    // interrupt into the rate-limit pending buffer instead of sending it.
+    // The token bucket starts empty, but the boot observation first discards
+    // the retired rate-limit findings snapshot. No findings digest is queued.
     let state = await seeded.readNotifications()
-    assert.equal(state.pending.length, 1)
-    const held = state.pending[0]
-    assert.equal(held.eventKind, 'run.lifecycle')
-    assert.equal(held.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(held.reason, 'rate-limit')
-    const dueAt = Date.parse(held.dueAt)
+    assert.equal(state.pending.length, 0,
+      'the boot observation drops the retired rate-limit findings snapshot')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // Re-observing the same findings cycle keeps its pending snapshot.
+    // Re-observing the same findings cycle produces no event and no pending
+    // entry, and a newer findings cycle remains equally silent.
     const replay = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(replay.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-3'])
-    state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
-      ['run-lifecycle:review:findings:cycle-3', 'rate-limit'],
-    ], 'the still-current findings cycle is not retracted by its own replay')
-
-    // A newer findings cycle supersedes the buffered cycle 3 snapshot.
+    assert.deepEqual(replay.events, [])
     await seeded.writeReview(4, 'findings')
     const next = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(next.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
+    assert.deepEqual(next.events, [], 'a newer findings cycle is not an active notification')
     state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason]), [
-      ['run-lifecycle:review:findings:cycle-4', 'rate-limit'],
-    ], 'the rate-limit snapshot of the superseded cycle is retracted')
+    assert.equal(state.pending.length, 0, 'no retired findings cycle is buffered or resent')
     assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0)
 
-    // At the next window one token refills and the still-current cycle leaves
-    // exactly once in the digest; the retracted cycle 3 never appears.
-    const due = await policy.tick({ now: dueAt + 1000 })
-    assert.equal(due.digests.length, 1)
-    assert.equal(due.sent.length, 0)
-    let invocations = await readLarkInvocationLog(fakeLark.logPath)
-    assert.equal(invocations.length, 1)
-    const digestPayload = JSON.parse(invocations[0].stdin)
-    assert.equal(digestPayload.zh_cn.title, 'Progress summary')
-    const digestText = digestPayload.zh_cn.content[0][0].text
-    assert.match(digestText, /^\*\*Worth noting\*\*$/mu)
-    assert.match(digestText, /^### The overall review still has issues to address · requirement `demo`$/mu)
-    assert.match(digestText, /^  - \*\*What happened:\*\* The overall review \(cycle 4\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
-    assert.match(digestText, /^Nothing is needed from you right now\.$/mu)
-    assert.doesNotMatch(digestText, /cycle 3/u, 'the retracted rate-limit findings snapshot is never sent')
-    assert.doesNotMatch(digestText, /\[Superagent|`findings`|review-findings|overall review \(cycle 4\) for this feature recorded findings/u)
-
-    const later = await policy.tick({ now: dueAt + 2 * 60_000 })
-    assert.equal(later.sent.length + later.digests.length, 0)
-    invocations = await readLarkInvocationLog(fakeLark.logPath)
-    assert.equal(invocations.length, 1, 'the current findings cycle is sent only once')
-
-    const replayAfter = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(replayAfter.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-4'])
-    assert.deepEqual(replayAfter.results.map(result => result.outcome), ['suppressed'])
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
-
-    // A fresh findings cycle buffered under the still-empty bucket is retracted
-    // when a pass with written delivery text produces run.completed.
-    await seeded.writeReview(5, 'findings')
-    const buffered = await observer.observe(seeded.workspace, FEATURE)
-    assert.deepEqual(buffered.events.map(event => event.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
-    state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
-      ['run.lifecycle', 'run-lifecycle:review:findings:cycle-5', 'rate-limit'],
-    ])
+    // A written delivery summary plus a pass produces the active delivery
+    // completion. Under rate limiting it waits with its own due time rather
+    // than being folded into a findings digest.
     await seeded.writeSummary()
     await seeded.writeReview(6, 'pass')
     const completed = await observer.observe(seeded.workspace, FEATURE)
     assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
     state = await seeded.readNotifications()
-    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.stateVersion]), [
-      ['run.completed', 'completed:review-6'],
-    ], 'the run.completed observation retracts the stale rate-limit findings snapshot')
-    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1,
-      'no superseded findings snapshot reaches lark-cli under rate limiting')
+    assert.equal(state.pending.length, 1)
+    const held = state.pending[0]
+    assert.equal(held.eventKind, 'run.completed')
+    assert.equal(held.stateVersion, 'completed:review-6')
+    assert.equal(held.reason, 'rate-limit')
+    const dueAt = Date.parse(held.dueAt)
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0,
+      'the active delivery waits for its rate-limit window and no findings message goes out')
+
+    const due = await policy.tick({ now: dueAt + 1000 })
+    assert.equal(due.sent.length, 1, 'the active delivery leaves as its own message once the window is due')
+    assert.equal(due.digests.length, 0, 'no retired findings snapshot is folded into a digest')
+    let invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1)
+    const payload = JSON.parse(invocations[0].stdin)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
+      'the delivery is a display card, not a findings digest post')
+    assert.equal(payload.schema, '2.0')
+    assert.equal(payload.header.title.content, DELIVERY_TITLE)
+    assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 4|findings/iu,
+      'no retired findings snapshot or newer findings cycle reaches lark-cli')
+
+    const later = await policy.tick({ now: dueAt + 2 * 60_000 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    invocations = await readLarkInvocationLog(fakeLark.logPath)
+    assert.equal(invocations.length, 1, 'the active delivery is sent only once')
+
+    const replayAfter = await observer.observe(seeded.workspace, FEATURE)
+    assert.deepEqual(replayAfter.events.map(event => event.kind), ['run.completed'])
+    assert.deepEqual(replayAfter.results.map(result => result.outcome), ['suppressed'])
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 1)
+    assert.equal((await seeded.readNotifications()).pending.length, 0)
   } finally {
     await secondHost.close()
   }

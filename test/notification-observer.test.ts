@@ -355,7 +355,7 @@ async function harness(): Promise<Harness> {
   return h
 }
 
-test('buildObservation assembles tickets, run, review and the orchestrator failure record', async () => {
+test('buildObservation assembles tickets, run, review and the orchestrator failure record, and the failure notifies nothing', async () => {
   const h = await harness()
   try {
     h.tickets = [ticketView({
@@ -401,9 +401,8 @@ test('buildObservation assembles tickets, run, review and the orchestrator failu
       orchestrator: 'orch-1',
     })
 
-    const kinds = detectNotificationEvents(observation).map(event => event.kind).sort()
-    assert.deepEqual(kinds, ['run.orchestrator-failed'],
-      'a blocked ticket and a verification streak are Domain-Lead-owned; only the orchestrator failure notifies')
+    assert.deepEqual(detectNotificationEvents(observation), [],
+      'a blocked ticket, a verification streak and an orchestrator failure are all silent now')
   } finally {
     await h.close()
   }
@@ -692,7 +691,7 @@ test('an observer-built blocked ticket produces no notification', async () => {
   }
 })
 
-test('an observer-built failed Worker report produces only the run-stop milestone, not a ticket alarm', async () => {
+test('an observer-built failed Worker report produces no notification and only leaves workbench progress', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -711,22 +710,16 @@ test('an observer-built failed Worker report produces only the run-stop mileston
       executionEntries: [{ execution: 4, status: 'failed', summary: 'Invalid structured Report: Worker stopped with reason aborted.' }],
     })]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
-      'a failed Worker report is the Domain Lead retry decision; only the run stop is a key milestone')
-    assert.equal(observed.events[0].lifecycle?.phase, 'stopped')
-    assert.equal(observed.events[0].lifecycle?.stopReason, 'no-progressable-work')
-    assert.deepEqual(observed.events[0].tickets, [])
-    assert.equal(observed.results[0].outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /What happened:/u)
-    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/51/u,
-      'no ticket id leaks into the milestone')
+    assert.deepEqual(observed.events, [], 'a failed Worker report and the run stop are both Domain-Lead-owned progress')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('an observer observation of 44 blocked plus 51 failed sends one run-stop milestone, not ticket alarms', async () => {
+test('an observer observation of 44 blocked plus 51 failed sends nothing at all', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -753,11 +746,10 @@ test('an observer observation of 44 blocked plus 51 failed sends one run-stop mi
       }),
     ]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(observed.events.length, 1, 'one interrupt for the run, never one per ticket')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1, 'the host stays silent about the Domain-Lead-owned tickets themselves')
-    assert.doesNotMatch(h.sent[0].text, /model-distillation-v2\/44|model-distillation-v2\/51/u)
+    assert.deepEqual(observed.events, [], 'Domain-Lead-owned tickets and the run stop never become a notification')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
@@ -859,7 +851,7 @@ test('a batch advance re-observes the passed feature and emits no batch notifica
   }
 })
 
-test('review findings send one immediate button-less interrupt and drafts still produce nothing', async () => {
+test('review findings and drafts produce no notification, no card and no pending snapshot', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -881,71 +873,15 @@ test('review findings send one immediate button-less interrupt and drafts still 
     })
 
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'],
-      'the findings conclusion and the run reaching needs-decision are one interrupt, not two')
-    assert.equal(observed.events[0].lifecycle?.phase, 'findings')
-    assert.equal(observed.events[0].lifecycle?.cycle, 3)
-    assert.equal(observed.events[0].stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(observed.events[0].tickets, [])
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    const message = h.sent[0]!
-    assert.match(message.text, /^## The overall review still has issues to address$/mu,
-      'an event-first human title, never the raw findings token')
-    assert.match(message.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
-    assert.match(message.text, /The Domain Lead is looking into these review issues first/u)
-    assert.match(message.text, /separate decision card with the context will follow/u)
-    assert.doesNotMatch(message.text, /\[Superagent|`review-findings`|`findings`/u,
-      'no old prefix and no raw findings token appears in the human post')
-    assert.equal(message.text.includes('"tag"'), false, 'the text fallback is plain Markdown, never card JSON')
-    assert.equal(message.text.includes('"behaviors"'), false, 'no button callbacks')
-
-    const card = message.card as {
-      schema?: string
-      config?: Record<string, unknown>
-      header?: { template?: string; title?: { tag?: string; content?: string } }
-      body?: {
-        padding?: string
-        elements?: Array<{
-          tag?: string
-          content?: string
-          expanded?: boolean
-          elements?: Array<{ tag?: string; content?: string }>
-        }>
-      }
-    } | undefined
-    assert.notEqual(card, undefined, 'the findings interrupt travels as a button-less display card')
-    assert.equal(card?.schema, '2.0', 'the findings display card is Card 2.0')
-    assert.deepEqual(card?.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(card?.header?.template, 'orange', 'interrupt cards use the reminder colour')
-    assert.deepEqual(card?.header?.title, {
-      tag: 'plain_text',
-      content: 'The overall review still has issues to address',
-    }, 'the card header uses the new human-readable findings title')
-    const elements = card?.body?.elements ?? []
-    const main = elements[0]
-    assert.equal(main?.tag, 'markdown')
-    assert.equal(main?.content, [
-      '**What happened:** The overall review (cycle 3) found issues that still need to be addressed, so this work cannot be delivered yet.',
-      '**Next:** The Domain Lead is looking into these review issues first (editing or adding tickets, or arranging the rework); if your decision is needed, a separate decision card with the context will follow.',
-      '**Do you need to do anything:** Nothing is needed from you right now; if your decision is needed, a separate decision card with the context will follow.',
-    ].join('\n'), 'the card body is the new human-readable What happened / Next / Do you need to do anything structure')
-    assert.doesNotMatch(main?.content ?? '', /overall review findings|recorded findings|`review-findings`|`findings`/u,
-      'the old wording and raw findings token never reach the card body')
-    const panel = elements[1]
-    assert.equal(panel?.tag, 'collapsible_panel', 'raw facts live only in the technical-details panel')
-    assert.equal(panel?.expanded, false, 'the technical details stay collapsed by default')
-    assert.match(JSON.stringify(panel), /Requirement identifier: `demo`/u)
-    const serialized = JSON.stringify(card)
-    for (const forbidden of ['"tag":"button"', '"type":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"value"']) {
-      assert.equal(serialized.includes(forbidden), false,
-        `the findings display card carries no button, action or action value: ${forbidden}`)
-    }
-    assert.equal((await h.store.read()).pending.length, 0, 'an interrupt never enters the coalescing window')
+    assert.deepEqual(observed.events, [], 'findings stay on the workbench; neither the review nor the run stop notifies')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0, 'no button-less interrupt card is sent any more')
+    assert.equal((await h.store.read()).pending.length, 0, 'and nothing enters the coalescing window')
 
     const ticked = await h.tick(NOW + 10 * MINUTE)
     assert.equal(ticked.sent.length, 0)
-    assert.equal(h.sent.length, 1)
+    assert.equal(ticked.digests.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
@@ -979,7 +915,7 @@ test('an escalated decision request now waits for the morning digest during quie
   }
 })
 
-test('findings notify once per review cycle even without a run; restarts are silent, a new cycle notifies again and a pass is silent', async () => {
+test('review findings never notify on any cycle, restart, run state or pass', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -988,74 +924,35 @@ test('findings notify once per review cycle even without a run; restarts are sil
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'draft' }),
     ]
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-    // No run record at all: the review conclusion itself is the authority.
     h.runs = {}
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(first.events[0]!.tickets, [])
-    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## The overall review still has issues to address$/mu)
-    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
+    for (const verdict of ['findings', 'findings', 'pass'] as const) {
+      h.reviews[reviewKey] = reviewRecord(h.workspace, {
+        verdict,
+        cycle: verdict === 'pass' ? 6 : 3,
+        reviewedTaskIds: ['01-first'],
+      })
+      const observed = await h.restart().observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `${verdict}: a review conclusion never becomes a push notification`)
+      assert.deepEqual(observed.results, [])
+    }
+    assert.equal(h.sent.length, 0)
     assert.equal((await h.store.read()).pending.length, 0)
 
-    // Repeated observations and a Host restart re-derive the same version and
-    // never send the same findings cycle again.
-    const repeated = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(repeated.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).pending.length, 0)
-
-    // A new recorded findings cycle is a new interrupt.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 5,
-      reviewedTaskIds: ['01-first'],
-    })
-    const nextCycle = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(nextCycle.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(nextCycle.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-5')
-    assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /^\*\*What happened:\*\* The overall review \(cycle 5\) found issues that still need to be addressed/mu)
-
-    // A pass supersedes the findings conclusion: no findings interrupt, and
-    // with unfinished tickets there is no delivery either.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'pass',
-      cycle: 6,
-      reviewedTaskIds: ['01-first'],
-    })
-    const passed = await h.restart().observe(h.workspace, FEATURE)
-    assert.deepEqual(passed.events, [], 'a pass never emits a findings interrupt')
-    assert.deepEqual(passed.results, [])
-    assert.equal(h.sent.length, 2)
-
-    // Finalising the draft cannot resurrect a findings notification or queue one.
     h.tickets = [
       ticketView({ id: '01-first', execution: 'done' }),
       ticketView({ id: '02-draft', title: 'Draft follow-up', execution: 'pending' }),
     ]
     const after = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(after.events, [])
-    assert.equal((await h.store.read()).pending.length, 0)
     const due = await h.tick(NOW + 10 * MINUTE)
     assert.equal(due.sent.length, 0)
-    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('observer keeps the current findings cycle buffered in quiet hours, retracts a superseded cycle and sends the current one once at dawn', async () => {
+test('findings stay silent during quiet hours and leave nothing buffered for dawn', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1068,73 +965,34 @@ test('observer keeps the current findings cycle buffered in quiet hours, retract
     ]
     h.runs = {}
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      findings: ['the follow-up is still a draft'],
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(first.events[0]!.lifecycle?.phase, 'findings')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'])
-    assert.equal(h.sent.length, 0, 'quiet hours buffer the findings interrupt')
-    assert.equal((await h.store.read()).pending[0]!.reason, 'quiet-hours')
-    assert.deepEqual(h.retracts.at(-1), {
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [],
-      keepFindings: ['run-lifecycle:review:findings:cycle-3'],
-    }, 'the current findings cycle is in the keep set')
-
-    // Replaying the same observation and cycle keeps the pending snapshot.
-    const replay = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(replay.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    const kept = (await h.store.read()).pending
-    assert.equal(kept.length, 1)
-    assert.equal(kept[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(kept[0]!.reason, 'quiet-hours')
-
-    // A newer findings cycle supersedes the buffered snapshot of cycle 3.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 4,
-      reviewedTaskIds: ['01-first'],
-    })
-    const next = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(next.events[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-4')
-    assert.deepEqual(h.retracts.at(-1)?.keepFindings, ['run-lifecycle:review:findings:cycle-4'])
-    const superseded = (await h.store.read()).pending
-    assert.deepEqual(superseded.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-4'],
-      'only the current findings cycle remains buffered')
-    assert.equal(h.sent.length, 0, 'nothing leaves during quiet hours')
-
+    for (const cycle of [3, 4]) {
+      h.reviews[reviewKey] = reviewRecord(h.workspace, {
+        verdict: 'findings',
+        findings: ['the follow-up is still a draft'],
+        cycle,
+        reviewedTaskIds: ['01-first'],
+      })
+      const observed = await h.observer.observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `cycle ${cycle}: findings never become an event, day or night`)
+      assert.deepEqual(observed.results, [])
+      assert.equal(h.sent.length, 0, 'quiet hours have nothing to buffer for findings')
+      assert.deepEqual((await h.store.read()).pending, [])
+      assert.deepEqual(h.retracts.at(-1), {
+        workspace: h.workspace,
+        feature: FEATURE,
+        keep: [],
+        keepFindings: [],
+      }, 'no findings version is kept any more')
+    }
     const dawn = await h.tick(morning)
-    assert.equal(dawn.digests.length, 1, 'the still-current findings cycle leaves in the morning digest')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## Progress summary$/mu, 'the dawn digest is a human-readable summary')
-    assert.match(h.sent[0]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
-    assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the superseded findings snapshot is never sent')
-    assert.doesNotMatch(h.sent[0]!.text, /folded|more event\(s\)|\[Superagent/u,
-      'the digest no longer explains folding or internal counts')
-    assert.match(h.sent[0]!.text, /^Nothing is needed from you right now\.$/mu,
-      'a pure-noting digest says once that no action is needed')
-    assert.deepEqual((await h.store.read()).pending, [])
-
-    // The same cycle replayed after the digest is already sent stays silent.
-    const afterDawn = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(afterDawn.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1)
-    const later = await h.tick(morning + 60 * MINUTE)
-    assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1, 'the current findings cycle is sent exactly once')
+    assert.equal(dawn.sent.length + dawn.digests.length, 0, 'the morning digest carries no findings notice')
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('observer retracts buffered findings snapshots after a pass and after a run.completed delivery', async () => {
+test('old findings snapshots are retracted while a later delivery still queues and sends as run.completed', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1143,55 +1001,50 @@ test('observer retracts buffered findings snapshots after a pass and after a run
     const reviewKey = finalReviewStateKey(h.workspace, FEATURE)
     h.tickets = [ticketView({ id: '01-first', execution: 'done' })]
     h.runs = {}
-    // No delivery text yet: a pass alone produces no run.completed delivery.
-    await writeFile(h.deliverySummaries.path(), JSON.stringify({ version: 1, summaries: {} }), 'utf8')
-
-    // Night: cycle 3 findings are buffered.
     h.setNow(night)
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'findings',
-      cycle: 3,
-      reviewedTaskIds: ['01-first'],
-    })
-    await h.observer.observe(h.workspace, FEATURE)
-    let pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]!.stateVersion, 'run-lifecycle:review:findings:cycle-3')
-    assert.equal(pending[0]!.reason, 'quiet-hours')
 
-    // A pass without a delivery summary produces no event at all; the old
-    // findings snapshot is retracted and the morning tick sends nothing.
-    h.reviews[reviewKey] = reviewRecord(h.workspace, {
-      verdict: 'pass',
-      cycle: 4,
-      reviewedTaskIds: ['01-first'],
-    })
-    const passed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(passed.events, [], 'a pass without delivery text emits no event')
-    assert.deepEqual(h.retracts.at(-1), {
+    // An older Host could have queued a findings interrupt. It is not a keep
+    // candidate any more, so an observation with no findings drops it.
+    const legacyEvent = {
+      kind: 'run.lifecycle' as const,
       workspace: h.workspace,
       feature: FEATURE,
-      keep: [],
-      keepFindings: [],
-    }, 'the pass leaves no current findings version to keep')
-    pending = (await h.store.read()).pending
-    assert.equal(pending.length, 0, 'the buffered findings snapshot is retracted by the pass observation')
-    const quietDawn = await h.tick(morning)
-    assert.equal(quietDawn.sent.length + quietDawn.digests.length, 0)
-    assert.equal(h.sent.length, 0)
-
-    // A fresh findings cycle is buffered again; the later pass with written
-    // delivery text produces run.completed and retracts that stale snapshot on
-    // the same observation.
-    h.setNow(night)
+      stateVersion: 'run-lifecycle:review:findings:cycle-3',
+      itemKey: 'run-lifecycle:review:findings:cycle-3',
+      tickets: [],
+      lifecycle: { phase: 'findings' as const, cycle: 3 },
+    }
+    await h.store.run((state) => {
+      state.pending.push({
+        chatId: CHAT,
+        threadId: THREAD,
+        workspace: h.workspace,
+        feature: FEATURE,
+        eventKind: 'run.lifecycle',
+        stateVersion: legacyEvent.stateVersion,
+        createdAt: new Date(night).toISOString(),
+        dueAt: new Date(morning).toISOString(),
+        event: legacyEvent,
+        reason: 'quiet-hours',
+      })
+    })
     h.reviews[reviewKey] = reviewRecord(h.workspace, {
       verdict: 'findings',
       cycle: 5,
       reviewedTaskIds: ['01-first'],
     })
-    await h.observer.observe(h.workspace, FEATURE)
-    pending = (await h.store.read()).pending
-    assert.deepEqual(pending.map(entry => entry.stateVersion), ['run-lifecycle:review:findings:cycle-5'])
+    const findings = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(findings.events, [], 'a findings review produces no event any more')
+    assert.deepEqual(h.retracts.at(-1), {
+      workspace: h.workspace,
+      feature: FEATURE,
+      keep: [],
+      keepFindings: [],
+    }, 'no findings snapshot is kept')
+    assert.deepEqual((await h.store.read()).pending, [], 'the old findings snapshot is removed from the queue')
+
+    // The later pass with written delivery text still produces run.completed
+    // and queues it for the morning as its own delivery message.
     await h.deliverySummaries.upsert({
       workspace: h.workspace,
       feature: FEATURE,
@@ -1207,16 +1060,10 @@ test('observer retracts buffered findings snapshots after a pass and after a run
     })
     const completed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(completed.events.map(event => event.kind), ['run.completed'])
-    assert.deepEqual(h.retracts.at(-1), {
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [],
-      keepFindings: [],
-    })
-    pending = (await h.store.read()).pending
+    let pending = (await h.store.read()).pending
     assert.deepEqual(pending.map(entry => [entry.eventKind, entry.stateVersion, entry.reason]), [
       ['run.completed', 'completed:review-6', 'quiet-hours'],
-    ], 'only the current delivery waits; the old findings snapshot is gone')
+    ], 'the delivery waits untouched and no findings snapshot remains')
     assert.equal(h.sent.length, 0)
 
     const dawn = await h.tick(morning)
@@ -1224,8 +1071,7 @@ test('observer retracts buffered findings snapshots after a pass and after a run
     assert.equal(dawn.digests.length, 0)
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0]!.text, /交付完成/u)
-    assert.doesNotMatch(h.sent[0]!.text, /overall review findings|recorded findings/u,
-      'the superseded findings snapshot is never sent')
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
@@ -1562,7 +1408,7 @@ test('an authorization request waits for the morning digest during quiet hours a
 
 // --- feishu-human-loop/01: run lifecycle through the real observer/policy/sender ---
 
-test('a run start is one windowed milestone; waiting states, repeats and a Host restart never resend it', async () => {
+test('run starts, waiting states, repeats and restarts never produce or queue a notification', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1572,67 +1418,29 @@ test('a run start is one windowed milestone; waiting states, repeats and a Host 
     const startsAt = '2026-12-21T11:00:00.000Z'
     h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
 
-    const first = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(first.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(first.events[0]!.lifecycle?.phase, 'started')
-    assert.equal(first.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.deepEqual(first.events[0]!.tickets, [])
-    assert.deepEqual(first.results.map(result => result.outcome), ['buffered'],
-      'the start notice is pure progress on the coalescing-window path')
-    assert.equal(h.sent.length, 0)
-    let pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]!.reason, 'coalesce-window')
-    assert.equal(pending[0]!.eventKind, 'run.lifecycle')
-    assert.equal(pending[0]!.dueAt, new Date(NOW + 10 * MINUTE).toISOString())
-
-    const repeated = await h.observer.observe(h.workspace, FEATURE)
-    assert.equal(repeated.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal(h.sent.length, 0)
-    assert.equal((await h.store.read()).pending.length, 1, 'a repeated observation adds no second start')
-
-    const restartedWhileRunning = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(restartedWhileRunning.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal((await h.store.read()).pending.length, 1, 'a Host restart while running adds no second start')
-    assert.equal(h.sent.length, 0)
-
-    for (const status of ['waiting-integration', 'waiting-review'] as const) {
-      h.runs[key] = runRecord(h.workspace, { status, grantId: 'grant-run-1', startedAt: startsAt })
-      const waiting = await h.observer.observe(h.workspace, FEATURE)
-      assert.deepEqual(waiting.events, [], `${status} is not a milestone`)
-      assert.deepEqual(waiting.results, [])
-      assert.equal(h.sent.length, 0)
-      assert.equal((await h.store.read()).pending.length, 1, 'the start stays buffered across wait transitions')
+    const runs: Array<Partial<WorkspaceRunRecord>> = [
+      { status: 'running', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'waiting-integration', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'waiting-review', grantId: 'grant-run-1', startedAt: startsAt },
+      { status: 'running', grantId: 'grant-run-1', startedAt: startsAt },
+    ]
+    for (const run of runs) {
+      h.runs[key] = runRecord(h.workspace, run)
+      const observed = await h.restart().observe(h.workspace, FEATURE)
+      assert.deepEqual(observed.events, [], `${run.status} is progress on the workbench, never an event`)
+      assert.deepEqual(observed.results, [])
     }
-
-    // Returning from waiting to running with the same run identity is the same
-    // start state version, not a second start.
-    h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-1', startedAt: startsAt })
-    const resumed = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(resumed.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-1:started')
-    assert.equal((await h.store.read()).pending.length, 1)
     assert.equal(h.sent.length, 0)
-
-    const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## Work has started on a new request$/mu,
-      'the windowed start is a human-readable progress post, never a raw run status')
-    assert.match(h.sent[0]!.text, /^\*\*Now:\*\* The Domain Lead has started this work and will keep it moving\.$/mu)
-    assert.match(h.sent[0]!.text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
-    assert.doesNotMatch(h.sent[0]!.text, /\[Superagent|run started|What happened:|Domain Lead is handling it/u,
-      'the start uses the Now / What you need to do / Next progress labels')
     assert.deepEqual((await h.store.read()).pending, [])
-
-    const replayAfterSend = await h.restart().observe(h.workspace, FEATURE)
-    assert.deepEqual(replayAfterSend.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the delivered start version is never sent again')
+    const ticked = await h.tick(NOW + 10 * MINUTE)
+    assert.equal(ticked.sent.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('a stopped run sends its interrupt at once while the buffered start of the same run still leaves once', async () => {
+test('a run that starts and then stops for the Domain Lead sends and buffers nothing', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1640,7 +1448,8 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
     h.tickets = [ticketView({ execution: 'failed' })]
     const key = workspaceRunStateKey(h.workspace, FEATURE)
     h.runs[key] = runRecord(h.workspace, { status: 'running', grantId: 'grant-run-2' })
-    await h.observer.observe(h.workspace, FEATURE)
+    const started = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(started.events, [])
     assert.equal(h.sent.length, 0)
 
     h.runs[key] = runRecord(h.workspace, {
@@ -1650,35 +1459,19 @@ test('a stopped run sends its interrupt at once while the buffered start of the 
       stopMessage: 'ticket 01 failed and needs the Domain Lead',
     })
     const stopped = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(stopped.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(stopped.events[0]!.lifecycle?.phase, 'stopped')
-    assert.equal(stopped.events[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:stopped')
-    assert.deepEqual(stopped.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## This work has paused for now$/mu,
-      'an event-first human title, never a raw run status')
-    assert.match(h.sent[0]!.text,
-      /^\*\*What happened:\*\* There is no work that can move forward right now; it is waiting for other work to finish or for a free slot\.$/mu,
-      'the known stop reason maps to a normal sentence')
-    assert.match(h.sent[0]!.text, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
-    assert.match(h.sent[0]!.text, /separate decision card with the context will follow/u)
-    assert.doesNotMatch(h.sent[0]!.text,
-      /\[Superagent|no-progressable-work|ticket 01 failed and needs the Domain Lead|`stopped`/u,
-      'the raw stop reason, raw Worker detail and state token stay out of the human post')
-    const pendingAfterStop = (await h.store.read()).pending
-    assert.equal(pendingAfterStop.length, 1, 'the earlier start remains buffered and is not overwritten')
-    assert.equal(pendingAfterStop[0]!.stateVersion, 'run-lifecycle:grant:grant-run-2:started')
-
+    assert.deepEqual(stopped.events, [], 'a stop is progress the Domain Lead owns, never a push notification')
+    assert.deepEqual(stopped.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [], 'neither the start nor the stop is buffered')
     const due = await h.tick(NOW + 10 * MINUTE)
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 2, 'both the start and the stop are delivered, each once')
-    assert.equal(h.sent.some(message => /Work has started on a new request/u.test(message.text)), true)
+    assert.equal(due.sent.length + due.digests.length, 0)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('needs-decision is an immediate run interrupt and legacy startedAt-only records still dedupe by identity', async () => {
+test('a needs-decision run record and legacy startedAt-only records neither notify nor alarm', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1692,29 +1485,14 @@ test('needs-decision is an immediate run interrupt and legacy startedAt-only rec
     })
     delete h.runs[key]!.grantId
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.lifecycle'])
-    assert.equal(observed.events[0]!.lifecycle?.phase, 'needs-decision')
-    assert.equal(observed.events[0]!.stateVersion,
-      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision',
-      'a legacy record without grantId falls back to startedAt')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## Something needs your decision$/mu,
-      'an event-first human title, never a raw run status')
-    assert.match(h.sent[0]!.text,
-      /^\*\*What happened:\*\* This work stopped partway through; the exact cause is still being checked\.$/mu,
-      'the unknown stop reason uses a readable fallback that never echoes the raw token')
-    assert.match(h.sent[0]!.text, /^\*\*Do you need to do anything:\*\* Yes, your decision is needed/mu)
-    assert.doesNotMatch(h.sent[0]!.text,
-      /\[Superagent|ticket-needs-decision|the Worker needs the Domain Lead to answer|`needs-decision`/u,
-      'the raw stop reason, raw Worker detail and state token stay out of the human post')
-    assert.equal((await h.store.read()).pending.length, 0)
+    assert.deepEqual(observed.events, [], 'a ticket state or run stop alone never asks a person; only a written decision does')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [])
 
     const replay = await h.restart().observe(h.workspace, FEATURE)
-    assert.equal(replay.events[0]!.stateVersion,
-      'run-lifecycle:started:2026-12-21T11:00:00.000Z:needs-decision')
-    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
-    assert.equal(h.sent.length, 1, 'the legacy-run milestone is not sent twice after a restart')
+    assert.deepEqual(replay.events, [])
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
@@ -1747,7 +1525,7 @@ test('a legacy run record with no identity is observed safely and produces no mi
   }
 })
 
-test('an open orchestrator failure already expressing the stop suppresses the generic lifecycle interrupt', async () => {
+test('an open orchestrator failure and the run stop it explains produce no notification', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -1768,18 +1546,14 @@ test('an open orchestrator failure already expressing the stop suppresses the ge
       grantId: 'grant-run-failed',
     }]
     const observed = await h.observer.observe(h.workspace, FEATURE)
-    assert.deepEqual(observed.events.map(event => event.kind), ['run.orchestrator-failed'],
-      'only the existing short alert is sent for the same terminal fact')
-    assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## The automated work did not complete$/mu,
-      'the orchestrator failure is a short human alert')
-    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu,
-      'the known failure kind maps to a normal sentence')
-    assert.match(h.sent[0]!.text, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
-    assert.doesNotMatch(h.sent[0]!.text,
-      /\[Superagent|`model-error`|the orchestrator crashed|run stopped/u,
-      'no raw failure token, raw Worker message or generic lifecycle interrupt appears')
+    assert.deepEqual(observed.events, [], 'orchestrator failures are handled by the owner on the workbench')
+    assert.deepEqual(observed.results, [])
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual((await h.store.read()).pending, [])
+
+    const replay = await h.restart().observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.events, [])
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }

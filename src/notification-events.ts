@@ -3,83 +3,41 @@
  *
  * The Host owns "when to tell a human"; the model never decides. This module
  * turns one observation of a feature's durable state into zero or more events
- * from exactly four kinds (`run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`, `run.lifecycle`). Everything the Domain Lead owns
- * is process noise and yields nothing (human-friendly-notifications/01):
+ * from exactly two active kinds (`run.needs-human` and `run.completed`):
  *
- * - `blocked` / `failed` tickets (a failed Worker report is the Domain Lead's
- *   retry decision, not a human decision),
- * - unfinalised `draft` tickets,
- * - a `dispatch-failed` run,
- * - a post-integration verification failure (including the second and later
- *   failures of one streak),
- * - a batch advancing (`batch.advanced`).
+ * - `run.needs-human` is produced only by a written decision request. There
+ *   are three sources, all of which carry a written title and four lines:
+ *   an escalated `needs-decision` / `authorization` / `conversation` human
+ *   decision request (`src/human-decisions.ts`), and an open `major` repair
+ *   request with the Portfolio Controller's written text
+ *   (`src/repair-requests.ts`). A ticket execution state, a run record or a
+ *   process event never synthesizes one.
+ * - `run.completed` is produced only by a delivery completion. It is detected
+ *   only when the overall review passed, every counted ticket is done, and the
+ *   Domain Lead has written a durable delivery title + summary
+ *   (`src/delivery-notes.ts`). Without that record detection produces no event
+ *   at all.
  *
- * `needs-decision` is a human event only after the Domain Lead explicitly
- * escalates (human-friendly-notifications/02): a Worker reporting
- * `needs-decision` is the Domain Lead's cue to answer it itself, and the ticket
- * state alone never notifies. The Domain Lead escalates by writing a durable
- * human decision request (`src/human-decisions.ts`) with a human-readable title
- * and exactly four lines; the observation carries the feature's open requests
- * and each one becomes its own `run.needs-human` event. A request whose ticket
- * has left `needs-decision` produces nothing.
- *
- * The second escalation source is the derived `authorization` need-you row
- * (human-friendly-notifications/05): the observer resolves it with the same
- * predicates as the row (the feature needs a run, carries a spec, and no
- * effective authorization covers it), and the system writes the four lines
- * from that scope. Those requests are gated by that authorization fact instead
- * of by a ticket; once an authorization covers the feature, the person
- * revoked it, or the feature needs no run, the same record produces no event.
- *
- * An open `major` repair request that carries the Portfolio Controller's
- * written title and four lines is a third escalation source
- * (human-friendly-notifications/06). It produces its own `run.needs-human`
- * event with the same written shape, versioned by the request id and the
- * written block's `version`; a routine request, a settled request and a major
- * request without a complete written block produce nothing, and the technical
- * fields (`phenomenon` / `evidence`) are never rendered.
- *
- * A new overall-review `findings` conclusion is an interrupt notice on the
- * same `run.lifecycle` kind (feishu-human-loop/02), never a new event kind and
- * never a `run.needs-human` card. It is its own lifecycle phase, `findings`,
- * whose stable dedupe identity is the recorded review cycle:
- * `run-lifecycle:review:findings:cycle-<cycle>`. The latest recorded review is
- * the only authority: a `pass` (delivered by `run.completed`) or a findings
- * record superseded by a newer pass never produces a findings event, and a
- * repeated observation or Host restart re-derives the same version so the
- * existing `needsSend`/`markSent` dedupe keeps it silent while a newer findings
- * cycle notifies once more. One observation produces at most one interrupt:
- * when the run stopped because of those same findings
- * (`needs-decision` / `review-findings`), the findings notice is the one
- * message and the generic stop milestone is not added; when the run stopped
- * for another reason the single interrupt carries that stop fact alongside
- * the findings conclusion and keeps a version per `(findings cycle, run stop)`
- * so every other stop covered by 01 still notifies. An open
- * `run.orchestrator-failed` record already expresses the interrupt and keeps
- * its short alert as the only message, exactly as it suppresses the generic
- * terminal milestone; a `run.completed` delivery stays the only terminal
- * message of a pass.
- *
- * `run.completed` is a delivery result, not a progress report
- * (human-friendly-notifications/04). It is detected only when the overall
- * review passed, every counted ticket is done, and the Domain Lead has written
- * a durable delivery title + summary (`src/delivery-notes.ts`). Without that
- * record detection produces no event at all, so the Host can never fall back
- * to a feature directory name, a ticket id or an automatic summary. The event
- * carries only the two written values; the renderer turns them into three
- * lines. `run.orchestrator-failed` (the five durable orchestrator-failure
- * kinds) stays a short system-level alert.
+ * Everything else is progress or Domain-Lead-owned work and is silent here.
+ * In particular `run.lifecycle` (every phase, including overall-review
+ * `findings`), `run.orchestrator-failed` and ticket-shaped `run.needs-human`
+ * notifications are no longer produced (notification-experience/01). Their
+ * event shapes, rendering and card callbacks stay in the codebase for old
+ * queued snapshots and historical cards, but detection never emits them; a
+ * run starting, pausing, stopping, needing a decision, recording findings or
+ * failing in the orchestrator is looked up on the workbench instead of being
+ * pushed. A pass review superseded by nothing still only becomes the
+ * `run.completed` delivery; findings never notify.
  *
  * Detection is a pure function of the state the Host already keeps (Task
- * tickets, the run record, the recorded overall review and the explicit
- * orchestrator-failure row). The run record is part of the observation for
- * later tickets but no current trigger reads it. Detection is deliberately
- * re-entrant: a Host restart that re-observes the same state again produces
- * the same event with the same `stateVersion`, and the `needsSend`/`markSent`
- * dedupe then suppresses the second send. The version is derived from durable
- * state (a request id plus its explicit version), never from a clock, so it
- * survives a restart.
+ * tickets, the recorded overall review, the explicit human decision requests,
+ * the open major repair requests and the written delivery summary). The run
+ * record is part of the observation for rendering facts but no current trigger
+ * reads it. Detection is deliberately re-entrant: a Host restart that
+ * re-observes the same state again produces the same event with the same
+ * `stateVersion`, and the `needsSend`/`markSent` dedupe then suppresses the
+ * second send. The version is derived from durable state (a request id plus
+ * its explicit version), never from a clock, so it survives a restart.
  *
  * A feature may also carry one optional, Domain-Lead-maintained human-readable
  * display title in the header of `.scratch/<feature>/spec.md`
@@ -107,9 +65,10 @@ import type { OrchestratorFailureKind } from './orchestrator.js'
 /**
  * One Task ticket's notification-relevant state.
  *
- * Only `needs-decision` tickets trigger a human notification; the other fields
- * are carried so the nearest-human template and the interactive card can name
- * the ticket, its state and the question the Domain Lead recorded.
+ * Tickets are still observed and carried for delivery completion counting and
+ * for historical template/card rendering, but no ticket execution state alone
+ * triggers a notification. Human notifications come only from the written
+ * decision request records or delivery notes.
  */
 export interface NotificationTicketState {
   /** Task ticket id, e.g. `02-event-detection-and-template-send`. */
@@ -423,12 +382,6 @@ export interface NotifyEventRunLifecycleFact {
   detail?: string
 }
 
-/** The recorded overall review a `findings` interrupt is derived from. */
-interface FindingsReviewFact {
-  verdict: 'findings'
-  cycle?: number
-}
-
 /** One detected notification event, ready for rendering and dedupe. */
 export interface NotifyEvent {
   /** One of the four sendable kinds. */
@@ -550,10 +503,11 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
 /**
  * Detect the notification events one observation justifies.
  *
- * The fixed evaluation order is `run.needs-human`, `run.completed`,
- * `run.orchestrator-failed`, `run.lifecycle`. An observation that matches no
- * trigger returns an empty array; process noise and every Domain-Lead-owned
- * state never synthesize an event.
+ * The fixed evaluation order is `run.needs-human`, `run.completed`. An
+ * observation that matches no trigger returns an empty array; process noise
+ * and every Domain-Lead-owned state never synthesize an event. The retired
+ * `run.lifecycle`, findings and `run.orchestrator-failed` notices are never
+ * produced.
  * @param observation - the feature state the Host just observed.
  * @returns the events to consider, possibly empty.
  */
@@ -589,12 +543,6 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   events.push(...detectNeedsHuman(normalized))
   const completed = detectCompleted(normalized)
   if (completed !== undefined) events.push(completed)
-  const orchestratorFailed = detectOrchestratorFailed(normalized)
-  if (orchestratorFailed !== undefined) events.push(orchestratorFailed)
-  events.push(...detectRunLifecycle(normalized, {
-    completedExpressed: completed !== undefined,
-    orchestratorFailureExpressed: orchestratorFailed !== undefined,
-  }))
   return events
 }
 
@@ -803,224 +751,6 @@ function detectCompleted(observation: NotificationObservation): NotifyEvent | un
     review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
     delivery: { title: delivery.title, summary: delivery.summary },
   }
-}
-
-/**
- * The suspended states a run moves through inside one started grant.
- * A `running` / `waiting-integration` / `waiting-review` round-trip is still
- * the same run and must never produce a second start notice.
- */
-const RUN_LIFECYCLE_WAITING_STATUSES: readonly string[] = ['waiting-integration', 'waiting-review']
-
-/**
- * Detect the key run milestone notifications (feishu-human-loop/01) and the
- * overall-review findings interrupt carried on the same kind
- * (feishu-human-loop/02).
- *
- * The run's state version is anchored to its stable identity, `grantId` first
- * and `startedAt` for legacy records that only have the latter. A record with
- * neither identity is ignored for run milestones: a legacy record without
- * enough fields must never crash detection or invent a run to notify about.
- * The waiting states produce nothing for the run itself, and a terminal
- * already expressed by `run.completed` or `run.orchestrator-failed` is left to
- * those notices instead of duplicating it with the generic end notice.
- *
- * A recorded findings verdict contributes the `findings` interrupt regardless
- * of the run record (the review conclusion is its own authoritative fact).
- * When a run milestone and the findings interrupt fall on the same observation
- * they still produce at most one interrupt: the findings notice absorbs the
- * same-fact `needs-decision` / `review-findings` stop, or carries another stop
- * reason in the same message under a version that also names that stop so a
- * later, different stop is never suppressed. Pure-progress milestones
- * (`started` / `completed`) are not interrupts and remain alongside it.
- */
-function detectRunLifecycle(
-  observation: NotificationObservation,
-  expressed: { completedExpressed: boolean; orchestratorFailureExpressed: boolean },
-): NotifyEvent[] {
-  const review = observation.review
-  // The latest recorded review is the only authority. A pass is delivery
-  // (`run.completed`), never findings, and no findings interrupt is added when
-  // a terminal already has its own notice.
-  const findings: FindingsReviewFact | undefined = review !== undefined
-    && review.verdict === 'findings'
-    && !expressed.completedExpressed
-    && !expressed.orchestratorFailureExpressed
-    ? review as FindingsReviewFact
-    : undefined
-  const findingsOnly = (): NotifyEvent[] => findings === undefined
-    ? []
-    : [findingsInterrupt(observation, findings)]
-
-  const run = observation.run
-  if (run === undefined) return findingsOnly()
-  const status = typeof run.status === 'string' ? run.status.trim() : ''
-  if (status === '') return findingsOnly()
-  const grantId = typeof run.grantId === 'string' ? run.grantId.trim() : ''
-  const startedAt = typeof run.startedAt === 'string' ? run.startedAt.trim() : ''
-  const identity = grantId !== ''
-    ? `grant:${grantId}`
-    : (startedAt !== '' ? `started:${startedAt}` : '')
-  const stopReason = typeof run.stopReason === 'string' ? run.stopReason.trim() : ''
-  const detail = typeof run.stopMessage === 'string' ? run.stopMessage.trim() : ''
-
-  if (status === 'running') {
-    // Pure progress is not an interrupt: a recovered run still announces its
-    // start while a new findings cycle (if any) keeps its own interrupt slot.
-    return identity === ''
-      ? findingsOnly()
-      : [...findingsOnly(), runMilestone(observation, identity, 'started', stopReason, detail)]
-  }
-  if (RUN_LIFECYCLE_WAITING_STATUSES.includes(status)) return findingsOnly()
-  if (status !== 'completed' && status !== 'stopped' && status !== 'needs-decision') return findingsOnly()
-
-  if (expressed.completedExpressed || expressed.orchestratorFailureExpressed) return findingsOnly()
-
-  if (findings !== undefined) {
-    if (status === 'completed') {
-      // A terminal progress milestone is not the interrupt: keep both facts.
-      return identity === ''
-        ? [findingsInterrupt(observation, findings)]
-        : [
-          findingsInterrupt(observation, findings),
-          runMilestone(observation, identity, 'completed', stopReason, detail),
-        ]
-    }
-    if (stopReason === 'review-findings') {
-      // The run stopped because of these very findings: one findings notice
-      // carries the fact instead of also sending the generic stop milestone.
-      return [findingsInterrupt(observation, findings)]
-    }
-    // The run stopped for another reason in the same observation: still only
-    // one interrupt message, which names the findings conclusion plus that
-    // stop fact. Its version also names the run stop, so the findings cycle
-    // alone never swallows another stop's coverage.
-    return [findingsInterrupt(observation, findings, identity === ''
-      ? { stopReason, detail }
-      : { stopIdentity: `${identity}:${status}`, stopReason, detail })]
-  }
-
-  if (identity === '') return []
-  return [runMilestone(observation, identity, status, stopReason, detail)]
-}
-
-/** One plain `run.lifecycle` milestone of a run, with its stop facts when any. */
-function runMilestone(
-  observation: NotificationObservation,
-  identity: string,
-  phase: RunLifecyclePhase,
-  stopReason: string,
-  detail: string,
-): NotifyEvent {
-  // Every run milestone is its own dedupe item: a start notice and a terminal
-  // notice of the same run must never overwrite each other's sent version
-  // when the buffered progress notice leaves after the immediate interrupt.
-  const version = `run-lifecycle:${identity}:${phase}`
-  return {
-    kind: 'run.lifecycle',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    ...displayTitleField(observation),
-    stateVersion: version,
-    itemKey: version,
-    tickets: [],
-    lifecycle: {
-      phase,
-      ...(stopReason === '' ? {} : { stopReason }),
-      ...(detail === '' ? {} : { detail }),
-    },
-  }
-}
-
-/**
- * The one interrupt for a recorded overall-review findings conclusion.
- *
- * Its stable identity is the review cycle, so repeating the observation, a
- * Host restart or re-reading the same record keeps the same version while a
- * new findings cycle gets a new one. When the same observation also stopped
- * the run for a different reason, that stop fact travels in the same event
- * and the version also names the run stop: one interrupt for this
- * observation, and no other stop of 01 is ever folded away or deduped under
- * the findings cycle alone.
- */
-function findingsInterrupt(
-  observation: NotificationObservation,
-  review: FindingsReviewFact,
-  stop?: { stopIdentity?: string; stopReason: string; detail: string },
-): NotifyEvent {
-  const cycle = typeof review.cycle === 'number' && Number.isFinite(review.cycle)
-    ? review.cycle
-    : undefined
-  const base = `run-lifecycle:review:findings${cycle === undefined ? '' : `:cycle-${cycle}`}`
-  const version = stop?.stopIdentity === undefined ? base : `${base}:stop:${stop.stopIdentity}`
-  const stopReason = stop?.stopReason ?? ''
-  const detail = stop?.detail ?? ''
-  return {
-    kind: 'run.lifecycle',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    ...displayTitleField(observation),
-    stateVersion: version,
-    itemKey: version,
-    tickets: [],
-    lifecycle: {
-      phase: 'findings',
-      ...(cycle === undefined ? {} : { cycle }),
-      ...(stopReason === '' ? {} : { stopReason }),
-      ...(detail === '' ? {} : { detail }),
-    },
-  }
-}
-
-const ORCHESTRATOR_FAILURE_KINDS: readonly OrchestratorFailureKind[] = [
-  'launch-failed',
-  'run-start-failed',
-  'model-error',
-  'report-missing',
-  'contract-tag-missing',
-]
-
-/**
- * Detect the notification for the feature's open orchestrator-failure record.
- *
- * Every one of the five orchestrator-failure kinds is covered. It is a
- * system-level failure (the Host could not start or run the orchestrator), not
- * a Task failure, and carries no ticket facts: the failure belongs to the
- * feature's orchestrator, not to one Task. The state version is anchored to
- * the record's own `kind` and `at`, so re-observing the same record keeps the
- * same version while a newer failure record notifies again.
- */
-function detectOrchestratorFailed(observation: NotificationObservation): NotifyEvent | undefined {
-  const failure = observation.orchestratorFailure
-  if (failure === undefined) return undefined
-  const kind = requireOrchestratorFailureKind(failure.kind)
-  const message = requireText(failure.message, 'orchestrator failure message')
-  const at = requireText(failure.at, 'orchestrator failure time')
-  return {
-    kind: 'run.orchestrator-failed',
-    workspace: observation.workspace,
-    feature: observation.feature,
-    ...displayTitleField(observation),
-    stateVersion: `orchestrator-failed:${kind}:${at}`,
-    tickets: [],
-    orchestratorFailure: {
-      kind,
-      message,
-      at,
-      ...(failure.grantId === undefined ? {} : { grantId: failure.grantId }),
-      ...(failure.orchestrator === undefined ? {} : { orchestrator: failure.orchestrator }),
-    },
-  }
-}
-
-function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind {
-  if (!(ORCHESTRATOR_FAILURE_KINDS as readonly string[]).includes(value)) {
-    throw new TypeError(
-      `superagent-workbench: unknown orchestrator failure kind ${JSON.stringify(value)}. `
-        + `Expected one of: ${ORCHESTRATOR_FAILURE_KINDS.join(', ')}.`,
-    )
-  }
-  return value as OrchestratorFailureKind
 }
 
 /**

@@ -19,7 +19,7 @@ import { renderCoalescedNotification, renderDigestNotification } from '../src/no
 import { createNotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import { NotificationStore, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
-import type { NotificationBucket } from '../src/notification-store.js'
+import type { NotificationBucket, PendingNotificationReason } from '../src/notification-store.js'
 import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
 
 const SESSION = 'policy-main'
@@ -139,7 +139,8 @@ function completedEvent(
   }
 }
 
-function needsHumanEvent(
+/** A legacy ticket-shaped needs-human snapshot: no written decision, retired. */
+function legacyTicketNeedsHumanEvent(
   workspace: string,
   feature: string,
   ticket: string,
@@ -157,6 +158,29 @@ function needsHumanEvent(
       file: `.scratch/${feature}/issues/${ticket}.md`,
     }],
   }
+}
+
+/** Seed durable pending entries directly, as an older Host could have left them. */
+async function seedPending(
+  h: Harness,
+  entries: ReadonlyArray<{ event: NotifyEvent; reason: PendingNotificationReason; dueAt?: number }>,
+): Promise<void> {
+  await h.store.run((state) => {
+    for (const entry of entries) {
+      state.pending.push({
+        chatId: CHAT,
+        threadId: THREAD,
+        workspace: h.workspace,
+        feature: entry.event.feature,
+        eventKind: entry.event.kind,
+        stateVersion: entry.event.stateVersion,
+        createdAt: new Date(NOW).toISOString(),
+        dueAt: new Date(entry.dueAt ?? NOW + 10 * MINUTE).toISOString(),
+        event: entry.event,
+        reason: entry.reason,
+      })
+    }
+  })
 }
 
 function orchestratorFailedEvent(workspace: string, version: string): NotifyEvent {
@@ -253,19 +277,19 @@ test('a delivery result is sent immediately as its own three-line message and ne
   }
 })
 
-test('run.needs-human bypasses the coalescing window and sends immediately', async () => {
+test('a written decision run.needs-human bypasses the coalescing window and sends immediately', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    const human = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
     assert.equal(human.outcome, 'sent')
-    assert.equal(h.sent.length, 1, 'needs-human does not wait for the window')
-    assert.match(h.sent[0].text, /^## \[Superagent needs a human\]/mu, 'the immediate message is Feishu Markdown')
-    assert.match(h.sent[0].text, /^\*\*Reply options\*\*: reply `1` to act on the suggestion/mu)
-    assert.match(h.sent[0].text, /^1\. \*\*Act on the suggestion\*\*/mu)
-    assert.match(h.sent[0].text, /^3\. \*\*Hold\*\*/mu)
-    assert.match(h.sent[0].text, /^- `01-first` · .* — blocked: /mu, 'one compact ticket line')
-    assert.equal((h.sent[0].text.match(/01-first title/gu) ?? []).length, 1, 'the ticket title appears once')
+    assert.equal(h.sent.length, 1, 'a written decision does not wait for the window')
+    assert.match(h.sent[0].text, /^## Choose the write scope$/mu, 'the written title is the heading')
+    assert.match(h.sent[0].text, /^\*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+    assert.match(h.sent[0].text, /^\*\*Why this needs you now:\*\* /mu)
+    assert.match(h.sent[0].text, /^\*\*My recommendation:\*\* /mu)
+    assert.match(h.sent[0].text, /^\*\*How you can reply:\*\* /mu)
+    assert.equal((h.sent[0].text.match(/01-first title/gu) ?? []).length, 0, 'no ticket facts travel with a written decision')
     assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\/|\/Users\//mu, 'no local entry path')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
@@ -273,23 +297,30 @@ test('run.needs-human bypasses the coalescing window and sends immediately', asy
   }
 })
 
-test('run.orchestrator-failed bypasses the coalescing window and sends immediately', async () => {
+test('retired kinds and ticket-shaped snapshots are suppressed on submit and never sent or queued', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    const result = await h.policy.submit(orchestratorFailedEvent(
-      h.workspace,
-      'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z',
-    ))
-    assert.equal(result.outcome, 'sent')
-    assert.equal(h.sent.length, 1, 'the orchestrator failure does not wait for the window')
-    assert.match(h.sent[0].text, /^## The automated work did not complete$/mu, 'a short human alert heading')
-    assert.match(h.sent[0].text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Open "waiting for you"/mu)
-    assert.doesNotMatch(h.sent[0].text,
-      /\[Superagent|feature：|feature:|Reply options|`model-error`|the orchestrator stopped on a model error/u,
-      'the alert names no feature directory, no raw kind token or Worker message and has no four-line card')
-    assert.equal((await h.store.read()).pending.length, 0)
+    const retired: NotifyEvent[] = [
+      orchestratorFailedEvent(h.workspace, 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'),
+      lifecycleEvent(h.workspace, 'started'),
+      lifecycleEvent(h.workspace, 'completed'),
+      lifecycleEvent(h.workspace, 'stopped'),
+      lifecycleEvent(h.workspace, 'needs-decision'),
+      lifecycleEvent(h.workspace, 'findings', { cycle: 3 }),
+      legacyTicketNeedsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'),
+    ]
+    for (const event of retired) {
+      const result = await h.policy.submit(event)
+      assert.equal(result.outcome, 'suppressed', `${event.kind}${event.lifecycle === undefined ? '' : `/${event.lifecycle.phase}`} is retired`)
+      assert.equal(result.sends.length, 0)
+      assert.equal(result.buffered, 0)
+      assert.match(result.reason ?? '', /no longer/u)
+    }
+    assert.equal(h.sent.length, 0, 'the transport is never called for a retired notification')
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'nothing is queued for a digest or window')
+    assert.deepEqual(state.lastSent, {}, 'nothing is marked as sent')
   } finally {
     await h.close()
   }
@@ -301,12 +332,14 @@ test('from the seventh message within an hour the bucket folds overflow into one
     const features = Array.from({ length: 7 }, (_, index) => `feature-${index}`)
     for (const feature of features) await h.subscribe(feature)
     for (const feature of features) {
-      await h.policy.submit(needsHumanEvent(
+      const result = await h.policy.submit(decisionEvent(
         h.workspace,
         feature,
-        `${feature}-ticket`,
-        `needs-human:${feature}-ticket@blocked#1`,
+        `${feature}-decision`,
+        1,
+        `${feature} decision`,
       ))
+      assert.equal(result.outcome === 'sent' || result.outcome === 'folded', true, feature)
     }
 
     assert.equal(h.sent.length, 6, 'the first six messages spend the bucket')
@@ -321,7 +354,7 @@ test('from the seventh message within an hour the bucket folds overflow into one
     assert.match(h.sent[6].text, /^## Progress summary$/mu, 'the overflow becomes one human-readable summary')
     assert.doesNotMatch(h.sent[6].text, /folded|more event\(s\)|\[Superagent/u,
       'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[6].text, /feature-6-ticket/u)
+    assert.match(h.sent[6].text, /feature-6 decision/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
     const afterDigest = await h.store.read()
@@ -339,13 +372,14 @@ test('reaching the pending-buffer cap flushes the window early as one message', 
   const h = await harness({ config: { coalesce: { maxEvents: 2 } } })
   try {
     await h.subscribe()
-    await h.policy.submit(deferredHumanEvent(h.workspace, 2))
+    await h.policy.submit(deferredDecisionEvent(h.workspace, 2))
     assert.equal(h.sent.length, 0)
-    const result = await h.policy.submit(deferredHumanEvent(h.workspace, 3))
+    const result = await h.policy.submit(deferredDecisionEvent(h.workspace, 3))
 
     assert.equal(result.outcome, 'sent')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /02-draft/u, 'the early flush is one message covering both waiting events')
+    assert.match(h.sent[0].text, /Deferred decision 2/u, 'the early flush is one message covering both waiting events')
+    assert.match(h.sent[0].text, /Deferred decision 3/u)
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
@@ -356,7 +390,7 @@ test('a Config-overridden window changes when the coalesced message goes out', a
   const h = await harness({ config: { coalesce: { windowMs: 1_000 } } })
   try {
     await h.subscribe()
-    await h.policy.submit(deferredHumanEvent(h.workspace, 2))
+    await h.policy.submit(deferredDecisionEvent(h.workspace, 2))
     assert.equal((await h.store.read()).pending[0].dueAt, new Date(NOW + 1_000).toISOString())
 
     await h.policy.tick({ now: NOW + 999 })
@@ -374,19 +408,14 @@ test('a Config-overridden bucket capacity folds the next message earlier', async
     const features = ['one', 'two', 'three']
     for (const feature of features) await h.subscribe(feature)
     for (const feature of features) {
-      await h.policy.submit(needsHumanEvent(
-        h.workspace,
-        feature,
-        `${feature}-ticket`,
-        `needs-human:${feature}-ticket@blocked#1`,
-      ))
+      await h.policy.submit(decisionEvent(h.workspace, feature, `${feature}-decision`, 1, `${feature} decision`))
     }
     assert.equal(h.sent.length, 2, 'the overridden capacity is two')
     assert.equal((await h.store.read()).pending.length, 1)
 
     await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(h.sent.length, 3, 'the third message is one digest, not one more per-event send')
-    assert.match(h.sent[2].text, /three-ticket/u)
+    assert.match(h.sent[2].text, /three decision/u)
   } finally {
     await h.close()
   }
@@ -416,7 +445,7 @@ test('the policy judges by the workspace switch AND the feature switch, not by a
     assert.equal(h.sent.length, 1)
 
     await h.store.run(state => setFeatureSwitch(state, { workspace: h.workspace, feature: FEATURE, enabled: false }))
-    const offFeature = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '02-second', 'needs-human:02-second@blocked#1'))
+    const offFeature = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
     assert.equal(offFeature.outcome, 'suppressed', 'a feature switch off suppresses even with the workspace switch on')
     assert.equal((await h.store.read()).pending.length, 0, 'no new pending entry for the switched-off feature')
   } finally {
@@ -457,9 +486,9 @@ test('the same delivery state version is sent only once', async () => {
 
 test('the coalesced template names every event and the digest lists them under readable requirements', () => {
   const events = [
-    deferredHumanEvent('/workspace/demo', 2),
-    deferredHumanEvent('/workspace/demo', 3),
-    deferredHumanEvent('/workspace/demo', 4),
+    legacyFindingsRenderEvent('/workspace/demo', 2),
+    legacyFindingsRenderEvent('/workspace/demo', 3),
+    legacyFindingsRenderEvent('/workspace/demo', 4),
   ]
   const coalesced = renderCoalescedNotification(events, 'en')
   assert.match(coalesced, /^## Recent progress$/mu)
@@ -487,14 +516,11 @@ test('the coalesced template names every event and the digest lists them under r
 })
 
 /**
- * A hand-built deferred needs-human event.
- *
- * Detection no longer produces one (human-friendly-notifications/01 retired
- * the draft / review-findings triggers), but `deferred` stays part of the
- * event shape and the policy still routes it through the coalescing window and
- * quiet hours, so the policy keeps covering that path with a literal event.
+ * A legacy ticket-shaped findings / draft needs-human event kept only as a
+ * historical-rendering fixture. Detection never produces it any more and the
+ * policy suppresses it; the render helpers still understand the old shape.
  */
-function deferredHumanEvent(workspace: string, cycle: number): NotifyEvent {
+function legacyFindingsRenderEvent(workspace: string, cycle: number): NotifyEvent {
   return {
     kind: 'run.needs-human',
     workspace,
@@ -511,22 +537,52 @@ function deferredHumanEvent(workspace: string, cycle: number): NotifyEvent {
   }
 }
 
-test('deferred needs-human states use the coalescing window by day and dedupe by state version', async () => {
+/**
+ * A written decision request carrying the reserved `deferred` flag.
+ *
+ * No observation sets the flag any more, but it stays part of the event shape
+ * and the policy still routes a deferred event through the coalescing window
+ * and quiet hours. Using a real written decision keeps that path covered
+ * without relying on a retired ticket-shaped snapshot.
+ */
+function deferredDecisionEvent(workspace: string, version: number): NotifyEvent {
+  const id = `hd-deferred-${version}`
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    deferred: true,
+    humanDecision: {
+      id,
+      version,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${FEATURE}/03-decide`,
+      title: `Deferred decision ${version}`,
+      decide: 'Should this written decision wait for a later window?',
+      whyNow: 'The Domain Lead wrote this request for the person to decide.',
+      recommendation: 'Keep the current scope until the person replies.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
+  }
+}
+
+test('a deferred written decision uses the coalescing window by day and dedupes by state version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    const event = deferredHumanEvent(h.workspace, 3)
+    const event = deferredDecisionEvent(h.workspace, 3)
     assert.equal(event.kind, 'run.needs-human')
     assert.equal(event.deferred, true)
-    assert.match(event.stateVersion, /review@findings@cycle-3/u)
-    assert.doesNotMatch(event.stateVersion, /02-draft@draft#0/u,
-      'a draft set is context, not part of a review-findings state version')
 
     const first = await h.policy.submit(event)
-    assert.equal(first.outcome, 'buffered', 'a deferred needs-human state waits for the coalescing window')
+    assert.equal(first.outcome, 'buffered', 'a deferred written decision waits for the coalescing window')
     assert.equal(h.sent.length, 0, 'it is not sent immediately by day')
 
-    let state = await h.store.read()
+    const state = await h.store.read()
     assert.equal(state.pending.length, 1)
     assert.equal(state.pending[0].eventKind, 'run.needs-human')
     assert.equal(state.pending[0].stateVersion, event.stateVersion)
@@ -534,7 +590,7 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
 
     const repeat = await h.policy.submit(event)
     assert.equal(repeat.outcome, 'buffered')
-    assert.equal(repeat.buffered, 0, 'the same deferred needs-human state does not buffer twice')
+    assert.equal(repeat.buffered, 0, 'the same deferred state does not buffer twice')
     assert.equal((await h.store.read()).pending.length, 1)
 
     const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
@@ -543,17 +599,15 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
     const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
     assert.equal(due.sent.length, 1)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /02-draft/u)
-    assert.match(h.sent[0].text, /^\*\*Reply options\*\*/mu)
-    assert.match(h.sent[0].text, /The overall review findings \(cycle 3\)/u)
+    assert.match(h.sent[0].text, /Deferred decision 3/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
     assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
     assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
 
-    const nextCycle = deferredHumanEvent(h.workspace, 4)
-    assert.notEqual(nextCycle.stateVersion, event.stateVersion)
-    assert.equal((await h.policy.submit(nextCycle)).outcome, 'buffered', 'a new review cycle notifies again')
+    const nextVersion = deferredDecisionEvent(h.workspace, 4)
+    assert.notEqual(nextVersion.stateVersion, event.stateVersion)
+    assert.equal((await h.policy.submit(nextVersion)).outcome, 'buffered', 'a new written version notifies again')
     await h.policy.tick({ now: NOW + 20 * MINUTE })
     assert.equal(h.sent.length, 2)
   } finally {
@@ -561,18 +615,18 @@ test('deferred needs-human states use the coalescing window by day and dedupe by
   }
 })
 
-test('deferred needs-human states wait for the morning digest during quiet hours', async () => {
+test('a deferred written decision waits for the morning digest during quiet hours', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const night = Date.parse('2026-12-21T23:30:00+08:00')
     const morning = Date.parse('2026-12-22T08:00:00+08:00')
     h.setNow(night)
-    const event = deferredHumanEvent(h.workspace, 3)
+    const event = deferredDecisionEvent(h.workspace, 3)
 
     const result = await h.policy.submit(event)
     assert.equal(result.outcome, 'buffered')
-    assert.equal(h.sent.length, 0, 'the deferred needs-human state is not pushed immediately at night')
+    assert.equal(h.sent.length, 0, 'the deferred state is not pushed immediately at night')
 
     const waiting = await h.store.read()
     assert.equal(waiting.pending.length, 1)
@@ -588,10 +642,7 @@ test('deferred needs-human states wait for the morning digest during quiet hours
     assert.equal(due.sent.length, 0)
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
-    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
-      'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
-    assert.match(h.sent[0].text, /02-draft/u)
+    assert.match(h.sent[0].text, /Deferred decision 3/u)
     assert.equal((await h.store.read()).pending.length, 0)
 
     assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
@@ -601,19 +652,19 @@ test('deferred needs-human states wait for the morning digest during quiet hours
   }
 })
 
-test('a deferred needs-human window that comes due inside quiet hours is deferred to the morning digest', async () => {
+test('a deferred written decision window that comes due inside quiet hours is deferred to the morning digest', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const evening = Date.parse('2026-12-21T21:55:00+08:00')
     const morning = Date.parse('2026-12-22T08:00:00+08:00')
     h.setNow(evening)
-    const event = deferredHumanEvent(h.workspace, 3)
+    const event = deferredDecisionEvent(h.workspace, 3)
     assert.equal((await h.policy.submit(event)).outcome, 'buffered')
     assert.equal(h.sent.length, 0)
 
     const insideQuiet = await h.policy.tick({ now: evening + 15 * MINUTE })
-    assert.equal(insideQuiet.sent.length, 0, 'an allowed kind name never lets a deferred needs-human event out at night')
+    assert.equal(insideQuiet.sent.length, 0, 'a deferred event never leaks out at night')
     assert.equal(insideQuiet.digests.length, 0)
     assert.equal(h.sent.length, 0)
     const waiting = await h.store.read()
@@ -625,10 +676,7 @@ test('a deferred needs-human window that comes due inside quiet hours is deferre
     assert.equal(due.digests.length, 1)
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
-    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
-      'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
-    assert.match(h.sent[0].text, /02-draft/u)
+    assert.match(h.sent[0].text, /Deferred decision 3/u)
   } finally {
     await h.close()
   }
@@ -674,7 +722,7 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     await h.subscribe()
     let clock = NOW
     h.setNow(clock)
-    const event = deferredHumanEvent(h.workspace, 2)
+    const event = deferredDecisionEvent(h.workspace, 2)
     assert.equal((await h.policy.submit(event)).outcome, 'buffered')
 
     const throttle = createNotificationPolicyTickThrottle(input => h.policy.tick(input), { now: () => clock })
@@ -696,7 +744,7 @@ test('the throttled scheduler tick delivers a due coalesced window at most one m
     const flush = await throttle()
     assert.equal(flush?.sent.length, 1)
     assert.equal(h.sent.length, 1, 'the message goes out at the next allowed tick, 30 seconds after dueAt')
-    assert.match(h.sent[0].text, /02-draft/u)
+    assert.match(h.sent[0].text, /Deferred decision 2/u)
     assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\//mu, 'the rendered message carries no local entry path')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
@@ -869,8 +917,9 @@ test('an authorization request is one immediate message and is deduped by id and
 })
 
 
-// --- feishu-human-loop/01: run.lifecycle timing ---
+// --- retired run.lifecycle / findings / orchestrator-failed notices ---
 
+/** One historical run.lifecycle event, kept to seed old queues and check suppression. */
 function lifecycleEvent(
   workspace: string,
   phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
@@ -898,394 +947,233 @@ function lifecycleEvent(
   }
 }
 
-test('run.lifecycle start is pure progress: it waits in the coalescing window and leaves on the tick', async () => {
+test('no run.lifecycle phase or findings conclusion can be submitted any more', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    const submitted = await h.policy.submit(lifecycleEvent(h.workspace, 'started'))
-    assert.equal(submitted.outcome, 'buffered')
-    assert.equal(submitted.buffered, 1)
-    assert.equal(h.sent.length, 0, 'a start notice does not bypass the coalescing window')
-    const pending = (await h.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0].reason, 'coalesce-window')
-    assert.equal(pending[0].eventKind, 'run.lifecycle')
-    assert.equal(pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
-
-    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
-    assert.equal(early.sent.length, 0)
-
-    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## Work has started on a new request$/mu, 'an event-first heading, never the raw run status')
-    assert.match(h.sent[0].text, /^\*\*Now:\*\* The Domain Lead has started this work and will keep it moving\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*Next:\*\* If your decision is needed, a separate decision card with the context will follow\.$/mu)
-    assert.doesNotMatch(h.sent[0].text, /\[Superagent|What happened:|Domain Lead is handling it|\brun started\b/u,
-      'pure progress uses the Now / What you need to do / Next short labels instead of the old interrupt wording')
-    assert.deepEqual((await h.store.read()).pending, [])
-    assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u,
-      'the milestone is plain Markdown without card buttons')
-  } finally {
-    await h.close()
-  }
-})
-
-test('run.lifecycle completed is pure progress: windowed daytime, and the same run version is not repeated', async () => {
-  const h = await harness()
-  try {
-    await h.subscribe()
-    const event = lifecycleEvent(h.workspace, 'completed')
-    const first = await h.policy.submit(event)
-    assert.equal(first.outcome, 'buffered')
-    assert.equal(h.sent.length, 0)
-    assert.equal((await h.store.read()).pending.length, 1)
-
-    const repeated = await h.policy.submit(event)
-    assert.equal(repeated.buffered, 0, 'a repeated observation does not add a second pending copy')
-    assert.equal((await h.store.read()).pending.length, 1)
-
-    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## This round of work is complete$/mu, 'an event-first heading, never the raw run status')
-    assert.match(h.sent[0].text, /^\*\*Now:\*\* This work is complete; the Domain Lead is wrapping up and preparing the delivery note\.$/mu)
-    assert.match(h.sent[0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now\.$/mu)
-    assert.equal(h.sent[0].text.includes('run completed'), false, 'the raw run status token is not used as copy')
-
-    const after = await h.policy.submit(event)
-    assert.equal(after.outcome, 'suppressed')
-    assert.equal(h.sent.length, 1, 'the sent state version is deduped')
-  } finally {
-    await h.close()
-  }
-})
-
-test('run.lifecycle stopped and needs-decision are interrupts sent immediately with no coalescing window', async () => {
-  for (const phase of ['stopped', 'needs-decision'] as const) {
-    const h = await harness()
-    try {
-      await h.subscribe()
+    for (const phase of ['started', 'completed', 'stopped', 'needs-decision', 'findings'] as const) {
       const submitted = await h.policy.submit(lifecycleEvent(h.workspace, phase))
-      assert.equal(submitted.outcome, 'sent', phase)
-      assert.equal(h.sent.length, 1)
-      assert.deepEqual((await h.store.read()).pending, [], `${phase} never enters the pending window`)
-      assert.match(h.sent[0].text, /^\*\*What happened:\*\* /mu)
-      assert.match(h.sent[0].text, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
-      assert.match(h.sent[0].text, /separate decision card with the context will follow/u)
-      assert.doesNotMatch(h.sent[0].text,
-        /no-progressable-work|the last ticket needs the Domain Lead|`stopped`|`needs-decision`/u,
-        'the raw stop reason, raw detail and state tokens stay out of the post')
-      assert.doesNotMatch(h.sent[0].text, /"tag":|"type": "button"|"behaviors"/u)
-
-      const repeated = await h.policy.submit(lifecycleEvent(h.workspace, phase))
-      assert.equal(repeated.outcome, 'suppressed')
-      assert.equal(h.sent.length, 1, 'one interrupt per run terminal state version')
-    } finally {
-      await h.close()
+      assert.equal(submitted.outcome, 'suppressed', `${phase} is retired`)
+      assert.equal(submitted.sends.length, 0)
+      assert.equal(submitted.buffered, 0)
+      assert.match(submitted.reason ?? '', /no longer produced or sent/u)
     }
+    assert.equal(h.sent.length, 0, 'no lifecycle notice reaches the transport')
+    assert.deepEqual((await h.store.read()).pending, [], 'no lifecycle notice enters a window or digest')
+    assert.deepEqual((await h.store.read()).lastSent, {})
+  } finally {
+    await h.close()
   }
 })
 
-test('a findings lifecycle interrupt is sent at once as a button-less Card 2.0; a new findings cycle sends again while the same one is deduped', async () => {
+test('legacy queued lifecycle, findings, orchestrator-failed and ticket-shaped snapshots are dropped on tick without sending or folding', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    const first = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
-    assert.equal(first.outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.deepEqual((await h.store.read()).pending, [], 'the findings interrupt never enters a coalescing window')
-    assert.match(h.sent[0]!.text, /^## The overall review still has issues to address$/mu)
-    assert.match(h.sent[0]!.text, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed/mu)
-    assert.match(h.sent[0]!.text, /The Domain Lead is looking into these review issues first/u)
-    assert.match(h.sent[0]!.text, /separate decision card with the context will follow/u)
-    assert.doesNotMatch(h.sent[0]!.text, /\[Superagent|`review-findings`|`findings`/u,
-      'the raw findings token stays out of the human post')
-    assert.doesNotMatch(h.sent[0]!.text, /"tag":|"type": "button"|"behaviors"/u,
-      'the text fallback stays plain Markdown, never card JSON')
+    await seedPending(h, [
+      { event: lifecycleEvent(h.workspace, 'started', { grantId: 'grant-old-1' }), reason: 'coalesce-window', dueAt: NOW },
+      { event: lifecycleEvent(h.workspace, 'completed', { grantId: 'grant-old-1' }), reason: 'coalesce-window', dueAt: NOW },
+      { event: lifecycleEvent(h.workspace, 'stopped', { grantId: 'grant-old-1' }), reason: 'rate-limit', dueAt: NOW },
+      { event: lifecycleEvent(h.workspace, 'needs-decision', { grantId: 'grant-old-1' }), reason: 'quiet-hours', dueAt: NOW },
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'quiet-hours', dueAt: NOW },
+      {
+        event: orchestratorFailedEvent(h.workspace, 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'),
+        reason: 'coalesce-window',
+        dueAt: NOW,
+      },
+      {
+        event: legacyTicketNeedsHumanEvent(h.workspace, FEATURE, '02-draft', 'needs-human:02-draft@draft#0'),
+        reason: 'coalesce-window',
+        dueAt: NOW,
+      },
+    ])
+    assert.equal((await h.store.read()).pending.length, 7)
 
-    const card = h.sent[0]!.card as {
-      schema?: string
-      config?: Record<string, unknown>
-      header?: { template?: string; title?: { tag?: string; content?: string } }
-      body?: {
-        padding?: string
-        elements?: Array<{
-          tag?: string
-          content?: string
-          expanded?: boolean
-          elements?: Array<{ tag?: string; content?: string }>
-        }>
-      }
-    } | undefined
-    assert.notEqual(card, undefined, 'the findings interrupt travels as a button-less display card')
-    assert.equal(card?.schema, '2.0', 'the findings display card is Card 2.0')
-    assert.deepEqual(card?.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(card?.header?.template, 'orange', 'interrupt cards use the reminder colour')
-    assert.deepEqual(card?.header?.title, {
-      tag: 'plain_text',
-      content: 'The overall review still has issues to address',
-    }, 'the card header uses the new human-readable findings title')
-    const elements = card?.body?.elements ?? []
-    const main = elements[0]
-    assert.equal(main?.tag, 'markdown')
-    assert.equal(main?.content, [
-      '**What happened:** The overall review (cycle 3) found issues that still need to be addressed, so this work cannot be delivered yet.',
-      '**Next:** The Domain Lead is looking into these review issues first (editing or adding tickets, or arranging the rework); if your decision is needed, a separate decision card with the context will follow.',
-      '**Do you need to do anything:** Nothing is needed from you right now; if your decision is needed, a separate decision card with the context will follow.',
-    ].join('\n'), 'the card body is the new human-readable What happened / Next / Do you need to do anything structure')
-    assert.doesNotMatch(main?.content ?? '', /overall review findings|recorded findings|`review-findings`|`findings`/u,
-      'the old wording and raw findings token never reach the card body')
-    const panel = elements[1]
-    assert.equal(panel?.tag, 'collapsible_panel', 'raw facts live only in the technical-details panel')
-    assert.equal(panel?.expanded, false, 'the technical details stay collapsed by default')
-    assert.match(JSON.stringify(panel), /Requirement identifier: `demo`/u)
-    const serialized = JSON.stringify(card)
-    for (const forbidden of ['"tag":"button"', '"type":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"value"']) {
-      assert.equal(serialized.includes(forbidden), false,
-        `the findings display card carries no button, action or action value: ${forbidden}`)
-    }
+    const ticked = await h.policy.tick({ now: NOW })
+    assert.equal(ticked.sent.length, 0, 'no coalesced message is sent')
+    assert.equal(ticked.digests.length, 0, 'no digest folds old snapshots')
+    assert.equal(ticked.pending, 0)
+    assert.equal(h.sent.length, 0, 'no send, no fold and no resend')
+    assert.deepEqual((await h.store.read()).pending, [], 'the old queue is discarded')
+    assert.equal(Object.values((await h.store.read()).lastSent).some(version => String(version).startsWith('run-lifecycle:')), false,
+      'old snapshots are not recorded as sent either')
 
-    const repeated = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
-    assert.equal(repeated.outcome, 'suppressed', 'the same findings cycle is never sent twice')
-    assert.equal(h.sent.length, 1)
+    const later = await h.policy.tick({ now: NOW + HOUR })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+  } finally {
+    await h.close()
+  }
+})
 
-    const next = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
-    assert.equal(next.outcome, 'sent', 'a new findings cycle is a new interrupt')
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /cycle 4/u)
+test('upgrade cleanup keeps queued written decisions and delivery completions beside retired snapshots', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    const decision = decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope')
+    const completed = completedEvent(h.workspace, FEATURE, 'completed:review-2')
+    await seedPending(h, [
+      { event: decision, reason: 'quiet-hours', dueAt: morning },
+      { event: completed, reason: 'quiet-hours', dueAt: morning },
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'quiet-hours', dueAt: morning },
+      { event: lifecycleEvent(h.workspace, 'stopped', { grantId: 'grant-old-1' }), reason: 'rate-limit', dueAt: morning },
+      {
+        event: orchestratorFailedEvent(h.workspace, 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'),
+        reason: 'quiet-hours',
+        dueAt: morning,
+      },
+      {
+        event: legacyTicketNeedsHumanEvent(h.workspace, FEATURE, '02-draft', 'needs-human:02-draft@draft#0'),
+        reason: 'quiet-hours',
+        dueAt: morning,
+      },
+    ])
+
+    const dawn = await h.policy.tick({ now: morning })
+    assert.equal(dawn.digests.length, 1, 'the written decision still leaves in the morning digest')
+    assert.equal(dawn.sent.length, 1, 'the delivery completion still leaves as its own message')
+    assert.equal(h.sent.length, 2, 'only the still-valid written decision and delivery completion are sent')
+    const texts = h.sent.map(message => message.text).join('\n')
+    assert.match(texts, /Choose the write scope/u, 'the written decision survives the cleanup')
+    assert.match(texts, /Allow src\/outside-scope\.ts\?/u)
+    assert.match(texts, /demo delivery/u, 'the real delivery result survives the cleanup')
+    assert.doesNotMatch(texts,
+      /overall review \(cycle|still has issues to address|This work has paused|automated work did not complete|02-draft title|Work has started|This round of work is complete/u,
+      'no retired snapshot leaks into a message')
     assert.deepEqual((await h.store.read()).pending, [])
   } finally {
     await h.close()
   }
 })
 
-test('a start notice and an interrupt of the same run coexist without overwriting each other', async () => {
-  const h = await harness()
+test('an active submission clears retired queued snapshots before an early window flush can look at them', async () => {
+  const h = await harness({ config: { coalesce: { maxEvents: 1 } } })
   try {
     await h.subscribe()
-    await h.policy.submit(lifecycleEvent(h.workspace, 'started'))
-    const stopped = await h.policy.submit(lifecycleEvent(h.workspace, 'stopped'))
-    assert.equal(stopped.outcome, 'sent', 'the interrupt leaves at once while the start is still pending')
-    assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).pending.length, 1, 'the buffered start is not clobbered by the interrupt')
-
-    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.sent.length, 1)
-    assert.equal(h.sent.length, 2, 'both the start and the stop notices are delivered exactly once')
-    const kinds = (await h.store.read()).lastSent
-    assert.equal(Object.keys(kinds).filter(key => key.includes('run.lifecycle')).length, 2)
+    await seedPending(h, [
+      { event: lifecycleEvent(h.workspace, 'stopped'), reason: 'coalesce-window', dueAt: NOW },
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'rate-limit', dueAt: NOW },
+    ])
+    const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2'))
+    assert.equal(result.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'only the real delivery leaves')
+    assert.match(h.sent[0].text, /demo delivery/u)
+    assert.doesNotMatch(h.sent[0].text, /This work has paused|still has issues to address/iu)
+    assert.deepEqual((await h.store.read()).pending, [], 'retired snapshots are gone and the delivered one is recorded')
   } finally {
     await h.close()
   }
 })
 
-test('quiet hours buffer lifecycle interrupts by default; an explicit lifecycle allow lets only interrupts through at night', async () => {
-  const night = Date.parse('2026-12-21T23:30:00+08:00')
-  const defaultHarness = await harness()
-  try {
-    await defaultHarness.subscribe()
-    defaultHarness.setNow(night)
-    const blocked = await defaultHarness.policy.submit(lifecycleEvent(defaultHarness.workspace, 'stopped'))
-    assert.equal(blocked.outcome, 'buffered')
-    assert.equal(defaultHarness.sent.length, 0)
-    const pending = (await defaultHarness.store.read()).pending
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0].reason, 'quiet-hours')
-  } finally {
-    await defaultHarness.close()
-  }
+// --- upgrade cleanup and retraction of buffered snapshots ---
 
-  const allowed = await harness({ config: { quietHours: { allow: ['lifecycle'] } } })
-  try {
-    await allowed.subscribe()
-    allowed.setNow(night)
-    const interrupt = await allowed.policy.submit(lifecycleEvent(allowed.workspace, 'needs-decision'))
-    assert.equal(interrupt.outcome, 'sent', 'an explicitly allowed lifecycle interrupt bypasses quiet hours')
-    assert.equal(allowed.sent.length, 1)
-
-    allowed.setNow(night + MINUTE)
-    const progress = await allowed.policy.submit(lifecycleEvent(allowed.workspace, 'started', { grantId: 'grant-run-2' }))
-    assert.equal(progress.outcome, 'buffered', 'pure progress still respects quiet hours even when lifecycle is allowed')
-    assert.equal(allowed.sent.length, 1, 'no progress notice leaks out at night')
-    const progressPending = (await allowed.store.read()).pending.filter(entry => entry.reason === 'quiet-hours')
-    assert.equal(progressPending.length, 1)
-    assert.equal(progressPending[0].stateVersion, 'run-lifecycle:grant:grant-run-2:started')
-  } finally {
-    await allowed.close()
-  }
-})
-
-// --- feishu-human-loop/05: retracting buffered findings snapshots ---
-
-test('retractDeferred drops stale findings snapshots from the quiet-hours buffer and keeps the current cycle and other pending kinds', async () => {
+test('retractDeferred drops retired snapshots regardless of keep sets and keeps an active written decision', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const night = Date.parse('2026-12-21T23:30:00+08:00')
     const morning = Date.parse('2026-12-22T08:00:00+08:00')
     h.setNow(night)
-
-    const stale = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
-    assert.equal(stale.outcome, 'buffered', 'quiet hours buffer the findings interrupt')
-    const current = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
-    assert.equal(current.outcome, 'buffered')
-    const progress = await h.policy.submit(lifecycleEvent(h.workspace, 'started', { grantId: 'grant-progress-1' }))
-    assert.equal(progress.outcome, 'buffered')
-    const waiting = await h.store.read()
-    assert.equal(waiting.pending.length, 3)
-    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.equal(h.sent.length, 0)
+    const activeDeferred = deferredDecisionEvent(h.workspace, 2)
+    assert.equal((await h.policy.submit(activeDeferred)).outcome, 'buffered', 'the active written decision waits for dawn')
+    await seedPending(h, [
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'quiet-hours', dueAt: morning },
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 4 }), reason: 'quiet-hours', dueAt: morning },
+      { event: lifecycleEvent(h.workspace, 'started', { grantId: 'grant-progress-1' }), reason: 'quiet-hours', dueAt: morning },
+    ])
+    assert.equal((await h.store.read()).pending.length, 4)
 
     const removed = await h.policy.retractDeferred({
       workspace: h.workspace,
       feature: FEATURE,
-      keep: [],
+      keep: [activeDeferred.stateVersion],
       keepFindings: ['run-lifecycle:review:findings:cycle-4'],
     })
-    assert.equal(removed, 1, 'only the stale findings cycle is retracted')
+    assert.equal(removed, 3, 'all retired snapshots are dropped, even one named in keepFindings')
     const remaining = await h.store.read()
     assert.deepEqual(
-      remaining.pending.map(entry => entry.stateVersion).sort(),
-      ['run-lifecycle:grant:grant-progress-1:started', 'run-lifecycle:review:findings:cycle-4'],
-      'the still-current findings cycle and the pure-progress snapshot stay buffered',
+      remaining.pending.map(entry => entry.stateVersion),
+      [activeDeferred.stateVersion],
+      'only the active written decision stays buffered',
     )
 
-    const early = await h.policy.tick({ now: morning - MINUTE })
-    assert.equal(early.sent.length + early.digests.length, 0)
-    const due = await h.policy.tick({ now: morning })
-    assert.equal(due.digests.length, 1, 'the current findings cycle and the progress notice share the morning digest')
-    assert.equal(due.sent.length, 0)
+    const dawn = await h.policy.tick({ now: morning })
+    assert.equal(dawn.digests.length, 1)
+    assert.equal(dawn.sent.length, 0)
     assert.equal(h.sent.length, 1)
     assert.match(h.sent[0]!.text, /^## Progress summary$/mu)
-    assert.match(h.sent[0]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
-    assert.doesNotMatch(h.sent[0]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
-    assert.match(h.sent[0]!.text, /Work has started on a new request/u, 'the other pending kind keeps its existing behaviour')
-    assert.doesNotMatch(h.sent[0]!.text, /folded|more event\(s\)|\[Superagent/u)
+    assert.match(h.sent[0]!.text, /Deferred decision 2/u, 'the active written decision still leaves once at dawn')
+    assert.doesNotMatch(h.sent[0]!.text, /overall review|Work has started on a new request/u, 'no retired snapshot leaves')
     assert.deepEqual((await h.store.read()).pending, [])
-
-    // Replaying the same cycle after the digest is suppressed and a later tick
-    // does not send the current findings snapshot a second time.
-    assert.equal((await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))).outcome, 'suppressed')
-    const later = await h.policy.tick({ now: morning + 60 * MINUTE })
-    assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1)
-
-    // A new findings cycle still sends once.
-    h.setNow(Date.parse('2026-12-22T12:00:00+08:00'))
-    const next = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 5 }))
-    assert.equal(next.outcome, 'sent')
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /The overall review \(cycle 5\) found issues that still need to be addressed/u)
   } finally {
     await h.close()
   }
 })
 
-test('retractDeferred drops stale findings snapshots from the rate-limit buffer and keeps the current cycle and other pending kinds', async () => {
+test('a rate-limit or coalesce buffer full of retired snapshots sends and digests nothing when it comes due', async () => {
   const h = await harness({ config: { bucket: { capacity: 1 } } })
   try {
     await h.subscribe()
-    // Spend the single token so the findings interrupts overflow into pending.
-    const spent = await h.policy.submit(lifecycleEvent(h.workspace, 'stopped', { grantId: 'grant-bucket-0' }))
+    // Spend the single token on a real written decision so the bucket is empty.
+    const spent = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-spend', 1, 'Spend the token'))
     assert.equal(spent.outcome, 'sent')
     assert.equal(h.sent.length, 1)
     assert.equal((await h.store.read()).bucket[CHAT]!.tokens, 0)
 
-    const stale = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 3 }))
-    assert.equal(stale.outcome, 'folded')
-    const current = await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))
-    assert.equal(current.outcome, 'folded')
-    const progress = await h.policy.submit(lifecycleEvent(h.workspace, 'started', { grantId: 'grant-bucket-1' }))
-    assert.equal(progress.outcome, 'buffered')
-    const waiting = await h.store.read()
-    assert.deepEqual(
-      waiting.pending.map(entry => [entry.stateVersion, entry.reason]).sort(),
-      [
-        ['run-lifecycle:grant:grant-bucket-1:started', 'coalesce-window'],
-        ['run-lifecycle:review:findings:cycle-3', 'rate-limit'],
-        ['run-lifecycle:review:findings:cycle-4', 'rate-limit'],
-      ],
-    )
-    assert.equal(h.sent.length, 1)
+    await seedPending(h, [
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'rate-limit', dueAt: NOW + 10 * MINUTE },
+      { event: lifecycleEvent(h.workspace, 'findings', { cycle: 4 }), reason: 'rate-limit', dueAt: NOW + 10 * MINUTE },
+      { event: lifecycleEvent(h.workspace, 'started', { grantId: 'grant-bucket-1' }), reason: 'coalesce-window', dueAt: NOW + 10 * MINUTE },
+      {
+        event: orchestratorFailedEvent(h.workspace, 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'),
+        reason: 'rate-limit',
+        dueAt: NOW + 10 * MINUTE,
+      },
+    ])
 
-    const removed = await h.policy.retractDeferred({
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [],
-      keepFindings: ['run-lifecycle:review:findings:cycle-4'],
-    })
-    assert.equal(removed, 1, 'only the stale rate-limit findings snapshot is retracted')
-    const remaining = await h.store.read()
-    assert.deepEqual(
-      remaining.pending.map(entry => entry.stateVersion).sort(),
-      ['run-lifecycle:grant:grant-bucket-1:started', 'run-lifecycle:review:findings:cycle-4'],
-    )
-
-    // At the next window one token is refilled: the current findings cycle
-    // leaves once in the digest; the later tick only sends the progress notice.
     const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.digests.length, 1)
-    assert.equal(due.sent.length, 0)
-    assert.equal(h.sent.length, 2)
-    assert.match(h.sent[1]!.text, /^## Progress summary$/mu)
-    assert.match(h.sent[1]!.text, /The overall review \(cycle 4\) found issues that still need to be addressed/u)
-    assert.doesNotMatch(h.sent[1]!.text, /cycle 3/u, 'the retracted findings snapshot never leaves')
+    assert.equal(due.digests.length, 0, 'no digest is built from retired snapshots')
+    assert.equal(due.sent.length, 0, 'no window message is built from retired snapshots')
+    assert.equal(due.pending, 0)
+    assert.equal(h.sent.length, 1, 'only the earlier real written decision was ever sent')
+    assert.deepEqual((await h.store.read()).pending, [])
 
     const later = await h.policy.tick({ now: NOW + 20 * MINUTE })
-    assert.equal(later.digests.length, 1, 'the deferred progress notice leaves on its next refilled window')
-    assert.equal(later.sent.length, 0)
-    assert.equal(h.sent.length, 3)
-    assert.match(h.sent[2]!.text, /Work has started on a new request/u)
-    for (const message of h.sent.slice(2)) {
-      assert.doesNotMatch(message.text, /overall review \(cycle \d+\) found issues/u,
-        'the current findings cycle is not repeated by later ticks')
-    }
-    assert.equal((await h.policy.submit(lifecycleEvent(h.workspace, 'findings', { cycle: 4 }))).outcome, 'suppressed')
-    assert.equal(h.sent.length, 3, 'replaying the same cycle after the digest stays silent')
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(h.sent.length, 1)
   } finally {
     await h.close()
   }
 })
 
-test('retractDeferred keeps the existing deferred run.needs-human retraction alongside findings snapshots', async () => {
+test('retractDeferred still retracts a stale deferred written decision and drops retired snapshots alongside it', async () => {
   const h = await harness()
   try {
     await h.subscribe()
-    h.setNow(Date.parse('2026-12-21T23:30:00+08:00'))
-    const deferred = deferredHumanEvent(h.workspace, 2)
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+    const deferred = deferredDecisionEvent(h.workspace, 2)
     const findings = lifecycleEvent(h.workspace, 'findings', { cycle: 3 })
     assert.equal((await h.policy.submit(deferred)).outcome, 'buffered')
-    assert.equal((await h.policy.submit(findings)).outcome, 'buffered')
+    await seedPending(h, [{ event: findings, reason: 'quiet-hours', dueAt: morning }])
 
     assert.equal(await h.policy.retractDeferred({
       workspace: h.workspace,
       feature: FEATURE,
       keep: [deferred.stateVersion],
       keepFindings: [findings.stateVersion],
-    }), 0, 'both current snapshots are kept')
+    }), 1, 'the retired findings snapshot is dropped even though it is named in keepFindings')
+    assert.deepEqual((await h.store.read()).pending.map(entry => entry.stateVersion), [deferred.stateVersion])
 
     assert.equal(await h.policy.retractDeferred({
       workspace: h.workspace,
       feature: FEATURE,
       keep: ['needs-human:changed@v2'],
       keepFindings: [findings.stateVersion],
-    }), 1, 'a stale deferred needs-human snapshot is still retracted while current findings stay')
-    assert.deepEqual((await h.store.read()).pending.map(entry => entry.stateVersion), [findings.stateVersion])
-
-    // A stale findings snapshot is retracted while the current deferred
-    // needs-human snapshot stays; omitting keepFindings keeps no findings.
-    assert.equal((await h.policy.submit(deferredHumanEvent(h.workspace, 2))).outcome, 'buffered')
-    assert.equal(await h.policy.retractDeferred({
-      workspace: h.workspace,
-      feature: FEATURE,
-      keep: [deferred.stateVersion],
-    }), 1)
-    const after = await h.store.read()
-    assert.deepEqual(after.pending.map(entry => [entry.eventKind, entry.stateVersion]), [
-      ['run.needs-human', deferred.stateVersion],
-    ], 'existing deferred needs-human handling is unchanged')
+    }), 1, 'a stale deferred written decision is still retractable')
+    assert.deepEqual((await h.store.read()).pending, [])
   } finally {
     await h.close()
   }

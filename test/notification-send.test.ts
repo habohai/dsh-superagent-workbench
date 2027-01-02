@@ -695,20 +695,19 @@ test('the dispatch-failed template renders the stop reason without a local entry
   assert.doesNotMatch(text, /Entry: |\/workspace\/demo|\.scratch\/|worker-session:/u)
 })
 
-test('the orchestrator-failed template is the fixed template and dedupes by state version', async () => {
+test('the written decision message is sent immediately and dedupes by state version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     const transport = recordingTransport()
     const notifications = sender(h, transport.transport)
-    const event = orchestratorFailedEvent(h.workspace)
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
     const first = await notifications.publish(event)
     assert.equal(first.results[0].outcome, 'sent')
-    assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the urgent failure is a pure template')
-    assert.match(transport.sent[0].text, /^## The automated work did not complete$/mu)
-    assert.match(transport.sent[0].text, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
-    assert.equal(transport.sent[0].text.includes('the orchestrator stopped on a model error'), false,
-      'the raw orchestrator diagnostic stays out of the alert body')
+    assert.equal(transport.sent[0].text, renderNotification(event, 'en'), 'the written decision is a pure four-line template')
+    assert.match(transport.sent[0].text, /^## Choose the write scope$/mu)
+    assert.match(transport.sent[0].text, /^\*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+    assert.match(transport.sent[0].text, /^\*\*How you can reply:\*\* Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\.$/mu)
 
     const second = await notifications.publish(event)
     assert.equal(second.results[0].outcome, 'suppressed')
@@ -732,8 +731,8 @@ test('send, sendMany and publish deliver exactly the fixed templates', async () 
     // A delivery result is never grouped, so the coalesced case uses two
     // human-waiting events.
     const grouped = recordingTransport()
-    const first = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
-    const second = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:02-second@blocked#4' })
+    const first = decisionEvent(h.workspace, 'hd-first', 1, 'Choose the write scope')
+    const second = decisionEvent(h.workspace, 'hd-second', 1, 'Pick the release branch')
     const many = await sender(h, grouped.transport).sendMany([first, second], { chatId: CHAT, threadId: THREAD })
     assert.equal(many.outcome, 'sent')
     assert.equal(grouped.sent[0].text, renderCoalescedNotification([first, second], 'en'))
@@ -1021,19 +1020,15 @@ test('a failed display card falls back to the readable text in the same delivery
         warnings.push(message)
       },
     })
-    const event = lifecycleEvent('stopped', {
-      workspace: h.workspace,
-      stateVersion: 'run-lifecycle:grant:grant-run-1:stopped',
-      lifecycle: { phase: 'stopped', stopReason: 'worker-blocked', detail: 'Worker wrote: retry after fixing src/a.ts' },
-    })
+    const event = completedEvent(h.workspace)
     const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
     assert.equal(result.outcome, 'sent')
     assert.equal(sent.length, 2, 'one failed card attempt plus one readable text fallback')
     assert.ok(sent[0].card !== undefined, 'the first attempt is the display card')
     assert.equal(sent[1].card, undefined, 'the fallback carries no card payload')
-    assert.equal(sent[1].text, renderNotification(event, 'en'), 'the fallback is the 02 readable text')
-    assert.match(sent[1].text, /^\*\*What happened:\*\*/mu)
-    assert.match(sent[1].text, /^\*\*Next:\*\*/mu)
+    assert.equal(sent[1].text, renderNotification(event, 'en'), 'the fallback is the readable delivery text')
+    assert.match(sent[1].text, /^\*\*What was delivered:\*\*/mu)
+    assert.match(sent[1].text, /^\*\*The result:\*\*/mu)
     assert.match(sent[1].text, /^\*\*Do you need to do anything:\*\*/mu)
     assert.equal(sent[1].idempotencyKey, `${sent[0].idempotencyKey}:text`)
     assert.equal(sent[1].chatId, CHAT)
@@ -1287,15 +1282,20 @@ test('the sender renders and delivers through the tool transport end to end', as
       language: 'zh',
       warn: () => undefined,
     })
-    const result = await notifications.publish(needsHumanEvent(h.workspace))
+    const event = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
+    const result = await notifications.publish(event)
     assert.equal(result.results[0].outcome, 'sent')
     assert.equal(calls.length, 1)
     const body = JSON.parse(calls[0].calls[0].arguments) as { chat: string; text: string }
     assert.equal(body.chat, THREAD, 'the thread-targeted event names the topic id')
-    assert.match(body.text, /\[Superagent 需要人处理\] demo/u)
-    assert.match(body.text, /^\*\*下一步：\*\*/mu)
-    assert.match(body.text, /01-first/u)
-    assert.equal(await h.operations.needsSend(key(h, { eventKind: 'run.needs-human' }), 'needs-human:01-first@blocked#2'), false)
+    assert.equal(body.text, renderNotification(event, 'zh'), 'the gateway receives the four-line written decision')
+    assert.match(body.text, /^## Choose the write scope$/mu)
+    assert.match(body.text, /Allow src\/outside-scope\.ts\?/u)
+    assert.doesNotMatch(body.text, /\[Superagent|01-first/u)
+    assert.equal(await h.operations.needsSend(
+      key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }),
+      'needs-human:hd-aaa@v1',
+    ), false)
   } finally {
     await h.close()
   }
@@ -1352,23 +1352,6 @@ function larkCardRoutingTransport(fake: RecordingLarkSubprocess): NotifyTranspor
   )
 }
 
-function lifecycleEvent(
-  phase: 'started' | 'completed' | 'stopped' | 'needs-decision' | 'findings',
-  overrides: Partial<NotifyEvent> = {},
-): NotifyEvent {
-  const key = `run-lifecycle:test:${phase}`
-  return {
-    kind: 'run.lifecycle',
-    workspace: '/workspace/demo',
-    feature: FEATURE,
-    stateVersion: key,
-    itemKey: key,
-    tickets: [],
-    lifecycle: { phase },
-    ...overrides,
-  }
-}
-
 function larkFlag(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag)
   return index === -1 ? undefined : argv[index + 1]
@@ -1407,7 +1390,7 @@ test('the sender attaches a stable, bounded idempotency key derived from the ded
     await h.subscribe()
     const transport = recordingTransport()
     const notifications = sender(h, transport.transport)
-    const first = needsHumanEvent(h.workspace)
+    const first = decisionEvent(h.workspace, 'hd-aaa', 1, 'Choose the write scope')
     const target = { chatId: CHAT, threadId: THREAD }
     const result = await notifications.send(first, target)
     assert.equal(result.outcome, 'sent')
@@ -1416,7 +1399,7 @@ test('the sender attaches a stable, bounded idempotency key derived from the ded
     assert.equal(key, notificationIdempotencyKey(first, target))
     assert.ok(key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
 
-    const another = needsHumanEvent(h.workspace, { stateVersion: 'needs-human:01-first@blocked#3' })
+    const another = decisionEvent(h.workspace, 'hd-aaa', 2, 'Choose the write scope')
     assert.notEqual(notificationIdempotencyKey(another, target), key,
       'a new state version gets a new key')
     assert.notEqual(notificationIdempotencyKey(first, { chatId: 'oc_other_chat', threadId: THREAD }), key,
@@ -1480,115 +1463,77 @@ test('the default notify config is lark-cli and delivers without any feishu_send
   assert.equal(cardHeaderTitle(larkCard(fake.calls[0])), '登录改造已完成')
 })
 
-test('delivery, orchestrator failure and lifecycle interrupts route to interactive display cards while plain needs-human stays post', async () => {
+test('a written decision stays a four-line post while a delivery routes to an interactive display card', async () => {
   const fake = new RecordingLarkSubprocess()
   const notifications = simpleSender(larkCardRoutingTransport(fake))
   const workspace = '/workspace/demo'
-  const stopped = lifecycleEvent('stopped', {
-    workspace,
-    lifecycle: { phase: 'stopped', stopReason: 'no-progressable-work' },
-  })
-  const events: NotifyEvent[] = [
-    needsHumanEvent(workspace),
-    completedEvent(workspace),
-    orchestratorFailedEvent(workspace),
-    stopped,
-  ]
-  for (const event of events) {
+  const decision = decisionEvent(workspace, 'hd-aaa', 1, 'Choose the write scope')
+  const completed = completedEvent(workspace)
+  for (const event of [decision, completed]) {
     const result = await notifications.send(event, { chatId: CHAT })
     assert.equal(result.outcome, 'sent', event.kind)
   }
-  assert.equal(fake.calls.length, events.length)
+  assert.equal(fake.calls.length, 2)
 
-  // A needs-human event without a ready callback consumer keeps the safe post
-  // path: its buttons must never be advertised when they cannot be clicked.
-  const needsHumanSpec = fake.calls[0]
-  assert.equal(larkFlag(needsHumanSpec.argv, '--msg-type'), 'post')
-  const needsHumanPost = larkPost(needsHumanSpec)
-  assert.equal(needsHumanPost.zh_cn.title, '[Superagent needs a human] demo')
-  const needsHumanBody = needsHumanPost.zh_cn.content[0][0].text
-  assert.doesNotMatch(needsHumanBody, /^## /mu, 'the title heading is not repeated in the body')
-  assert.match(needsHumanBody, /^\*\*Next step:\*\*/mu)
-  assert.match(needsHumanBody, /^\*\*Reply options\*\*: reply `1`/mu)
-  assert.match(needsHumanBody, /^1\. \*\*Act on the suggestion\*\*/mu)
+  // Without a ready callback consumer the written decision keeps the safe
+  // post path: no dead buttons and only the title plus four written lines.
+  const decisionSpec = fake.calls[0]
+  assert.equal(larkFlag(decisionSpec.argv, '--msg-type'), 'post')
+  const decisionExpected = splitPostMarkdown(renderNotification(decision, 'en'))
+  const decisionPost = larkPost(decisionSpec)
+  assert.equal(decisionPost.zh_cn.title, decisionExpected.title)
+  assert.deepEqual(decisionPost.zh_cn.content, [[{ tag: 'md', text: decisionExpected.body }]])
+  const decisionBody = decisionPost.zh_cn.content[0][0].text
+  assert.doesNotMatch(decisionBody, /^## /mu, 'the title heading is not repeated in the body')
+  assert.match(decisionBody, /^\*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+  assert.match(decisionBody, /^\*\*How you can reply:\*\* Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\.$/mu)
+  assert.doesNotMatch(decisionBody, /\[Superagent|Reply options|`superagent_task`/u)
 
-  const expectedCards = [
-    { index: 1, title: '登录改造已完成', template: 'green' },
-    { index: 2, title: 'The automated work did not complete', template: 'red' },
-    { index: 3, title: 'This work has paused for now', template: 'orange' },
-  ]
-  for (const expected of expectedCards) {
-    const spec = fake.calls[expected.index]
-    assert.equal(spec.argv.includes('+messages-send'), true)
-    assert.equal(larkFlag(spec.argv, '--as'), 'bot')
-    assert.equal(larkFlag(spec.argv, '--chat-id'), CHAT)
-    assert.equal(larkFlag(spec.argv, '--msg-type'), 'interactive',
-      `${events[expected.index].kind}: the display card goes out on the interactive channel`)
-    assert.equal(larkFlag(spec.argv, '--content'), '-')
-    assert.equal(spec.argv.includes('--markdown'), false)
-    const key = larkFlag(spec.argv, '--idempotency-key')
-    assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
-    const card = larkCard(spec)
-    assert.equal(card.schema, '2.0')
-    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(cardHeaderTitle(card), expected.title)
-    assert.equal((card.header as { template: string }).template, expected.template)
-    const serialized = JSON.stringify(card)
-    assert.equal(serialized.includes('"tag":"button"'), false, `${events[expected.index].kind}: no button`)
-    assert.equal(serialized.includes('"tag":"action"'), false, `${events[expected.index].kind}: no action row`)
-    assert.equal(serialized.includes('behaviors'), false, `${events[expected.index].kind}: no callback behavior`)
-    assert.equal(serialized.includes('actionId'), false, `${events[expected.index].kind}: no action value`)
-  }
-
-  const delivery = larkCard(fake.calls[1])
+  const deliverySpec = fake.calls[1]
+  assert.equal(deliverySpec.argv.includes('+messages-send'), true)
+  assert.equal(larkFlag(deliverySpec.argv, '--as'), 'bot')
+  assert.equal(larkFlag(deliverySpec.argv, '--chat-id'), CHAT)
+  assert.equal(larkFlag(deliverySpec.argv, '--msg-type'), 'interactive',
+    'the delivery display card goes out on the interactive channel')
+  assert.equal(larkFlag(deliverySpec.argv, '--content'), '-')
+  assert.equal(deliverySpec.argv.includes('--markdown'), false)
+  const key = larkFlag(deliverySpec.argv, '--idempotency-key')
+  assert.ok(key !== undefined && key.length <= LARK_CLI_IDEMPOTENCY_KEY_LIMIT)
+  const card = larkCard(deliverySpec)
+  assert.equal(card.schema, '2.0')
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal(cardHeaderTitle(card), '登录改造已完成')
+  assert.equal((card.header as { template: string }).template, 'green')
+  const serialized = JSON.stringify(card)
+  assert.equal(serialized.includes('"tag":"button"'), false, 'the delivery card has no button')
+  assert.equal(serialized.includes('"tag":"action"'), false, 'the delivery card has no action row')
+  assert.equal(serialized.includes('behaviors'), false, 'the delivery card has no callback behavior')
+  assert.equal(serialized.includes('actionId'), false, 'the delivery card has no action value')
+  const delivery = larkCard(deliverySpec)
   assert.deepEqual(cardMarkdown(delivery).split('\n'), [
     '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
     '**The result:** the overall review passed.',
     '**Do you need to do anything:** nothing to do.',
   ], 'the delivery card keeps exactly the three fixed lines')
   assert.equal(JSON.stringify(delivery).includes('demo'), false, 'the slug stays out of the delivery card')
-
-  const failure = larkCard(fake.calls[2])
-  const failureBody = cardMarkdown(failure)
-  assert.match(failureBody, /^\*\*What happened:\*\* The assistant hit a model error and could not continue\.$/mu)
-  assert.match(failureBody, /^\*\*Next:\*\* Once you re-authorize or retry/mu)
-  assert.match(failureBody, /^\*\*Do you need to do anything:\*\* Open "waiting for you"/mu)
-  for (const raw of ['model-error', 'the orchestrator stopped on a model error', 'demo']) {
-    assert.equal(failureBody.includes(raw), false, `${raw} stays out of the card main text`)
-  }
-  const failurePanel = (failure.body as { elements: Array<{ tag: string; expanded?: boolean }> }).elements
-    .find(element => element.tag === 'collapsible_panel')
-  assert.equal(failurePanel?.expanded, false, 'the raw failure facts are in the default-collapsed technical panel')
-  assert.ok(JSON.stringify(failurePanel).includes('model-error'))
-  assert.ok(JSON.stringify(failurePanel).includes('the orchestrator stopped on a model error'))
-
-  const stoppedCard = larkCard(fake.calls[3])
-  const stoppedBody = cardMarkdown(stoppedCard)
-  assert.match(stoppedBody, /^\*\*What happened:\*\* There is no work that can move forward right now/mu)
-  assert.match(stoppedBody, /^\*\*Next:\*\* The Domain Lead is looking into this stop first/mu)
-  assert.match(stoppedBody, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
-  assert.doesNotMatch(stoppedBody, /no-progressable-work|`stopped`|\[Superagent|\bfeature\b|demo/u,
-    'raw stop reason, status token and feature slug stay out of the interrupt card main text')
 })
 
-test('started and completed progress phases stay plain posts on the card-routing transport', async () => {
-  for (const phase of ['started', 'completed'] as const) {
-    const fake = new RecordingLarkSubprocess()
-    const notifications = simpleSender(larkCardRoutingTransport(fake))
-    const event = lifecycleEvent(phase)
-    const result = await notifications.send(event, { chatId: CHAT })
-    assert.equal(result.outcome, 'sent')
-    assert.equal(fake.calls.length, 1)
-    const spec = fake.calls[0]
-    assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', `${phase}: pure progress keeps the light post`)
-    const payload = larkPost(spec)
-    const expected = splitPostMarkdown(renderNotification(event, 'en'))
-    assert.equal(payload.zh_cn.title, expected.title)
-    assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]])
-    assert.equal(larkBody(spec).includes('"schema":"2.0"'), false, `${phase}: no card JSON`)
-    assert.match(payload.zh_cn.content[0][0].text, /^\*\*Now:\*\*/mu)
-    assert.match(payload.zh_cn.content[0][0].text, /^\*\*What you need to do:\*\* Nothing is needed from you right now/mu)
-  }
+test('a written decision without a ready callback consumer stays a plain post on the card-routing transport', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const notifications = simpleSender(larkCardRoutingTransport(fake))
+  const event = decisionEvent('/workspace/demo', 'hd-aaa', 1, 'Choose the write scope')
+  const result = await notifications.send(event, { chatId: CHAT })
+  assert.equal(result.outcome, 'sent')
+  assert.equal(fake.calls.length, 1)
+  const spec = fake.calls[0]
+  assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'a decision without a callback consumer keeps the light post')
+  const payload = larkPost(spec)
+  const expected = splitPostMarkdown(renderNotification(event, 'en'))
+  assert.equal(payload.zh_cn.title, expected.title)
+  assert.deepEqual(payload.zh_cn.content, [[{ tag: 'md', text: expected.body }]])
+  assert.equal(larkBody(spec).includes('"schema":"2.0"'), false, 'no card JSON')
+  assert.match(payload.zh_cn.content[0][0].text, /^\*\*What you need to decide:\*\*/mu)
+  assert.match(payload.zh_cn.content[0][0].text, /^\*\*How you can reply:\*\*/mu)
 })
 
 test('a single display event delivered through sendMany as its own message is a card; merged groups and digests stay post', async () => {
@@ -1602,8 +1547,8 @@ test('a single display event delivered through sendMany as its own message is a 
   assert.equal(cardHeaderTitle(larkCard(singleFake.calls[0])), '登录改造已完成')
 
   const mergedEvents = [
-    lifecycleEvent('findings', { lifecycle: { phase: 'findings', cycle: 3 } }),
-    orchestratorFailedEvent('/workspace/demo'),
+    decisionEvent('/workspace/demo', 'hd-merged-a', 1, 'Choose the write scope'),
+    decisionEvent('/workspace/demo', 'hd-merged-b', 1, 'Pick the release branch'),
   ]
   for (const mode of ['coalesced', 'digest'] as const) {
     const fake = new RecordingLarkSubprocess()
@@ -1619,7 +1564,7 @@ test('a single display event delivered through sendMany as its own message is a 
 
   const digestFake = new RecordingLarkSubprocess()
   const digest = simpleSender(larkCardRoutingTransport(digestFake))
-  const digestEvent = orchestratorFailedEvent('/workspace/demo')
+  const digestEvent = decisionEvent('/workspace/demo', 'hd-digest', 1, 'Choose the write scope')
   const digestResult = await digest.sendMany([digestEvent], { chatId: CHAT }, { mode: 'digest' })
   assert.equal(digestResult.outcome, 'sent')
   assert.equal(larkFlag(digestFake.calls[0].argv, '--msg-type'), 'post',
@@ -1658,63 +1603,10 @@ test('the tool transport keeps the readable text fallback for display events it 
   }
 })
 
-test('a findings interrupt is a button-less interactive card whose raw details are collapsed', async () => {
-  const fake = new RecordingLarkSubprocess()
-  const notifications = simpleSender(larkCardRoutingTransport(fake))
-  const workspace = '/workspace/demo'
-  const key = 'run-lifecycle:review:findings:cycle-3'
-  const findings: NotifyEvent = {
-    kind: 'run.lifecycle',
-    workspace,
-    feature: 'demo',
-    stateVersion: key,
-    itemKey: key,
-    tickets: [],
-    lifecycle: { phase: 'findings', cycle: 3 },
-  }
-  const result = await notifications.send(findings, { chatId: CHAT })
-  assert.equal(result.outcome, 'sent')
-  assert.equal(result.eventKind, 'run.lifecycle')
-  assert.equal(fake.calls.length, 1)
-  const spec = fake.calls[0]!
-  assert.equal(spec.argv.includes('+messages-send'), true)
-  assert.equal(larkFlag(spec.argv, '--msg-type'), 'interactive', 'the interrupt is an interactive card')
-  const card = larkCard(spec)
-  assert.equal(card.schema, '2.0')
-  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-  assert.equal((card.header as { template: string }).template, 'orange', 'interrupt cards use the reminder colour')
-  assert.equal(cardHeaderTitle(card), 'The overall review still has issues to address')
-  const body = cardMarkdown(card)
-  assert.match(body, /^\*\*What happened:\*\* The overall review \(cycle 3\) found issues that still need to be addressed, so this work cannot be delivered yet\.$/mu)
-  assert.match(body, /^\*\*Next:\*\* The Domain Lead is looking into these review issues first/mu)
-  assert.match(body, /^\*\*Do you need to do anything:\*\* Nothing is needed from you right now;/mu)
-  assert.match(body, /separate decision card with the context will follow/u)
-  assert.doesNotMatch(body, /\[Superagent|\bfindings\b|\bfeature\b|review-findings|demo/u,
-    'no raw phase word, internal status token or feature slug in the card main text')
-  const elements = (card.body as { elements: Array<{ tag: string; expanded?: boolean }> }).elements
-  const panel = elements.find(element => element.tag === 'collapsible_panel')
-  assert.ok(panel !== undefined, 'the requirement identifier sits in the technical-details panel')
-  assert.equal(panel?.expanded, false)
-  assert.match(JSON.stringify(panel), /`demo`/u)
-  const serialized = JSON.stringify(card)
-  assert.equal(serialized.includes('"tag":"button"'), false, 'a display card has no button')
-  assert.equal(serialized.includes('"tag":"action"'), false, 'a display card has no action row')
-  assert.equal(serialized.includes('behaviors'), false, 'the interrupt carries no button callbacks')
-  assert.equal(serialized.includes('actionId'), false, 'no action value reaches the card')
-  assert.ok(larkFlag(spec.argv, '--idempotency-key') !== undefined)
-})
-
 test('coalesced and digest texts keep their Markdown when sent through lark-cli', async () => {
   const workspace = '/workspace/demo'
-  const first = needsHumanEvent(workspace)
-  // A delivery result is never grouped, so this grouped message carries two
-  // human-waiting events.
-  const second = needsHumanEvent(workspace, {
-    stateVersion: 'needs-human:02-second@blocked#3',
-    tickets: [
-      { id: '02-second', title: 'Second ticket', execution: 'blocked', file: '.scratch/demo/issues/02-second.md' },
-    ],
-  })
+  const first = decisionEvent(workspace, 'hd-first', 1, 'Choose the write scope')
+  const second = decisionEvent(workspace, 'hd-second', 1, 'Pick the release branch')
 
   const coalescedFake = new RecordingLarkSubprocess()
   const coalesced = simpleSender(createLarkCliNotifyTransport({
@@ -1740,14 +1632,14 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   const coalescedBody = coalescedPayload.zh_cn.content[0][0].text
   assert.equal(coalescedBody.includes(coalescedPayload.zh_cn.title), false, 'the title is not in the body')
   assert.match(coalescedBody, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
-  assert.match(coalescedBody, /^### Some items need your attention · requirement `demo`$/mu,
+  assert.match(coalescedBody, /^### Choose the write scope · requirement `demo`$/mu,
     'the requirement heading is readable and the slug stays secondary')
-  assert.doesNotMatch(coalescedBody, /\[Superagent|event\(s\)|folded|coalescing window|合并窗口|被折叠|feature /u,
-    'no legacy heading, counts or scheduling wording')
-  assert.match(coalescedBody, /`superagent_task`/u, 'the needs-human Markdown options survive')
-  assert.match(coalescedBody, /^\*\*Reply options\*\*/mu)
-  assert.equal(/目前不需要你操作|Nothing is needed from you right now/u.test(coalescedBody), false,
-    'a summary with an action item never says no action is needed')
+  assert.match(coalescedBody, /^- \*\*Choose the write scope\*\*$/mu)
+  assert.match(coalescedBody, /^- \*\*Pick the release branch\*\*$/mu)
+  assert.match(coalescedBody, /^  - \*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+  assert.match(coalescedBody, /^  - \*\*How you can reply:\*\* Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\.$/mu)
+  assert.doesNotMatch(coalescedBody, /\[Superagent|Reply options|`superagent_task`|event\(s\)|folded|coalescing window|合并窗口|被折叠|feature /u,
+    'no legacy heading, ticket reply options, counts or scheduling wording')
 
   const digestFake = new RecordingLarkSubprocess()
   const digest = simpleSender(createLarkCliNotifyTransport({
@@ -1771,10 +1663,13 @@ test('coalesced and digest texts keep their Markdown when sent through lark-cli'
   assert.deepEqual(digestPayload.zh_cn.content, [[{ tag: 'md', text: digestExpected.body }]])
   const digestBody = digestPayload.zh_cn.content[0][0].text
   assert.match(digestBody, /^\*\*Needs your decision or action\*\*$/mu)
+  assert.match(digestBody, /^### Pick the release branch · requirement `demo`$/mu)
+  assert.match(digestBody, /^- \*\*Pick the release branch\*\*$/mu)
+  assert.match(digestBody, /^- \*\*Choose the write scope\*\*$/mu)
+  assert.match(digestBody, /^  - \*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
   assert.equal(digestBody.includes('folded'), false, 'the digest no longer explains folding')
   assert.equal(digestBody.includes('event(s)'), false, 'the digest no longer counts events')
-  assert.match(digestBody, /`superagent_task`/u)
-  assert.match(digestBody, /^\*\*Reply options\*\*/mu)
+  assert.doesNotMatch(digestBody, /\[Superagent|Reply options|`superagent_task`/u)
 })
 
 /* -------------------------------------------------------------------------- */
