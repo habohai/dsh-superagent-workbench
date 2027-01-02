@@ -415,6 +415,7 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
   const denied = await callTool(ctx, mainAgent, PORTFOLIO_TOOL, repairArgs(workspace, { task: 'demo/03' }))
   assert.equal(denied.isError, true, denied.text)
   assert.match(denied.text, /Workspace Domain Lead/u)
+  assert.match(denied.text, /Portfolio Controller/u)
   assert.equal(
     Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length,
     ledgerSize,

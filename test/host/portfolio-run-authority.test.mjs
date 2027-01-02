@@ -564,6 +564,7 @@ test('an active run authority authorizes only the controller; the Domain Lead st
   })
   assert.equal(refused.isError, true)
   assert.equal(errorCode(refused), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
+  assert.match(refused.text, /Portfolio Controller/u)
   const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
   assert.equal(
     Object.values((await new RunGrantStore().read()).grants)

@@ -1697,10 +1697,17 @@ export function createWorkspaceOperations(
     existed: boolean
   }): Promise<string[]> {
     const failures: string[] = []
+    let removedDomainLead = false
     try {
       await store.run(async (state) => {
+        const record = state.workspaces[options.root]
+        removedDomainLead = record?.planningSessionId !== undefined && record.planningSessionId !== ''
         delete state.workspaces[options.root]
       })
+      // The rollback may remove a Domain Lead written by resolveDomainLead
+      // before a later step failed. Recompute the live role masks after the
+      // durable deletion so that Session cannot keep the Domain Lead surface.
+      if (removedDomainLead) await notifyDomainLeadChangeListeners()
     } catch (error) {
       failures.push(`the plugin Workspace record (${failureMessage(error)})`)
     }

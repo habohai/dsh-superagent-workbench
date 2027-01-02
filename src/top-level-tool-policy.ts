@@ -88,9 +88,21 @@ export function topLevelToolDenial(
   if (!isSuperagentPluginTool(toolName) || TOP_LEVEL_PLUGIN_TOOL_POLICY[role].has(toolName)) {
     return undefined
   }
+  // Keep the refusal actionable for the three role-owned tools: a Domain Lead
+  // may only hand dispatch to the Portfolio Controller and cannot impersonate
+  // either the controller's authorization or the delegated run's execution.
+  const roleGuidance = role !== 'domain-lead'
+    ? ''
+    : toolName === 'superagent_portfolio'
+      ? ' Scheduling and run authorization belong to the Portfolio Controller; only the Portfolio Controller schedules across Workspaces and issues run grants.'
+      : toolName === 'superagent_run'
+        ? ' The Portfolio Controller issues and delegates run grants; the delegated Run Orchestrator executes the run.'
+        : toolName === 'superagent_worker'
+          ? ' Worker dispatch belongs to the delegated Run Orchestrator after the Portfolio Controller authorizes the run.'
+          : ''
   return {
     reason: role === 'domain-lead'
-      ? `Superagent plugin tool ${JSON.stringify(toolName)} is not available to a Workspace Domain Lead.`
+      ? `Superagent plugin tool ${JSON.stringify(toolName)} is not available to a Workspace Domain Lead.${roleGuidance}`
       : `Superagent plugin tools are not available to an ordinary unbound Session (${JSON.stringify(toolName)}).`,
     info: {
       name: 'SuperagentError',

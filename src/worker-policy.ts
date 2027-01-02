@@ -100,7 +100,11 @@ export interface WorkerPolicyRegistry {
   registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]): void
   /** Drop a reserved reviewer policy when launch fails before publication. */
   discardReadOnlyReviewer(reviewerId: string): void
-  /** Re-read Workspace bindings and refresh every live top-level Session. */
+  /**
+   * Re-read Workspace bindings and refresh every live top-level Session. The
+   * plugin calls this once after every plugin tool has been registered; a
+   * binding change calls it again through the role source listener.
+   */
   refreshTopLevelToolRoles(): Promise<void>
 }
 
@@ -313,6 +317,11 @@ export function createWorkerPolicyRegistry(
     if (updatingRestrictions) return
     updatingRestrictions = true
     try {
+      // Short-term compatibility seam for legacy Host conformance fixtures:
+      // they explicitly register an orchestrator scope on a top-level Session
+      // so they can drive the run loop. Production run orchestrators are
+      // subagent-origin and restored only for subagent Sessions. Keep this
+      // scope requirement narrow and do not extend it to real Domain Leads.
       if (portfolioControllerScopes.has(agentId) || orchestratorScopes.has(agentId)) {
         const existing = topLevelRestrictions.get(agentId)
         if (existing !== undefined) {
@@ -435,6 +444,10 @@ export function createWorkerPolicyRegistry(
       applyToolPolicy(agent, agentId, policy)
     }
     if (!isSubagent) {
+      // A pending binding refresh may have already read a newer membership.
+      // Wait for that queued work before deriving this Agent's role so an old
+      // snapshot cannot overwrite the just-applied binding state.
+      await topLevelRefreshQueue.catch(() => undefined)
       applyTopLevelToolPolicy(agent, agentId, topLevelToolRole(domainLeadSessionIds.has(agentId)))
     }
     if (isSubagent) {
@@ -451,12 +464,10 @@ export function createWorkerPolicyRegistry(
   const unsubscribeRoleSource = roleSource === undefined
     ? undefined
     : roleSource.onDomainLeadChange(() => refreshTopLevelToolRoles())
-  // Existing sessions may have been restored before this plugin mounted. Load
-  // the durable membership now; the queued refresh also covers a concurrent
-  // creation event without letting an older snapshot overwrite a newer one.
-  void refreshTopLevelToolRoles().catch((error: unknown) => {
-    ctx.logger.warn('superagent: restoring Domain Lead tool visibility failed: %o', error)
-  })
+  // Do not read the durable membership while registration is still in progress:
+  // the plugin calls refreshTopLevelToolRoles once all domains have published
+  // their tools, otherwise startup would install and replace the same mask for
+  // every later tool registration.
 
   ctx.on('agent/created', async ({ agent }) => {
     await handleAgentCreated(agent)
@@ -500,7 +511,9 @@ export function createWorkerPolicyRegistry(
       // test orchestrator scope so they can drive the run loop. Production
       // orchestrators are always subagent-origin. Keep that fixture able to
       // call the two orchestration-only tools without changing a real Domain
-      // Lead's visibility or the normal top-level role guard.
+      // Lead's visibility or the normal top-level role guard. This short-term
+      // seam is deliberately bounded to an explicitly registered scope and the
+      // two tools; remove it when the fixtures move to subagent orchestrators.
       if (
         orchestratorScopes.has(String(agent.id))
         && (exec.name === 'superagent_run' || exec.name === 'superagent_worker')

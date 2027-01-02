@@ -460,9 +460,12 @@ test('the removed run commands are gone, workspace-dispatch is human-only, and a
     })
     assert.equal(rejected.isError, true)
     assert.match(rejected.text, /Workspace Domain Lead/i)
+    assert.match(rejected.text, /Portfolio Controller/i)
+    assert.match(rejected.text, /Run Orchestrator/i)
     const rejectedIssue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
     assert.equal(rejectedIssue.isError, true, 'a Domain Lead cannot issue a run grant')
     assert.match(rejectedIssue.text, /Workspace Domain Lead/i)
+    assert.match(rejectedIssue.text, /Portfolio Controller/i)
     assert.equal(started.length, 0, 'no Worker starts without the human invocation')
     assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'the ticket is untouched')
     assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
@@ -501,12 +504,15 @@ test('a human /workspace-dispatch invocation in a Domain Lead still cannot autho
   const issue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(issue.isError, true, 'the dispatch skill in a Domain Lead does not grant run authority')
   assert.match(issue.text, /Workspace Domain Lead/i)
+  assert.match(issue.text, /Portfolio Controller/i)
   const start = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
     plan: [],
   })
   assert.equal(start.isError, true, 'the Domain Lead still cannot start a run')
+  assert.match(start.text, /Portfolio Controller/i)
+  assert.match(start.text, /Run Orchestrator/i)
 
   // The controller-only portfolio tool also refuses the Domain Lead, and
   // no batch record appears: the command is effective only in the controller.
@@ -516,6 +522,7 @@ test('a human /workspace-dispatch invocation in a Domain Lead still cannot autho
   })
   assert.equal(authorize.isError, true)
   assert.match(authorize.text, /Workspace Domain Lead/i)
+  assert.match(authorize.text, /Portfolio Controller/i)
 
   const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
   assert.equal(Object.keys((await new RunGrantStore().read()).grants).length, 0,

@@ -151,10 +151,98 @@ test('the top-level role table keeps Domain Lead tools and hides every plugin to
     assert.equal(topLevelToolDenial('domain-lead', native), undefined)
   }
   assert.equal(topLevelToolDenial('domain-lead', 'superagent_task'), undefined)
-  assert.equal(topLevelToolDenial('domain-lead', 'superagent_run')?.info.code, 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
+  const runDenial = topLevelToolDenial('domain-lead', 'superagent_run')
+  assert.equal(runDenial?.info.code, 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
+  assert.match(runDenial?.reason ?? '', /Portfolio Controller/u)
+  assert.match(runDenial?.reason ?? '', /Run Orchestrator/u)
+  const workerDenial = topLevelToolDenial('domain-lead', 'superagent_worker')
+  assert.match(workerDenial?.reason ?? '', /Portfolio Controller/u)
+  assert.match(workerDenial?.reason ?? '', /Run Orchestrator/u)
+  const portfolioDenial = topLevelToolDenial('domain-lead', 'superagent_portfolio')
+  assert.match(portfolioDenial?.reason ?? '', /Portfolio Controller/u)
   assert.equal(topLevelToolDenial('ordinary', 'superagent_workspace')?.info.code, 'ORDINARY_SESSION_PLUGIN_TOOL_FORBIDDEN')
   assert.equal(topLevelToolRole(false), 'ordinary')
   assert.equal(topLevelToolRole(true), 'domain-lead')
+})
+
+test('startup installs the top-level mask once after all late plugin registrations', async () => {
+  const host = fakeTopLevelHost([...NATIVE_TOOLS, 'superagent_workspace'])
+  const agent = host.makeAgent('top-level-startup')
+  await host.created(agent as unknown as Agent)
+  const registry = createWorkerPolicyRegistry(host.ctx, roleSource(['top-level-startup']).source)
+  try {
+    // These registrations happen after the task-domain policy object already
+    // exists. They must not trigger an early mask that is replaced later.
+    host.tools.add('superagent_portfolio')
+    host.tools.add('superagent_run')
+    host.tools.add('superagent_worker')
+    host.tools.add('superagent_status')
+    host.tools.add('superagent_hygiene')
+    host.tools.add('superagent_retro')
+    host.tools.add('superagent_notify')
+    host.emit('tools/change')
+    assert.equal(host.installed.length, 0, 'no role mask is installed during pending startup registration')
+
+    await registry.refreshTopLevelToolRoles()
+    assert.equal(host.installed.length, 1, 'the completed tool set produces one installation, not one per domain')
+    assert.deepEqual(host.installed[0]?.deny, [
+      'superagent_portfolio',
+      'superagent_run',
+      'superagent_worker',
+    ])
+    const visible = host.visibleNames(agent)
+    for (const allowed of [
+      'superagent_status',
+      'superagent_hygiene',
+      'superagent_retro',
+      'superagent_notify',
+    ]) {
+      assert.ok(visible.includes(allowed), `${allowed} is a Domain Lead tool and stays visible`)
+    }
+  } finally {
+    await registry.refreshTopLevelToolRoles()
+  }
+})
+
+test('a created top-level Session waits for a pending role refresh instead of applying a stale snapshot', async () => {
+  const host = fakeTopLevelHost([...NATIVE_TOOLS, ...ALL_PLUGIN_TOOLS])
+  const members = ['top-level-pending']
+  let releaseRead: (() => void) | undefined
+  let readStarted: (() => void) | undefined
+  const started = new Promise<void>(resolve => { readStarted = resolve })
+  const gate = new Promise<void>(resolve => { releaseRead = resolve })
+  let firstRead = true
+  const source: TopLevelToolRoleSource = {
+    async domainLeadSessionIds() {
+      if (firstRead) {
+        firstRead = false
+        readStarted?.()
+        await gate
+      }
+      return [...members]
+    },
+    onDomainLeadChange() {
+      return () => {}
+    },
+  }
+  const registry = createWorkerPolicyRegistry(host.ctx, source)
+  try {
+    const refreshing = registry.refreshTopLevelToolRoles()
+    await started
+    const agent = host.makeAgent('top-level-pending')
+    const created = host.created(agent as unknown as Agent).then(() => host.visibleNames(agent))
+    releaseRead?.()
+    await Promise.all([refreshing, created])
+    const visibleAtCreation = await created
+    assert.deepEqual(
+      visibleAtCreation.filter(name => name.startsWith('superagent_')).sort(),
+      [...DOMAIN_LEAD_PLUGIN_TOOL_ALLOWLIST].sort(),
+      'the creation event derives its role from the queued refresh, never the older empty membership',
+    )
+  } finally {
+    releaseRead?.()
+    await registry.refreshTopLevelToolRoles()
+  }
 })
 
 test('top-level tool masks refresh across role changes without reinstalling an unchanged deny set', async () => {
