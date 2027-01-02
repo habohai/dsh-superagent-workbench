@@ -22,7 +22,9 @@ import type {
   NotifySubprocessSpawnSpec,
 } from '../src/notification-lark.js'
 import { NotificationQuietHoursStore } from '../src/notification-store.js'
-import { createPluginSettingsOperations } from '../src/settings-operations.js'
+import { NOTIFY_POLICY_SERVICE_NAME } from '../src/notification-policy.js'
+import type { NotificationPolicyTickResult } from '../src/notification-policy.js'
+import { createHostSettingsOperations, createPluginSettingsOperations } from '../src/settings-operations.js'
 import type { PluginSettingsOperations, PluginSettingsOperationsOptions } from '../src/settings-operations.js'
 
 const PROFILE = 'free-bot'
@@ -284,6 +286,211 @@ test('quiet hours accept cross-midnight and same-day windows, canonicalize HH:MM
     assert.deepEqual(reloaded.settings, sameDay.settings)
     assert.equal(reloaded.digestAt, sameDay.settings.end)
   } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+/* ------------------------------------------------------------------ */
+/* superagent-settings/06: immediate recalculation after a save       */
+/* ------------------------------------------------------------------ */
+
+function recalculateBatches(count: number): NotificationPolicyTickResult['sent'] {
+  return Array.from({ length: count }, () => ({})) as unknown as NotificationPolicyTickResult['sent']
+}
+
+function recalculateResult(overrides: Partial<NotificationPolicyTickResult> = {}): NotificationPolicyTickResult {
+  return { now: NOW, sent: [], digests: [], pending: 0, buckets: {}, ...overrides }
+}
+
+test('quiet-hours save calls the running policy recalculate exactly once and returns the old command summary shape', async () => {
+  const stores = await tempStores()
+  try {
+    let calls = 0
+    let received: unknown[] | undefined
+    const policy = {
+      async recalculate(...args: unknown[]): Promise<NotificationPolicyTickResult> {
+        calls += 1
+        received = args
+        // The policy reads the global file the save just wrote.
+        assert.deepEqual(await new NotificationQuietHoursStore(stores.quietFile).read(), {
+          enabled: true,
+          start: '02:00',
+          end: '08:00',
+        }, 'recalculate runs after the setting was persisted')
+        return recalculateResult({ sent: recalculateBatches(2), digests: recalculateBatches(1), pending: 4 })
+      },
+    }
+    const ops = settingsOperations(stores, discoverySubprocess(), { notifyPolicy: () => policy })
+    const saved = await ops.quietHours.save({ enabled: true, start: '02:00', end: '08:00' })
+    assert.equal(calls, 1, 'recalculate is called exactly once per successful save')
+    assert.deepEqual(received, [], 'the save calls recalculate with no arguments, like the old command')
+    assert.equal(saved.action, 'quiet-hours-set')
+    assert.equal(saved.stored, true)
+    assert.deepEqual(saved.settings, { enabled: true, start: '02:00', end: '08:00' })
+    assert.equal(saved.digestAt, '08:00')
+    assert.deepEqual(saved.recalculated, { sent: 2, digests: 1, pending: 4 })
+    assert.equal('error' in (saved.recalculated ?? {}), false, 'a successful recalculation carries no error')
+    assert.match(saved.message, /Quiet hours saved: enabled, 02:00–08:00/)
+    assert.match(saved.message, /held notifications were recalculated immediately/)
+  } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+test('a recalculation error stays readable, does not throw or roll back and keeps the saved quiet hours', async () => {
+  const stores = await tempStores()
+  try {
+    const reported = {
+      async recalculate(): Promise<NotificationPolicyTickResult> {
+        return recalculateResult({ pending: 2, error: 'lark-cli failed: the message was not accepted' })
+      },
+    }
+    const ops = settingsOperations(stores, discoverySubprocess(), { notifyPolicy: () => reported })
+    const saved = await ops.quietHours.save({ enabled: true, start: '23:00', end: '07:00' })
+    assert.equal(saved.action, 'quiet-hours-set')
+    assert.equal(saved.stored, true)
+    assert.deepEqual(saved.settings, { enabled: true, start: '23:00', end: '07:00' })
+    assert.equal(saved.digestAt, '07:00')
+    assert.deepEqual(saved.recalculated, {
+      sent: 0,
+      digests: 0,
+      pending: 2,
+      error: 'lark-cli failed: the message was not accepted',
+    }, 'the policy readable error is passed through with the same summary shape')
+    assert.deepEqual(JSON.parse(await readBytes(stores.quietFile)), {
+      enabled: true,
+      start: '23:00',
+      end: '07:00',
+    }, 'the saved setting stays on disk after the recalculation error')
+    const read = await ops.quietHours.read()
+    assert.equal(read.stored, true)
+    assert.deepEqual(read.settings, saved.settings, 'the saved setting is still what the page reads back')
+    assert.match(read.message, /stored in the plugin data directory/)
+
+    // Even a policy that throws instead of returning its readable error must
+    // not make the save reject or lose the already-persisted setting.
+    const throwing = {
+      async recalculate(): Promise<NotificationPolicyTickResult> {
+        throw new Error('notification policy queue unavailable')
+      },
+    }
+    const afterThrow = settingsOperations(stores, discoverySubprocess(), { notifyPolicy: () => throwing })
+    const savedAfterThrow = await afterThrow.quietHours.save({ enabled: false, start: '01:00', end: '05:00' })
+    assert.equal(savedAfterThrow.stored, true)
+    assert.deepEqual(savedAfterThrow.settings, { enabled: false, start: '01:00', end: '05:00' })
+    assert.deepEqual(savedAfterThrow.recalculated, {
+      sent: 0,
+      digests: 0,
+      pending: 0,
+      error: 'notification policy queue unavailable',
+    })
+    assert.deepEqual(JSON.parse(await readBytes(stores.quietFile)), {
+      enabled: false,
+      start: '01:00',
+      end: '05:00',
+    }, 'the save after a throwing recalculation is persisted too')
+    assert.deepEqual((await afterThrow.quietHours.read()).settings, savedAfterThrow.settings)
+  } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+test('a failed validation neither writes the file nor looks up or calls the policy recalculation', async () => {
+  const stores = await tempStores()
+  try {
+    let lookups = 0
+    let recalculateCalls = 0
+    const ops = settingsOperations(stores, discoverySubprocess(), {
+      notifyPolicy: () => {
+        lookups += 1
+        return {
+          async recalculate(): Promise<NotificationPolicyTickResult> {
+            recalculateCalls += 1
+            return recalculateResult({ pending: 1 })
+          },
+        }
+      },
+    })
+    for (const input of [
+      { enabled: true, start: '25:00', end: '08:00' },
+      { enabled: true, start: '02:00', end: '8:99' },
+      { enabled: true, start: '08:00', end: '08:00' },
+      { enabled: 'yes', start: '02:00', end: '08:00' },
+    ]) {
+      await assert.rejects(
+        () => ops.quietHours.save(input as never),
+        (error: unknown) => error instanceof QuietHoursSettingsError && error.code === 'notify-quiet-hours-invalid',
+      )
+    }
+    assert.equal(lookups, 0, 'the private reader never runs before validation succeeds')
+    assert.equal(recalculateCalls, 0, 'a refused save never calls recalculate')
+    await assert.rejects(() => readFile(stores.quietFile, 'utf8'), /ENOENT/,
+      'a refused save writes no quiet-hours file')
+  } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+test('a missing policy or one without recalculate keeps the save successful and omits recalculated; the Host service is looked up lazily on every save', async () => {
+  const stores = await tempStores()
+  const previousHome = process.env.DSH_HOME
+  try {
+    // No notifyPolicy option at all (the pre-06 call shape): save still works.
+    const withoutOption = settingsOperations(stores, discoverySubprocess())
+    const plain = await withoutOption.quietHours.save({ enabled: true, start: '02:00', end: '08:00' })
+    assert.equal(plain.stored, true)
+    assert.equal('recalculated' in plain, false, 'no policy: the field is omitted, not undefined-valued')
+    assert.match(plain.message, /the next notification submit or tick uses them immediately/)
+
+    // createHostSettingsOperations is built early in apply, before the policy
+    // service exists. It must read `superagentNotifyPolicy` at save time.
+    process.env.DSH_HOME = stores.root
+    let recalculateCalls = 0
+    let service: unknown
+    const lookups: string[] = []
+    const fakeCtx = {
+      get(name: string): unknown {
+        if (name === NOTIFY_POLICY_SERVICE_NAME) {
+          lookups.push(name)
+          return service
+        }
+        return undefined
+      },
+    } as unknown as Parameters<typeof createHostSettingsOperations>[0]
+    const hostOps = createHostSettingsOperations(fakeCtx)
+    assert.deepEqual(lookups, [], 'building the host operations does not capture the policy service early')
+
+    // Before the Host provides the policy: save succeeds, omits recalculated.
+    const beforeProvide = await hostOps.quietHours.save({ enabled: true, start: '02:00', end: '08:00' })
+    assert.equal(beforeProvide.stored, true)
+    assert.equal('recalculated' in beforeProvide, false)
+    assert.deepEqual(lookups, [NOTIFY_POLICY_SERVICE_NAME], 'the service is looked up per save')
+    assert.equal(recalculateCalls, 0)
+
+    // The Host provides the running policy later in apply: the next save uses it.
+    service = {
+      async recalculate(): Promise<NotificationPolicyTickResult> {
+        recalculateCalls += 1
+        return recalculateResult({ sent: recalculateBatches(1), pending: 2 })
+      },
+    }
+    const withPolicy = await hostOps.quietHours.save({ enabled: true, start: '02:00', end: '08:00' })
+    assert.equal(recalculateCalls, 1)
+    assert.deepEqual(withPolicy.recalculated, { sent: 1, digests: 0, pending: 2 })
+    assert.match(withPolicy.message, /held notifications were recalculated immediately/)
+
+    // A policy instance without recalculate stays compatible: omitted again.
+    service = {}
+    const withoutRecalculate = await hostOps.quietHours.save({ enabled: false, start: '22:00', end: '08:00' })
+    assert.equal(withoutRecalculate.stored, true)
+    assert.deepEqual(withoutRecalculate.settings, { enabled: false, start: '22:00', end: '08:00' })
+    assert.equal('recalculated' in withoutRecalculate, false)
+    assert.equal(recalculateCalls, 1, 'a policy without recalculate is never asked to recalculate')
+    assert.match(withoutRecalculate.message, /the next notification submit or tick uses them immediately/)
+    assert.equal(lookups.length, 3, 'every save performs its own lazy lookup')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
     await rm(stores.root, { recursive: true, force: true })
   }
 })
