@@ -47,6 +47,15 @@
  *    an older Host held under `quiet-hours` join the same dawn batch and are
  *    merged into that one summary; old `rate-limit` delivery entries stay
  *    separate messages.
+ * 5. **Immediate recalculation after a settings change** — saving quiet hours
+ *    (`notify-quiet-hours-set`, notification-experience/05) calls
+ *    `recalculate` on the running policy right after the setting is written.
+ *    Every entry currently held as `quiet-hours` is judged again at that
+ *    instant under the new window / time zone / switch: an entry the new
+ *    setting already allows is sent immediately through the same decision-card
+ *    and delivery-summary paths, while an entry still covered by quiet hours
+ *    gets its `dueAt` moved to the new end (the next `digestAt`). The Host
+ *    tick keeps working as before for entries whose time simply arrives.
  *
  * Upgrade cleanup: `pending` snapshots written by older Hosts are pruned as
  * soon as the policy reads the state (`submit`, `tick`, `flush` and
@@ -194,6 +203,20 @@ export interface NotificationPolicyTickResult {
   error?: string
 }
 
+/** Optional inputs for {@link NotificationPolicy.recalculate}. */
+export interface NotificationPolicyRecalculateInput {
+  /** Clock override for deterministic callers; defaults to the policy clock. */
+  now?: number
+  /**
+   * Updated quiet-hours Config values (for example a new `timeZone`) for the
+   * running policy instance. Merged over the current quiet-hours settings and
+   * never persisted: the saved global setting still overlays `enabled` /
+   * `start` / `end`, while `allow`, `timeZone` and `perChat` keep coming from
+   * Config.
+   */
+  quietHours?: Partial<NotificationQuietHoursConfig>
+}
+
 /** The policy surface the Host and later tickets use. */
 export interface NotificationPolicy {
   /** Submit one detected event: send it now or buffer it for its window. */
@@ -226,6 +249,21 @@ export interface NotificationPolicy {
    * @param input - optional clock override for deterministic callers.
    */
   tick(input?: { now?: number }): Promise<NotificationPolicyTickResult>
+  /**
+   * Re-judge the buffered quiet-hours entries immediately after the quiet-hours
+   * setting changed (notification-experience/05), without waiting for the next
+   * scheduler tick. Entries the new setting already allows are sent now
+   * (written decisions as independent cards, quiet-held deliveries as the one
+   * merged summary of ticket 04, spending the same tokens as a morning
+   * release); entries still covered by quiet hours get their `dueAt` moved to
+   * the new end. Entries already sent are no longer pending and are never
+   * re-sent; a repeated call with the same setting only rewrites the same
+   * `dueAt` for whatever is still waiting. Other pending entries keep their
+   * own due times and rules.
+   * @param input - optional clock and updated Config quiet-hours values.
+   * @returns the same summary shape as a tick, including `error` instead of throwing.
+   */
+  recalculate(input?: NotificationPolicyRecalculateInput): Promise<NotificationPolicyTickResult>
 }
 
 /** Dependencies of the notification policy. */
@@ -450,7 +488,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   const config = normalizeNotifyConfig(deps.config)
   const warn = deps.warn ?? (() => undefined)
   const now = deps.now ?? (() => Date.now())
-  const configuredQuietHours = config.quietHours
+  let configuredQuietHours = config.quietHours
 
   /**
    * The quiet hours effective for this call: the Config block (`allow`,
@@ -810,12 +848,19 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     nowMs: number,
     quietHours: NotificationQuietHoursConfig,
     forceGroups: ReadonlySet<string> = new Set(),
+    recalculateQuietHours = false,
   ): Promise<{ sent: NotificationBatchSendResult[]; digests: NotificationBatchSendResult[] }> {
     const state = await deps.store.read()
     const due = state.pending.filter((entry) => {
       // Retired snapshots are never sent or folded, even if an early window
       // flush runs before the next tick has pruned the buffer.
       if (!isRetainedPendingEntry(entry)) return false
+      // Recalculation after a quiet-hours save (notification-experience/05)
+      // judges every entry that was held by the old setting, regardless of
+      // the old `dueAt`: the per-chat branch below either sends it now (the
+      // new setting already allows it) or moves `dueAt` to the new end (it is
+      // still covered). Entries held by rate limiting keep their own due time.
+      if (recalculateQuietHours && entry.reason === 'quiet-hours') return true
       // A written decision an older Host left queued as `rate-limit` (or in
       // the coalescing window) is no longer rate limited or windowed: release
       // it as an independent card on the next tick instead of waiting out a
@@ -1209,6 +1254,57 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     })
   }
 
+  const recalculate: NotificationPolicy['recalculate'] = async (input = {}) => {
+    const nowMs = input.now ?? now()
+    return exclusive(async () => {
+      try {
+        // A caller that changed Config's quiet hours (a new time zone, a new
+        // allow / perChat override) hands the changed values to the running
+        // instance here; nothing is written to the saved setting or profile.
+        if (input.quietHours !== undefined) {
+          configuredQuietHours = normalizeQuietHoursConfig({
+            ...configuredQuietHours,
+            ...input.quietHours,
+          })
+        }
+        await pruneRetiredPending()
+        // Read the setting the save command just wrote before judging a
+        // single entry, so the recalculation uses the new window / end.
+        const quietHours = await currentQuietHours()
+        const state = await refillStoredBuckets(nowMs)
+        if (state.pending.length === 0) {
+          return {
+            now: new Date(nowMs).toISOString(),
+            sent: [],
+            digests: [],
+            pending: 0,
+            buckets: tokenSnapshot(state.bucket),
+          }
+        }
+        const flushed = await flush(nowMs, quietHours, new Set(), true)
+        const after = await deps.store.read()
+        return {
+          now: new Date(nowMs).toISOString(),
+          sent: flushed.sent,
+          digests: flushed.digests,
+          pending: after.pending.length,
+          buckets: tokenSnapshot(after.bucket),
+        }
+      } catch (error) {
+        const reason = `the notification policy recalculation failed: ${errorText(error)}`
+        warn(`superagent-workbench: ${reason}.`)
+        return {
+          now: new Date(nowMs).toISOString(),
+          sent: [],
+          digests: [],
+          pending: 0,
+          buckets: {},
+          error: reason,
+        }
+      }
+    })
+  }
+
   return {
     submit,
     async submitAll(events) {
@@ -1218,6 +1314,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     },
     retractDeferred,
     tick,
+    recalculate,
   }
 }
 

@@ -41,6 +41,8 @@ import {
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import type { SettleRepairRequestFromPanelInput } from './repair-command.js'
 import { NotificationQuietHoursStore } from './notification-store.js'
+import { NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
+import type { NotificationPolicy } from './notification-policy.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -799,7 +801,7 @@ async function executeRequest(
       return await executeNotifyCommand({ ctx, operations, agent, request })
     case 'notify-quiet-hours':
     case 'notify-quiet-hours-set':
-      return await executeQuietHoursCommand({ operations, agent, request })
+      return await executeQuietHoursCommand({ ctx, operations, agent, request })
     case 'controller-feishu-binding-status':
     case 'controller-feishu-binding-bind':
     case 'controller-feishu-binding-unbind':
@@ -931,15 +933,18 @@ async function executeControllerFeishuBindingCommand(input: {
 /**
  * Run one panel quiet-hours command (notify-ui/03). The setting is global and
  * lives in the plugin data directory, not in any Workspace or profile Config.
- * @param input - shared Workspace operations, the acting Agent and the request.
- * @returns the stored setting plus its `digestAt` (= end) for the form.
+ * @param input - Host context, shared Workspace operations, the acting Agent and the request.
+ * @returns the stored setting plus its `digestAt` (= end) for the form, and
+ *   for a successful save the immediate recalculation summary when the policy
+ *   service is running.
  */
 async function executeQuietHoursCommand(input: {
+  ctx: Context
   operations: WorkspaceOperations
   agent: Agent
   request: WorkspaceCommandRequest
 }): Promise<unknown> {
-  const { operations, agent, request } = input
+  const { ctx, operations, agent, request } = input
   if (request.action === 'notify-quiet-hours') {
     // The read payload and the controller-only admission are shared with the
     // read route; the write below stays a session command.
@@ -952,13 +957,35 @@ async function executeQuietHoursCommand(input: {
     start: request.start,
     end: request.end,
   })
+  // notification-experience/05: the save takes effect on the running policy
+  // at once. Re-judge every entry the old setting held so a message the new
+  // window already allows leaves now and one still covered waits for the new
+  // end, without waiting for the next scheduler tick. The policy queues this
+  // behind any in-flight submit / tick and reports its own failures as a
+  // readable `error` instead of throwing, so the saved setting still stands.
+  const policy = typeof ctx.get === 'function'
+    ? ctx.get(NOTIFY_POLICY_SERVICE_NAME) as NotificationPolicy | undefined
+    : undefined
+  const recalculated = policy === undefined || typeof policy.recalculate !== 'function'
+    ? undefined
+    : await policy.recalculate()
   return {
     action: 'quiet-hours-set',
     settings,
     digestAt: settings.end,
     stored: true,
+    ...(recalculated === undefined
+      ? {}
+      : {
+        recalculated: {
+          sent: recalculated.sent.length,
+          digests: recalculated.digests.length,
+          pending: recalculated.pending,
+          ...(recalculated.error === undefined ? {} : { error: recalculated.error }),
+        },
+      }),
     message: `Quiet hours saved: ${settings.enabled ? 'enabled' : 'disabled'}, `
-      + `${settings.start}–${settings.end}; the next notification submit or tick uses them immediately.`,
+      + `${settings.start}–${settings.end}; held notifications were recalculated immediately.`,
   }
 }
 

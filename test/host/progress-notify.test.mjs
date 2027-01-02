@@ -2867,3 +2867,187 @@ test('rate limiting drops a seeded retired findings snapshot on the real Host wh
     await secondHost.close()
   }
 })
+
+/* ------------------------------------------------------------------------- *
+ * notification-experience/05: saving quiet hours recalculates the running
+ * policy immediately, without waiting for the next scheduler tick.
+ * ------------------------------------------------------------------------- */
+
+test('saving quiet hours through the real controller command recalculates held deliveries and decisions at once', async () => {
+  const label = 'quiet-recalc-host'
+  const seeded = await seedSummaryTriggerHome(label)
+  const fakeLark = await installFakeLarkCli(label)
+  const controllerSessionId = `${label}-controller`
+  await writeFile(join(seeded.dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+  const quiet = await import(pathToFileURL(join(host.workspace, 'lib', 'notification-quiet-hours.js')).href)
+  const now = Date.now()
+  const local = quiet.quietHoursLocalTime(now, 'UTC')
+  const start = quiet.formatClockTime((local.minuteOfDay - 120 + 1440) % 1440)
+  const shorterEnd = quiet.formatClockTime((local.minuteOfDay + 60) % 1440)
+  const secondHost = await openRealHost({
+    bundle: true,
+    home: seeded.home,
+    extraPatch: `- id: superagent-workbench
+  config:
+    notify:
+      quietHours:
+        enabled: true
+        start: ${JSON.stringify(start)}
+        end: ${JSON.stringify(shorterEnd)}
+        digestAt: ${JSON.stringify(shorterEnd)}
+        timeZone: UTC
+      larkCli:
+        transport: lark-cli
+        command: ${JSON.stringify(fakeLark.scriptPath)}
+        profile: ''
+        chatAllowlist:
+          - ${CHAT}
+`,
+  })
+  let controllerHandle
+  try {
+    const policy = secondHost.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
+    assert.ok(policy, 'the real Host provides the running notification policy')
+    controllerHandle = await secondHost.ctx.agents.create({
+      sessionId: controllerSessionId,
+      meta: { cwd: seeded.home },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+
+    const decision = {
+      kind: 'run.needs-human',
+      workspace: seeded.workspace,
+      feature: FEATURE,
+      stateVersion: 'needs-human:hd-host-recalc@needs-decision#1',
+      itemKey: 'decision:hd-host-recalc',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-recalc',
+        version: 1,
+        source: 'needs-decision',
+        sourceKind: 'needs-decision',
+        task: `${FEATURE}/03-decide`,
+        title: 'Host recalc decision',
+        decide: 'Should the held decision leave as soon as quiet hours allow it?',
+        whyNow: 'The saved quiet-hours window was changed by the person.',
+        recommendation: 'Send the independent card immediately.',
+        howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      },
+    }
+    const delivery = (version, title, summary) => ({
+      kind: 'run.completed',
+      workspace: seeded.workspace,
+      feature: FEATURE,
+      stateVersion: version,
+      tickets: [],
+      review: { verdict: 'pass', cycle: 2 },
+      delivery: { title, summary },
+    })
+    const firstDelivery = delivery('completed:review-2', DELIVERY_TITLE, DELIVERY_SUMMARY)
+    const secondDelivery = delivery('completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    for (const event of [decision, firstDelivery, secondDelivery]) {
+      assert.equal((await policy.submit(event)).outcome, 'buffered', `${event.stateVersion} waits inside quiet hours`)
+    }
+    let state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.equal(state.pending.length, 3, 'the decision and both deliveries wait in pending')
+    assert.ok(state.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.equal((await readLarkInvocationLog(fakeLark.logPath)).length, 0, 'nothing is delivered while the window holds them')
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0)
+
+    // First save: a shorter window that still contains "now". The command
+    // itself moves every held entry to the newly computed end; no tick runs.
+    const moved = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: true,
+      start,
+      end: shorterEnd,
+    })
+    assert.equal(moved.ok, true, moved.text)
+    assert.equal(moved.value.action, 'quiet-hours-set')
+    assert.equal(moved.value.stored, true)
+    assert.equal(moved.value.digestAt, shorterEnd)
+    assert.deepEqual(moved.value.recalculated, { sent: 0, digests: 0, pending: 3 })
+    state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.equal(state.pending.length, 3, 'still inside the new window, nothing leaves yet')
+    const expectedEnd = new Date(quiet.nextDailyOccurrenceMs(now, shorterEnd, 'UTC')).toISOString()
+    assert.ok(state.pending.every(entry => entry.dueAt === expectedEnd),
+      'the running policy recalculated every held entry to the new end at once')
+    assert.equal((await readDeliveryInvocations(fakeLark.logPath)).length, 0)
+
+    // Second save: turn quiet hours off. The running policy releases
+    // immediately: the decision as its own message and both deliveries as one
+    // merged plain-text summary, before any scheduler tick.
+    const disabled = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: false,
+      start: '22:00',
+      end: '08:00',
+    })
+    assert.equal(disabled.ok, true, disabled.text)
+    assert.equal(disabled.value.stored, true)
+    assert.deepEqual(disabled.value.recalculated, { sent: 2, digests: 0, pending: 0 })
+    const sends = (await readLarkInvocationLog(fakeLark.logPath)).filter(invocation => invocation.args.includes('--msg-type'))
+    assert.equal(sends.length, 2, 'exactly two messages reached lark-cli immediately after the save')
+    const decisionCall = sends.find(invocation => {
+      const payload = JSON.parse(invocation.stdin)
+      return payload?.zh_cn?.title === 'Host recalc decision'
+    })
+    assert.ok(decisionCall, 'the held written decision leaves as its own message with its written title')
+    assert.equal(hostFlagValue(decisionCall.args, '--msg-type'), 'post',
+      'without a ready card consumer the independent decision falls back to its four-line Markdown post')
+    const decisionBody = JSON.parse(decisionCall.stdin).zh_cn.content[0][0].text
+    assert.deepEqual(decisionBody.trimEnd().split('\n'), [
+      '**What you need to decide:** Should the held decision leave as soon as quiet hours allow it?',
+      '**Why this needs you now:** The saved quiet-hours window was changed by the person.',
+      '**My recommendation:** Send the independent card immediately.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the decision leaves as its own four-line message with its written title')
+    for (const forbidden of [DELIVERY_TITLE, '导出中心支持断点续传', 'Delivered: ']) {
+      assert.equal(JSON.stringify(decisionCall.stdin).includes(forbidden), false,
+        `the decision message carries no delivery content: ${forbidden}`)
+    }
+    const summary = (await readDeliveryInvocations(fakeLark.logPath))
+    assert.equal(summary.length, 1, 'both held deliveries leave as one merged plain-text summary')
+    const summaryPayload = JSON.parse(summary[0].stdin)
+    assert.equal(summaryPayload.schema, undefined, 'the delivery summary is plain text, never a card')
+    assert.equal(summaryPayload.zh_cn.title, '')
+    assert.equal(summaryPayload.zh_cn.content[0][0].text, [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(state.pending, [])
+    assert.equal(Object.keys(state.lastSent).length, 2,
+      'one dedupe slot for the merged deliveries and one for the independent decision')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-3',
+      'needs-human:hd-host-recalc@needs-decision#1',
+    ], 'every released state version is recorded as sent in the real Host state')
+    assert.equal(state.bucket[CHAT].tokens, 5, 'the merged summary spends one token; the decision spends none')
+
+    // Saving the same setting again touches nothing already sent.
+    const again = await callPanel(secondHost.ctx, controllerHandle.agent, {
+      action: 'notify-quiet-hours-set',
+      enabled: false,
+      start: '22:00',
+      end: '08:00',
+    })
+    assert.equal(again.ok, true, again.text)
+    assert.deepEqual(again.value.recalculated, { sent: 0, digests: 0, pending: 0 })
+    const sendsAfterRepeat = (await readLarkInvocationLog(fakeLark.logPath)).filter(invocation => invocation.args.includes('--msg-type'))
+    assert.equal(sendsAfterRepeat.length, 2, 'a repeated save never duplicates or reorders already-sent messages')
+    const stateAfterRepeat = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
+    assert.deepEqual(stateAfterRepeat.pending, [])
+    assert.equal(stateAfterRepeat.bucket[CHAT].tokens, 5)
+    assert.deepEqual(stateAfterRepeat.lastSent, state.lastSent)
+  } finally {
+    await controllerHandle?.dispose()
+    await secondHost.close()
+  }
+})

@@ -25,7 +25,11 @@ import {
   resolveQuietHours,
   validateQuietHoursSettings,
 } from '../src/notification-quiet-hours.js'
-import { createNotificationPolicy, normalizeNotifyConfig } from '../src/notification-policy.js'
+import {
+  createNotificationPolicy,
+  normalizeNotifyConfig,
+  NOTIFY_POLICY_SERVICE_NAME,
+} from '../src/notification-policy.js'
 import type { NotificationPolicy, NotifyConfigInput } from '../src/notification-policy.js'
 import { createNotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
@@ -92,7 +96,11 @@ interface Harness {
   close: () => Promise<void>
 }
 
-async function harness(options: { config?: NotifyConfigInput; clock?: number } = {}): Promise<Harness> {
+async function harness(options: {
+  config?: NotifyConfigInput
+  clock?: number
+  cards?: { isReady: () => boolean }
+} = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-quiet-hours-'))
   const workspace = join(root, 'workspace')
   const directory = createMemoryConversationDirectory([
@@ -121,6 +129,7 @@ async function harness(options: { config?: NotifyConfigInput; clock?: number } =
     operations,
     transport,
     language: 'en',
+    ...(options.cards === undefined ? {} : { cards: options.cards }),
     warn: message => warnings.push(message),
   })
   const quietHoursStore = new NotificationQuietHoursStore(join(root, 'notification-quiet-hours.json'))
@@ -674,7 +683,7 @@ test('one quiet-held delivery in a mixed morning queue still leaves as the uncha
   }
 })
 
-test('a saved quiet-hours change re-reads a delivery batch: still held at the old digest, merged at the new end', async () => {
+test('a saved quiet-hours change recalculates a delivery batch at once: still held until the new end, merged there', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT, 'login-flow')
@@ -691,11 +700,12 @@ test('a saved quiet-hours change re-reads a delivery batch: still held at the ol
     await h.policy.submit(exportCenter)
     assert.equal((await h.pending()).length, 2)
 
-    // At 08:01 the default window would release the summary, but the saved
-    // setting now ends at 09:00: the same tick must keep the whole batch waiting.
+    // At 08:01 the old 08:00 end has passed, but the saved setting now ends
+    // at 09:00: the save's immediate recalculation must keep the whole batch
+    // waiting and move it to the new end, without waiting for a tick.
     h.setNow(AT_0801)
     await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
-    const deferred = await h.policy.tick()
+    const deferred = await h.policy.recalculate()
     assert.equal(deferred.sent.length + deferred.digests.length, 0)
     assert.equal(h.sent.length, 0, 'a delivery batch never leaks out during the extended quiet hours')
     let pending = await h.pending()
@@ -704,6 +714,11 @@ test('a saved quiet-hours change re-reads a delivery batch: still held at the ol
       assert.equal(entry.reason, 'quiet-hours')
       assert.equal(entry.dueAt, new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString())
     }
+    // A tick before the new end still sends nothing: the batch waits for 09:00.
+    const early = await h.policy.tick({ now: Date.parse('2026-12-22T08:30:00+08:00') })
+    assert.equal(early.sent.length + early.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+    assert.equal((await h.pending()).length, 2)
 
     h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
     const released = await h.policy.tick()
@@ -1052,7 +1067,7 @@ test('a saved quiet-hours setting is used by the next submit without restarting 
   }
 })
 
-test('a tick re-reads the saved quiet-hours window before sending due entries', async () => {
+test('recalculating a saved quiet-hours window moves a quiet-held decision to the new end at once', async () => {
   const h = await harness()
   try {
     await h.subscribe(CHAT)
@@ -1060,11 +1075,12 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
     await h.policy.submit(deferredHumanEvent(h.workspace, 'tick-quiet-1'))
     assert.equal((await h.pending())[0]?.reason, 'quiet-hours')
 
-    // At 08:01 the default window would release the card, but the saved
-    // setting now ends at 09:00: the same tick must keep it waiting.
+    // At 08:01 the old 08:00 end has passed, but the saved setting now ends
+    // at 09:00: the save's immediate recalculation moves the waiting card to
+    // the new end without waiting for a tick.
     h.setNow(AT_0801)
     await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
-    const deferred = await h.policy.tick()
+    const deferred = await h.policy.recalculate()
     assert.equal(deferred.sent.length + deferred.digests.length, 0)
     assert.equal(h.sent.length, 0)
     let pending = await h.pending()
@@ -1075,6 +1091,8 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
       new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString(),
       'the saved end is the new digest time',
     )
+    // A tick before the new end keeps it waiting; the old 08:00 time is gone.
+    assert.equal(h.sent.length, 0)
 
     h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
     const released = await h.policy.tick()
@@ -1094,6 +1112,8 @@ interface QuietHoursCommandFixture {
   settingsFile: string
   controllerAgent: Agent
   domainLeadAgent: Agent
+  /** Host services resolved through `ctx.get(name)` while the command runs. */
+  services: Map<string, unknown>
   runAs(agent: Agent, rawInput: string): Promise<{ kind: string; text: string }>
   cleanup(): Promise<void>
 }
@@ -1125,9 +1145,11 @@ async function quietHoursCommandFixture(label: string): Promise<QuietHoursComman
   } as unknown as WorkspaceOperations
 
   let handler: ((invocation: unknown) => Promise<{ kind: string; text?: string }>) | undefined
+  const services = new Map<string, unknown>()
   const commandCtx = {
     logger: { warn() {} },
     reflect: { get: () => undefined },
+    get: (name: string) => services.get(name),
     commands: {
       register(spec: { handler: (invocation: unknown) => Promise<{ kind: string; text?: string }> }) {
         handler = spec.handler
@@ -1157,6 +1179,7 @@ async function quietHoursCommandFixture(label: string): Promise<QuietHoursComman
     settingsFile: notificationQuietHoursPath(),
     controllerAgent,
     domainLeadAgent,
+    services,
     async runAs(agent, rawInput) {
       assert.ok(handler, 'the workspace command registered a handler')
       const result = await handler({ rawInput, agent, signal: new AbortController().signal })
@@ -1533,5 +1556,537 @@ test('an explicit lifecycle allow no longer delivers or buffers retired lifecycl
     } finally {
       await h.close()
     }
+  }
+})
+
+/* ------------------------------------------------------------------ */
+/* notification-experience/05: quiet-hours changes recalculate at once */
+/* ------------------------------------------------------------------ */
+
+const AT_2345 = Date.parse('2026-12-21T23:45:00+08:00')
+const AT_0900_CHINA = Date.parse('2026-12-22T09:00:00+08:00')
+
+test('recalculate releases quiet-held decisions and merged deliveries immediately when a saved window is shortened or turned off', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(h.sent.length, 0)
+    assert.deepEqual(
+      (await h.pending()).map(entry => entry.dueAt),
+      [AT_0800, AT_0800, AT_0800].map(ms => new Date(ms).toISOString()),
+      'the default 22:00–08:00 window initially holds all three until 08:00',
+    )
+
+    // Shorten the window to 23:00–23:45 while it is still quiet at 23:30. The
+    // running policy is told by recalculate() and moves every held entry to
+    // the new end right away, without waiting for a tick.
+    await h.quietHoursStore.save({ enabled: true, start: '23:00', end: '23:45' })
+    const moved = await h.policy.recalculate()
+    assert.equal(moved.error, undefined)
+    assert.equal(moved.sent.length + moved.digests.length, 0, 'still inside the new window, nothing goes out yet')
+    assert.equal(moved.pending, 3)
+    assert.equal(h.sent.length, 0)
+    let pending = await h.pending()
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.deepEqual(
+      pending.map(entry => entry.dueAt),
+      [AT_2345, AT_2345, AT_2345].map(ms => new Date(ms).toISOString()),
+      'every held entry is moved to the new 23:45 end instead of the old 08:00',
+    )
+
+    // Turning quiet hours off recalculates immediately: the written decision
+    // leaves as its own card, the two deliveries merge into one summary (04).
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.digests.length, 0, 'neither the decision nor the delivery summary becomes a digest')
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 2, 'one independent decision card plus one merged delivery summary')
+    assert.equal(h.sent.length, 2)
+    const cardMessage = h.sent.find(message => message.text.includes('d1 decision'))
+    assert.ok(cardMessage, 'the decision card is one of the immediately sent messages')
+    assert.match(cardMessage.text, /^## d1 decision$/mu)
+    assert.equal(cardMessage.chatId, CHAT.chatId)
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'the released quiet-held deliveries still merge per notification-experience/04')
+    assert.equal(summary.text.includes('d1 decision'), false, 'the decision never joins the delivery summary')
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'the merged summary spends one token; the decision card spends none')
+    assert.equal(Object.keys(state.lastSent).length, 3, 'each released state version is marked sent once')
+    const sentVersions = JSON.stringify(state.lastSent)
+
+    // Repeated recalculation with the same (now disabled) setting sends
+    // nothing again and leaves every already-sent record untouched.
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0, 'a repeated save recalculates without resending')
+    assert.equal(repeated.pending, 0)
+    const afterRepeat = await h.store.read()
+    assert.equal(h.sent.length, 2)
+    assert.equal(afterRepeat.bucket[CHAT.chatId].tokens, 5)
+    assert.equal(JSON.stringify(afterRepeat.lastSent), sentVersions, 'already-sent versions are not rewritten or cleared')
+    assert.deepEqual(afterRepeat.pending, [])
+
+    // Neither a later tick nor a replay of the same events duplicates or loses anything.
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
+    }
+    assert.equal(h.sent.length, 2)
+    const nextWindow = await h.policy.tick({ now: AT_2345 })
+    assert.equal(nextWindow.sent.length + nextWindow.digests.length, 0)
+    const dawn = await h.policy.tick({ now: AT_0800 })
+    assert.equal(dawn.sent.length + dawn.digests.length, 0)
+    assert.equal(h.sent.length, 2, 'no duplicate and no lost message after the recalculation')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate moves still-covered entries to the new end and releases them at once once the new window does not cover now', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const delivery = completedEvent(h.workspace, 'login-flow', 'completed:review-2')
+    assert.equal((await h.policy.submit(decision)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(delivery)).outcome, 'buffered')
+    assert.equal((await h.pending()).length, 2)
+
+    // 08:01 is past the old 08:00 end, but the saved window is extended to
+    // 09:00. recalculate() alone (no tick) keeps both waiting and moves them
+    // to the new end.
+    h.setNow(AT_0801)
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const extended = await h.policy.recalculate()
+    assert.equal(extended.error, undefined)
+    assert.equal(extended.sent.length + extended.digests.length, 0)
+    assert.equal(extended.pending, 2)
+    assert.equal(h.sent.length, 0)
+    let pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.deepEqual(
+      pending.map(entry => entry.dueAt),
+      [AT_0900_CHINA, AT_0900_CHINA].map(ms => new Date(ms).toISOString()),
+      'the extended end 09:00 replaces the old 08:00 due time',
+    )
+
+    // Saving the very same setting again is idempotent: no send, no duplicate,
+    // the same two entries still wait for the same end.
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0)
+    assert.equal(repeated.pending, 2)
+    pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_0900_CHINA).toISOString()))
+    assert.equal(h.sent.length, 0)
+
+    // Changing the window to 23:00–07:30 no longer covers 08:01: the newly
+    // allowed entry leaves immediately. A lone delivery keeps the 03 two-line
+    // message; the decision leaves as its own card.
+    await h.quietHoursStore.save({ enabled: true, start: '23:00', end: '07:30' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 2)
+    assert.equal(h.sent.length, 2)
+    assert.ok(h.sent.some(message => /^## d1 decision$/mu.test(message.text)))
+    const lone = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(lone)
+    assert.deepEqual(lone.text.split('\n'), [
+      'Delivered: login-flow delivery',
+      'Delivered the login-flow change and verified it end to end.',
+    ], 'a lone quiet-held delivery released by recalculation still uses the two-line 03 format')
+    assert.deepEqual(await h.pending(), [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate applies a changed time zone to held entries without rewriting Config allow / perChat or the saved setting', async () => {
+  const h = await harness({
+    clock: AT_2330,
+    config: {
+      quietHours: {
+        allow: ['needs-human'],
+        perChat: { [OTHER.chatId]: { allow: [] } },
+      },
+    },
+  })
+  try {
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    await h.subscribe(OTHER, 'demo')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    // run.completed is not in allow: both deliveries wait for the morning.
+    assert.equal((await h.policy.submit(login)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(exportCenter)).outcome, 'buffered')
+    // A decision for OTHER is held by its perChat allow: [] override...
+    const otherDecision = writtenDecisionEvent(h.workspace, 'demo', 'd-other', 'needs-human:d-other@needs-decision#1')
+    assert.equal((await h.policy.submit(otherDecision)).outcome, 'buffered')
+    // ...while CHAT follows the Config allow and lets needs-human straight through.
+    const allowed = writtenDecisionEvent(h.workspace, 'login-flow', 'd-allowed', 'needs-human:d-allowed@needs-decision#1')
+    assert.equal((await h.policy.submit(allowed)).outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.pending()).length, 3)
+
+    // A new time zone arrives on the running instance. In Asia/Tokyo 23:30
+    // Shanghai is 00:30, still inside 22:00–08:00; the next end is 08:00
+    // Tokyo, which is 07:00 Shanghai.
+    const tokyoEnd = Date.parse('2026-12-22T08:00:00+09:00')
+    assert.equal(tokyoEnd, Date.parse('2026-12-21T23:00:00.000Z'))
+    const tokyo = await h.policy.recalculate({ quietHours: { timeZone: 'Asia/Tokyo' } })
+    assert.equal(tokyo.error, undefined)
+    assert.equal(tokyo.sent.length + tokyo.digests.length, 0)
+    assert.equal(tokyo.pending, 3)
+    let pending = await h.pending()
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(pending.every(entry => entry.dueAt === new Date(tokyoEnd).toISOString()),
+      'the held entries are moved to the end computed in the new time zone')
+    assert.equal(await h.quietHoursStore.read(), undefined, 'the time-zone change is not persisted as a saved setting')
+
+    // Config allow / perChat still apply under the new zone: a decision for
+    // CHAT passes at night, one for OTHER keeps waiting.
+    const allowedInTokyo = writtenDecisionEvent(h.workspace, 'login-flow', 'd-tokyo', 'needs-human:d-tokyo@needs-decision#1')
+    assert.equal((await h.policy.submit(allowedInTokyo)).outcome, 'sent', 'the Config allow is unchanged')
+    const heldForOther = writtenDecisionEvent(h.workspace, 'demo', 'd-other-2', 'needs-human:d-other-2@needs-decision#1')
+    assert.equal((await h.policy.submit(heldForOther)).outcome, 'buffered', 'the perChat allow override is unchanged')
+    assert.equal(h.sent.length, 2)
+
+    // Switching the running instance to UTC makes 15:30 local daytime: every
+    // held entry is allowed now and leaves immediately.
+    const utc = await h.policy.recalculate({ quietHours: { timeZone: 'UTC' } })
+    assert.equal(utc.error, undefined)
+    assert.equal(utc.digests.length, 0)
+    assert.equal(utc.pending, 0)
+    assert.equal(utc.sent.length, 3, 'two independent decisions for OTHER plus the merged CHAT delivery summary')
+    assert.equal(h.sent.length, 5)
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.chatId, CHAT.chatId)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    assert.equal(summary.text.includes('decision'), false, 'decisions never enter the delivery summary')
+    for (const title of ['d-other decision', 'd-other-2 decision']) {
+      const card = h.sent.filter(message => message.chatId === OTHER.chatId && message.text.includes(title))
+      assert.equal(card.length, 1, `${title}: released as its own message`)
+    }
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'only the merged delivery summary spends a token')
+    assert.equal(state.bucket[OTHER.chatId], undefined, 'decision cards never create a bucket record')
+    assert.equal(await h.quietHoursStore.read(), undefined, 'recalculation itself never writes a saved setting')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculated decision cards stay independent and clickable while quiet-held deliveries still merge per 04', async () => {
+  const h = await harness({ clock: AT_2330, cards: { isReady: () => true } })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const first = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const second = writtenDecisionEvent(h.workspace, 'demo', 'd2', 'needs-human:d2@needs-decision#2')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [first, second, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(h.sent.length, 0)
+
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.error, undefined)
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.pending, 0)
+    assert.equal(released.sent.length, 3, 'two independent decision cards plus one delivery summary')
+    assert.equal(h.sent.length, 3)
+
+    const cardMessages = h.sent.filter(message => message.card !== undefined)
+    assert.equal(cardMessages.length, 2, 'each recalculated decision is its own clickable card')
+    const titles = ['d1 decision', 'd2 decision']
+    for (const title of titles) {
+      const message = cardMessages.find((candidate) => {
+        const card = candidate.card as { header?: { title?: { content?: string } } }
+        return card.header?.title?.content === title
+      })
+      assert.ok(message, `${title}: one independent interactive card`)
+      const card = message.card as { schema?: string; header?: { title?: { content?: string } } }
+      assert.equal(card.schema, '2.0')
+      const serialized = JSON.stringify(card)
+      assert.equal(serialized.includes('"tag":"button"'), true, `${title}: the card stays clickable`)
+      assert.equal(message.text.includes('Progress summary'), false)
+      for (const other of titles) {
+        if (other !== title) assert.equal(serialized.includes(other), false, `${title}: no other decision is merged in`)
+      }
+    }
+
+    const summary = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary, 'the quiet-held delivery batch leaves as one plain-text summary')
+    assert.equal(summary.card, undefined, 'the delivery summary never becomes a card alongside the decisions')
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    assert.equal(summary.text.includes('d1 decision') || summary.text.includes('d2 decision'), false)
+
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'the merged summary spends one token; both cards spend none')
+    assert.equal(Object.keys(state.cardActions).length, 2, 'each recalculated decision card records its own clickable action mapping')
+  } finally {
+    await h.close()
+  }
+})
+
+test('recalculate keeps delivery rate limiting: a decision card leaves immediately while a quiet-held delivery batch waits for the next token', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    await h.store.run((state) => {
+      state.bucket[CHAT.chatId] = { tokens: 0, updatedAt: new Date(AT_2330).toISOString() }
+    })
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal((await h.pending()).length, 3)
+
+    await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
+    const released = await h.policy.recalculate()
+    assert.equal(released.error, undefined)
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.sent.length, 1, 'the decision card goes out as its own message; it never needs a token')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## d1 decision$/mu)
+    assert.equal(h.sent[0].chatId, CHAT.chatId)
+    const nextWindow = AT_2330 + 10 * 60_000
+    let state = await h.store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 0, 'the empty bucket stays empty: the decision card spends no token')
+    assert.equal(state.pending.length, 2, 'both deliveries stay pending, none is lost')
+    assert.ok(state.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(state.pending.every(entry => entry.dueAt === new Date(nextWindow).toISOString()),
+      'the whole quiet batch stays together for the next token window')
+
+    // Recalculating again while the bucket is still empty sends nothing more
+    // and keeps the batch waiting together.
+    const repeated = await h.policy.recalculate()
+    assert.equal(repeated.sent.length + repeated.digests.length, 0)
+    assert.equal(repeated.pending, 2)
+    assert.equal(h.sent.length, 1)
+    assert.equal((await h.pending()).length, 2)
+
+    // Once a token refills, the batch still leaves as one merged summary:
+    // one send, one token, both state versions recorded.
+    const refilled = await h.policy.tick({ now: nextWindow })
+    assert.equal(refilled.digests.length, 0)
+    assert.equal(refilled.sent.length, 1)
+    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent[1].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = await h.store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 0, 'the single merged summary spent the one refilled token')
+    assert.deepEqual(state.pending, [])
+    assert.equal(Object.keys(state.lastSent).length, 3, 'the decision and both deliveries are recorded exactly once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('the controller save command recalculates the running policy immediately without the next tick', async () => {
+  const f = await quietHoursCommandFixture('quiet-hours-recalc-command')
+  try {
+    const clock = { now: AT_2330 }
+    const store = new NotificationStore(join(dirname(f.settingsFile), 'notifications.json'))
+    const directory = createMemoryConversationDirectory([{
+      conversation: { chatId: CHAT.chatId, threadId: CHAT.threadId },
+      sessionId: CHAT.sessionId,
+    }])
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'recording',
+      async send(message) {
+        sent.push(message)
+        return { delivered: true }
+      },
+    }
+    const operations = createNotifyOperations({ store, directory, language: 'en', now: () => clock.now })
+    const sender = createNotificationSender({ store, operations, transport, language: 'en', warn: () => undefined })
+    const quietHoursStore = new NotificationQuietHoursStore(f.settingsFile)
+    const policy = createNotificationPolicy({
+      store,
+      operations,
+      sender,
+      quietHoursStore,
+      now: () => clock.now,
+      warn: () => undefined,
+    })
+    f.services.set(NOTIFY_POLICY_SERVICE_NAME, policy)
+    const workspace = join(dirname(f.settingsFile), 'workspace')
+    await store.run((state) => {
+      setWorkspaceSwitch(state, { workspace, enabled: true })
+      for (const feature of ['demo', 'login-flow', 'export-center']) {
+        subscribe(state, {
+          chatId: CHAT.chatId,
+          threadId: CHAT.threadId,
+          workspace,
+          feature,
+          by: 'human',
+          at: new Date(clock.now).toISOString(),
+        })
+      }
+    })
+    const decision = writtenDecisionEvent(workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await policy.submit(event)).outcome, 'buffered')
+    }
+    assert.equal(sent.length, 0)
+    assert.equal((await store.read()).pending.length, 3)
+
+    // Save a shorter window while still quiet: the command itself moves the
+    // held entries to the new end, before any tick runs.
+    const shortened = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: true, start: '23:00', end: '23:45',
+    }))
+    assert.equal(shortened.kind, 'success', shortened.text)
+    const shortenedBody = JSON.parse(shortened.text) as {
+      settings: unknown
+      digestAt: string
+      stored: boolean
+      recalculated: { sent: number; digests: number; pending: number; error?: string }
+    }
+    assert.deepEqual(shortenedBody.settings, { enabled: true, start: '23:00', end: '23:45' })
+    assert.equal(shortenedBody.digestAt, '23:45')
+    assert.equal(shortenedBody.stored, true)
+    assert.deepEqual(shortenedBody.recalculated, { sent: 0, digests: 0, pending: 3 })
+    assert.equal(sent.length, 0)
+    let pending = (await store.read()).pending
+    assert.equal(pending.length, 3)
+    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_2345).toISOString()),
+      'the running policy took the new 23:45 end from the saved setting at once')
+
+    // Disabling quiet hours through the command releases the held entries
+    // immediately: independent decision card + merged delivery summary.
+    const disabled = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(disabled.kind, 'success', disabled.text)
+    const disabledBody = JSON.parse(disabled.text) as {
+      settings: unknown
+      recalculated: { sent: number; digests: number; pending: number }
+    }
+    assert.deepEqual(disabledBody.settings, { enabled: false, start: '22:00', end: '08:00' })
+    assert.deepEqual(disabledBody.recalculated, { sent: 2, digests: 0, pending: 0 })
+    assert.equal(sent.length, 2)
+    const cardMessage = sent.find(message => message.text.includes('d1 decision'))
+    assert.ok(cardMessage)
+    assert.match(cardMessage.text, /^## d1 decision$/mu)
+    const summary = sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(summary)
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    let state = await store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5)
+    const sentRecords = JSON.stringify(state.lastSent)
+
+    // Saving again changes nothing: no resend, no duplicate, no loss.
+    const repeated = await f.runAs(f.controllerAgent, JSON.stringify({
+      action: 'notify-quiet-hours-set', enabled: false, start: '22:00', end: '08:00',
+    }))
+    assert.equal(repeated.kind, 'success', repeated.text)
+    assert.deepEqual((JSON.parse(repeated.text) as {
+      recalculated: { sent: number; digests: number; pending: number }
+    }).recalculated, { sent: 0, digests: 0, pending: 0 })
+    assert.equal(sent.length, 2)
+    state = await store.read()
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5)
+    assert.equal(JSON.stringify(state.lastSent), sentRecords)
+    assert.deepEqual(state.pending, [])
+    const later = await policy.tick({ now: AT_0800 })
+    assert.equal(later.sent.length + later.digests.length, 0)
+    assert.equal(sent.length, 2)
+    for (const event of [decision, login, exportCenter]) {
+      assert.equal((await policy.submit(event)).outcome, 'suppressed')
+    }
+    assert.equal(sent.length, 2, 'a repeated save and later ticks never duplicate a recalculated message')
+  } finally {
+    await f.cleanup()
   }
 })
