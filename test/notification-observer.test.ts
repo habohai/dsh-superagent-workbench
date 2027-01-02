@@ -474,7 +474,9 @@ test('an observer-built observation with done + dropped tickets and a pass revie
     const observed = await h.observer.observe(h.workspace, FEATURE)
     assert.deepEqual(observed.results.map(result => result.outcome), ['sent'])
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## 交付完成$/mu)
+    assert.equal(h.sent[0].text, 'Delivered: 交付完成\n把改动交付并验证通过。',
+      'the delivery is exactly two plain-text lines: prefix + written title, then the written summary verbatim')
+    assert.doesNotMatch(h.sent[0].text, /^##|\*\*|交付了什么|结果如何|是否需要人操作|What was delivered|The result|Do you need to do anything/u)
     assert.doesNotMatch(h.sent[0].text, /06-dropped|01-ticket|\.scratch\//u,
       'the delivery text never names a ticket or an internal path')
   } finally {
@@ -1067,10 +1069,10 @@ test('old findings snapshots are retracted while a later delivery still queues a
     assert.equal(h.sent.length, 0)
 
     const dawn = await h.tick(morning)
-    assert.equal(dawn.sent.length, 1, 'the delivery leaves as its own three-line message')
+    assert.equal(dawn.sent.length, 1, 'the delivery leaves as its own two-line text message')
     assert.equal(dawn.digests.length, 0)
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /交付完成/u)
+    assert.equal(h.sent[0]!.text, 'Delivered: 交付完成\n把改动交付并验证通过。')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()

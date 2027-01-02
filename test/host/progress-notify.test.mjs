@@ -592,7 +592,7 @@ test('the default Host lark-cli path needs no habo-assistant binding and really 
   }
 })
 
-test('a completed message is delivered as the fixed three-line delivery with no model step', async () => {
+test('a completed message is delivered as exactly two plain-text lines with no model step', async () => {
   const { workspace } = await createFeatureWorkspace('completed-template')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -603,30 +603,29 @@ test('a completed message is delivered as the fixed three-line delivery with no 
     assert.equal(result.results[0].outcome, 'sent')
     assert.equal(calls.length, 1)
     const rendered = modules.send.renderNotification(event, 'en')
+    assert.equal(rendered, 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。')
     const expectedPost = modules.lark.splitPostMarkdown(rendered)
-    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'interactive',
-      'a delivery uses the default interactive card channel without any callback consumer')
+    assert.equal(expectedPost.title, '', 'the two-line text has no Markdown heading to become a post title')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post',
+      'a delivery uses the default text post channel, never the interactive card channel')
     assert.equal(calls[0].title, expectedPost.title)
-    assert.equal(calls[0].title, '登录改造已完成', 'the card header is the Domain Lead-written delivery title')
     assert.equal(calls[0].markdown.trimEnd(), expectedPost.body.trimEnd(),
-      'the card body carries the same readable three lines as the text')
+      'the delivered post body is the same readable two-line text as the renderer output')
+    assert.equal(calls[0].markdown, rendered)
     assert.equal(calls[0].markdown.trimEnd().split('\n').join('\n'), [
-      '**What was delivered:** 新的登录流程已经上线，旧入口仍然可用。',
-      '**The result:** the overall review passed.',
-      '**Do you need to do anything:** nothing to do.',
-    ].join('\n'), 'exactly three result lines')
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+    ].join('\n'), 'exactly two lines: the delivered prefix + Domain Lead title, then the Domain Lead summary verbatim')
+    assert.doesNotMatch(calls[0].markdown, /^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do/u,
+      'no heading, bold fixed labels or fixed result/action lines')
     assert.doesNotMatch(calls[0].markdown, /demo|01-first|\.scratch\//u,
       'no internal directory, ticket id or statistic appears')
-    const card = calls[0].card
-    assert.equal(card.schema, '2.0')
-    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(card.header.template, 'green')
-    assert.equal(card.body.elements.length, 1, 'a delivery has no technical details panel')
-    const serialized = JSON.stringify(card)
-    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
-      assert.equal(serialized.includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+    assert.equal(calls[0].card, undefined, 'a delivery is never parsed as or sent as an interactive card')
+    const serialized = calls[0].text
+    for (const forbidden of ['"schema":"2.0"', '"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"header"', '"body"']) {
+      assert.equal(serialized.includes(forbidden), false, `the delivery text never carries card field ${forbidden}`)
     }
-    assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for a button-less display card')
+    assert.equal(runtime.warnings.length, 0, 'no card warning or callback-not-ready warning for a two-line delivery')
     assert.deepEqual((await runtime.store.read()).cardActions, {}, 'no card action record is written')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -866,14 +865,16 @@ test('quiet hours hold every kind at night, then release an independent decision
       '**My recommendation:** Widen the write scope and rerun the ticket.',
       '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
     ], 'the decision leaves as its own four-line card text')
-    assert.equal(calls[1].title, '登录改造已完成', 'the delivery result carries the written title')
-    assert.equal(calls[1].markdown.trimEnd().split('\n').length, 3, 'three result lines')
-    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'interactive',
-      'the morning delivery leaves as its own display card even though it passed through sendMany')
-    assert.equal(calls[1].card.schema, '2.0')
-    assert.equal(calls[1].card.header.template, 'green')
-    assert.equal(JSON.stringify(calls[1].card).includes('"tag":"button"'), false, 'the delivery card is button-less')
-    assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for the display card')
+    assert.equal(calls[1].title, '', 'the two-line delivery has no Markdown heading to become a post title')
+    assert.deepEqual(calls[1].markdown.split('\n'), [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+    ], 'the delivery result carries the written title after the prefix and the written summary verbatim: exactly two lines')
+    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'post',
+      'the morning delivery leaves as its own two-line text post even though it passed through sendMany')
+    assert.equal(calls[1].card, undefined, 'the morning delivery is never a display or interactive card')
+    assert.equal(calls[1].text.includes('"schema":"2.0"'), false, 'no Card 2.0 JSON is sent')
+    assert.equal(runtime.warnings.length, 0, 'no card warning or callback-not-ready warning for the two-line delivery')
     assert.equal(calls[0].markdown.includes('登录改造已完成'), false, 'the decision card is not mixed with the delivery')
     assert.equal(calls[1].markdown.includes('Choose the write scope'), false, 'the delivery carries no decision')
     for (const call of calls) {
@@ -2183,23 +2184,25 @@ function invocationMessageBody(invocation) {
 }
 
 /**
- * lark-cli invocations that sent a `run.completed` delivery message. Progress
- * posts, summaries and digests now also carry human titles, so deliveries are
- * identified by their fixed written-delivery line instead of a title prefix.
- * Deliveries are display cards on the default transport, so both the card JSON
- * and the readable post fallback are recognised.
+ * lark-cli invocations that sent a `run.completed` delivery message. A
+ * delivery is exactly two plain-text lines: the first starts with `已交付：`
+ * (en: `Delivered: `) and the second is the Domain Lead's written summary
+ * verbatim. It always travels on the text post channel, never as an
+ * interactive card, so only the post `md` body is inspected.
  */
 function deliveryInvocations(invocations) {
   return invocations.filter(invocation => {
     if (!invocation.args.includes('--content')) return false
-    let body
+    if (hostFlagValue(invocation.args, '--msg-type') !== 'post') return false
+    let payload
     try {
-      body = invocationMessageBody(invocation)
+      payload = JSON.parse(invocation.stdin)
     } catch {
       return false
     }
+    const body = payload?.zh_cn?.content?.[0]?.[0]?.text
     return typeof body === 'string'
-      && (body.includes('**What was delivered:**') || body.includes('**交付了什么：**'))
+      && (body.startsWith('已交付：') || body.startsWith('Delivered: '))
   })
 }
 
@@ -2286,23 +2289,21 @@ test('writing the delivery summary closes a historical run.completed gap once; a
 
     const firstInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the one delivery message')
     assert.equal(firstInvocations[0].args.includes('+messages-send'), true)
-    assert.equal(hostFlagValue(firstInvocations[0].args, '--msg-type'), 'interactive',
-      'the real default Host sends a delivery as a display card without any callback consumer')
-    const firstCard = JSON.parse(firstInvocations[0].stdin)
-    assert.equal(firstCard.schema, '2.0')
-    assert.deepEqual(firstCard.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(firstCard.header.template, 'green')
-    assert.equal(firstCard.header.title.content, DELIVERY_TITLE)
-    const firstCardText = cardMainMarkdown(firstCard)
-    assert.deepEqual(firstCardText.trimEnd().split('\n'), [
-      `**What was delivered:** ${DELIVERY_SUMMARY}`,
-      '**The result:** the overall review passed.',
-      '**Do you need to do anything:** nothing to do.',
-    ], 'the written summary plus the two fixed lines: exactly three result lines')
-    assert.doesNotMatch(firstCardText, /demo|01-first|\.scratch\//u)
-    assert.equal(firstCard.body.elements.length, 1, 'a delivery card carries no technical details panel')
-    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId']) {
-      assert.equal(JSON.stringify(firstCard).includes(forbidden), false, `the delivery card never carries ${forbidden}`)
+    assert.equal(hostFlagValue(firstInvocations[0].args, '--msg-type'), 'post',
+      'the real default Host sends a delivery as a two-line text post, never an interactive card')
+    const firstPayload = JSON.parse(firstInvocations[0].stdin)
+    assert.equal(firstPayload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(firstPayload.zh_cn.title, '', 'the two-line text has no Markdown heading to become a post title')
+    const firstBody = firstPayload.zh_cn.content[0][0].text
+    assert.deepEqual(firstBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the delivered prefix + written title, then the written summary verbatim: exactly two lines')
+    assert.doesNotMatch(firstBody, /^#|\*\*|交付了什么|结果如何|是否需要人操作|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do/u,
+      'no heading, bold fixed labels or fixed result/action lines')
+    assert.doesNotMatch(firstBody, /demo|01-first|\.scratch\//u)
+    for (const forbidden of ['"tag":"button"', '"tag":"action"', '"behaviors"', 'actionId', '"header"', '"elements"']) {
+      assert.equal(firstInvocations[0].stdin.includes(forbidden), false, `the delivery text never carries card field ${forbidden}`)
     }
     assert.deepEqual(
       JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8')).cardActions,
@@ -2343,11 +2344,14 @@ test('writing the delivery summary closes a historical run.completed gap once; a
     assert.equal(nextCycle.events[0].stateVersion, 'completed:review-2')
     assert.deepEqual(nextCycle.results.map(result => result.outcome), ['sent'])
     const twoInvocations = await waitForDeliveryInvocations(fakeLark.logPath, 2, 'the new review-cycle delivery')
-    assert.equal(hostFlagValue(twoInvocations[1].args, '--msg-type'), 'interactive')
-    const secondCard = JSON.parse(twoInvocations[1].stdin)
-    assert.equal(secondCard.schema, '2.0')
-    assert.equal(secondCard.header.title.content, '登录改造与回滚都已完成')
-    assert.equal(cardMainMarkdown(secondCard).trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(twoInvocations[1].args, '--msg-type'), 'post')
+    const secondPayload = JSON.parse(twoInvocations[1].stdin)
+    assert.equal(secondPayload.schema, undefined, 'the next review-cycle delivery is text, never a card')
+    assert.equal(secondPayload.zh_cn.title, '')
+    assert.deepEqual(secondPayload.zh_cn.content[0][0].text.split('\n'), [
+      'Delivered: 登录改造与回滚都已完成',
+      '登录改造上线，旧入口仍可用，回滚路径也验证通过。',
+    ], 'the next review-cycle delivery is exactly the new written title line and written summary line')
 
     await write('登录改造与回滚都已完成', '登录改造上线，旧入口仍可用，回滚路径也验证通过。')
     await waitFor(() => observed.length === 5, 'the repeated new-cycle summary write to observe once')
@@ -2440,11 +2444,16 @@ test('a delivery summary written inside quiet hours waits for the morning digest
     assert.equal(morning.digests.length, 0, 'the delivery is not folded into a digest')
     const invocations = await waitForDeliveryInvocations(fakeLark.logPath, 1, 'the morning delivery')
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
-      'the morning delivery tick still sends the delivery as its own display card')
-    assert.equal(payload.schema, '2.0')
-    assert.equal(payload.header.title.content, DELIVERY_TITLE)
-    assert.equal(cardMainMarkdown(payload).trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the morning delivery tick sends the delivery as its own two-line text post, never a card')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '')
+    const morningBody = payload.zh_cn.content[0][0].text
+    assert.deepEqual(morningBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the morning delivery is exactly the delivered title line and the written summary line')
+    assert.equal(morningBody.includes('**'), false, 'no bold fixed labels')
     const delivered = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.equal(delivered.pending.length, 0)
     assert.deepEqual(runCompletedLastSent(delivered.lastSent), {
@@ -2665,11 +2674,16 @@ test('quiet hours drop a seeded retired findings snapshot on the real Host and s
     const invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
-      'the morning delivery is a display card')
-    assert.equal(payload.schema, '2.0')
-    assert.equal(payload.header.title.content, DELIVERY_TITLE)
-    assert.equal(cardMainMarkdown(payload).trimEnd().split('\n').length, 3)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the morning delivery is a two-line plain-text post, not a display card')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '')
+    const morningBody = payload.zh_cn.content[0][0].text
+    assert.deepEqual(morningBody.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the morning delivery is exactly the delivered title line and the written summary line')
+    assert.equal(morningBody.includes('**'), false, 'no bold fixed labels')
     assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 5|findings/iu,
       'retired findings snapshots and cycles never reach lark-cli')
     assert.equal((await seeded.readNotifications()).pending.length, 0)
@@ -2750,10 +2764,14 @@ test('rate limiting drops a seeded retired findings snapshot on the real Host wh
     let invocations = await readLarkInvocationLog(fakeLark.logPath)
     assert.equal(invocations.length, 1)
     const payload = JSON.parse(invocations[0].stdin)
-    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'interactive',
-      'the delivery is a display card, not a findings digest post')
-    assert.equal(payload.schema, '2.0')
-    assert.equal(payload.header.title.content, DELIVERY_TITLE)
+    assert.equal(hostFlagValue(invocations[0].args, '--msg-type'), 'post',
+      'the delivery is a two-line plain-text post, not a display card or a findings digest')
+    assert.equal(payload.schema, undefined, 'no Card 2.0 JSON is sent')
+    assert.equal(payload.zh_cn.title, '', 'the delivery post has no title heading; it is not a progress digest')
+    assert.deepEqual(payload.zh_cn.content[0][0].text.split('\n'), [
+      `Delivered: ${DELIVERY_TITLE}`,
+      DELIVERY_SUMMARY,
+    ], 'the delivery is exactly the delivered title line and the written summary line')
     assert.doesNotMatch(JSON.stringify(invocations), /overall review findings|recorded findings|cycle 3|cycle 4|findings/iu,
       'no retired findings snapshot or newer findings cycle reaches lark-cli')
 

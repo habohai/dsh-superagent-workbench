@@ -17,11 +17,13 @@
  * labels, a list and a bold "what you need to do" section.
  *
  * {@link renderNotification} renders one event. A `run.completed` event is the
- * delivery result (human-friendly-notifications/04): the Domain Lead's written
- * title and one-sentence summary plus two fixed lines (the overall review
- * passed, no action needed). It never carries a feature directory name, a
- * ticket id, a status list, a count or an automatic summary, and it is always
- * its own message: the grouped renderers below reject it. A
+ * delivery result (notification-experience/03): exactly two plain-text lines,
+ * `已交付：<title>` (en: `Delivered: <title>`) and the Domain Lead's written
+ * one-sentence summary verbatim. There are no fixed result labels, headings,
+ * bold markers, buttons, card actions or model-written summary. It never
+ * carries a feature directory name, a ticket id, a status list, a count or an
+ * automatic summary, and it is always its own message: the grouped renderers
+ * below reject it. A
  * `run.orchestrator-failed` event is a short alert (what happened / what you
  * need to do), not a four-line decision card. A `run.lifecycle` event
  * (feishu-human-loop/01) is a plain, button-less milestone message: a pure
@@ -123,16 +125,12 @@ export function notificationFieldLabels(language: HostLanguage): NotificationFie
 /** Presentation role of one derived notification content, for cards and posts. */
 export type NotificationTone = 'info' | 'alert' | 'delivery' | 'decision'
 
-/** The three fixed delivery lines plus the Domain Lead's written title/summary. */
+/** The Domain Lead's written delivery title and one-sentence summary. */
 export interface NotificationDeliveryContent {
   /** The Domain Lead's written delivery title (never a feature slug). */
   title: string
   /** The Domain Lead's written one-sentence delivery summary. */
   summary: string
-  /** Fixed result line: the overall review passed. */
-  result: string
-  /** Fixed action line: nothing for a human to do. */
-  action: string
 }
 
 /**
@@ -543,7 +541,6 @@ export function deriveNotificationContent(event: NotifyEvent, language: HostLang
       }
       const title = requireWrittenText(delivery.title, 'delivery title')
       const summary = requireWrittenText(delivery.summary, 'delivery summary')
-      const result = zh ? '整体验收通过。' : 'the overall review passed.'
       const action = zh ? '无需处理。' : 'nothing to do.'
       return {
         title,
@@ -554,7 +551,7 @@ export function deriveNotificationContent(event: NotifyEvent, language: HostLang
         requirement,
         ...optionalTitle,
         technicalDetails: [],
-        delivery: { title, summary, result, action },
+        delivery: { title, summary },
         tone: 'delivery',
       }
     }
@@ -770,19 +767,20 @@ export function renderNotification(
 }
 
 /**
- * Render one feature's delivery result as exactly three lines
- * (human-friendly-notifications/04).
+ * Render one feature's delivery result as exactly two plain-text lines
+ * (notification-experience/03).
  *
- * The heading and the first line are the Domain Lead's written title and
- * summary, verbatim. The other two lines are fixed copy: the overall review
- * passed and no human action is needed. Nothing here re-reads tickets, counts
- * events or names the feature directory, so the message cannot leak an
- * internal name, a ticket id, a status list or a statistic. A missing written
- * record is not renderable: detection never emits such an event and this
- * renderer refuses it instead of inventing a fallback.
+ * The first line is the fixed prefix `已交付：` (en: `Delivered: `) followed by
+ * the Domain Lead's written title; the second line is the written one-sentence
+ * summary verbatim. No heading, bold labels, result / action lines, buttons,
+ * card actions or model-written summary are added. Nothing here re-reads
+ * tickets, counts events or names the feature directory, so the message cannot
+ * leak an internal name, a ticket id, a status list or a statistic. A missing
+ * written record is not renderable: detection never emits such an event and
+ * this renderer refuses it instead of inventing a fallback.
  * @param event - a `run.completed` event carrying the written delivery facts.
  * @param language - Host output language.
- * @returns the three-line message body.
+ * @returns the two-line message body, with no trailing newline.
  */
 export function renderDeliveryNotification(event: NotifyEvent, language: HostLanguage): string {
   if (event.kind !== 'run.completed') {
@@ -800,12 +798,8 @@ export function renderDeliveryNotification(event: NotifyEvent, language: HostLan
   }
   const zh = language === 'zh'
   return [
-    `## ${delivery.title}`,
-    '',
-    `**${zh ? '交付了什么：' : 'What was delivered:'}** ${delivery.summary}`,
-    `**${zh ? '结果如何：' : 'The result:'}** ${delivery.result}`,
-    `**${zh ? '是否需要人操作：' : 'Do you need to do anything:'}** ${delivery.action}`,
-    '',
+    `${zh ? '已交付：' : 'Delivered: '}${delivery.title}`,
+    delivery.summary,
   ].join('\n')
 }
 
@@ -1370,8 +1364,8 @@ function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
 /**
  * A grouped message may not carry a delivery result.
  *
- * A delivery is exactly one three-line message of its own
- * (human-friendly-notifications/04); folding it into a coalesced window or a
+ * A delivery is exactly one two-line text message of its own
+ * (notification-experience/03); folding it into a coalesced window or a
  * digest would emit a progress summary and could add a count or another
  * event's facts. The policy never groups one; this guard makes a regression
  * fail its send instead of leaking a merged message.
@@ -1381,7 +1375,7 @@ function requireGroupableEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
   const delivery = list.find(event => event.kind === 'run.completed')
   if (delivery !== undefined) {
     throw new TypeError(
-      'superagent-workbench: a delivery result is always sent as its own three-line message and is never '
+      'superagent-workbench: a delivery result is always sent as its own two-line message and is never '
         + 'coalesced or digested with other events.',
     )
   }
