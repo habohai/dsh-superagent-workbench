@@ -889,6 +889,84 @@ test('quiet hours hold every kind at night, then release an independent decision
   }
 })
 
+test('quiet hours hold several deliveries, then release them at 08:00 as one plain-text delivery summary beside an independent decision', async () => {
+  const { workspace } = await createFeatureWorkspace('policy-quiet-delivery-summary')
+  const night = Date.parse('2026-12-21T23:30:00+08:00')
+  const morning = Date.parse('2026-12-22T08:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: night })
+  const calls = runtime.calls
+  try {
+    for (const feature of [FEATURE, 'login-flow', 'export-center']) await subscribe(runtime, workspace, feature)
+    const decision = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@needs-decision#6'))
+    assert.equal(decision.outcome, 'buffered', 'the written decision waits for the morning')
+
+    const loginEvent = {
+      ...completedEvent(workspace, 'completed:review-2'),
+      feature: 'login-flow',
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportEvent = {
+      ...completedEvent(workspace, 'completed:review-3'),
+      feature: 'export-center',
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续，不会再从头开始。' },
+    }
+    assert.equal((await runtime.policy.submit(loginEvent)).outcome, 'buffered', 'the first delivery waits in quiet hours')
+    assert.equal((await runtime.policy.submit(exportEvent)).outcome, 'buffered', 'the second delivery joins the same quiet batch')
+    assert.equal(calls.length, 0, 'nothing is delivered at night')
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 3, 'the decision and both deliveries wait')
+    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
+    assert.equal(waiting.bucket[CHAT], undefined, 'no token is reserved while waiting')
+
+    runtime.clock.now = morning
+    const tick = await runtime.policy.tick({ now: morning })
+    assert.equal(tick.digests.length, 0, 'the delivery summary is not a progress digest')
+    assert.equal(tick.sent.length, 2, 'one independent decision message plus one merged delivery summary')
+    assert.equal(calls.length, 2, 'exactly two lark-cli message sends reached the real Host transport')
+
+    const decisionCall = calls.find(call => call.markdown.startsWith('**What you need to decide:**'))
+    assert.ok(decisionCall, 'the written decision keeps its own four-line Markdown post')
+    assert.equal(decisionCall.title, 'Choose the write scope')
+    assert.equal(hostFlagValue(decisionCall.argv, '--msg-type'), 'post')
+    for (const forbidden of ['登录改造已完成', '导出中心支持断点续传', '新的登录流程已经上线', '大文件导出中断后', 'Delivered:']) {
+      assert.equal(decisionCall.markdown.includes(forbidden), false, `the decision message carries no delivery content: ${forbidden}`)
+    }
+
+    const summaryCall = calls.find(call => call.markdown.startsWith('Delivered: '))
+    assert.ok(summaryCall, 'both deliveries leave as one plain-text delivery summary')
+    assert.equal(hostFlagValue(summaryCall.argv, '--msg-type'), 'post', 'the summary is sent on the plain-text post channel')
+    assert.equal(summaryCall.card, undefined, 'the delivery summary is never an interactive or display card')
+    assert.equal(summaryCall.title, '', 'the plain-text summary has no Markdown heading to become a post title')
+    assert.equal(summaryCall.markdown, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续，不会再从头开始。',
+    ].join('\n'), 'every item keeps its written title line and written summary verbatim in one message')
+    assert.equal(summaryCall.markdown, modules.render.renderDeliverySummaryNotification([loginEvent, exportEvent], 'en'))
+    assert.equal(summaryCall.markdown.split('Delivered: ').length - 1, 2)
+    for (const forbidden of ['Choose the write scope', 'What should happen about', 'Reply 1 to widen', 'Progress summary', 'Recent progress', '**', '## ', '"schema"']) {
+      assert.equal(summaryCall.markdown.includes(forbidden), false, `the delivery summary carries no decision or digest content: ${forbidden}`)
+    }
+    assert.equal(calls.some(call => call.markdown === 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。'), false,
+      'the two quiet deliveries do not also leave as separate messages')
+    assert.equal(runtime.warnings.length, 0, 'no card warning or transport warning for the plain-text summary')
+
+    const sent = await runtime.store.read()
+    assert.equal(sent.pending.length, 0, 'the whole batch is cleared once delivered')
+    assert.equal(sent.bucket[CHAT].tokens, 5, 'the merged summary spends exactly one token and the decision spends none')
+    assert.deepEqual(Object.values(sent.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'needs-human:01-first@needs-decision#6',
+    ], 'both delivery versions and the independent decision are recorded')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
 test('the panel notify command and superagent_notify resolve the controller own Feishu p2p binding', async () => {
   const { workspace: rawWorkspace } = await createFeatureWorkspace('notify-wiring')
   const workspace = await realpath(rawWorkspace)

@@ -14,6 +14,7 @@ import {
   notificationBatchIdempotencyKey,
   notificationIdempotencyKey,
   renderCoalescedNotification,
+  renderDeliverySummaryNotification,
   renderDigestNotification,
   renderNotification,
 } from '../src/notification-send.js'
@@ -1589,6 +1590,56 @@ test('a single historical display event delivered through sendMany as its own me
   assert.equal(larkFlag(digestFake.calls[0].argv, '--msg-type'), 'post',
     'a digest never becomes a card, even with one event')
   assert.equal(larkPost(digestFake.calls[0]).zh_cn.title, 'Progress summary')
+})
+
+test('sendMany in delivery-summary mode makes one plain-text post for a quiet-hours delivery backlog and spends one call', async () => {
+  const fake = new RecordingLarkSubprocess()
+  const notifications = simpleSender(larkCardRoutingTransport(fake))
+  const workspace = '/workspace/demo'
+  const first = completedEvent(workspace, {
+    feature: 'login-flow',
+    stateVersion: 'completed:review-2',
+    delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+  })
+  const second = completedEvent(workspace, {
+    feature: 'export-center',
+    stateVersion: 'completed:review-3',
+    delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+  })
+  const result = await notifications.sendMany([first, second], { chatId: CHAT }, { mode: 'delivery-summary' })
+  assert.equal(result.outcome, 'sent')
+  assert.deepEqual(result.eventKinds, ['run.completed', 'run.completed'])
+  assert.deepEqual(result.stateVersions, ['completed:review-2', 'completed:review-3'],
+    'one message covers both state versions for dedupe')
+  assert.equal(fake.calls.length, 1, 'the whole quiet-hours backlog is one transport call')
+  const spec = fake.calls[0]
+  assert.equal(larkFlag(spec.argv, '--msg-type'), 'post', 'the delivery summary stays on the plain-text post channel')
+  assert.equal(larkFlag(spec.argv, '--content'), '-')
+  const payload = larkPost(spec)
+  assert.equal(payload.zh_cn.title, '', 'the plain-text summary has no Markdown heading to lift into a title')
+  const body = payload.zh_cn.content[0][0].text
+  assert.equal(body, renderDeliverySummaryNotification([first, second], 'en'))
+  assert.deepEqual(body.split('\n'), [
+    'Delivered: 登录改造已完成',
+    '新的登录流程已经上线，旧入口仍然可用。',
+    '',
+    'Delivered: 导出中心支持断点续传',
+    '大文件导出中断后可以从上次的位置继续。',
+  ], 'both deliveries keep their written title and summary verbatim in one plain-text message')
+  const serialized = larkBody(spec)
+  for (const forbidden of ['"schema":"2.0"', '"tag":"button"', '"tag":"action"', 'behaviors', 'actionId', 'What was delivered', 'The result:', 'Do you need to do anything', '交付了什么', '结果如何', '是否需要人操作', 'Progress summary', 'Recent progress', 'login-flow', 'export-center']) {
+    assert.equal(serialized.includes(forbidden), false, `the delivery summary carries no ${forbidden}`)
+  }
+
+  // A decision card is never accepted by the delivery summary template: the
+  // send fails closed without a transport call instead of mixing it in.
+  const refusedFake = new RecordingLarkSubprocess()
+  const refused = simpleSender(larkCardRoutingTransport(refusedFake))
+  const decision = decisionEvent(workspace, 'hd-never-a-summary', 1, 'Choose the write scope')
+  const mixed = await refused.sendMany([first, decision], { chatId: CHAT }, { mode: 'delivery-summary' })
+  assert.equal(mixed.outcome, 'failed')
+  assert.match(mixed.reason ?? '', /may carry only run\.completed/u)
+  assert.equal(refusedFake.calls.length, 0, 'no mixed message is sent')
 })
 
 test('the tool transport keeps readable text for a historical display event and for a completed delivery, with no card JSON or warnings', async () => {
