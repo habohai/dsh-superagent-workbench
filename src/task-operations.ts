@@ -123,10 +123,15 @@ import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-
 import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import {
   HumanDecisionStore,
+  normalizeHumanDecisionOptions,
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from './human-decisions.js'
-import type { HumanDecisionRequest, HumanDecisionSourceKind } from './human-decisions.js'
+import type {
+  HumanDecisionOption,
+  HumanDecisionRequest,
+  HumanDecisionSourceKind,
+} from './human-decisions.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -793,6 +798,14 @@ export interface TaskHumanDecisionInput extends TaskQueryInput {
   recommendation: string
   /** Line 4: how the person can reply (at most three options). */
   howToReply: string
+  /**
+   * Optional structured choices (2–3 concrete options) for the decision card,
+   * validated by the shared notification-experience/07 contract. Absent on a
+   * legacy call; the four lines stay mandatory either way.
+   */
+  options?: readonly HumanDecisionOption[]
+  /** Optional stable id of the recommended option within `options`. */
+  recommendedOptionId?: string
   /** Optional one-line supplementary note, shown only in the details view. */
   detail?: string
 }
@@ -3154,6 +3167,11 @@ export function createTaskOperations(
           { field },
         )
       }
+      // Structured choices reuse the shared 07 validation, so the ticket form,
+      // the conversation form and the notification adapter accept and refuse
+      // exactly the same shapes. Absent options add no fields and never invent
+      // choices; an invalid selection is refused before anything is written.
+      const selection = normalizeHumanDecisionOptions(input.options, input.recommendedOptionId)
       const detail = typeof input.detail === 'string' ? input.detail.trim() : ''
       return await locked(input, async (root) => {
         if (task === undefined) {
@@ -3174,6 +3192,7 @@ export function createTaskOperations(
             feature,
             topic: conversationTopic,
             ...text,
+            ...selection,
             source: { kind: 'conversation', topic: conversationTopic },
             ...(detail === '' ? {} : { details: { note: detail } }),
             at: new Date().toISOString(),
@@ -3219,6 +3238,7 @@ export function createTaskOperations(
           feature,
           task: view.id,
           ...text,
+          ...selection,
           source: { kind: 'needs-decision', task: view.id, title: view.title },
           details: {
             execution: current,

@@ -86,6 +86,13 @@ test('the Chinese superagent_task description documents the human escalation ent
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /会话里拍板/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /不碰任何票、run 或授权/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /只在对话里说一遍不会发飞书/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /直接写出要人决定的问题的卡片标题/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /2–3 个具体选项/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /recommendedOptionId（推荐项的 id/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /四个文本行仍然全部必填/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /不提供 options 与推荐项时旧调用照常有效/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /绝不要求或替调用方补造选项/u)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /标题、四行、结构化选项或推荐项变化才再发一条/u)
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /运行授权、needs-decision 票、重大修复请求等持久人类决定仍走这条入口或现有的飞书授权卡\/决策卡与总控/u,
     'request_human_decision is the explicit entry for persistent human decisions, with the existing Feishu cards and controller')
   assert.match(TASK_TOOL_DESCRIPTION_ZH, /显式决策提问双通道/u,

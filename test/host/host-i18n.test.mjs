@@ -141,6 +141,14 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
         `the Chinese ${field} description is Chinese`)
     }
     assert.match(task.parameters.properties.topic.description, /会话提问/)
+    assert.match(task.parameters.properties.title.description, /卡片标题/)
+    assert.match(task.parameters.properties.title.description, /直接写出要人决定的问题/)
+    assert.equal(task.parameters.properties.options.type, 'array')
+    assert.match(task.parameters.properties.options.description, /2–3 个/)
+    assert.match(task.parameters.properties.options.description, /具体选项/)
+    assert.match(task.parameters.properties.options.description, /四行|四个文本行/)
+    assert.match(task.parameters.properties.recommendedOptionId.description, /推荐项/)
+    assert.match(task.parameters.properties.howToReply.description, /仍然必填/)
     assert.match(task.description, /会话里拍板/, 'the Chinese description covers conversation decisions')
     assert.match(task.description, /只在对话里说一遍不会发飞书/,
       'the Chinese description says prose alone never reaches Feishu')
@@ -266,6 +274,20 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(task.description, /not a Worker reporting needs-decision/u)
     assert.equal(CJK.test(task.parameters.properties.topic.description), false)
     assert.equal(CJK.test(task.parameters.properties.detail.description), false)
+    assert.match(task.parameters.properties.title.description, /card title of a request_human_decision/u)
+    assert.match(task.parameters.properties.title.description, /directly states the question/u)
+    assert.equal(task.parameters.properties.options.type, 'array')
+    assert.match(task.parameters.properties.options.description, /2-3 concrete options/u)
+    assert.match(task.parameters.properties.options.description, /four lines stay mandatory/u)
+    assert.match(task.parameters.properties.recommendedOptionId.description, /recommended/u)
+    assert.equal(CJK.test(task.parameters.properties.options.description), false)
+    assert.equal(CJK.test(task.parameters.properties.recommendedOptionId.description), false)
+    assert.equal(descriptions(task.parameters.properties.options).some(description => CJK.test(description)), false,
+      'the English nested option parameter descriptions stay English')
+    assert.match(task.description, /four lines stay mandatory with or without options/u,
+      'the English description keeps the four lines mandatory when options are given')
+    assert.match(task.description, /omitting options and the recommendation keeps the old call valid/u,
+      'the English description keeps legacy calls without options valid')
     assert.match(task.description, /question that needs a person.s call in the session/u,
       'the English description covers conversation decisions')
     assert.match(task.description, /prose alone only reaches the session and never Feishu/,

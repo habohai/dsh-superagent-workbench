@@ -1993,3 +1993,58 @@ test('structured options flow from the stored request to the event; a choice cha
     await h.close()
   }
 })
+
+test('a conversation question carrying structured options and a recommendation flows through the observer and moves the state version when only the recommendation changes', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.reviews = {}
+    h.runs = {}
+    const options: HumanDecisionOption[] = [
+      { id: 'open-repair', label: '另开修复票', role: 'act', consequence: '把集成脚本的修复放进单独的修复票。' },
+      { id: 'skip-repair', label: '关闭本需求', role: 'decline' },
+      { id: 'hold', label: '先放着', role: 'hold', consequence: '暂不决定，保持现状。' },
+    ]
+    const written = await h.converse({ options, recommendedOptionId: 'open-repair' })
+    assert.equal(written.version, 1)
+    assert.deepEqual(written.options, options)
+    assert.equal(written.recommendedOptionId, 'open-repair')
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.equal(first.events[0]!.humanDecision?.sourceKind, 'conversation')
+    assert.equal(first.events[0]!.humanDecision?.task, undefined)
+    assert.deepEqual(first.events[0]!.humanDecision?.options, options,
+      'the observer event reads the saved conversation options through the shared 07 adapter')
+    assert.equal(first.events[0]!.humanDecision?.recommendedOptionId, 'open-repair')
+    assert.equal(first.events[0]!.stateVersion, `needs-human:${written.id}@v1`)
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    // Only the recommendation of the same conversation question moves; the
+    // stored version bumps and the event state version follows with one send.
+    const moved = await h.converse({
+      options,
+      recommendedOptionId: 'hold',
+      details: { note: '只进详情的补充说明' },
+    })
+    assert.equal(moved.id, written.id, 'the same topic keeps the request id')
+    assert.equal(moved.version, 2)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0]!.stateVersion, `needs-human:${written.id}@v2`)
+    assert.deepEqual(next.events[0]!.humanDecision?.options, options)
+    assert.equal(next.events[0]!.humanDecision?.recommendedOptionId, 'hold')
+    assert.deepEqual(next.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2, 'a moved recommendation notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterChange.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 2)
+  } finally {
+    await h.close()
+  }
+})
