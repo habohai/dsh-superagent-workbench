@@ -107,6 +107,8 @@ import {
   NOTIFY_OBSERVER_SERVICE_NAME,
 } from './notification-observer.js'
 import { renderRtkBashEnvScript } from './rtk-bash-env.js'
+import { createHostSettingsOperations } from './settings-operations.js'
+import { registerSettingsRoute } from './settings-route.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -134,6 +136,7 @@ export * from './controller-feishu-channel.js'
 export * from './controller-feishu-commands.js'
 export * from './controller-feishu-questions.js'
 export * from './controller-feishu-approvals.js'
+export * from './settings-route.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -190,6 +193,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   const shared = createRegisterShared(ctx, effective)
+
+  // superagent-settings/02: the owner-only Settings route. It is registered on
+  // the optional WebServer only; a base-only Host never runs the injection and
+  // keeps every command and read capability. The snapshot comes from this
+  // fiber's validated effective Config, and the operations are the session-free
+  // plugin-level settings operations (quiet hours + current-controller Feishu
+  // binding). No Session, tool or command action is created here.
+  registerSettingsRoute(ctx, {
+    operations: createHostSettingsOperations(ctx),
+    config: effective,
+  })
 
   // Central role policy (orchestrator / Portfolio Controller identity). It is
   // installed before the domain registrations so the orchestrator restore
