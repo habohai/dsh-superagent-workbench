@@ -896,6 +896,58 @@ test('the rebuild helper keeps the original actionId and real option semantics w
   }
 })
 
+test('rebuilding for a clarification-only refresh changes the supporting prose while keeping every visible question, option and recommendation field', () => {
+  const base = decisionEvent()
+  const decision = base.humanDecision as NonNullable<NotifyEvent['humanDecision']>
+  const clarified = {
+    ...decision,
+    version: 2,
+    decide: 'Allow src/outside-scope.ts to be edited for this rerun?',
+    whyNow: 'The ticket stopped because the write scope needs one additional file.',
+    recommendation: 'Widen the write scope for this file and rerun the ticket.',
+    howToReply: 'Reply in the conversation if you want to discuss another option.',
+  }
+  const updatedEvent: NotifyEvent = { ...base, humanDecision: clarified }
+  for (const language of ['zh', 'en'] as const) {
+    const original = renderNeedsHumanCard(base, language, CHAT, THREAD)
+    const oldAction = original.actions[0]
+    const rebuilt = rebuildHumanDecisionCard({
+      workspace: base.workspace,
+      feature: base.feature,
+      stateVersion: base.stateVersion,
+      decision: clarified,
+      requirementName: '登录改造',
+      actionId: oldAction.actionId,
+    }, language, CHAT, THREAD)
+    assert.deepEqual(rebuilt, renderNeedsHumanCard(updatedEvent, language, CHAT, THREAD),
+      `${language}: the refreshed card is exactly the new version's active card with the original actionId`)
+    const [newAction] = rebuilt.actions
+    assert.equal(newAction.actionId, oldAction.actionId, `${language}: the original actionId is preserved`)
+    assert.equal(headerTitle(rebuilt.card), headerTitle(original.card), `${language}: the question title is unchanged`)
+    assert.equal((rebuilt.card.header as { template?: string }).template, 'blue', `${language}: still the active blue card`)
+    assert.ok(markdownText(rebuilt.card).includes(clarified.whyNow), `${language}: the body carries the clarified whyNow`)
+    assert.equal(markdownText(rebuilt.card).includes(decision.whyNow), false, `${language}: the old prose is gone`)
+    const originalButtons = buttons(original.card)
+    const rebuiltButtons = buttons(rebuilt.card)
+    assert.deepEqual(rebuiltButtons.map(button => button.text.content), originalButtons.map(button => button.text.content),
+      `${language}: option labels and the recommended marker are unchanged`)
+    assert.deepEqual(rebuiltButtons.map(button => button.type), originalButtons.map(button => button.type),
+      `${language}: option button styles are unchanged`)
+    assert.deepEqual(rebuiltButtons.map(button => button.value), originalButtons.map(button => button.value),
+      `${language}: every button carries the same original actionId and role choice`)
+    assert.deepEqual(newAction.options, oldAction.options, `${language}: option ids, labels, roles and consequences are unchanged`)
+    assert.equal(newAction.recommendedOptionId, oldAction.recommendedOptionId)
+    assert.deepEqual(newAction.choiceLabels, oldAction.choiceLabels)
+    assert.equal(newAction.detail?.version, 2, `${language}: the refreshed action answers the new request version`)
+    assert.equal(newAction.detail?.title, oldAction.detail?.title)
+    assert.equal(newAction.detail?.whyNow, clarified.whyNow)
+    assert.equal(newAction.detail?.recommendation, clarified.recommendation)
+    assert.equal(newAction.detail?.howToReply, clarified.howToReply)
+    assert.ok(newAction.choiceSemantics.act.includes(clarified.recommendation),
+      `${language}: the accepted act semantics use the refreshed recommendation prose`)
+  }
+})
+
 test('the answered-card receipt keeps only the question and chosen real label with no controls in zh and en', () => {
   for (const [language, prefix] of [['zh', '**已选择：** '], ['en', '**Selected:** ']] as const) {
     const receipt = renderHumanDecisionReceipt({

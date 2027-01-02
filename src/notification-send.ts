@@ -74,6 +74,7 @@ import type { NotifyTransport, NotifyTransportResult } from './notification-tran
 import {
   isDisplayOnlyCardEvent,
   NEEDS_HUMAN_CARD_ACTION_TTL_MS,
+  rebuildHumanDecisionCard,
   renderDisplayOnlyCard,
   renderNeedsHumanCard,
   renderNeedsHumanCardGroup,
@@ -214,7 +215,9 @@ export interface NotificationSenderDeps {
    *
    * When present, delivering a written decision's new card after a
    * substantive change invalidates the previous unanswered card in place via
-   * its persisted message id. When absent, the old send path keeps working
+   * its persisted message id; a new version that only changes supporting prose
+   * refreshes that same unanswered card in place instead of sending a new one
+   * (notification-experience/16). When absent, the old send path keeps working
    * unchanged: no card is updated and no warning is logged.
    */
   updateCard?: LarkCliCardMessageUpdater
@@ -414,6 +417,162 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     }
   }
 
+  /**
+   * Find the previous delivered card of one written decision and target that
+   * a clarification-only new version may refresh in place
+   * (notification-experience/16).
+   *
+   * Only an unanswered card with recorded state is eligible, read from the
+   * same `consumed` fact and exact decision/target match as invalidation. A
+   * substantive change is left to the existing new-card path (ticket 15), an
+   * identical snapshot keeps the existing new-version behaviour, and missing
+   * state, a missing message id or an answered old card keeps that path too.
+   */
+  const findRefreshableDecisionCard = async (
+    event: NotifyEvent,
+    written: NotificationWrittenRequest,
+    snapshot: NotificationDecisionCardSnapshot,
+  ): Promise<NotificationDecisionCardRecord | undefined> => {
+    let state: NotificationState
+    try {
+      state = await deps.store.read()
+    } catch (error) {
+      warn(
+        `superagent-workbench: reading the previous decision-card state before sending the ${event.kind} `
+          + `notification for feature ${event.feature} failed: ${errorText(error)}. `
+          + 'The new version is sent as a new card instead.',
+      )
+      return undefined
+    }
+    const previous = findNotificationDecisionCards(state, {
+      decisionId: written.id,
+      workspace: event.workspace,
+      feature: event.feature,
+      chatId: snapshot.chatId,
+      ...(snapshot.threadId === undefined ? {} : { threadId: snapshot.threadId }),
+    })
+      .filter(record => record.snapshot.threadId === snapshot.threadId)
+      .at(-1)
+    if (previous === undefined) return undefined
+    if (isNotificationDecisionCardAnswered(state, previous)) return undefined
+    if (classifyDecisionCardChange(previous.snapshot, snapshot) !== 'clarification') return undefined
+    return previous
+  }
+
+  /**
+   * Refresh an unanswered written-decision card in place when the only change
+   * is supporting prose (notification-experience/16).
+   *
+   * Nothing is sent through the transport and no second card is produced: the
+   * original message id is patched with the rebuilt active card, keeping the
+   * same actionId, option buttons and clickable answer path. Only after the
+   * provider confirmed the update are the action mapping (same actionId, new
+   * request version / prose) and the sent-version snapshot moved to the content
+   * the card now shows, and only then is the new state version recorded as
+   * sent. A rebuild or update failure only warns: no new card is sent, the old
+   * message is not recalled, its state stays as it was and the version remains
+   * unsent so a later attempt can refresh the same card.
+   */
+  const refreshDecisionCardInPlace = async (
+    event: NotifyEvent,
+    written: NotificationWrittenRequest,
+    snapshot: NotificationDecisionCardSnapshot,
+    previous: NotificationDecisionCardRecord,
+    base: Omit<NotificationSendResult, 'outcome'>,
+    key: NotificationKey,
+  ): Promise<NotificationSendResult> => {
+    const updateCard = deps.updateCard
+    if (updateCard === undefined) {
+      return { ...base, outcome: 'failed', reason: 'the Host has no card update capability for a clarification refresh' }
+    }
+    const label = `the ${event.kind} interactive card for feature ${event.feature}`
+    let rebuilt: RenderedNeedsHumanCard
+    try {
+      rebuilt = rebuildHumanDecisionCard({
+        workspace: event.workspace,
+        feature: event.feature,
+        stateVersion: event.stateVersion,
+        decision: written,
+        ...(event.displayTitle === undefined ? {} : { requirementName: event.displayTitle }),
+        ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
+        actionId: previous.actionId,
+      }, deps.language, snapshot.chatId, snapshot.threadId)
+    } catch (error) {
+      warn(
+        `superagent-workbench: rebuilding decision card ${previous.messageId} in place with the clarified version failed: `
+          + `${errorText(error)}. No new card was sent and the old message was not recalled.`,
+      )
+      return {
+        ...base,
+        outcome: 'failed',
+        reason: `the clarified decision card could not be rebuilt: ${errorText(error)}`,
+      }
+    }
+    let result: Awaited<ReturnType<LarkCliCardMessageUpdater>>
+    try {
+      result = await updateCard({
+        messageId: previous.messageId,
+        card: rebuilt.card,
+        chatId: previous.snapshot.chatId,
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: updating decision card ${previous.messageId} in place with the clarified version failed: `
+          + `${errorText(error)}. No new card was sent and the old message was not recalled.`,
+      )
+      return {
+        ...base,
+        outcome: 'failed',
+        reason: `updating the decision card in place failed: ${errorText(error)}`,
+      }
+    }
+    const outcome = result as { updated?: unknown; code?: unknown; detail?: unknown } | undefined
+    if (outcome === undefined || outcome === null || outcome.updated !== true) {
+      const code = typeof outcome?.code === 'string' ? outcome.code : 'unknown'
+      const detail = typeof outcome?.detail === 'string' ? outcome.detail : 'no detail'
+      warn(
+        `superagent-workbench: updating decision card ${previous.messageId} in place with the clarified version `
+          + `failed (${code}): ${detail}. No new card was sent and the old message was not recalled.`,
+      )
+      return {
+        ...base,
+        outcome: 'failed',
+        reason: `updating the decision card in place failed (${code}): ${detail}`,
+        ...(typeof outcome?.code === 'string' ? { code: outcome.code } : {}),
+      }
+    }
+    // The original message now shows the clarified version. Refresh its action
+    // mapping under the same actionId so its buttons stay clickable against the
+    // new request version, then move the sent-version snapshot to the actual
+    // card content. Both are bookkeeping after a confirmed update: a failure
+    // only warns and never triggers a resend, recall or new card.
+    await rememberCard(rebuilt, label)
+    try {
+      await deps.store.run((state) => {
+        recordNotificationDecisionCard(state, {
+          messageId: previous.messageId,
+          actionId: previous.actionId,
+          sentAt: new Date(nowMs()).toISOString(),
+          snapshot,
+        })
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: decision card ${previous.messageId} was updated in place but recording its refreshed `
+          + `sent-version snapshot failed: ${errorText(error)}. Later versions may compare against the previous snapshot.`,
+      )
+    }
+    try {
+      await deps.operations.markSent(key, event.stateVersion)
+    } catch (error) {
+      warn(
+        `superagent-workbench: the ${event.kind} notification for feature ${event.feature} was refreshed but `
+          + `recording its state version failed: ${errorText(error)}. The same version may be refreshed again.`,
+      )
+    }
+    return { ...base, outcome: 'sent' }
+  }
+
   const deliver: (
     event: NotifyEvent,
     target: NotificationTarget,
@@ -449,6 +608,23 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
         ...base,
         outcome: 'suppressed',
         reason: 'not subscribed, conversation not sendable, or this state version was already sent',
+      }
+    }
+
+    // A newer version of the same written decision is compared with the
+    // previous delivered card before anything is sent. When only supporting
+    // prose changed and that card is still unanswered, it is refreshed in
+    // place by its persisted message id: no transport message is sent and no
+    // new card is produced. Without recorded state / a message id, an
+    // answered old card, no update capability or any substantive change, the
+    // existing new-version path below runs unchanged.
+    const label = `the ${event.kind} interactive card for feature ${event.feature}`
+    const written = writtenHumanRequest(event)
+    const snapshot = written === undefined ? undefined : decisionCardSnapshot(event, written, target)
+    if (written !== undefined && snapshot !== undefined && deps.updateCard !== undefined) {
+      const refreshable = await findRefreshableDecisionCard(event, written, snapshot)
+      if (refreshable !== undefined) {
+        return await refreshDecisionCardInPlace(event, written, snapshot, refreshable, base, key)
       }
     }
 
@@ -557,12 +733,8 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     // substantively changed decision be invalidated by its own message id; the
     // previous card is looked up before this delivery's own record is written
     // so the new card can never be mistaken for the old one.
-    const label = `the ${event.kind} interactive card for feature ${event.feature}`
-    const written = writtenHumanRequest(event)
-    let snapshot: NotificationDecisionCardSnapshot | undefined
     let superseded: NotificationDecisionCardRecord | undefined
-    if (written !== undefined) {
-      snapshot = decisionCardSnapshot(event, written, target)
+    if (written !== undefined && snapshot !== undefined) {
       superseded = await findSupersededDecisionCard(event, written, snapshot, label)
     }
     if (actionable !== undefined) {
