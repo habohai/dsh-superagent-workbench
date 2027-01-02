@@ -9,6 +9,7 @@ import {
 import type { ConversationBinding, MemoryConversationDirectory } from '../src/conversation-directory.js'
 import type { NotifyEvent } from '../src/notification-events.js'
 import {
+  classifyDecisionCardChange,
   createNotificationSender,
   NOTIFY_SENDER_SERVICE_NAME,
   notificationBatchIdempotencyKey,
@@ -18,7 +19,7 @@ import {
   renderDigestNotification,
   renderNotification,
 } from '../src/notification-send.js'
-import type { NotificationSender } from '../src/notification-send.js'
+import type { DecisionCardChangeKind, NotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
 import {
@@ -32,7 +33,12 @@ import {
   setWorkspaceSwitch,
   subscribe,
 } from '../src/notification-store.js'
-import type { NotificationKey, NotificationSubscription } from '../src/notification-store.js'
+import type {
+  NotificationDecisionCardOption,
+  NotificationDecisionCardSnapshot,
+  NotificationKey,
+  NotificationSubscription,
+} from '../src/notification-store.js'
 import {
   createToolNotifyTransport,
   FEISHU_SEND_TOOL_NAME,
@@ -57,8 +63,9 @@ import type {
 import {
   createCardRoutingNotifyTransport,
   createLarkCliInteractiveCardTransport,
+  renderSupersededHumanDecisionCard,
 } from '../src/notification-card.js'
-import type { FeishuCardJson } from '../src/notification-card.js'
+import type { FeishuCardJson, LarkCliCardMessageUpdater, LarkCliCardUpdateResult } from '../src/notification-card.js'
 import { Config as ConfigSchema } from '../src/config.js'
 
 const SESSION = 'main-session'
@@ -2979,4 +2986,546 @@ test('authorization and major repair written requests persist their own main-car
   } finally {
     await h.close()
   }
+})
+
+/* -------------------------------------------------------------------------- */
+/* notification-experience/15: new card on substantive change + old invalidated */
+/* -------------------------------------------------------------------------- */
+
+interface DecisionVersionOverrides {
+  title?: string
+  /** `null` removes the readable requirement name entirely. */
+  requirementName?: string | null
+  decide?: string
+  whyNow?: string
+  recommendation?: string
+  howToReply?: string
+  options?: unknown
+  /** `null` removes the recommendation entirely. */
+  recommendedOptionId?: string | null
+}
+
+/** One version of the same written decision `hd-aaa` with selected fields changed. */
+function decisionVersionEvent(
+  workspace: string,
+  version: number,
+  overrides: DecisionVersionOverrides = {},
+): NotifyEvent {
+  const base = structuredDecisionEvent(
+    workspace,
+    'hd-aaa',
+    version,
+    overrides.title ?? 'Should the write scope be widened?',
+  )
+  const written = { ...(base.humanDecision as unknown as Record<string, unknown>) }
+  if (overrides.decide !== undefined) written.decide = overrides.decide
+  if (overrides.whyNow !== undefined) written.whyNow = overrides.whyNow
+  if (overrides.recommendation !== undefined) written.recommendation = overrides.recommendation
+  if (overrides.howToReply !== undefined) written.howToReply = overrides.howToReply
+  if ('options' in overrides) written.options = overrides.options
+  if ('recommendedOptionId' in overrides) {
+    if (overrides.recommendedOptionId === null) delete written.recommendedOptionId
+    else written.recommendedOptionId = overrides.recommendedOptionId
+  }
+  const event: NotifyEvent = {
+    ...base,
+    humanDecision: written as unknown as NotifyEvent['humanDecision'],
+  }
+  if (overrides.requirementName === null) delete event.displayTitle
+  else if (overrides.requirementName !== undefined) event.displayTitle = overrides.requirementName
+  return event
+}
+
+interface RecordedCardUpdate {
+  messageId: string
+  card: FeishuCardJson
+  chatId?: string
+}
+
+/** A recording fake of the by-message-id card updater dependency. */
+function recordingCardUpdater(
+  behaviour: (input: RecordedCardUpdate) => LarkCliCardUpdateResult | Promise<LarkCliCardUpdateResult> =
+    () => ({ updated: true }),
+): { updateCard: LarkCliCardMessageUpdater; calls: RecordedCardUpdate[]; result: { updated?: boolean; code?: string; detail?: string } } {
+  const calls: RecordedCardUpdate[] = []
+  return {
+    calls,
+    updateCard: async (input) => {
+      calls.push({
+        messageId: input.messageId,
+        card: input.card,
+        ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+      })
+      return await behaviour(input)
+    },
+    result: { updated: true },
+  }
+}
+
+function decisionSender(
+  h: Harness,
+  transport: NotifyTransport,
+  options: {
+    updater?: LarkCliCardMessageUpdater
+    warnings?: string[]
+  } = {},
+): NotificationSender {
+  return createNotificationSender({
+    store: h.store,
+    operations: h.operations,
+    transport,
+    language: 'en',
+    cards: { isReady: () => true },
+    warn: (message) => { options.warnings?.push(message) },
+    ...(options.updater === undefined ? {} : { updateCard: options.updater }),
+  })
+}
+
+test('a substantive change sends the new card and only then invalidates the previous unanswered card in place by its old message id', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_decision_v1' })
+    const warnings: string[] = []
+    const sentAtUpdate: number[] = []
+    const updater = recordingCardUpdater(() => {
+      sentAtUpdate.push(transport.sent.length)
+      return { updated: true }
+    })
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(updater.calls.length, 0, 'the first card has no previous card to invalidate')
+    assert.deepEqual(warnings, [])
+
+    transport.state.messageId = 'om_decision_v2'
+    const second = decisionVersionEvent(h.workspace, 2, { title: 'Should the write scope be widened now?' })
+    const result = await notifications.send(second, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent', 'the existing send result is unchanged')
+    assert.deepEqual(Object.keys(result).sort(), ['chatId', 'eventKind', 'outcome', 'stateVersion', 'threadId'])
+    assert.deepEqual(sentAtUpdate, [2], 'the old card is updated only after the new card was delivered')
+    assert.equal(transport.sent.length, 2, 'no recall and no extra replacement message is sent')
+    assert.deepEqual(warnings, [])
+
+    // The new card itself keeps the normal 10 content and a new dedupe version.
+    const newCard = transport.sent[1].card as FeishuCardJson
+    assert.equal((newCard.header as { title: { content: string } }).title.content, 'Should the write scope be widened now?')
+    assert.equal((newCard.header as { template: string }).template, 'blue')
+    assert.notEqual(transport.sent[0].idempotencyKey, transport.sent[1].idempotencyKey, 'the new version is a distinct delivery')
+    assert.equal(transport.sent[1].idempotencyKey, notificationIdempotencyKey(second, { chatId: CHAT, threadId: THREAD }))
+
+    // The old card is patched by its persisted message id to the button-less terminal state.
+    assert.equal(updater.calls.length, 1)
+    assert.equal(updater.calls[0].messageId, 'om_decision_v1')
+    assert.equal(updater.calls[0].chatId, CHAT)
+    assert.deepEqual(
+      updater.calls[0].card,
+      renderSupersededHumanDecisionCard({ title: 'Should the write scope be widened?', requirementName: '登录改造', language: 'en' }),
+    )
+    const invalidated = JSON.stringify(updater.calls[0].card)
+    assert.equal(/button|behaviors|callback|column_set|actionId/iu.test(invalidated), false,
+      'the invalidated card has no button, callback or action record')
+
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_decision_v1', 'om_decision_v2'])
+    assert.equal(state.decisionCards[0].snapshot.title, 'Should the write scope be widened?', 'the old snapshot stays intact')
+    assert.equal(state.decisionCards[1].snapshot.title, 'Should the write scope be widened now?')
+    const stored = key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' })
+    assert.equal(state.lastSent[dedupeKey(stored)], second.stateVersion, 'the new version is recorded for dedupe as before')
+
+    // Replaying the new version is still suppressed and updates nothing again.
+    assert.equal((await notifications.send(second, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(transport.sent.length, 2)
+    assert.equal(updater.calls.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an old card already answered through consumed is never invalidated; only the new unanswered card is recorded', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_answered_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const before = await h.store.read()
+    const oldRecord = before.decisionCards[0]
+    await h.store.run((state) => {
+      state.cardActions[oldRecord.actionId].consumed = {
+        eventId: 'evt-answered-old',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: true,
+      }
+    })
+
+    transport.state.messageId = 'om_answered_v2'
+    const changed = decisionVersionEvent(h.workspace, 2, {
+      title: 'Should the write scope be widened now?',
+      options: [
+        { id: 'widen', label: 'Widen the whole module', role: 'act', consequence: 'The rerun can touch more files.' },
+        { id: 'keep', label: 'Keep the scope', role: 'hold' },
+      ],
+      recommendedOptionId: 'keep',
+    })
+    const result = await notifications.send(changed, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(updater.calls.length, 0, 'an answered old card keeps its receipt and is never overwritten')
+    assert.deepEqual(warnings, [])
+    assert.equal(transport.sent.length, 2)
+
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_answered_v1', 'om_answered_v2'])
+    assert.deepEqual(state.decisionCards[0], oldRecord, 'the answered old card record is untouched')
+    assert.notEqual(state.decisionCards[0].actionId, state.decisionCards[1].actionId)
+    assert.equal(isNotificationDecisionCardAnswered(state, state.decisionCards[0]), true)
+    assert.equal(isNotificationDecisionCardAnswered(state, state.decisionCards[1]), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('old history without recorded card state or a message id is skipped and never batch-rewritten', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    // The transport returns no message id, so the first card leaves no state
+    // (the same shape as a card sent before ticket 14 existed).
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.deepEqual((await h.store.read()).decisionCards, [])
+
+    transport.state.messageId = 'om_history_v2'
+    const changed = decisionVersionEvent(h.workspace, 2, {
+      title: 'Should the write scope be widened now?',
+      options: [
+        { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+        { id: 'keep', label: 'Keep the scope', role: 'hold' },
+      ],
+      recommendedOptionId: 'keep',
+    })
+    assert.equal((await notifications.send(changed, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(updater.calls.length, 0, 'no old message id was recorded, so nothing is guessed or updated')
+    assert.deepEqual(warnings, [])
+    assert.equal(transport.sent.length, 2, 'only the two requested cards were sent')
+    assert.deepEqual((await h.store.read()).decisionCards.map(record => record.messageId), ['om_history_v2'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a newer card for another decision or target never invalidates an unrelated recorded card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_other_decision' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    const other = structuredDecisionEvent(h.workspace, 'hd-other', 1, 'Pick the release branch')
+    assert.equal((await notifications.send(other, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_decision_aaa_v1'
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_decision_aaa_v2'
+    assert.equal(
+      (await notifications.send(decisionVersionEvent(h.workspace, 2, { title: 'Should the write scope be widened now?' }), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(updater.calls.length, 1)
+    assert.equal(updater.calls[0].messageId, 'om_decision_aaa_v1', 'only the same decision and target previous card is invalidated')
+    const state = await h.store.read()
+    assert.equal(state.decisionCards.length, 3)
+    assert.equal(findNotificationDecisionCards(state, { decisionId: 'hd-other' })[0].messageId, 'om_other_decision')
+    assert.equal(isNotificationDecisionCardAnswered(state, findNotificationDecisionCards(state, { decisionId: 'hd-other' })[0]), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('when the new card fails to deliver the old card is not invalidated first and a later retry still works', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_first_card' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(updater.calls.length, 0)
+
+    // The new card (and its text fallback) cannot be delivered.
+    transport.state.delivered = false
+    transport.state.code = 'command-failed'
+    transport.state.detail = 'the interactive card was rejected'
+    const second = decisionVersionEvent(h.workspace, 2, { title: 'Should the write scope be widened now?' })
+    const failed = await notifications.send(second, { chatId: CHAT, threadId: THREAD })
+    assert.equal(failed.outcome, 'failed')
+    assert.equal(updater.calls.length, 0, 'a failed new card must not invalidate the old card first')
+    assert.ok(warnings.length > 0)
+    let state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_first_card'])
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      decisionVersionEvent(h.workspace, 1).stateVersion,
+      'the failed new version is not recorded as sent',
+    )
+
+    // Restoring the transport lets the same new version go out and then invalidate the old card once.
+    transport.state.delivered = true
+    transport.state.detail = undefined
+    transport.state.messageId = 'om_second_card'
+    const retried = await notifications.send(second, { chatId: CHAT, threadId: THREAD })
+    assert.equal(retried.outcome, 'sent')
+    assert.equal(updater.calls.length, 1)
+    assert.equal(updater.calls[0].messageId, 'om_first_card')
+    state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_first_card', 'om_second_card'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a refused invalidation update only warns and never rolls back, resends or replaces the delivered new card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_keep_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater(() => ({
+      updated: false,
+      code: 'command-failed',
+      detail: 'the provider rejected the card patch',
+    }))
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_keep_v2'
+    const second = decisionVersionEvent(h.workspace, 2, {
+      title: 'Should the write scope be widened now?',
+      recommendedOptionId: 'keep',
+    })
+    const result = await notifications.send(second, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent', 'the new card keeps its sent result')
+    assert.equal(updater.calls.length, 1, 'the old card update is attempted exactly once, with no retry')
+    assert.equal(updater.calls[0].messageId, 'om_keep_v1')
+    assert.equal(transport.sent.length, 2, 'the new card is not re-sent and no replacement message is added')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /om_keep_v1/u)
+    assert.match(warnings[0], /command-failed/u)
+    assert.match(warnings[0], /the provider rejected the card patch/u)
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_keep_v1', 'om_keep_v2'])
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      second.stateVersion,
+      'the new version stays recorded as sent',
+    )
+    assert.equal((await notifications.send(second, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(updater.calls.length, 1, 'the suppressed replay never retries the failed invalidation')
+  } finally {
+    await h.close()
+  }
+})
+
+test('an invalidation update that throws only warns and leaves the sent new card and its state intact', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_throw_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater(() => {
+      throw new Error('the patch subprocess exploded')
+    })
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_throw_v2'
+    const second = decisionVersionEvent(h.workspace, 2, { title: 'Should the write scope be widened now?' })
+    const result = await notifications.send(second, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.equal(updater.calls.length, 1)
+    assert.equal(transport.sent.length, 2, 'a throwing update does not trigger a resend or an alternative message')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /om_throw_v1/u)
+    assert.match(warnings[0], /the patch subprocess exploded/u)
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_throw_v1', 'om_throw_v2'])
+    assert.equal(state.decisionCards[1].snapshot.title, 'Should the write scope be widened now?')
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      second.stateVersion,
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('without the optional by-id updater the old send path still sends new versions with no update and no warning', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_optional_v1' })
+    const warnings: string[] = []
+    const notifications = decisionSender(h, transport.transport, { warnings })
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_optional_v2'
+    assert.equal(
+      (await notifications.send(decisionVersionEvent(h.workspace, 2, { title: 'Should the write scope be widened now?' }), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(transport.sent.length, 2)
+    assert.deepEqual(warnings, [], 'an absent update capability is not a failure')
+    assert.deepEqual((await h.store.read()).decisionCards.map(record => record.messageId), ['om_optional_v1', 'om_optional_v2'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a clarification-only change does not invalidate the old card (ticket 15 boundary; refresh belongs to ticket 16)', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_prose_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_prose_v2'
+    const clarified = decisionVersionEvent(h.workspace, 2, {
+      decide: 'Allow src/outside-scope.ts to be edited for this rerun?',
+      whyNow: 'The ticket stopped because the write scope needs one additional file.',
+      recommendation: 'Widen the write scope for this file and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want to discuss another option.',
+    })
+    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'sent',
+      'existing sending is unchanged by this ticket; ticket 16 owns the clarification refresh behaviour')
+    assert.equal(updater.calls.length, 0, 'a non-substantive change never invalidates the old card')
+    assert.deepEqual(warnings, [])
+    assert.equal(transport.sent.length, 2)
+    assert.deepEqual((await h.store.read()).decisionCards.map(record => record.messageId), ['om_prose_v1', 'om_prose_v2'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('classifyDecisionCardChange treats only title, readable name, option label/role/consequence and recommendation as substantive', () => {
+  const options: NotificationDecisionCardOption[] = [
+    { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.', sourceRef: 'scope-1' },
+    { id: 'keep', label: 'Keep the scope', role: 'hold' },
+  ]
+  const base: NotificationDecisionCardSnapshot = {
+    decisionId: 'hd-aaa',
+    decisionVersion: 1,
+    stateVersion: 'needs-human:hd-aaa@v1',
+    workspace: '/workspace/demo',
+    feature: FEATURE,
+    chatId: CHAT,
+    threadId: THREAD,
+    requirementName: '登录改造',
+    title: 'Should the write scope be widened?',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply in the conversation if you want another option.',
+    options,
+    recommendedOptionId: 'widen',
+  }
+  const withOptions = (next: NotificationDecisionCardOption[]): NotificationDecisionCardSnapshot => ({ ...base, options: next })
+  const changed = (name: string, next: NotificationDecisionCardSnapshot, expected: DecisionCardChangeKind): void => {
+    assert.equal(classifyDecisionCardChange(base, next), expected, name)
+    assert.equal(classifyDecisionCardChange(next, base), expected, `${name} is symmetric for substantive fields`)
+  }
+
+  // Nothing or only bookkeeping / non-rendered extras changed.
+  changed('identical snapshot is none', { ...base }, 'none')
+  changed('state version and decision version alone are not substantive', {
+    ...base,
+    decisionVersion: 2,
+    stateVersion: 'needs-human:hd-aaa@v2',
+  }, 'none')
+  changed('extra non-rendered option key only is not substantive', withOptions([
+    { ...options[0], sourceRef: 'scope-2', internalNote: 'changed' },
+    options[1],
+  ]), 'none')
+
+  // Supporting prose only -> clarification, never substantive.
+  changed('decide only is a clarification', { ...base, decide: 'Allow src/another.ts as well?' }, 'clarification')
+  changed('whyNow only is a clarification', { ...base, whyNow: 'The ticket stopped because one more file is needed.' }, 'clarification')
+  changed('recommendation prose only is a clarification', { ...base, recommendation: 'Widen the scope and rerun.' }, 'clarification')
+  changed('howToReply only is a clarification', { ...base, howToReply: 'Reply here with another idea.' }, 'clarification')
+  changed('all supporting prose changed is still a clarification', {
+    ...base,
+    decide: 'Another decide line',
+    whyNow: 'Another whyNow line',
+    recommendation: 'Another recommendation line',
+    howToReply: 'Another howToReply line',
+  }, 'clarification')
+
+  // Substantive fields.
+  changed('title change is substantive', { ...base, title: 'Should the write scope be widened now?' }, 'substantive')
+  changed('requirement name change is substantive', { ...base, requirementName: '登录改造二期' }, 'substantive')
+  changed('requirement name removed is substantive', { ...base, requirementName: undefined }, 'substantive')
+  changed('option label change is substantive', withOptions([
+    { ...options[0], label: 'Widen the whole module' },
+    options[1],
+  ]), 'substantive')
+  changed('option role change is substantive', withOptions([
+    options[0],
+    { ...options[1], role: 'decline' },
+  ]), 'substantive')
+  changed('option consequence change is substantive', withOptions([
+    { ...options[0], consequence: 'The rerun can touch several files.' },
+    options[1],
+  ]), 'substantive')
+  changed('option consequence removed is substantive', withOptions([
+    { id: 'widen', label: 'Widen this one scope', role: 'act' },
+    options[1],
+  ]), 'substantive')
+  changed('option consequence added is substantive', withOptions([
+    options[0],
+    { ...options[1], consequence: 'The scope stays as it is.' },
+  ]), 'substantive')
+  changed('option id change is substantive', withOptions([
+    { ...options[0], id: 'widen-scope' },
+    options[1],
+  ]), 'substantive')
+  changed('option order change is substantive', withOptions([options[1], options[0]]), 'substantive')
+  changed('options removed is substantive', { ...base, options: undefined, recommendedOptionId: undefined }, 'substantive')
+  changed('recommended option change is substantive', { ...base, recommendedOptionId: 'keep' }, 'substantive')
+  changed('recommended option removed is substantive', { ...base, recommendedOptionId: undefined }, 'substantive')
+
+  const noRequirement: NotificationDecisionCardSnapshot = {
+    ...base,
+    requirementName: undefined,
+    recommendedOptionId: undefined,
+  }
+  assert.equal(
+    classifyDecisionCardChange(noRequirement, { ...noRequirement, requirementName: '登录改造' }),
+    'substantive',
+    'adding a readable requirement name is substantive',
+  )
+  assert.equal(
+    classifyDecisionCardChange({ ...base, recommendedOptionId: undefined }, base),
+    'substantive',
+    'adding a recommended option is substantive',
+  )
+  assert.equal(
+    classifyDecisionCardChange(noRequirement, { ...noRequirement, requirementName: FEATURE }),
+    'none',
+    'a display title equal to the feature slug is not a readable name the card renders',
+  )
 })

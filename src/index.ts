@@ -652,6 +652,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(cardCallbackConsumer === undefined
       ? {}
       : { cards: { isReady: () => cardCallbackConsumer?.isReady() === true } }),
+    // notification-experience/15: the same by-message-id lark-cli card update
+    // capability the question bridge uses lets a new card invalidate the
+    // previous unanswered card in place. The explicit-opt-in gateway-tool
+    // transport has no card update capability, so that old path keeps working
+    // without this optional dependency.
+    ...(larkCliConfig.transport === 'tool'
+      ? {}
+      : {
+          updateCard: createLarkCliCardMessageUpdater({
+            subprocess: ctx.get('subprocess'),
+            command: larkCliConfig.command,
+            profile: larkCliConfig.profile,
+            chatAllowlist: larkCliConfig.chatAllowlist,
+          }),
+        }),
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 

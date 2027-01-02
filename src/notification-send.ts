@@ -52,12 +52,15 @@ import {
 } from './notification-render.js'
 import {
   dedupeKey,
+  findNotificationDecisionCards,
+  isNotificationDecisionCardAnswered,
   notificationTargets,
   recordNotificationCardActions,
   recordNotificationDecisionCard,
 } from './notification-store.js'
 import type {
   NotificationCardActionRecord,
+  NotificationDecisionCardRecord,
   NotificationDecisionCardOption,
   NotificationDecisionCardSnapshot,
   NotificationDeliveryTarget,
@@ -74,8 +77,13 @@ import {
   renderDisplayOnlyCard,
   renderNeedsHumanCard,
   renderNeedsHumanCardGroup,
+  renderSupersededHumanDecisionCard,
 } from './notification-card.js'
-import type { FeishuCardJson, RenderedNeedsHumanCard } from './notification-card.js'
+import type {
+  FeishuCardJson,
+  LarkCliCardMessageUpdater,
+  RenderedNeedsHumanCard,
+} from './notification-card.js'
 
 export {
   renderCoalescedNotification,
@@ -199,6 +207,17 @@ export interface NotificationSenderDeps {
   cards?: NotificationCardReadiness
   /** Clock for card-action expiry metadata; defaults to `Date.now`. */
   now?: () => number
+  /**
+   * Optional by-message-id card update capability
+   * (notification-experience/15), normally the existing lark-cli
+   * `createLarkCliCardMessageUpdater` wired at the composition root.
+   *
+   * When present, delivering a written decision's new card after a
+   * substantive change invalidates the previous unanswered card in place via
+   * its persisted message id. When absent, the old send path keeps working
+   * unchanged: no card is updated and no warning is logged.
+   */
+  updateCard?: LarkCliCardMessageUpdater
 }
 
 /**
@@ -265,18 +284,16 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
    * send result, and a failure only warns.
    */
   const rememberDecisionCard = async (
-    event: NotifyEvent,
-    written: NotificationWrittenRequest,
     card: RenderedNeedsHumanCard,
     target: NotificationTarget,
     receipt: NotifyTransportResult,
+    snapshot: NotificationDecisionCardSnapshot,
     label: string,
   ): Promise<void> => {
     const rawMessageId = typeof receipt.messageId === 'string' ? receipt.messageId.trim() : ''
     if (rawMessageId === '') return
     const mainAction = card.actions.find(action => action.itemKind === 'human-decision')
     if (mainAction === undefined) return
-    const snapshot = decisionCardSnapshot(event, written, target)
     try {
       await deps.store.run((state) => {
         recordNotificationDecisionCard(state, {
@@ -292,6 +309,107 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       warn(
         `superagent-workbench: ${label} was delivered but recording its sent decision-card state failed: `
           + `${errorText(error)}. Later updates to this card will be skipped.`,
+      )
+    }
+  }
+
+  /**
+   * Find the previous delivered card of one written decision and target that a
+   * new version may supersede (notification-experience/15).
+   *
+   * Only an unanswered card is eligible: whether it was answered is read from
+   * the existing `consumed` fact on its card action, never duplicated here. A
+   * card without recorded state (or without a usable message id, which is
+   * never persisted) is simply not found, so old history messages are never
+   * touched or batch-rewritten. The match is exact on the target thread so a
+   * card sent to another conversation or topic is never invalidated.
+   */
+  const findSupersededDecisionCard = async (
+    event: NotifyEvent,
+    written: NotificationWrittenRequest,
+    snapshot: NotificationDecisionCardSnapshot,
+    label: string,
+  ): Promise<NotificationDecisionCardRecord | undefined> => {
+    let state: NotificationState
+    try {
+      state = await deps.store.read()
+    } catch (error) {
+      warn(
+        `superagent-workbench: ${label} was delivered but reading its previous decision-card state failed: `
+          + `${errorText(error)}. The previous card was not invalidated.`,
+      )
+      return undefined
+    }
+    const previous = findNotificationDecisionCards(state, {
+      decisionId: written.id,
+      workspace: event.workspace,
+      feature: event.feature,
+      chatId: snapshot.chatId,
+      ...(snapshot.threadId === undefined ? {} : { threadId: snapshot.threadId }),
+    })
+      .filter(record => record.snapshot.threadId === snapshot.threadId)
+      .at(-1)
+    if (previous === undefined) return undefined
+    if (isNotificationDecisionCardAnswered(state, previous)) return undefined
+    if (classifyDecisionCardChange(previous.snapshot, snapshot) !== 'substantive') return undefined
+    return previous
+  }
+
+  /**
+   * Update the superseded older card in place to its button-less terminal
+   * state (notification-experience/15).
+   *
+   * Called only after the new card was delivered. The old message is patched
+   * by its persisted message id through the optional by-id updater: nothing
+   * is recalled, no replacement message is sent, no send result or dedupe
+   * state changes, and a failed or throwing update only logs one warning.
+   */
+  const invalidateSupersededDecisionCard = async (
+    previous: NotificationDecisionCardRecord,
+    label: string,
+  ): Promise<void> => {
+    const updateCard = deps.updateCard
+    if (updateCard === undefined) return
+    let card: FeishuCardJson
+    try {
+      // Only a genuine readable name is echoed; a blank value or the feature
+      // slug is never rendered on the invalidated card.
+      const requirementName = requirementNameOf(previous.snapshot)
+      card = renderSupersededHumanDecisionCard({
+        title: previous.snapshot.title,
+        ...(requirementName === undefined ? {} : { requirementName }),
+        language: deps.language,
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: ${label} was delivered but rendering the invalidated form of the previous `
+          + `decision card ${previous.messageId} failed: ${errorText(error)}. The previous card was not updated.`,
+      )
+      return
+    }
+    let result: Awaited<ReturnType<LarkCliCardMessageUpdater>>
+    try {
+      result = await updateCard({
+        messageId: previous.messageId,
+        card,
+        chatId: previous.snapshot.chatId,
+      })
+    } catch (error) {
+      warn(
+        `superagent-workbench: ${label} was delivered but invalidating the previous decision card `
+          + `${previous.messageId} failed: ${errorText(error)}. The old card may still show its old buttons; `
+          + 'the new card is not re-sent.',
+      )
+      return
+    }
+    const outcome = result as { updated?: unknown; code?: unknown; detail?: unknown } | undefined
+    if (outcome === undefined || outcome === null || outcome.updated !== true) {
+      const code = typeof outcome?.code === 'string' ? outcome.code : 'unknown'
+      const detail = typeof outcome?.detail === 'string' ? outcome.detail : 'no detail'
+      warn(
+        `superagent-workbench: ${label} was delivered but invalidating the previous decision card `
+          + `${previous.messageId} failed (${code}): ${detail}. The old card may still show its old buttons; `
+          + 'the new card is not re-sent.',
       )
     }
   }
@@ -435,19 +553,26 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
       return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
     }
 
+    // The new version is out. Only now may the previous unanswered card of a
+    // substantively changed decision be invalidated by its own message id; the
+    // previous card is looked up before this delivery's own record is written
+    // so the new card can never be mistaken for the old one.
+    const label = `the ${event.kind} interactive card for feature ${event.feature}`
+    const written = writtenHumanRequest(event)
+    let snapshot: NotificationDecisionCardSnapshot | undefined
+    let superseded: NotificationDecisionCardRecord | undefined
+    if (written !== undefined) {
+      snapshot = decisionCardSnapshot(event, written, target)
+      superseded = await findSupersededDecisionCard(event, written, snapshot, label)
+    }
     if (actionable !== undefined) {
-      await rememberCard(actionable, `the ${event.kind} interactive card for feature ${event.feature}`)
-      const written = writtenHumanRequest(event)
-      if (written !== undefined) {
-        await rememberDecisionCard(
-          event,
-          written,
-          actionable,
-          target,
-          receipt,
-          `the ${event.kind} interactive card for feature ${event.feature}`,
-        )
+      await rememberCard(actionable, label)
+      if (snapshot !== undefined) {
+        await rememberDecisionCard(actionable, target, receipt, snapshot, label)
       }
+    }
+    if (superseded !== undefined) {
+      await invalidateSupersededDecisionCard(superseded, label)
     }
     try {
       await deps.operations.markSent(key, stateVersion)
@@ -752,6 +877,75 @@ function notificationDeliveryKey(parts: readonly string[]): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * How a newer written-decision card version relates to the previously sent
+ * one (notification-experience/15, reused by /16 for clarification refreshes).
+ *
+ * - `none`: nothing the card shows changed.
+ * - `clarification`: only the supporting prose changed (`decide` / `whyNow` /
+ *   `recommendation` / `howToReply`); the substantive fields are identical.
+ * - `substantive`: the question title, readable requirement name, an option's
+ *   label / role / consequence or the recommended option changed, so the old
+ *   card must be invalidated and a new card sent.
+ */
+export type DecisionCardChangeKind = 'none' | 'clarification' | 'substantive'
+
+/**
+ * Classify the change between two sent-version snapshots.
+ *
+ * Only the ticket's substantive fields are compared: the question title, the
+ * readable requirement name (the same usable-name rule the card renders
+ * with), each option's id / label / role / consequence in order, and the
+ * recommended option id. Extra non-rendered option keys are ignored, and the
+ * supporting prose lines only separate `clarification` from `none`.
+ * @param previous - snapshot of the previously delivered card.
+ * @param next - snapshot of the version about to be delivered.
+ * @returns the change kind.
+ */
+export function classifyDecisionCardChange(
+  previous: NotificationDecisionCardSnapshot,
+  next: NotificationDecisionCardSnapshot,
+): DecisionCardChangeKind {
+  const sameSubstance = requirementNameOf(previous) === requirementNameOf(next)
+    && previous.title.trim() === next.title.trim()
+    && sameOptionSubstance(previous.options, next.options)
+    && (previous.recommendedOptionId ?? null) === (next.recommendedOptionId ?? null)
+  if (!sameSubstance) return 'substantive'
+  const sameProse = previous.decide === next.decide
+    && previous.whyNow === next.whyNow
+    && previous.recommendation === next.recommendation
+    && previous.howToReply === next.howToReply
+  return sameProse ? 'none' : 'clarification'
+}
+
+/** The requirement name the card actually renders with: no blank or slug fallback. */
+function requirementNameOf(snapshot: NotificationDecisionCardSnapshot): string | undefined {
+  const trimmed = typeof snapshot.requirementName === 'string' ? snapshot.requirementName.trim() : ''
+  if (trimmed === '') return undefined
+  if (trimmed === snapshot.feature.trim()) return undefined
+  return trimmed
+}
+
+/** Compare only the visible / semantic substance of two option lists. */
+function sameOptionSubstance(
+  previous: readonly NotificationDecisionCardOption[] | undefined,
+  next: readonly NotificationDecisionCardOption[] | undefined,
+): boolean {
+  if (previous === undefined || next === undefined) return previous === next
+  if (previous.length !== next.length) return false
+  for (let index = 0; index < previous.length; index += 1) {
+    const left = previous[index]
+    const right = next[index]
+    if (left.id.trim() !== right.id.trim()) return false
+    if (left.label.trim() !== right.label.trim()) return false
+    if (left.role !== right.role) return false
+    const leftConsequence = left.consequence?.trim() ?? null
+    const rightConsequence = right.consequence?.trim() ?? null
+    if (leftConsequence !== rightConsequence) return false
+  }
+  return true
 }
 
 /**
