@@ -62,11 +62,7 @@ const EXPECTED_DEPLOYMENT = {
     coalesce: { windowMs: 120_000, maxEvents: 7 },
     bucket: { capacity: 4, refillMs: 90_000 },
     quietHours: {
-      enabled: false,
-      start: '23:30',
-      end: '06:15',
       allow: ['needs-human'],
-      digestAt: '06:45',
       timeZone: 'UTC',
       perChat: { oc_group: { enabled: false, start: '01:00', end: '02:00', allow: ['completed'] } },
     },
@@ -223,6 +219,23 @@ async function pathExists(path) {
   }
 }
 
+/** Assert the read-only quiet-hours block exposes only the advanced Config fields. */
+function assertAdvancedQuietHours(deployment, hiddenWindows, label) {
+  const quietHours = deployment.notify.quietHours
+  assert.deepEqual(
+    Object.keys(quietHours).sort(),
+    ['allow', 'perChat', 'timeZone'],
+    `${label}: deployment.notify.quietHours carries only the advanced read-only fields`,
+  )
+  for (const removed of ['enabled', 'start', 'end', 'digestAt']) {
+    assert.equal(removed in quietHours, false, `${label}: deployment.notify.quietHours.${removed} is not returned`)
+  }
+  const serialized = JSON.stringify(quietHours)
+  for (const hidden of hiddenWindows) {
+    assert.equal(serialized.includes(hidden), false, `${label}: window time ${hidden} never appears in the snapshot`)
+  }
+}
+
 test('real Host settings route: owner authentication, validated writes, persistence and restart retention', async () => {
   const hosts = []
   let rootHome
@@ -306,6 +319,7 @@ test('real Host settings route: owner authentication, validated writes, persiste
     assert.equal('controllerSessionId' in initial.value.feishuBinding, false)
     assert.match(initial.value.feishuBinding.message, /No current Portfolio Controller is recorded/)
     assert.deepEqual(initial.value.deployment, expectedDeployment)
+    assertAdvancedQuietHours(initial.value.deployment, ['23:30', '06:15', '06:45', '22:00', '08:00'], 'initial GET')
     assert.equal(await pathExists(quietPath), false, 'GET never creates the quiet-hours file')
     assert.equal(await pathExists(bindingPath), false, 'GET never creates the binding file')
 
@@ -432,6 +446,7 @@ test('real Host settings route: owner authentication, validated writes, persiste
     assert.equal(afterWrites.value.feishuBinding.controllerAvailable, true)
     assert.equal(afterWrites.value.feishuBinding.controllerSessionId, CONTROLLER)
     assert.deepEqual(afterWrites.value.deployment, expectedDeployment, 'the read-only snapshot is unchanged by writes')
+    assertAdvancedQuietHours(afterWrites.value.deployment, ['23:30', '06:15', '06:45', '02:05', '06:30'], 'GET after saving 02:05–06:30')
     assert.equal(await readFile(patchPath, 'utf8'), patchBefore, 'the route never writes cordis.patch.yml')
     assert.deepEqual(
       host.ctx.agents.list().map(agent => String(agent.id)).sort(),
@@ -458,6 +473,7 @@ test('real Host settings route: owner authentication, validated writes, persiste
     const restartedDeployment = JSON.parse(JSON.stringify(EXPECTED_DEPLOYMENT))
     restartedDeployment.notify.larkCli.command = second.scriptPath
     assert.deepEqual(restarted.value.deployment, restartedDeployment)
+    assertAdvancedQuietHours(restarted.value.deployment, ['23:30', '06:15', '06:45', '02:05', '06:30'], 'GET after restart')
 
     // Owner unbinds: the explicit marker is persisted.
     const unbound = await http(second.origin, jsonRequest('owner', { action: 'controller-feishu-binding-unbind' }))
