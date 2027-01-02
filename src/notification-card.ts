@@ -29,11 +29,16 @@
  * is marked and styled by `recommendedOptionId`, never by its role; there are
  * no generic act / decline / hold buttons, no detail button and no red button.
  * A request without usable options degrades to a grey button-less read-only
- * card. The legacy human-decision helpers (`humanDecisionCardElements` and
+ * card. Once any delivered decision card is validly answered, the original
+ * message is updated in place to the short button-less receipt rendered by
+ * `renderHumanDecisionReceipt` (notification-experience/11): only the question
+ * header and the selected option's real label, with no buttons (not even grey
+ * disabled ones), no long semantics and no "buttons disabled" note. The legacy
+ * human-decision helpers (`humanDecisionCardElements` and
  * `HUMAN_DECISION_CARD_LABELS`) remain only for already-delivered old records'
- * answered-update / callback compatibility. The legacy per-ticket rows above
- * remain only for an old queued snapshot; a written request is always its own
- * card and is never merged with another.
+ * callback compatibility. The legacy per-ticket rows above remain only for an
+ * old queued snapshot; a written request is always its own card and is never
+ * merged with another.
  *
  * An open major repair request (human-friendly-notifications/06) reuses that
  * exact card: `writtenHumanRequest` returns its written title and four lines,
@@ -171,7 +176,7 @@ export type FeishuCardJson = Record<string, unknown>
 /**
  * The persistent facts of one button item, without the send-time expiry /
  * consumption stamps the store adds. Every field is enough to rebuild the
- * injected message and the selected card later.
+ * injected message and the answered receipt later.
  */
 export type NeedsHumanCardAction = Omit<NotificationCardActionRecord, 'createdAt' | 'expiresAt' | 'consumed'> & {
   /**
@@ -522,11 +527,10 @@ function humanDecisionWhyNow(
   return reason
 }
 
-/** Localized display text of one option, including its recommended marker. */
+/** Localized display text of one active option, including its recommended marker. */
 function humanDecisionOptionText(
   option: HumanDecisionOption,
   recommended: boolean,
-  selected: boolean,
   language: HostLanguage,
 ): string {
   const label = recommended && language === 'zh'
@@ -534,7 +538,7 @@ function humanDecisionOptionText(
     : recommended
       ? `${option.label} (${HUMAN_DECISION_RECOMMENDED_LABELS.en})`
       : option.label
-  return selected ? `✓ ${label}` : label
+  return label
 }
 
 /**
@@ -544,18 +548,16 @@ function humanDecisionOptionText(
  * red button. The callback still carries the option's existing
  * `act` / `decline` / `hold` role; the visible text is the option's own short
  * label, with an explicit recommended marker and solid style following
- * `recommendedOptionId` (never the role). The answered form reuses the same
- * real labels and only adds the check mark and `disabled: true`.
+ * `recommendedOptionId` (never the role). An answered card is never this grey
+ * disabled form: it becomes the button-less receipt of
+ * {@link renderHumanDecisionReceipt}.
  */
 export function humanDecisionOptionButtons(input: {
   actionId: string
   options: readonly HumanDecisionOption[]
   recommendedOptionId?: string
   language: HostLanguage
-  selected?: NotificationCardChoice
-  disabled?: boolean
 }): Record<string, unknown>[] {
-  const disabled = input.disabled === true
   return input.options.map(option => ({
     tag: 'button',
     text: {
@@ -563,13 +565,11 @@ export function humanDecisionOptionButtons(input: {
       content: humanDecisionOptionText(
         option,
         option.id === input.recommendedOptionId,
-        input.selected === option.role,
         input.language,
       ),
     },
     type: option.id === input.recommendedOptionId ? 'primary' : 'default',
     width: 'default',
-    ...(disabled ? { disabled: true } : {}),
     behaviors: [{
       type: 'callback',
       value: {
@@ -594,8 +594,6 @@ export function humanDecisionOptionRow(input: {
   options: readonly HumanDecisionOption[]
   recommendedOptionId?: string
   language: HostLanguage
-  selected?: NotificationCardChoice
-  disabled?: boolean
 }): Record<string, unknown> {
   return {
     tag: 'column_set',
@@ -819,29 +817,27 @@ export function humanDecisionChoiceSemantics(
  * New cards never call this: notification-experience/10 renders the real
  * options through {@link humanDecisionOptionRow}. This helper is retained only
  * so an already-delivered legacy record can still be updated in its original
- * shape when a person answers it. Row 1 is the recommendation and the detail
- * button, row 2 the other two choices; each row is a Card 2.0 `column_set` of
- * two `weighted` columns behind `flex_mode: 'none'`, every button `fill`.
- * @param input - body, actionId, labels and the optional answered state.
+ * (unanswered) shape. Row 1 is the recommendation and the detail button, row 2
+ * the other two choices; each row is a Card 2.0 `column_set` of two `weighted`
+ * columns behind `flex_mode: 'none'`, every button `fill`. An answered card is
+ * never this disabled form: it becomes the button-less receipt of
+ * {@link renderHumanDecisionReceipt}.
+ * @param input - body, actionId and labels.
  * @returns the legacy card elements, in order.
  */
 export function humanDecisionCardElements(input: {
   body: string
   actionId: string
   labels: Record<NotificationCardChoice | 'detail', string>
-  selected?: NotificationCardChoice
-  disabled?: boolean
 }): Record<string, unknown>[] {
-  const disabled = input.disabled === true
   const button = (choice: NotificationCardChoice): Record<string, unknown> => ({
     tag: 'button',
     text: {
       tag: 'plain_text',
-      content: input.selected === choice ? `✓ ${input.labels[choice]}` : input.labels[choice],
+      content: input.labels[choice],
     },
     type: CHOICE_BUTTON_TYPE[choice],
     width: 'fill',
-    ...(disabled ? { disabled: true } : {}),
     behaviors: [{
       type: 'callback',
       value: { kind: NEEDS_HUMAN_CARD_ACTION_KIND, actionId: input.actionId, choice },
@@ -855,7 +851,6 @@ export function humanDecisionCardElements(input: {
     },
     type: 'default',
     width: 'fill',
-    ...(disabled ? { disabled: true } : {}),
     behaviors: [{
       type: 'callback',
       value: { kind: HUMAN_DECISION_CARD_DETAIL_ACTION_KIND, actionId: input.actionId },
@@ -881,9 +876,9 @@ export function humanDecisionCardElements(input: {
 /**
  * Build an options-bearing active decision card (Card 2.0, default width).
  *
- * The same builder produces the fresh blue card and, with `selected` /
- * `disabled`, the grey selected form of a new-style record; both render one
- * responsive flow row with exactly the real option buttons.
+ * Only the fresh blue active card is built here: it renders one responsive
+ * flow row with exactly the real option buttons. An answered card is replaced
+ * by the button-less receipt of {@link renderHumanDecisionReceipt}.
  */
 export function buildActiveHumanDecisionCardJson(input: {
   title: string
@@ -892,14 +887,12 @@ export function buildActiveHumanDecisionCardJson(input: {
   options: readonly HumanDecisionOption[]
   recommendedOptionId?: string
   language: HostLanguage
-  selected?: NotificationCardChoice
-  disabled?: boolean
 }): FeishuCardJson {
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default' },
     header: {
-      template: input.selected === undefined ? 'blue' : 'grey',
+      template: 'blue',
       title: { tag: 'plain_text', content: input.title },
     },
     body: {
@@ -911,10 +904,58 @@ export function buildActiveHumanDecisionCardJson(input: {
           options: input.options,
           ...(input.recommendedOptionId === undefined ? {} : { recommendedOptionId: input.recommendedOptionId }),
           language: input.language,
-          ...(input.selected === undefined ? {} : { selected: input.selected }),
-          ...(input.disabled === undefined ? {} : { disabled: input.disabled }),
         }),
       ],
+    },
+  }
+}
+
+/** Input of {@link renderHumanDecisionReceipt}. */
+export interface HumanDecisionReceiptInput {
+  /** The decision question; it stays the header of the answered card. */
+  title: string
+  /** The real label of the option the person chose, never a generic or marked label. */
+  selectedLabel: string
+  language: HostLanguage
+  /**
+   * Optional item context for an already-delivered legacy per-ticket card,
+   * whose shared header alone does not say which item was answered. New
+   * written decision cards never pass it.
+   */
+  itemLabel?: string
+}
+
+/**
+ * Render the short, button-less receipt that replaces an answered decision
+ * card in place (notification-experience/11).
+ *
+ * The receipt keeps only two facts: the question as the grey header and the
+ * chosen option's real label. It contains no button, `disabled` button,
+ * callback value / behavior, action record, long choice-semantics sentence,
+ * operator name, timestamp or "buttons are disabled" note. Pure rendering
+ * only: the caller updates the original message with the existing callback
+ * token and never recalls it or sends a second replacement message.
+ * @param input - question title, selected real label, language and legacy context.
+ * @returns the Card 2.0 JSON to update the answered message with.
+ */
+export function renderHumanDecisionReceipt(input: HumanDecisionReceiptInput): FeishuCardJson {
+  const zh = input.language === 'zh'
+  const context = typeof input.itemLabel === 'string' && input.itemLabel.trim() !== ''
+    ? (zh ? `（${input.itemLabel}）` : ` (${input.itemLabel})`)
+    : ''
+  const body = zh
+    ? `**已选择：** ${input.selectedLabel}${context}`
+    : `**Selected:** ${input.selectedLabel}${context}`
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: input.title },
+    },
+    body: {
+      padding: '12px 12px 20px 12px',
+      elements: [{ tag: 'markdown', content: body }],
     },
   }
 }
