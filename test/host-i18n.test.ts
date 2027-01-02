@@ -193,6 +193,17 @@ test('the Chinese superagent_portfolio description documents the major repair hu
   assert.match(repair, /routine 请求永远不通知/u)
   assert.match(repair, /结算或关闭后不再通知/u)
   assert.match(repair, /绝不等于批准/u)
+  assert.match(repair, /options/u, 'the repair description exposes the optional structured choices')
+  assert.match(repair, /recommendedOptionId/u, 'the repair description exposes the optional recommendation')
+  assert.match(repair, /humanTitle 直接写要人决定的问题/u, 'humanTitle is the direct question the person decides')
+  assert.match(repair, /决策卡标题/u, 'humanTitle is described as the decision card title')
+  assert.match(repair, /2–3 个具体选项/u, 'the decision card asks for 2–3 concrete options')
+  assert.match(repair, /推荐/u, 'the structured choices name a recommended option')
+  assert.match(repair, /不传 options 时旧四行契约照常可用/u, 'omitting options keeps the legacy four-line contract')
+  assert.match(repair, /只读卡降级/u, 'a card without options degrades to read-only')
+  assert.match(repair, /routine 请求永远不通知，也不带选项/u, 'routine requests never carry options')
+  assert.match(repair, /不会把 id、role 这类技术字段写进人话正文/u,
+    'the structured fields stay technical data and never enter the human message')
   assert.match(PORTFOLIO_TOOL_DESCRIPTION_ZH, /delegate/u, 'the base description still documents the scheduling actions')
 })
 

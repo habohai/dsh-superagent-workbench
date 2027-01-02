@@ -14,7 +14,8 @@ import type {
   NotificationTicketState,
   NotificationTicketViewLike,
 } from '../src/notification-events.js'
-import type { RepairRequest } from '../src/repair-requests.js'
+import { requestRepair } from '../src/repair-requests.js'
+import type { RepairRequest, RepairRequestState } from '../src/repair-requests.js'
 import type { HumanDecisionOption } from '../src/human-decisions.js'
 import { renderNotification } from '../src/notification-render.js'
 import { NOTIFY_EVENT_KINDS } from '../src/notification-store.js'
@@ -1346,20 +1347,83 @@ test('an authorization decision event keeps its generated concrete options and r
   assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'recommendedOptionId'), false)
 })
 
-test('a repair request human block passes options and recommendedOptionId through as ticket 08 will write them', () => {
+test('structured options written through requestRepair reach the repair event unchanged without entering the human text', () => {
   const options: HumanDecisionOption[] = [
     { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
     { id: 'keep', label: '保持原边界', role: 'decline' },
     { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
   ]
-  // The repair-request writer only lists the legacy title + four lines today;
-  // ticket 08 will add these two optional fields to `human`. The event adapter
-  // must already carry them instead of dropping them while re-listing old fields.
+  const state: RepairRequestState = { version: 1, requests: {} }
+  const written = requestRepair(state, {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    task: 'demo/06',
+    kind: 'authorization',
+    risk: 'major',
+    phenomenon: 'The requested change moves an authorization boundary (src/private/scope.ts).',
+    evidence: '.scratch/demo/issues/06.md line 42: TypeError: cannot read properties of undefined',
+    suggestion: 'Ask the human before changing the boundary; see superagent_task.',
+    human: {
+      ...majorRepair().human!,
+      options,
+      recommendedOptionId: 'widen',
+    },
+    actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+    now: Date.parse('2026-12-21T11:00:00.000Z'),
+  })
+  // Simulate the ledger round trip through JSON: the stored fields are plain
+  // data and come back exactly as written.
+  const persisted = JSON.parse(JSON.stringify(state)) as RepairRequestState
+  const stored = persisted.requests[written.request.id]!
+  assert.deepEqual(stored.human?.options, options)
+  assert.equal(stored.human?.recommendedOptionId, 'widen')
+
+  const repairState = notificationRepairRequestState(stored)
+  assert.ok(repairState)
+  assert.deepEqual(repairState.options, options, 'the adapter passes the stored choices through unchanged')
+  assert.equal(repairState.recommendedOptionId, 'widen')
+  const events = detectNotificationEvents(observation({ majorRepairRequests: [repairState] }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.stateVersion, `needs-human:repair:${written.request.id}@v1`)
+  assert.deepEqual(event.majorRepair?.options, options, 'the event keeps the structured choices verbatim')
+  assert.equal(event.majorRepair?.recommendedOptionId, 'widen')
+  assert.deepEqual(writtenHumanRequest(event)?.options, options)
+  assert.equal(writtenHumanRequest(event)?.recommendedOptionId, 'widen')
+  // No technical field is promoted into the message body, and no option is
+  // invented or dropped: the rendered body is still the written title + lines.
+  const rendered = renderNotification(event, 'zh')
+  for (const technical of [
+    'widen',
+    'keep',
+    'hold',
+    'act',
+    'decline',
+    'options',
+    FEATURE,
+    'demo/06',
+    'controller-session',
+    'src/private/scope.ts',
+    'TypeError',
+    'authorization',
+  ]) {
+    assert.equal(rendered.includes(technical), false, `${technical} stays out of the written message`)
+  }
+  assert.equal(rendered.includes(majorRepair().human!.title), true)
+  assert.equal(rendered.includes(majorRepair().human!.decide), true)
+})
+
+test('a repair request human block keeps the structured options and recommendedOptionId written by ticket 08', () => {
+  const options: HumanDecisionOption[] = [
+    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+    { id: 'keep', label: '保持原边界', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+  ]
   const human = {
     ...majorRepair().human!,
     options,
     recommendedOptionId: 'widen',
-  } as unknown as RepairRequest['human']
+  }
   const state = notificationRepairRequestState(majorRepair({ human }))
   assert.ok(state)
   assert.deepEqual(state.options, options)

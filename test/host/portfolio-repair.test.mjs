@@ -273,6 +273,12 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
     humanWhyNow: 'Without it the rerun is refused again.',
     humanRecommendation: 'Widen this one scope, then let the Domain Lead close it.',
     humanHowToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    options: [
+      { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+      { id: 'keep', label: '保持原边界', role: 'decline' },
+      { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+    ],
+    recommendedOptionId: 'widen',
   }
   const withHuman = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, humanArgs))
   assert.equal(withHuman.isError, false, withHuman.text)
@@ -283,12 +289,41 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
     whyNow: 'Without it the rerun is refused again.',
     recommendation: 'Widen this one scope, then let the Domain Lead close it.',
     howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    options: [
+      { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+      { id: 'keep', label: '保持原边界', role: 'decline' },
+      { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+    ],
+    recommendedOptionId: 'widen',
     version: 1,
   })
   assert.match(humanValue.message, /written title and four lines/u)
   const ledgerAfterHuman = JSON.parse(await readFile(ledgerPath, 'utf8'))
   assert.deepEqual(ledgerAfterHuman.requests[humanValue.request.id].human, humanValue.request.human,
     'the written block is persisted on the ledger row')
+
+  // Re-sending the same structured choices refreshes the open request without
+  // bumping the human version; changing an option label bumps it once and the
+  // stored choices survive a fresh read of the ledger.
+  const repeatedHuman = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, humanArgs))
+  assert.equal(repeatedHuman.isError, false, repeatedHuman.text)
+  assert.equal(repeatedHuman.result.value.created, false)
+  assert.equal(repeatedHuman.result.value.request.human.version, 1,
+    'the same title, lines, options and recommendation are not a new version')
+  const relabeledHuman = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    ...humanArgs,
+    options: humanArgs.options.map(option => (
+      option.id === 'widen' ? { ...option, label: '扩大这张票的写范围' } : option
+    )),
+  }))
+  assert.equal(relabeledHuman.isError, false, relabeledHuman.text)
+  assert.equal(relabeledHuman.result.value.request.human.version, 2,
+    'a changed option label bumps the human version once')
+  assert.equal(relabeledHuman.result.value.request.human.options[0].label, '扩大这张票的写范围')
+  assert.equal(relabeledHuman.result.value.request.human.recommendedOptionId, 'widen')
+  const ledgerAfterRelabel = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  assert.deepEqual(ledgerAfterRelabel.requests[humanValue.request.id].human, relabeledHuman.result.value.request.human,
+    'the changed structured choices are persisted and read back intact')
 
   // A partial written block is refused readably and never writes a half row.
   const ledgerBeforePartial = Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length
@@ -311,6 +346,33 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
   }))
   assert.equal(blankLine.isError, true, blankLine.text)
   assert.match(blankLine.text, /non-empty humanWhyNow/u)
+
+  // Structured choices reuse the shared 07 validation in the real Host: a
+  // short list, a dangling recommendation and a routine request with options
+  // are refused readably before any ledger row is written.
+  const ledgerRowsBeforeInvalidOptions = Object.keys(
+    JSON.parse(await readFile(ledgerPath, 'utf8')).requests,
+  ).length
+  const refusedOptions = [
+    [{ ...humanArgs, task: 'demo/05', options: [humanArgs.options[0]] }, /between 2 and 3 options/u],
+    [{ ...humanArgs, task: 'demo/05', recommendedOptionId: 'missing' }, /recommended option "missing" is not one of/u],
+    [{
+      ...humanArgs,
+      task: 'demo/05',
+      options: [humanArgs.options[0], { ...humanArgs.options[1], role: 'act' }],
+    }, /role "act" at most once/u],
+    [{ ...humanArgs, task: 'demo/06', risk: 'routine' }, /routine repair request cannot carry structured options/u],
+  ]
+  for (const [args, reason] of refusedOptions) {
+    const refusedOption = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, args))
+    assert.equal(refusedOption.isError, true, `expected a refusal for ${JSON.stringify(args.task)}: ${refusedOption.text}`)
+    assert.match(refusedOption.text, reason)
+  }
+  assert.equal(
+    Object.keys(JSON.parse(await readFile(ledgerPath, 'utf8')).requests).length,
+    ledgerRowsBeforeInvalidOptions,
+    'a refused structured selection writes no row',
+  )
 
   // No execution queue was touched: no run record and no unexpired grant exists
   // for the feature the major request names.
