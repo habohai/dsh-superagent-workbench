@@ -21,7 +21,17 @@ import {
 import type { NotificationSender } from '../src/notification-send.js'
 import { createNotifyOperations } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
-import { NotificationStore, dedupeKey, setFeatureSwitch, setWorkspaceSwitch, subscribe } from '../src/notification-store.js'
+import {
+  NotificationStore,
+  dedupeKey,
+  findLatestNotificationDecisionCard,
+  findNotificationDecisionCards,
+  findPreviousNotificationDecisionCard,
+  isNotificationDecisionCardAnswered,
+  setFeatureSwitch,
+  setWorkspaceSwitch,
+  subscribe,
+} from '../src/notification-store.js'
 import type { NotificationKey, NotificationSubscription } from '../src/notification-store.js'
 import {
   createToolNotifyTransport,
@@ -2546,6 +2556,290 @@ test('a major repair request without a ready consumer is clean four-line text wi
     assert.ok(warnings.some(message => /callback consumer is not ready/u.test(message)))
     assert.ok(warnings.some(message => /four written lines/u.test(message)),
       'the warning names the four written lines, not the legacy 1/2/3 block')
+  } finally {
+    await h.close()
+  }
+})
+
+/**
+ * One written decision whose request carries the optional structured options
+ * and recommendation (notification-experience/07) plus a readable requirement
+ * name, as a later sender will receive it.
+ */
+function structuredDecisionEvent(
+  workspace: string,
+  id: string,
+  version: number,
+  title: string,
+): NotifyEvent {
+  const written = {
+    id,
+    version,
+    source: 'needs-decision',
+    task: '03-decide',
+    title,
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply in the conversation if you want another option.',
+    options: [
+      { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.', sourceRef: 'scope-1' },
+      { id: 'keep', label: 'Keep the scope', role: 'hold' },
+    ],
+    recommendedOptionId: 'widen',
+  }
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    displayTitle: '登录改造',
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: written as unknown as NotifyEvent['humanDecision'],
+  }
+}
+
+test('a delivered written decision card with a message id persists the id and sent-version snapshot across a restart', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_decision_main_1' })
+    const warnings: string[] = []
+    const clock = Date.parse(NOW)
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      now: () => clock,
+      warn: (message) => { warnings.push(message) },
+    })
+    const event = structuredDecisionEvent(h.workspace, 'hd-aaa', 1, 'Should the write scope be widened?')
+    const result = await notifications.send(event, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.deepEqual(Object.keys(result).sort(), ['chatId', 'eventKind', 'outcome', 'stateVersion', 'threadId'],
+      'the sender result shape is unchanged by decision-card persistence')
+    assert.equal(transport.sent.length, 1)
+    assert.ok(transport.sent[0].card !== undefined)
+    assert.deepEqual(warnings, [], 'persisting the snapshot logs no warning')
+
+    const state = await h.store.read()
+    const cardActions = Object.values(state.cardActions)
+    assert.equal(cardActions.length, 1)
+    assert.equal(cardActions[0].itemKind, 'human-decision')
+    assert.equal(cardActions[0].consumed, undefined)
+    assert.equal(state.decisionCards.length, 1)
+    const record = state.decisionCards[0]
+    assert.deepEqual(record, {
+      messageId: 'om_decision_main_1',
+      actionId: cardActions[0].actionId,
+      sentAt: new Date(clock).toISOString(),
+      snapshot: {
+        decisionId: 'hd-aaa',
+        decisionVersion: 1,
+        stateVersion: 'needs-human:hd-aaa@v1',
+        workspace: h.workspace,
+        feature: FEATURE,
+        chatId: CHAT,
+        threadId: THREAD,
+        requirementName: '登录改造',
+        title: 'Should the write scope be widened?',
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped because the write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply in the conversation if you want another option.',
+        options: [
+          { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.', sourceRef: 'scope-1' },
+          { id: 'keep', label: 'Keep the scope', role: 'hold' },
+        ],
+        recommendedOptionId: 'widen',
+      },
+    })
+    assert.equal('answered' in record, false, 'answered is never duplicated on the decision record')
+    assert.equal(isNotificationDecisionCardAnswered(state, record), false)
+    assert.equal(
+      Object.values(state.cardActions)[0].detail?.requestId,
+      record.snapshot.decisionId,
+      'the snapshot belongs to the same main card action',
+    )
+
+    // A fresh store over the same file is a simulated Host restart.
+    const reloaded = await new NotificationStore(h.file).read()
+    assert.deepEqual(reloaded.decisionCards, state.decisionCards)
+    const query = { workspace: h.workspace, feature: FEATURE, decisionId: 'hd-aaa', chatId: CHAT, threadId: THREAD }
+    assert.equal(findLatestNotificationDecisionCard(reloaded, query)?.messageId, 'om_decision_main_1')
+    assert.equal(findNotificationDecisionCards(reloaded, query).length, 1)
+
+    // Replaying the same version is still suppressed and appends nothing.
+    assert.equal((await notifications.send(event, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1)
+    assert.equal((await h.store.read()).decisionCards.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a delivered decision card without a message id leaves no record and never fabricates one', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const first = structuredDecisionEvent(h.workspace, 'hd-aaa', 1, 'Should the write scope be widened?')
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    // A blank id is as unusable as an absent one.
+    transport.state.messageId = '   '
+    const second = structuredDecisionEvent(h.workspace, 'hd-bbb', 1, 'Pick the release branch')
+    assert.equal((await notifications.send(second, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+
+    const state = await h.store.read()
+    assert.equal(transport.sent.length, 2)
+    assert.deepEqual(state.decisionCards, [], 'no message id: no decision-card record and no invented identifier')
+    assert.equal(Object.values(state.cardActions).length, 2, 'the delivered cards still keep their button mappings')
+    assert.equal(state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))], first.stateVersion)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a text fallback after a failed decision card records no decision-card state even when the text receipt has an id', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const sent: NotifyTransportMessage[] = []
+    const transport: NotifyTransport = {
+      name: 'card-then-text',
+      async send(message) {
+        sent.push(message)
+        return message.card === undefined
+          ? { delivered: true, messageId: 'om_text_fallback' }
+          : { delivered: false, code: 'command-failed', detail: 'the interactive card was rejected' }
+      },
+    }
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport,
+      language: 'en',
+      cards: { isReady: () => true },
+      warn: () => undefined,
+    })
+    const event = structuredDecisionEvent(h.workspace, 'hd-aaa', 1, 'Should the write scope be widened?')
+    assert.equal((await notifications.send(event, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(sent.length, 2)
+    assert.ok(sent[0].card !== undefined)
+    assert.equal(sent[1].card, undefined)
+    const state = await h.store.read()
+    assert.deepEqual(state.cardActions, {}, 'the failed card left no clickable mapping')
+    assert.deepEqual(state.decisionCards, [], 'a text fallback has no decision card message id to update')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a new decision version keeps the previous card snapshot usable and answers still come from consumed', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_decision_v1' })
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    const query = { workspace: h.workspace, feature: FEATURE, decisionId: 'hd-aaa', chatId: CHAT, threadId: THREAD }
+    const first = structuredDecisionEvent(h.workspace, 'hd-aaa', 1, 'Should the write scope be widened?')
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const firstRecord = (await h.store.read()).decisionCards[0]
+    assert.equal(firstRecord.messageId, 'om_decision_v1')
+
+    transport.state.messageId = 'om_decision_v2'
+    const second = structuredDecisionEvent(h.workspace, 'hd-aaa', 2, 'Should the write scope be widened now?')
+    assert.equal((await notifications.send(second, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 2)
+
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_decision_v1', 'om_decision_v2'])
+    const latest = findLatestNotificationDecisionCard(state, query)
+    assert.equal(latest?.messageId, 'om_decision_v2')
+    assert.equal(latest?.snapshot.decisionVersion, 2)
+    assert.equal(latest?.snapshot.stateVersion, 'needs-human:hd-aaa@v2')
+    assert.equal(latest?.snapshot.title, 'Should the write scope be widened now?')
+    const previous = findPreviousNotificationDecisionCard(state, query)
+    assert.equal(previous?.messageId, 'om_decision_v1', 'the old message id is still available for invalidation')
+    assert.deepEqual(previous?.snapshot, firstRecord.snapshot, 'the old snapshot still describes the old card')
+    assert.notEqual(previous?.actionId, latest?.actionId, 'a new state version is a new click slot')
+
+    // Answering the old card is recorded only on its existing card action.
+    await h.store.run((draft) => {
+      draft.cardActions[firstRecord.actionId].consumed = {
+        eventId: 'evt-old-answer',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: true,
+      }
+    })
+    const answered = await h.store.read()
+    const oldCard = findNotificationDecisionCards(answered, query)[0]
+    assert.equal(isNotificationDecisionCardAnswered(answered, oldCard), true)
+    assert.equal(isNotificationDecisionCardAnswered(answered, findLatestNotificationDecisionCard(answered, query)!), false,
+      'the new card is still unanswered')
+    assert.equal('answered' in oldCard, false, 'the consumed fact lives on the card action, not the decision record')
+    assert.equal(findPreviousNotificationDecisionCard(answered, query)?.messageId, 'om_decision_v1')
+  } finally {
+    await h.close()
+  }
+})
+
+test('authorization and major repair written requests persist their own main-card snapshots without invented options', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_auth_card' })
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      cards: { isReady: () => true },
+    })
+    assert.equal((await notifications.send(authorizationEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    transport.state.messageId = 'om_repair_card'
+    const repair = repairEvent(h.workspace, 'rr-aaa', 1, 'Allow the extra write scope')
+    assert.equal((await notifications.send(repair, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => [record.messageId, record.snapshot.decisionId]), [
+      ['om_auth_card', 'hd-auth'],
+      ['om_repair_card', 'rr-aaa'],
+    ])
+    const auth = state.decisionCards[0]
+    assert.equal(auth.snapshot.title, 'Run authorization needed')
+    assert.equal(auth.snapshot.decisionVersion, 1)
+    assert.equal(isNotificationDecisionCardAnswered(state, auth), false)
+    assert.equal('options' in auth.snapshot, false, 'an old request without options records none')
+    assert.equal('recommendedOptionId' in auth.snapshot, false)
+    assert.equal('requirementName' in auth.snapshot, false, 'no readable requirement name is invented')
+    assert.equal(state.cardActions[auth.actionId].itemKey, 'decision:hd-auth')
+
+    const repairRecord = state.decisionCards[1]
+    assert.equal(repairRecord.snapshot.title, 'Allow the extra write scope')
+    assert.equal(repairRecord.snapshot.stateVersion, repair.stateVersion)
+    assert.equal(repairRecord.snapshot.recommendation, 'Widen this one scope, then let the Domain Lead close it.')
+    assert.equal(state.cardActions[repairRecord.actionId].itemKey, 'repair:rr-aaa')
+    assert.deepEqual(findNotificationDecisionCards(state, { decisionId: 'rr-aaa', chatId: CHAT }).map(entry => entry.messageId), ['om_repair_card'])
   } finally {
     await h.close()
   }

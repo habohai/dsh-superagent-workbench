@@ -120,6 +120,13 @@ class FakeLarkCliProcess {
         // top-level markdown elements (never the collapsed technical panel).
         const card = JSON.parse(text)
         message.card = card
+        // Like the real CLI, a delivered interactive card reports the
+        // provider message id of the new message.
+        stdout = JSON.stringify({
+          ok: true,
+          identity: 'bot',
+          data: { message_id: `om_host_card_${this.messages.length + 1}`, chat_id: message.chatId },
+        })
         message.title = card.header?.title?.content
         const cardElements = card.body?.elements ?? []
         message.markdown = cardElements
@@ -178,6 +185,7 @@ async function createRuntime(workspace, options = {}) {
     operations,
     transport,
     language: 'en',
+    ...(options.cards === undefined ? {} : { cards: options.cards }),
     warn: message => warnings.push(message),
   })
   const policy = modules.policy.createNotificationPolicy({
@@ -3049,5 +3057,88 @@ test('saving quiet hours through the real controller command recalculates held d
   } finally {
     await controllerHandle?.dispose()
     await secondHost.close()
+  }
+})
+
+test('the card-routing lark-cli sender persists a delivered written decision card message id and snapshot across a restart', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-state-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const decision = (version, title) => ({
+      kind: 'run.needs-human',
+      workspace,
+      feature: FEATURE,
+      displayTitle: '登录改造',
+      stateVersion: `needs-human:hd-host-card@v${version}`,
+      itemKey: 'decision:hd-host-card',
+      tickets: [],
+      humanDecision: {
+        id: 'hd-host-card',
+        version,
+        source: 'needs-decision',
+        task: '03-decide',
+        title,
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped because the write scope is too narrow.',
+        recommendation: 'Widen the write scope and rerun the ticket.',
+        howToReply: 'Reply in the conversation if you want another option.',
+        options: [
+          { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+          { id: 'keep', label: 'Keep the scope', role: 'hold' },
+        ],
+        recommendedOptionId: 'widen',
+      },
+    })
+
+    const first = await runtime.sender.send(decision(1, 'Should the write scope be widened?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.ok(runtime.calls[0].card !== undefined, 'the ready consumer turns the written decision into an interactive card')
+    assert.equal(hostFlagValue(runtime.calls[0].argv, '--msg-type'), 'interactive')
+
+    const sentState = await runtime.store.read()
+    assert.equal(sentState.decisionCards.length, 1)
+    const stored = sentState.decisionCards[0]
+    assert.equal(stored.messageId, 'om_host_card_1', 'the provider message id from the interactive send receipt is persisted')
+    assert.equal(stored.actionId, Object.values(sentState.cardActions)[0].actionId)
+    assert.equal(stored.snapshot.decisionId, 'hd-host-card')
+    assert.equal(stored.snapshot.decisionVersion, 1)
+    assert.equal(stored.snapshot.stateVersion, 'needs-human:hd-host-card@v1')
+    assert.equal(stored.snapshot.workspace, workspace)
+    assert.equal(stored.snapshot.chatId, CHAT)
+    assert.equal(stored.snapshot.threadId, THREAD)
+    assert.equal(stored.snapshot.requirementName, '登录改造')
+    assert.equal(stored.snapshot.title, 'Should the write scope be widened?')
+    assert.deepEqual(stored.snapshot.options.map(option => [option.id, option.label, option.role]), [
+      ['widen', 'Widen this one scope', 'act'],
+      ['keep', 'Keep the scope', 'hold'],
+    ])
+    assert.equal(stored.snapshot.recommendedOptionId, 'widen')
+    assert.deepEqual(runtime.warnings, [])
+
+    // A fresh store over the same file reads the record back after a simulated restart.
+    const restarted = new modules.store.NotificationStore(runtime.file)
+    const reloaded = await restarted.read()
+    assert.deepEqual(reloaded.decisionCards, sentState.decisionCards)
+
+    // A newer version delivered as a new message appends its own record while
+    // the previous card and snapshot stay available by their own message id.
+    const second = await runtime.sender.send(decision(2, 'Should the write scope be widened now?'), { chatId: CHAT, threadId: THREAD })
+    assert.equal(second.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2)
+    const afterSecond = await restarted.read()
+    assert.deepEqual(afterSecond.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    const query = { workspace, feature: FEATURE, decisionId: 'hd-host-card', chatId: CHAT, threadId: THREAD }
+    assert.equal(modules.store.findLatestNotificationDecisionCard(afterSecond, query)?.snapshot.decisionVersion, 2)
+    const previous = modules.store.findPreviousNotificationDecisionCard(afterSecond, query)
+    assert.equal(previous?.messageId, 'om_host_card_1')
+    assert.deepEqual(previous?.snapshot, stored.snapshot, 'the previous card snapshot is unchanged by sending the newer version')
+    assert.equal(modules.store.isNotificationDecisionCardAnswered(afterSecond, previous), false,
+      'the old card is not marked answered by a new version')
+    assert.equal('answered' in afterSecond.decisionCards[0], false)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
   }
 })

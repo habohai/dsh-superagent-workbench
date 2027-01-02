@@ -43,16 +43,23 @@
 import { createHash } from 'node:crypto'
 import type { HostLanguage } from './host-language.js'
 import { writtenHumanRequest } from './notification-events.js'
-import type { NotifyEvent } from './notification-events.js'
+import type { NotificationWrittenRequest, NotifyEvent } from './notification-events.js'
 import {
   renderCoalescedNotification,
   renderDeliverySummaryNotification,
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
-import { dedupeKey, notificationTargets, recordNotificationCardActions } from './notification-store.js'
+import {
+  dedupeKey,
+  notificationTargets,
+  recordNotificationCardActions,
+  recordNotificationDecisionCard,
+} from './notification-store.js'
 import type {
   NotificationCardActionRecord,
+  NotificationDecisionCardOption,
+  NotificationDecisionCardSnapshot,
   NotificationDeliveryTarget,
   NotificationKey,
   NotificationState,
@@ -247,6 +254,48 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     }
   }
 
+  /**
+   * Persist the message id and sent-version snapshot of one delivered written
+   * decision main card (notification-experience/14).
+   *
+   * Only a card the transport confirmed with a non-empty provider message id
+   * is recorded: a text fallback, a failed send, or a receipt without an id
+   * leaves no decision-card state and never fabricates an id. This is purely
+   * bookkeeping after delivery; it changes neither the card content nor the
+   * send result, and a failure only warns.
+   */
+  const rememberDecisionCard = async (
+    event: NotifyEvent,
+    written: NotificationWrittenRequest,
+    card: RenderedNeedsHumanCard,
+    target: NotificationTarget,
+    receipt: NotifyTransportResult,
+    label: string,
+  ): Promise<void> => {
+    const rawMessageId = typeof receipt.messageId === 'string' ? receipt.messageId.trim() : ''
+    if (rawMessageId === '') return
+    const mainAction = card.actions.find(action => action.itemKind === 'human-decision')
+    if (mainAction === undefined) return
+    const snapshot = decisionCardSnapshot(event, written, target)
+    try {
+      await deps.store.run((state) => {
+        recordNotificationDecisionCard(state, {
+          messageId: rawMessageId,
+          actionId: mainAction.actionId,
+          sentAt: new Date(nowMs()).toISOString(),
+          snapshot,
+        })
+      })
+    } catch (error) {
+      // The card is out; without its snapshot a later version cannot update it
+      // in place. This is a warning, not a reason to resend or fail delivery.
+      warn(
+        `superagent-workbench: ${label} was delivered but recording its sent decision-card state failed: `
+          + `${errorText(error)}. Later updates to this card will be skipped.`,
+      )
+    }
+  }
+
   const deliver: (
     event: NotifyEvent,
     target: NotificationTarget,
@@ -388,6 +437,17 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
 
     if (actionable !== undefined) {
       await rememberCard(actionable, `the ${event.kind} interactive card for feature ${event.feature}`)
+      const written = writtenHumanRequest(event)
+      if (written !== undefined) {
+        await rememberDecisionCard(
+          event,
+          written,
+          actionable,
+          target,
+          receipt,
+          `the ${event.kind} interactive card for feature ${event.feature}`,
+        )
+      }
     }
     try {
       await deps.operations.markSent(key, stateVersion)
@@ -692,4 +752,80 @@ function notificationDeliveryKey(parts: readonly string[]): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Snapshot the version one delivered written decision main card was rendered
+ * from. Only values the event actually carried are copied: a missing readable
+ * requirement name stays absent, and options / the recommended option are
+ * recorded only when the written request provided usable ones.
+ */
+function decisionCardSnapshot(
+  event: NotifyEvent,
+  written: NotificationWrittenRequest,
+  target: NotificationTarget,
+): NotificationDecisionCardSnapshot {
+  const extra = written as NotificationWrittenRequest & { options?: unknown; recommendedOptionId?: unknown }
+  const options = snapshotOptions(extra.options)
+  const rawRecommended = typeof extra.recommendedOptionId === 'string' ? extra.recommendedOptionId.trim() : ''
+  const recommendedOptionId = rawRecommended !== '' && options !== undefined
+    && options.some(option => option.id === rawRecommended)
+    ? rawRecommended
+    : undefined
+  const displayTitle = typeof event.displayTitle === 'string' ? event.displayTitle.trim() : ''
+  const threadId = typeof target.threadId === 'string' && target.threadId.trim() !== ''
+    ? target.threadId
+    : undefined
+  return {
+    decisionId: written.id,
+    decisionVersion: written.version,
+    stateVersion: event.stateVersion,
+    workspace: event.workspace,
+    feature: event.feature,
+    chatId: target.chatId,
+    ...(threadId === undefined ? {} : { threadId }),
+    ...(displayTitle === '' ? {} : { requirementName: displayTitle }),
+    title: written.title,
+    decide: written.decide,
+    whyNow: written.whyNow,
+    recommendation: written.recommendation,
+    howToReply: written.howToReply,
+    ...(options === undefined ? {} : { options }),
+    ...(recommendedOptionId === undefined ? {} : { recommendedOptionId }),
+  }
+}
+
+/**
+ * Copy the structured options a written request carried, when they have the
+ * shared shape (stable id, short label, act/decline/hold role, optional
+ * consequence). Anything absent or unusable is omitted whole rather than
+ * guessed, so the snapshot never claims options the card did not have.
+ */
+function snapshotOptions(value: unknown): NotificationDecisionCardOption[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 3) return undefined
+  const options: NotificationDecisionCardOption[] = []
+  const ids = new Set<string>()
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+    const raw = entry as Record<string, unknown>
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    const shortLabel = typeof raw.label === 'string' ? raw.label.trim() : ''
+    const role = raw.role
+    if (id === '' || shortLabel === '' || ids.has(id)) return undefined
+    if (role !== 'act' && role !== 'decline' && role !== 'hold') return undefined
+    let consequence: string | undefined
+    if (raw.consequence !== undefined) {
+      if (typeof raw.consequence !== 'string' || raw.consequence.trim() === '') return undefined
+      consequence = raw.consequence.trim()
+    }
+    ids.add(id)
+    options.push({
+      ...raw,
+      id,
+      label: shortLabel,
+      role,
+      ...(consequence === undefined ? {} : { consequence }),
+    })
+  }
+  return options
 }
