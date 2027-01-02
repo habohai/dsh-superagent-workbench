@@ -273,6 +273,12 @@ function writtenDecisionEvent(
       whyNow: 'The Domain Lead stopped and wrote this request for the person.',
       recommendation: 'Approve the suggested option and continue.',
       howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      options: [
+        { id: 'approve', label: 'Approve the suggested option', role: 'act' },
+        { id: 'decline', label: 'Keep the current state', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'approve',
     },
   }
 }

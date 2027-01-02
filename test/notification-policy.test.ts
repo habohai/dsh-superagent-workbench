@@ -883,6 +883,12 @@ function deferredDecisionEvent(workspace: string, version: number): NotifyEvent 
       whyNow: 'The Domain Lead wrote this request for the person to decide.',
       recommendation: 'Keep the current scope until the person replies.',
       howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+      options: [
+        { id: 'agree', label: 'Agree to the suggested change', role: 'act' },
+        { id: 'decline', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'agree',
     },
   }
 }
@@ -1090,6 +1096,12 @@ function decisionEvent(
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 }
@@ -1147,6 +1159,12 @@ function repairEvent(
       whyNow: 'Without it the rerun is refused again.',
       recommendation: 'Widen this one scope, then let the Domain Lead close it.',
       howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+      options: [
+        { id: 'widen', label: 'Extend the repair scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
 }

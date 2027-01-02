@@ -21,14 +21,19 @@
  * a tiny routing transport that keeps every non-card message on the 05
  * Markdown path unchanged.
  *
- * The production shape is the human decision card
- * (human-friendly-notifications/03): `renderHumanDecisionCard` renders the
- * written title plus exactly the four written lines, then two rows of two
- * buttons — the recommendation and "see details", then "I have another idea"
- * and "leave it for now". The recommendation is the only solid button, the
- * detail button carries its own action kind, and no card uses a red button.
- * The legacy per-ticket rows above remain only for an old queued snapshot; a
- * written request is always its own card and is never merged with another.
+ * The production shape is the unified written decision card
+ * (notification-experience/10): `renderHumanDecisionCard` renders the written
+ * decision question as the title, a body of at most two sentences (an optional
+ * readable requirement name plus the existing `whyNow`), and one responsive
+ * flow row with one button per real structured option. The recommended option
+ * is marked and styled by `recommendedOptionId`, never by its role; there are
+ * no generic act / decline / hold buttons, no detail button and no red button.
+ * A request without usable options degrades to a grey button-less read-only
+ * card. The legacy human-decision helpers (`humanDecisionCardElements` and
+ * `HUMAN_DECISION_CARD_LABELS`) remain only for already-delivered old records'
+ * answered-update / callback compatibility. The legacy per-ticket rows above
+ * remain only for an old queued snapshot; a written request is always its own
+ * card and is never merged with another.
  *
  * An open major repair request (human-friendly-notifications/06) reuses that
  * exact card: `writtenHumanRequest` returns its written title and four lines,
@@ -36,11 +41,12 @@
  * id, Worker, UUID, raw error or tool name reaches the card. Its buttons are a
  * conversation reply only; they never approve or settle the request.
  *
- * The system-written authorization card now uses `authorizationDecisionText`
- * to provide the feature identifier and the ready tickets' titles (and their
- * count) as that same title and four lines. Like the major repair request, it
- * still must not show a ticket id, local path, UUID, Worker, raw error or tool
- * name.
+ * The system-written authorization request still uses
+ * `authorizationDecisionText` for its written title and four-line Markdown
+ * fallback. On the unified card the body never exposes the feature directory
+ * slug: the generated quoted slug in `whyNow` is replaced with the readable
+ * requirement name when one is available, otherwise with neutral wording. It
+ * must not show a ticket id, local path, UUID, Worker, raw error or tool name.
  *
  * notification-readability/03 adds the opposite kind of card: a button-less
  * display Card 2.0 for lifecycle interrupts and orchestrator failures
@@ -59,11 +65,18 @@ import type { NotificationWrittenRequest } from './notification-events.js'
 import {
   deriveNotificationContent,
   humanDecisionDetailParts,
-  humanDecisionLineLabels,
   needsHumanCardContent,
   notificationFieldLabels,
 } from './notification-render.js'
-import type { HumanDecisionDetailFacts } from './human-decisions.js'
+import {
+  HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT,
+  HUMAN_DECISION_OPTION_ID_LIMIT,
+  HUMAN_DECISION_OPTION_LABEL_LIMIT,
+  HUMAN_DECISION_OPTION_ROLES,
+  HUMAN_DECISION_OPTIONS_MAX,
+  HUMAN_DECISION_OPTIONS_MIN,
+} from './human-decisions.js'
+import type { HumanDecisionDetailFacts, HumanDecisionOption } from './human-decisions.js'
 import type { NeedsHumanActionItem } from './notification-render.js'
 import {
   NOTIFICATION_CARD_CHOICES,
@@ -160,7 +173,22 @@ export type FeishuCardJson = Record<string, unknown>
  * consumption stamps the store adds. Every field is enough to rebuild the
  * injected message and the selected card later.
  */
-export type NeedsHumanCardAction = Omit<NotificationCardActionRecord, 'createdAt' | 'expiresAt' | 'consumed'>
+export type NeedsHumanCardAction = Omit<NotificationCardActionRecord, 'createdAt' | 'expiresAt' | 'consumed'> & {
+  /**
+   * The real structured options a written card rendered (notification-experience/10).
+   * Absent on legacy records, which keep the old generic button protocol.
+   */
+  options?: HumanDecisionOption[]
+  /** The option id whose button carried the recommended marker, when any. */
+  recommendedOptionId?: string
+  /**
+   * Marks the inert bookkeeping record of a button-less read-only card. The
+   * card renders no callback at all; the marker lets the callback refuse a
+   * fabricated click while the sender can still attach the card and persist
+   * its message id for later invalidation.
+   */
+  readOnly?: true
+}
 
 /** One pure card render: the Feishu JSON plus the action mappings it encodes. */
 export interface RenderedNeedsHumanCard {
@@ -175,12 +203,109 @@ export interface HumanDecisionCardSource {
   stateVersion: string
   /** The written title and four lines; a DL escalation or a major repair request. */
   decision: NotificationWrittenRequest
+  /** Optional readable requirement name (the event's `displayTitle`). */
+  requirementName?: string
+  /**
+   * Keep an existing actionId when rebuilding an already delivered active card
+   * in place (notification-experience/16). Omitted means derive a new one.
+   */
+  actionId?: string
   /**
    * The per-event dedupe item key (`decision:<id>` or `repair:<id>`). It is
    * part of the opaque actionId, so the two sources keep separate click slots;
    * omitted means `decision:<id>`.
    */
   itemKey?: string
+}
+
+/**
+ * A readable requirement name suitable for a person-facing sentence.
+ *
+ * Only the explicit display title is considered: the feature directory slug is
+ * never used as a fallback, and a title identical to that slug is ignored.
+ */
+function usableRequirementName(value: string | undefined, feature?: string): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed === '') return undefined
+  if (feature !== undefined && trimmed === feature.trim()) return undefined
+  return trimmed
+}
+
+/**
+ * Validate and copy the structured options a written decision carries.
+ *
+ * Only two or three well-formed options with unique ids and unique act /
+ * decline / hold roles qualify. Anything absent or malformed yields undefined
+ * as a whole: the card never invents, repairs or partially renders options.
+ */
+function usableOptions(decision: NotificationWrittenRequest): HumanDecisionOption[] | undefined {
+  const raw = (decision as NotificationWrittenRequest & { options?: unknown }).options
+  if (!Array.isArray(raw)) return undefined
+  if (raw.length < HUMAN_DECISION_OPTIONS_MIN || raw.length > HUMAN_DECISION_OPTIONS_MAX) return undefined
+  const options: HumanDecisionOption[] = []
+  const ids = new Set<string>()
+  const roles = new Set<string>()
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+    const value = entry as Record<string, unknown>
+    const id = typeof value.id === 'string' ? value.id.trim() : ''
+    const label = typeof value.label === 'string' ? value.label.trim() : ''
+    const role = value.role
+    if (id === '' || id.length > HUMAN_DECISION_OPTION_ID_LIMIT) return undefined
+    if (label === '' || label.length > HUMAN_DECISION_OPTION_LABEL_LIMIT) return undefined
+    if (typeof role !== 'string' || !(HUMAN_DECISION_OPTION_ROLES as readonly string[]).includes(role)) {
+      return undefined
+    }
+    if (ids.has(id) || roles.has(role)) return undefined
+    let consequence: string | undefined
+    if (value.consequence !== undefined) {
+      if (typeof value.consequence !== 'string') return undefined
+      const trimmed = value.consequence.trim()
+      if (trimmed === '' || trimmed.length > HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT) return undefined
+      consequence = trimmed
+    }
+    ids.add(id)
+    roles.add(role)
+    options.push({
+      id,
+      label,
+      role: role as HumanDecisionOption['role'],
+      ...(consequence === undefined ? {} : { consequence }),
+    })
+  }
+  return options
+}
+
+/**
+ * The recommended option id only when it names one of the rendered options.
+ * A missing or dangling id means "no recommended marker", never a role guess.
+ */
+export function recommendedHumanDecisionOptionId(
+  options: readonly HumanDecisionOption[],
+  value: unknown,
+): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const id = value.trim()
+  return options.some(option => option.id === id) ? id : undefined
+}
+
+/** The localized suffix that marks the recommended option on its button. */
+export const HUMAN_DECISION_RECOMMENDED_LABELS: Record<HostLanguage, string> = {
+  zh: '推荐',
+  en: 'Recommended',
+}
+
+/** Neutral placeholders for the roles a two-option card does not offer. */
+const NOT_OFFERED_LABELS: Record<HostLanguage, string> = {
+  zh: '本次未提供此选项',
+  en: 'Not offered for this decision',
+}
+
+/** Neutral semantics stored for a role a two-option card does not offer. */
+const NOT_OFFERED_SEMANTICS: Record<HostLanguage, string> = {
+  zh: '这个选择不在本次决定提供的选项里。',
+  en: 'This choice is not offered by this decision.',
 }
 
 /**
@@ -235,6 +360,7 @@ export function needsHumanCardActions(
       feature: event.feature,
       stateVersion: event.stateVersion,
       decision: written,
+      ...(event.displayTitle === undefined ? {} : { requirementName: event.displayTitle }),
       ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
     }, language, chatId, threadId)]
   }
@@ -322,6 +448,7 @@ export function renderNeedsHumanCard(
       feature: event.feature,
       stateVersion: event.stateVersion,
       decision: written,
+      ...(event.displayTitle === undefined ? {} : { requirementName: event.displayTitle }),
       ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
     }, language, chatId, threadId)
   }
@@ -342,22 +469,162 @@ export function renderNeedsHumanCard(
 }
 
 /**
- * Render one human decision request as its Card 2.0 default-width card
- * (human-friendly-notifications/03).
+ * The short body of a written decision card: at most two sentences.
  *
- * The renderer only writes out the title and four lines it is passed: the
- * header is that title and the body is exactly those lines. A system
- * authorization card contains the feature identifier and the ready tickets'
- * titles (and their count) because `authorizationDecisionText` generates its
- * title and lines; even there no ticket number, local path, UUID, Worker, raw
- * error or tool name may appear. The buttons are two rows of two: the
- * recommendation is the only solid button, "see details" opens the detail
- * message and the other two choices stay neutral (nothing is red).
- * @param source - workspace / feature / stateVersion and the written request.
+ * With a usable human-readable requirement name the first sentence names it
+ * and the second is the existing `whyNow`; without one the body is just that
+ * shorter `whyNow`. The feature slug is never substituted for a missing name.
+ */
+function humanDecisionCardBody(
+  decision: NotificationWrittenRequest,
+  requirementName: string | undefined,
+  language: HostLanguage,
+  feature: string,
+): string {
+  const reason = humanDecisionWhyNow(decision, requirementName, language, feature)
+  if (requirementName === undefined) return reason
+  if (language === 'zh') return `「${requirementName}」需要你决定。${reason}`
+  return `You need to decide about “${requirementName}”. ${reason}`
+}
+
+/**
+ * The existing `whyNow`, with only a quoted feature directory slug replaced.
+ *
+ * The system-written authorization request historically names its feature
+ * directory in the generated reason (`Requirement “demo” ...`). The unified
+ * card must not show that internal slug: when a readable requirement name is
+ * available the same quoted phrase names it instead, and without one the
+ * generated phrase becomes neutral wording. No other written content is
+ * rewritten and no model paraphrases it.
+ */
+function humanDecisionWhyNow(
+  decision: NotificationWrittenRequest,
+  requirementName: string | undefined,
+  language: HostLanguage,
+  feature: string,
+): string {
+  const raw = decision.whyNow.trim()
+  const slug = typeof feature === 'string' ? feature.trim() : ''
+  if (slug === '') return raw
+  let reason = raw
+  if (decision.source === 'authorization') {
+    const zhNamed = requirementName === undefined ? '当前需求' : `需求「${requirementName}」`
+    const enNamed = requirementName === undefined ? 'This requirement' : `Requirement “${requirementName}”`
+    reason = reason
+      .split(`需求「${slug}」`).join(zhNamed)
+      .split(`Requirement “${slug}”`).join(enNamed)
+      .split(`Requirement "${slug}"`).join(enNamed)
+  }
+  const named = requirementName ?? (language === 'zh' ? '当前需求' : 'this requirement')
+  for (const [open, close] of [['「', '」'], ['“', '”'], ['"', '"']] as const) {
+    reason = reason.split(`${open}${slug}${close}`).join(`${open}${named}${close}`)
+  }
+  return reason
+}
+
+/** Localized display text of one option, including its recommended marker. */
+function humanDecisionOptionText(
+  option: HumanDecisionOption,
+  recommended: boolean,
+  selected: boolean,
+  language: HostLanguage,
+): string {
+  const label = recommended && language === 'zh'
+    ? `${option.label}（${HUMAN_DECISION_RECOMMENDED_LABELS.zh}）`
+    : recommended
+      ? `${option.label} (${HUMAN_DECISION_RECOMMENDED_LABELS.en})`
+      : option.label
+  return selected ? `✓ ${label}` : label
+}
+
+/**
+ * The buttons of one written decision card: exactly one per real option.
+ *
+ * There is no generic act / decline / hold button, no detail button and no
+ * red button. The callback still carries the option's existing
+ * `act` / `decline` / `hold` role; the visible text is the option's own short
+ * label, with an explicit recommended marker and solid style following
+ * `recommendedOptionId` (never the role). The answered form reuses the same
+ * real labels and only adds the check mark and `disabled: true`.
+ */
+export function humanDecisionOptionButtons(input: {
+  actionId: string
+  options: readonly HumanDecisionOption[]
+  recommendedOptionId?: string
+  language: HostLanguage
+  selected?: NotificationCardChoice
+  disabled?: boolean
+}): Record<string, unknown>[] {
+  const disabled = input.disabled === true
+  return input.options.map(option => ({
+    tag: 'button',
+    text: {
+      tag: 'plain_text',
+      content: humanDecisionOptionText(
+        option,
+        option.id === input.recommendedOptionId,
+        input.selected === option.role,
+        input.language,
+      ),
+    },
+    type: option.id === input.recommendedOptionId ? 'primary' : 'default',
+    width: 'default',
+    ...(disabled ? { disabled: true } : {}),
+    behaviors: [{
+      type: 'callback',
+      value: {
+        kind: NEEDS_HUMAN_CARD_ACTION_KIND,
+        actionId: input.actionId,
+        choice: option.role,
+      },
+    }],
+  }))
+}
+
+/**
+ * One responsive row for the real option buttons.
+ *
+ * Card 2.0 `column_set.flex_mode: 'flow'` lays the option columns out side by
+ * side while they fit and wraps the remaining column(s) onto the next line
+ * when the available width is too narrow. There is one row and no device,
+ * breakpoint or source branch; Feishu decides the wrap from the real width.
+ */
+export function humanDecisionOptionRow(input: {
+  actionId: string
+  options: readonly HumanDecisionOption[]
+  recommendedOptionId?: string
+  language: HostLanguage
+  selected?: NotificationCardChoice
+  disabled?: boolean
+}): Record<string, unknown> {
+  return {
+    tag: 'column_set',
+    flex_mode: 'flow',
+    columns: humanDecisionOptionButtons(input).map(button => ({
+      tag: 'column',
+      width: 'auto',
+      elements: [button],
+    })),
+  }
+}
+
+/**
+ * Render one human decision request as its unified Card 2.0 card
+ * (notification-experience/10).
+ *
+ * Header = the written decision question (`decision.title`). Body = at most two
+ * sentences: an optional first sentence naming the readable requirement
+ * (`source.requirementName`, never the feature slug) plus the existing
+ * `whyNow`. With usable structured `options` the body is followed by one
+ * responsive flow row with one real-label button per option; the recommended
+ * one carries an explicit marker and solid style by `recommendedOptionId`.
+ * Without usable options the card is a grey, button-less read-only fallback
+ * and no option, label or callback is invented.
+ * @param source - event identity, optional readable name and written decision.
  * @param language - Host output language.
- * @param chatId - target chat (also part of the actionId).
+ * @param chatId - target chat (also part of the derived actionId).
  * @param threadId - optional thread target, recorded for audit.
- * @returns the card JSON and its single action mapping.
+ * @returns the card JSON and its single action / bookkeeping record.
  */
 export function renderHumanDecisionCard(
   source: HumanDecisionCardSource,
@@ -365,21 +632,26 @@ export function renderHumanDecisionCard(
   chatId: string,
   threadId?: string,
 ): RenderedNeedsHumanCard {
-  const action = humanDecisionCardAction(source, language, chatId, threadId)
-  const labels = humanDecisionLineLabels(language)
   const decision = source.decision
-  const body = [
-    `**${labels.decide}** ${decision.decide}`,
-    `**${labels.whyNow}** ${decision.whyNow}`,
-    `**${labels.recommendation}** ${decision.recommendation}`,
-    `**${labels.howToReply}** ${decision.howToReply}`,
-  ].join('\n')
+  const action = humanDecisionCardAction(source, language, chatId, threadId)
+  const body = humanDecisionCardBody(
+    decision,
+    usableRequirementName(source.requirementName, source.feature),
+    language,
+    source.feature,
+  )
+  const options = usableOptions(decision)
+  if (options === undefined) {
+    return { card: buildReadOnlyHumanDecisionCardJson(decision.title, body), actions: [action] }
+  }
   return {
-    card: buildHumanDecisionCardJson({
+    card: buildActiveHumanDecisionCardJson({
       title: decision.title,
       body,
       actionId: action.actionId,
-      labels: HUMAN_DECISION_CARD_LABELS[language],
+      options,
+      ...(action.recommendedOptionId === undefined ? {} : { recommendedOptionId: action.recommendedOptionId }),
+      language,
     }),
     actions: [action],
   }
@@ -388,9 +660,17 @@ export function renderHumanDecisionCard(
 /**
  * The persisted action of one human decision card.
  *
- * It is one record per request (not one per choice): the three choice buttons
- * share its actionId and its complete choice semantics, and `detail` carries
- * everything the "see details" button needs.
+ * It is one record per request (not one per choice): the rendered option
+ * buttons share its actionId and its complete choice semantics. For a new
+ * options-bearing card `choiceLabels` holds each offered option's real label
+ * under its callback role, and `options` / `recommendedOptionId` preserve the
+ * rendered choices for the callback and for a later in-place rebuild. A
+ * no-options card instead produces an inert `readOnly` bookkeeping record:
+ * the card carries no button or callback at all, and the callback refuses any
+ * fabricated click; its message id can still be tracked for invalidation.
+ * `detail` stays available for legacy detail clicks, authorization handoff,
+ * idempotency and version staleness checks even though no new card renders a
+ * detail button.
  * @param source - workspace / feature / stateVersion and the written request.
  * @param language - Host output language.
  * @param chatId - target chat.
@@ -404,16 +684,39 @@ export function humanDecisionCardAction(
   threadId?: string,
 ): NeedsHumanCardAction {
   const decision = source.decision
-  const labels = HUMAN_DECISION_CARD_LABELS[language]
+  const legacyLabels = HUMAN_DECISION_CARD_LABELS[language]
   const itemKey = source.itemKey ?? `decision:${decision.id}`
+  const options = usableOptions(decision)
+  const recommendedOptionId = options === undefined
+    ? undefined
+    : recommendedHumanDecisionOptionId(
+        options,
+        (decision as NotificationWrittenRequest & { recommendedOptionId?: unknown }).recommendedOptionId,
+      )
+  const actionId = typeof source.actionId === 'string' && source.actionId.trim() !== ''
+    ? source.actionId
+    : needsHumanCardActionId({
+        workspace: source.workspace,
+        feature: source.feature,
+        stateVersion: source.stateVersion,
+        chatId,
+        itemKey,
+      })
+  const labels: Record<NotificationCardChoice, string> = options === undefined
+    ? { act: NOT_OFFERED_LABELS[language], decline: NOT_OFFERED_LABELS[language], hold: NOT_OFFERED_LABELS[language] }
+    : {
+        act: options.find(option => option.role === 'act')?.label ?? NOT_OFFERED_LABELS[language],
+        decline: options.find(option => option.role === 'decline')?.label ?? NOT_OFFERED_LABELS[language],
+        hold: options.find(option => option.role === 'hold')?.label ?? NOT_OFFERED_LABELS[language],
+      }
+  const semantics = humanDecisionChoiceSemantics(decision, language)
+  if (options !== undefined) {
+    for (const choice of NOTIFICATION_CARD_CHOICES) {
+      if (!options.some(option => option.role === choice)) semantics[choice] = NOT_OFFERED_SEMANTICS[language]
+    }
+  }
   return {
-    actionId: needsHumanCardActionId({
-      workspace: source.workspace,
-      feature: source.feature,
-      stateVersion: source.stateVersion,
-      chatId,
-      itemKey,
-    }),
+    actionId,
     workspace: source.workspace,
     feature: source.feature,
     eventKind: 'run.needs-human',
@@ -425,14 +728,16 @@ export function humanDecisionCardAction(
     itemLabel: decision.title,
     title: decision.title,
     language,
-    choiceLabels: {
-      act: labels.act,
-      decline: labels.decline,
-      hold: labels.hold,
-    },
-    choiceSemantics: humanDecisionChoiceSemantics(decision, language),
+    choiceLabels: labels,
+    choiceSemantics: semantics,
+    ...(options === undefined
+      ? { readOnly: true as const }
+      : {
+          options,
+          ...(recommendedOptionId === undefined ? {} : { recommendedOptionId }),
+        }),
     detail: {
-      label: labels.detail,
+      label: legacyLabels.detail,
       requestId: decision.id,
       version: decision.version,
       // An authorization request is about the feature's run scope, not one
@@ -448,6 +753,26 @@ export function humanDecisionCardAction(
       howToReply: decision.howToReply,
     },
   }
+}
+
+/**
+ * The structured options recorded on an action record, when it carries valid
+ * new-style option metadata. `undefined` means a legacy generic-button record
+ * (or the inert read-only record), whose old callback protocol stays intact.
+ */
+export function humanDecisionActionOptions(
+  record: { detail?: unknown; options?: unknown; readOnly?: unknown },
+): HumanDecisionOption[] | undefined {
+  const raw = record.options
+  if (!Array.isArray(raw)) return undefined
+  return usableOptions({ options: raw } as unknown as NotificationWrittenRequest)
+}
+
+/** Whether an action record is the inert bookkeeping record of a read-only card. */
+export function isReadOnlyHumanDecisionAction(
+  record: { detail?: unknown; options?: unknown; readOnly?: unknown },
+): boolean {
+  return record.readOnly === true
 }
 
 /**
@@ -489,17 +814,16 @@ export function humanDecisionChoiceSemantics(
 }
 
 /**
- * The shared 2×2 body of a decision card and of its answered update.
+ * The legacy 2×2 body of an already-sent generic decision card.
  *
- * Row 1 is the recommendation and the detail button, row 2 the other two
- * choices. Each row is a Card 2.0 `column_set` of two `weighted` columns with
- * weight 1: both rows therefore share the same column edges on a wide screen
- * and on a phone, independent of the button label length. Every button also
- * carries `width: 'fill'` so it spans its equal-width column instead of only
- * its label width — without it a wide card leaves uneven space inside the
- * columns. The answered update disables every button and marks the chosen one.
+ * New cards never call this: notification-experience/10 renders the real
+ * options through {@link humanDecisionOptionRow}. This helper is retained only
+ * so an already-delivered legacy record can still be updated in its original
+ * shape when a person answers it. Row 1 is the recommendation and the detail
+ * button, row 2 the other two choices; each row is a Card 2.0 `column_set` of
+ * two `weighted` columns behind `flex_mode: 'none'`, every button `fill`.
  * @param input - body, actionId, labels and the optional answered state.
- * @returns the card elements, in order.
+ * @returns the legacy card elements, in order.
  */
 export function humanDecisionCardElements(input: {
   body: string
@@ -554,12 +878,20 @@ export function humanDecisionCardElements(input: {
   ]
 }
 
-/** Build the decision card JSON (Card 2.0, default width, no red). */
-function buildHumanDecisionCardJson(input: {
+/**
+ * Build an options-bearing active decision card (Card 2.0, default width).
+ *
+ * The same builder produces the fresh blue card and, with `selected` /
+ * `disabled`, the grey selected form of a new-style record; both render one
+ * responsive flow row with exactly the real option buttons.
+ */
+export function buildActiveHumanDecisionCardJson(input: {
   title: string
   body: string
   actionId: string
-  labels: Record<NotificationCardChoice | 'detail', string>
+  options: readonly HumanDecisionOption[]
+  recommendedOptionId?: string
+  language: HostLanguage
   selected?: NotificationCardChoice
   disabled?: boolean
 }): FeishuCardJson {
@@ -567,14 +899,136 @@ function buildHumanDecisionCardJson(input: {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default' },
     header: {
-      template: 'blue',
+      template: input.selected === undefined ? 'blue' : 'grey',
       title: { tag: 'plain_text', content: input.title },
     },
     body: {
       padding: '12px 12px 20px 12px',
-      elements: humanDecisionCardElements(input),
+      elements: [
+        { tag: 'markdown', content: input.body },
+        humanDecisionOptionRow({
+          actionId: input.actionId,
+          options: input.options,
+          ...(input.recommendedOptionId === undefined ? {} : { recommendedOptionId: input.recommendedOptionId }),
+          language: input.language,
+          ...(input.selected === undefined ? {} : { selected: input.selected }),
+          ...(input.disabled === undefined ? {} : { disabled: input.disabled }),
+        }),
+      ],
     },
   }
+}
+
+/** Build the grey, button-less read-only fallback for a no-options record. */
+function buildReadOnlyHumanDecisionCardJson(title: string, body: string): FeishuCardJson {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: title },
+    },
+    body: {
+      padding: '12px 12px 20px 12px',
+      elements: [{ tag: 'markdown', content: body }],
+    },
+  }
+}
+
+/** Input of {@link renderSupersededHumanDecisionCard}. */
+export interface SupersededHumanDecisionCardInput {
+  /** The original decision question; it stays the header of the old card. */
+  title: string
+  /** Optional readable requirement name already carried by the old card. */
+  requirementName?: string
+  language: HostLanguage
+}
+
+/**
+ * Render the button-less terminal state for a decision card whose decision has
+ * been superseded by a substantively new card (notification-experience/15).
+ *
+ * Pure rendering only: it sends nothing, revokes nothing and never touches
+ * storage. The caller updates the old message by its persisted message id with
+ * this grey card. It contains no button, callback behavior, action value or
+ * action record, and never echoes a ticket / feature slug or internal marker.
+ * @param input - original title, optional readable requirement name, language.
+ * @returns the Card 2.0 JSON to update the old message with.
+ */
+export function renderSupersededHumanDecisionCard(
+  input: SupersededHumanDecisionCardInput,
+): FeishuCardJson {
+  const name = usableRequirementName(input.requirementName)
+  const zh = input.language === 'zh'
+  const body = zh
+    ? name === undefined
+      ? '这项决定已有更新版本，这张旧卡已失效，请以最新发出的决策卡为准。'
+      : `「${name}」的这项决定已有更新版本，这张旧卡已失效，请以最新发出的决策卡为准。`
+    : name === undefined
+      ? 'A newer version replaces this decision. This old card is no longer active; use the latest decision card.'
+      : `A newer version replaces the decision about “${name}”. This old card is no longer active; use the latest decision card.`
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: input.title },
+    },
+    body: {
+      padding: '12px 12px 20px 12px',
+      elements: [{ tag: 'markdown', content: body }],
+    },
+  }
+}
+
+/** Alias of {@link renderSupersededHumanDecisionCard} for "invalidated" callers. */
+export function renderInvalidatedHumanDecisionCard(
+  input: SupersededHumanDecisionCardInput,
+): FeishuCardJson {
+  return renderSupersededHumanDecisionCard(input)
+}
+
+/** Source for {@link rebuildHumanDecisionCard}; the original actionId is required. */
+export interface RebuildHumanDecisionCardSource extends HumanDecisionCardSource {
+  /** The actionId already persisted for the active card being rebuilt in place. */
+  actionId: string
+}
+
+/**
+ * Rebuild an already-delivered active decision card from updated content while
+ * preserving its original actionId (notification-experience/16).
+ *
+ * Pure rendering only: it sends nothing, updates no message and changes no
+ * store. The caller passes the original actionId plus the updated written
+ * decision (and readable requirement name) and then applies the returned card /
+ * action mapping through its own update and persistence path. The returned
+ * action keeps the same actionId and real option role semantics, refreshes the
+ * rendered labels / options / recommended id, and refreshes the detail version
+ * so later staleness checks and answers use the new content. When the updated
+ * decision has no usable options the result is the read-only button-less form.
+ * @param source - updated decision facts plus the original actionId.
+ * @param language - Host output language.
+ * @param chatId - target chat of the original card.
+ * @param threadId - optional original thread target.
+ * @returns the rebuilt card JSON and its refreshed single action mapping.
+ */
+export function rebuildHumanDecisionCard(
+  source: RebuildHumanDecisionCardSource,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): RenderedNeedsHumanCard {
+  return renderHumanDecisionCard({ ...source, actionId: source.actionId }, language, chatId, threadId)
+}
+
+/** Alias of {@link rebuildHumanDecisionCard}. */
+export function rebuildActiveHumanDecisionCard(
+  source: RebuildHumanDecisionCardSource,
+  language: HostLanguage,
+  chatId: string,
+  threadId?: string,
+): RenderedNeedsHumanCard {
+  return rebuildHumanDecisionCard(source, language, chatId, threadId)
 }
 
 /**
