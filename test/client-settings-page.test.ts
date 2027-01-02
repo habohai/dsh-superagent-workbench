@@ -685,6 +685,111 @@ test('Feishu binding binds, rebinds, reloads, and unbinds through POSTs and post
   })
 })
 
+test('a persisted bound state stays unbindable when the saved profile is unusable and bound is false', async () => {
+  const host = createSettingsHost(readBody({
+    feishuBinding: feishuFixture({
+      bound: false,
+      state: 'bound',
+      profile: 'retired-bot',
+      unboundReason: 'the saved profile retired-bot is not available',
+      message: 'The saved binding cannot be used with the current dedicated-bot profile.',
+    }),
+  }))
+  const t = createTranslator(en)
+  await renderSettings({ t, fetch: host.fetch }, async (container) => {
+    const section = () => container.querySelector('[data-settings-feishu]')!
+    assert.equal(section().getAttribute('data-settings-feishu-state'), 'bound')
+    assert.equal(section().querySelector('[data-settings-feishu-bound]'), null, 'no usable binding is claimed')
+    assert.ok(section().querySelector('[data-settings-feishu-unbound]'), 'the unbound label is shown for the unusable binding')
+    assert.match(
+      section().querySelector('[data-settings-feishu-state-hint]')?.textContent ?? '',
+      /not usable with the current dedicated-bot profile/,
+    )
+    assert.match(section().querySelector('[data-settings-feishu-reason]')?.textContent ?? '', /retired-bot is not available/)
+    const unbind = button(section(), '[data-settings-feishu-unbind]')
+    assert.equal(unbind.disabled, false, 'unbinding depends only on the persisted bound state')
+    assert.equal(
+      button(section(), '[data-settings-feishu-submit]').getAttribute('data-settings-feishu-submit-action'),
+      'bind',
+      'the bind / rebind control still follows the Host bound flag',
+    )
+
+    await click(unbind)
+    assert.equal(host.calls.length, 3, 'unbind is one POST followed by one GET re-read')
+    assert.equal(host.calls[1]?.url, SETTINGS_PATH)
+    assert.deepEqual(postBody(host.calls[1]!), { action: 'controller-feishu-binding-unbind' })
+    assert.equal(host.calls[2]?.url, SETTINGS_PATH)
+    assert.equal(host.calls[2]?.init?.method, 'GET')
+    assert.equal(host.calls[2]?.init?.body, undefined)
+    assert.equal(section().getAttribute('data-settings-feishu-state'), 'unbound')
+    assert.match(section().querySelector('[data-settings-feishu-unbound-label]')?.textContent ?? '', /Not bound/)
+    assert.match(section().querySelector('[data-settings-feishu-reason]')?.textContent ?? '', /explicit unbound marker/)
+    assert.equal(section().querySelector('[data-settings-feishu-unbind]'), null, 'the unbind button disappears after success')
+    assert.match(section().querySelector('[data-settings-feishu-notice]')?.textContent ?? '', /Feishu channel unbound\./)
+    assert.equal(section().querySelector('[data-settings-feishu-write-error]'), null)
+  })
+})
+
+test('unbound and unset states offer no unbind, and a busy unbind is disabled and ignores duplicate clicks', async () => {
+  const t = createTranslator(en)
+  for (const state of ['unset', 'unbound'] as const) {
+    const idle = createSettingsHost(readBody({ feishuBinding: feishuFixture({ bound: false, state }) }))
+    await renderSettings({ t, fetch: idle.fetch }, (container) => {
+      const section = container.querySelector('[data-settings-feishu]')!
+      assert.equal(section.getAttribute('data-settings-feishu-state'), state)
+      assert.equal(section.querySelector('[data-settings-feishu-unbind]'), null, `${state} offers no unbind button`)
+    })
+  }
+
+  let releasePost: ((response: FakeResponse) => void) | undefined
+  const calls: FetchCall[] = []
+  const persistedBound = readBody({
+    feishuBinding: feishuFixture({
+      bound: false,
+      state: 'bound',
+      unboundReason: 'the saved profile is unavailable',
+    }),
+  })
+  const unbound = readBody({ feishuBinding: feishuFixture({ bound: false, state: 'unbound' }) })
+  const fetchImpl: FakeFetch = async (url, init) => {
+    calls.push({ url, ...(init === undefined ? {} : { init }) })
+    const method = (init?.method ?? 'GET').toUpperCase()
+    if (method === 'GET') return jsonResponse(calls.length === 1 ? persistedBound : unbound)
+    return await new Promise<FakeResponse>((resolve) => { releasePost = resolve })
+  }
+  await renderSettings({ t, fetch: fetchImpl }, async (container) => {
+    const section = () => container.querySelector('[data-settings-feishu]')!
+    await click(button(section(), '[data-settings-feishu-unbind]'))
+    assert.equal(calls.length, 2, 'the first click sends the unbind POST')
+    assert.equal(section().getAttribute('data-settings-feishu-busy'), 'unbind')
+    const pending = button(section(), '[data-settings-feishu-unbind]')
+    assert.equal(pending.disabled, true, 'the unbind button is disabled while busy')
+    assert.equal(pending.textContent?.trim(), 'Unbinding…')
+    assert.equal(button(section(), '[data-settings-feishu-submit]').disabled, true)
+    assert.equal(button(section(), '[data-settings-feishu-reload]').disabled, true)
+    await click(pending)
+    assert.equal(calls.length, 2, 'a duplicate click while busy sends nothing')
+
+    assert.ok(releasePost, 'the unbind POST is in flight')
+    await act(async () => {
+      releasePost!(jsonResponse({
+        action: 'controller-feishu-binding-unbind',
+        bound: false,
+        state: 'unbound',
+        unboundAt: BOUND_AT,
+        message: 'Controller Feishu binding unbound.',
+      }))
+    })
+    await settle()
+    assert.equal(calls.length, 3, 'the successful unbind still re-reads the settings snapshot once')
+    assert.equal(calls[2]?.init?.method, 'GET')
+    assert.equal(section().getAttribute('data-settings-feishu-state'), 'unbound')
+    assert.equal(section().querySelector('[data-settings-feishu-unbind]'), null)
+    assert.equal(button(section(), '[data-settings-feishu-submit]').disabled, false)
+    assert.match(section().querySelector('[data-settings-feishu-notice]')?.textContent ?? '', /Feishu channel unbound\./)
+  })
+})
+
 test('a lark-cli bind failure is readable and is never shown as a successful bind', async () => {
   const t = createTranslator(en)
   const calls: FetchCall[] = []

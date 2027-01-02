@@ -14,7 +14,11 @@
  *    p2p candidates, bind / rebind / unbind, and a reload of the Host state.
  *    Binding stays targeted at the current Portfolio Controller: when the
  *    status reports `controllerAvailable: false`, bind / rebind is disabled
- *    and the reason is shown; unbind remains available.  A missing candidate
+ *    and the reason is shown; unbind remains available.  The unbind button
+ *    depends only on the persisted `feishuBinding.state === 'bound'`; it stays
+ *    offered even when the saved profile is unusable or mismatched and the
+ *    Host reports `bound: false`, so that saved state can still be cleared.
+ *    A missing candidate
  *    list or a lark-cli discovery error is shown as such, never as success.
  * 2. **Quiet hours** — `enabled` / `start` / `end` only, with the same HH:MM
  *    validation, cross-midnight hint, `start !== end` rule and `digestAt`
@@ -961,7 +965,7 @@ export function SettingsPage({ t = fallbackTranslator, fetch: fetchOverride }: S
                   ? t('settings.feishu.rebind')
                   : t('settings.feishu.bind')}
             </button>
-            {!status.bound
+            {status.state !== 'bound'
               ? null
               : (
                 <button
