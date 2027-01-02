@@ -9,6 +9,8 @@
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "declaration": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".tsconfig.tsbuildinfo",
     "outDir": "lib",
     "rootDir": "src",
     "skipLibCheck": true,

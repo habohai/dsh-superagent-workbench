@@ -16,7 +16,7 @@ import type { RunRecoveryOperations } from './run-recovery-operations.js'
 export const RUN_RECOVERY_TOOL_NAME = 'superagent_recover'
 
 /** Chinese text for the `superagent_recover` tool description. */
-export const RUN_RECOVERY_TOOL_DESCRIPTION_ZH = "在 Host 重启或插件重载后，恢复被中断的 Superagent 运行中 Task。扫描已绑定 Workspace 的 feature，查找持久化执行为 running 且带有 Worker Session 引用的 Task，读取权威的 Worker Session 日志，校验最终结构化 Report，并应用它：有效的 Report 会被追加并按 T12 规则映射（done -> review，blocked/needs-decision/failed -> 各自状态）；无效或缺失的 Report 会将 Task 记为 failed。恢复是幂等的，会跳过已完成或未处于运行中的 Task，并且绝不派发第二个 Worker、合并、回滚合并、更改 triage Status 或清理 worktree、分支或未提交内容。结果会列出每个保留的现场以及人工后续跟进条件。只有已绑定的领域主责可以调用本工具；Worker 不能。"
+export const RUN_RECOVERY_TOOL_DESCRIPTION_ZH = "在 Host 重启或插件重载后，恢复被中断的 Superagent 运行中 Task：读取权威 Worker Session 日志，校验最终结构化 Report 并按状态规则应用（有效 Report 追加并按状态映射；无效或缺失记为 failed）。恢复幂等，跳过已完成或非 running 的 Task，绝不派发第二个 Worker、合并、回滚、改 triage Status 或清理现场；结果列出保留现场与人工后续。只有绑定的领域主责可调用。"
 
 const RECOVERY_TASK_SCHEMA = {
   type: 'object',
@@ -75,11 +75,7 @@ const RECOVERY_RESULT_SCHEMA = {
 export function registerRunRecoveryTools(ctx: Context, operations: RunRecoveryOperations): void {
   registerHostTool(ctx, defineTool({
     name: RUN_RECOVERY_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recover interrupted Superagent running Tasks after a Host restart or plugin reload. '
-      + 'Scans the bound Workspace feature for Tasks whose persisted execution is running with a Worker Session reference, '
-      + 'reads the authoritative Worker Session log, validates the final structured Report, and applies it: a valid Report is appended and mapped by the T12 rules (done -> review, blocked/needs-decision/failed -> their states); '
-      + 'an invalid or missing Report records the Task as failed. Recovery is idempotent, skips Tasks that are already done or otherwise not running, and never dispatches a second Worker, merges, rolls back a merge, changes triage Status, or cleans up worktrees, branches, or uncommitted content. '
-      + 'The result names every preserved scene and the human follow-up condition. Only the bound Domain Lead may call this tool; Workers cannot.', RUN_RECOVERY_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Recover interrupted Superagent running Tasks after a Host restart or plugin reload. It scans the bound Workspace feature for Tasks whose persisted execution is running with a Worker Session reference, reads the authoritative Worker Session log, validates the final structured Report and applies it (a valid Report is appended and mapped by state; an invalid or missing Report records the Task as failed). Recovery is idempotent, skips done or non-running Tasks, and never dispatches a second Worker, merges, rolls back, changes triage Status or cleans up the scene. The result lists every preserved scene and the human follow-up. Only the bound Domain Lead may call it.", RUN_RECOVERY_TOOL_DESCRIPTION_ZH),
     parameters: {
       feature: {
         type: 'string',

@@ -545,6 +545,32 @@ test('superagent_portfolio requestRepair exposes optional options and recommende
   assert.match(PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH, /不会把 id、role 这类技术字段写进人话正文/u)
 })
 
+test('superagent_portfolio items[].plan keeps the plan schema while dropping only its duplicate descriptions', () => {
+  const { definition } = registeredPortfolioTool(statusWith({}))
+  const properties = definition.parameters.properties as Record<string, unknown>
+  const topPlan = (properties.plan as { items?: { properties?: unknown } }).items?.properties
+  const nestedPlan = (properties.items as {
+    items?: { properties?: { plan?: { items?: { properties?: unknown } } } }
+  }).items?.properties?.plan?.items?.properties
+  assert.ok(topPlan !== undefined && nestedPlan !== undefined)
+
+  function withoutDescriptions(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(withoutDescriptions)
+    if (value === null || typeof value !== 'object') return value
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key]) => key !== 'description')
+        .map(([key, child]) => [key, withoutDescriptions(child)]),
+    )
+  }
+
+  assert.deepEqual(nestedPlan, withoutDescriptions(topPlan),
+    'the nested plan copy changes only descriptions, never names, types, enums or defaults')
+  assert.ok(!JSON.stringify(nestedPlan).includes('"description"'),
+    'the nested plan copy carries no duplicate prose')
+  assert.ok(JSON.stringify(nestedPlan).length < JSON.stringify(topPlan).length)
+})
+
 test('superagent_portfolio requestRepair forwards options and the recommendation inside the human block, and omits them on legacy calls', async () => {
   const calls: Array<Record<string, unknown>> = []
   const { definition, exec } = registeredPortfolioTool(statusWith({}), {

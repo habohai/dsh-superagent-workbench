@@ -6,6 +6,13 @@ import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callPanel, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 
+const ZH_LOCALE_PATCH = `- insert:
+    - id: locale
+      name: '@deepseek-ai/dsh-client-locale'
+      config:
+        preference: zh
+`
+
 const DOMAIN_LEAD_PLUGIN_TOOLS = [
   'superagent_workspace',
   'superagent_task',
@@ -34,7 +41,7 @@ let pluginFiber
 const handles = []
 
 before(async () => {
-  host = await openRealHost()
+  host = await openRealHost({ extraPatch: ZH_LOCALE_PATCH })
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   pluginFiber = await ctx.plugin(pluginModule, pluginModule.Config({}))
@@ -87,6 +94,14 @@ function visibleToolNames(agent) {
   return ctx.tools.getAll(agent).map(tool => tool.name)
 }
 
+function schemaChars(tool) {
+  return JSON.stringify({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }).length
+}
+
 async function callRaw(agent, name, args) {
   const batch = await ctx.tools.execute({
     calls: [{
@@ -110,6 +125,38 @@ function errorCode(result) {
   return result.result.error?.info?.code
     ?? /\[([a-z-]+)\]\s*$/u.exec(result.text)?.[1]
 }
+
+test('plugin tool schemas stay within the model-context budget', async () => {
+  const base = await freshDir('schema-budget')
+  const workspace = join(base, 'feat-schema-budget')
+  await createWorkbenchWorkspace(workspace, { title: 'Schema Budget' })
+  const handle = await newAgent('schema-budget-domain-lead', base)
+  const bound = await callPanel(ctx, handle.agent, { action: 'enter', path: workspace })
+  assert.equal(bound.ok, true, bound.text)
+
+  const allPluginTools = ctx.tools.getAll().filter(tool => tool.name.startsWith('superagent_'))
+  const domainLeadTools = ctx.tools.getAll(handle.agent)
+    .filter(tool => tool.name.startsWith('superagent_'))
+  assert.equal(allPluginTools.length, 19)
+  assert.deepEqual(domainLeadTools.map(tool => tool.name).sort(), DOMAIN_LEAD_PLUGIN_TOOLS)
+
+  const totalChars = allPluginTools.reduce((sum, tool) => sum + schemaChars(tool), 0)
+  const domainLeadChars = domainLeadTools.reduce((sum, tool) => sum + schemaChars(tool), 0)
+  assert.ok(totalChars <= 48_000, `19 plugin schemas are ${totalChars} chars, over the 48,000 budget`)
+  assert.ok(domainLeadChars <= 30_000,
+    `the 16 Domain Lead schemas are ${domainLeadChars} chars, over the 30,000 budget`)
+
+  for (const [name, budget] of Object.entries({
+    superagent_portfolio: 11_500,
+    superagent_task: 8_500,
+    superagent_run: 5_500,
+  })) {
+    const tool = allPluginTools.find(candidate => candidate.name === name)
+    assert.ok(tool, `${name} is registered`)
+    const chars = schemaChars(tool)
+    assert.ok(chars <= budget, `${name} schema is ${chars} chars, over its ${budget} budget`)
+  }
+})
 
 test('top-level plugin tool visibility follows bind, takeover, release, and reload', async () => {
   const base = await freshDir('role-visibility')

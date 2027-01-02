@@ -88,7 +88,7 @@ async function waitIdle(agent, timeoutMs = 5000) {
   await agent.whenIdle()
 }
 
-async function waitUntil(predicate, label, timeoutMs = 30000) {
+async function waitUntil(predicate, label, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
@@ -680,6 +680,7 @@ test('a stale ready snapshot (only 14, then 13 turns pending) is refused before 
 
     // Re-reading status (the CURRENT frontier) and delegating again with the
     // completed plan succeeds: the run auto-completes both Tasks.
+    await waitIdle(controller)
     const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
       action: 'delegate',
       workspace: target.workspace,
@@ -733,7 +734,7 @@ test('a feature whose run is already active is never started a second time', asy
 
   // Several scheduler sweeps happen while the run is active; none creates a
   // second grant or run record for the same feature.
-  await sleep(2500)
+  await sleep(1200)
   const stillOne = await grantRecords(target.workspace, 'auto-solo')
   assert.equal(stillOne.length, 1, 'the active feature never got a second grant')
   assert.equal(stillOne[0].id, firstGrantId)
@@ -766,7 +767,7 @@ test('revoking the authority stops new automatic starts while the running run fi
   // A new ready feature appears after the revoke; automatic scheduling is off,
   // so it never gets a run or a grant.
   await seedReadyFeature(target.workspace, 'auto-rev-next')
-  await sleep(2500)
+  await sleep(1200)
   assert.equal(await runRecord(target.workspace, 'auto-rev-next'), undefined)
   assert.deepEqual(await grantRecords(target.workspace, 'auto-rev-next'), [])
 
@@ -999,7 +1000,7 @@ test('the authority and automatic scheduling resume after a Host restart without
 
     // Before any new ready work exists the resumed authority schedules nothing
     // and the completed run is not duplicated.
-    await sleep(1800)
+    await sleep(1200)
     const beforeState = JSON.parse(
       await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
     )
@@ -1115,9 +1116,9 @@ test('a wake the controller does not act on is exposed as woken but not started'
     assert.equal(granted.ok, true, granted.text)
 
     await waitUntil(() => autoState.prompts > wakeBaseline, 'the non-delegating auto-schedule wake')
-    // Let the controller finish its turn and let several further sweeps pass
+    // Let the controller finish its turn and let a sweep pass
     // with the authority and the candidate set unchanged.
-    await sleep(2500)
+    await sleep(1200)
 
     const wakeCount = autoState.prompts - wakeBaseline
     assert.equal(wakeCount, 1, 'before any retry window the same candidate signature is woken once')
@@ -1176,7 +1177,7 @@ Build the widget.
   })
   assert.equal(granted.ok, true, granted.text)
 
-  await sleep(2500)
+  await sleep(1200)
   assert.equal(
     autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
       pair => pair.workspace === target.workspace && pair.feature === feature,

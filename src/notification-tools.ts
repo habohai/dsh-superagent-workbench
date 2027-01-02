@@ -38,7 +38,7 @@ export const NOTIFY_TOOL_ACTIONS = ['on', 'off', 'status'] as const
 export type NotifyToolAction = (typeof NOTIFY_TOOL_ACTIONS)[number]
 
 /** Chinese text for the `superagent_notify` tool description. */
-export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理 Superagent 进度通知的开关，只做数据层：不检测事件、不渲染、也不发送任何消息。通知模型是 workspace 级总开关（默认关，只在面板修改）AND per-feature 开关（默认开）：两个都开才会发送。action=on 由人类显式要求时，打开调用会话绑定的 Workspace + 指定 feature 的 feature 开关并记录总控 p2p 目标；只有人类可以订阅，Host 检测到非人类来源（例如 subagent 会话，或 by 不是 human）时会拒绝并给出可读原因，agent 不能自己订阅。action=off 关闭该 feature 的开关并删除它的通知目标。action=status 只读返回 workspace 总开关、每个 feature 开关及其生效值、已记录的通知目标、最近一次各事件记录的发送状态版本、通知目标会话与未绑定原因；workspace 开关默认关，所以默认不发送，feature 开关默认开（新 feature 也默认开）。通知目标一律按总控 Session（portfolio-controller.json 的 controller.sessionId）的 gateway bot p2p 绑定解析，不是调用会话自己的绑定：总控未绑定、或绑定了多个 p2p 而未指定 chatId 时，on 报可读错误（多个 p2p 会列出候选）且不写订阅。通知目标只保存 { chatId, threadId }，会话是否可用一律通过 ConversationDirectory 解析。去重按 (chatId, workspace, feature, eventKind) 的状态版本判断，同一版本不会重发，重启后仍然成立。"
+export const NOTIFY_TOOL_DESCRIPTION_ZH = "管理工作区级与 feature 级进度通知开关（数据层：不检测事件、不渲染、不发送）。workspace 总开关默认关，只在面板修改；feature 开关默认开，两者都开才通知。on 只在人类显式要求订阅时，打开调用会话绑定的 Workspace + feature 并记录总控 p2p 目标；Host 拒绝子代理与非人类来源，代理不能自行订阅。off 关闭 feature 开关并删除目标。status 只读返回开关、目标、最近状态版本与总控绑定状态；总控未绑定或绑定多个 p2p 时，on 报错并列出候选，不写订阅。订阅只保存 { chatId, threadId }；去重按 (chatId, workspace, feature, eventKind) 的状态版本，版本不变不重发（含 Host 重启后）。"
 
 const NOTIFY_SUBSCRIPTION_SCHEMA = {
   type: 'object',
@@ -187,16 +187,7 @@ export function registerNotifyTools(ctx: Context, deps: NotifyToolDeps): void {
 
   registerHostTool(ctx, defineTool({
     name: NOTIFY_TOOL_NAME,
-    description: localizeHostText(ctx, 'Manage Superagent progress-notification subscriptions and switches. '
-      + 'This is the data layer only: it detects no events, renders no message and sends nothing. '
-      + 'The model is a workspace-level master switch (default off; the panel, not this tool, changes it) AND a per-feature switch (default on): a notification is effective only when both are on. '
-      + 'action=on turns the feature switch on for the current Session\'s bound Workspace plus one feature when a human explicitly asks for it and records its controller-p2p target. '
-      + 'Only a human may subscribe: the Host refuses a Session it observed as subagent and any source other than human with a readable reason, so an agent cannot subscribe itself. '
-      + 'action=off turns the feature switch off and drops its delivery targets. '
-      + 'action=status is read-only and returns the workspace switch, every feature switch with its effective value, the recorded targets, the last state version recorded per event, the notification target and any unbound reason; the workspace switch is off by default and each feature switch is on by default (new features too), so nothing is sent until both are on. '
-      + 'The notification target is always the gateway-bot p2p binding of the Portfolio Controller Session (portfolio-controller.json\'s controller.sessionId), never the calling Session\'s own binding: an unbound controller or several p2p candidates makes on fail with a readable error, listing the candidates when there are several, and no subscription is written. '
-      + 'A subscription stores only { chatId, threadId } and every conversation question is resolved through ConversationDirectory. '
-      + 'Dedupe is keyed by the state version of (chatId, workspace, feature, eventKind): an unchanged version is not re-sent, including after a Host restart.', NOTIFY_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Manage Superagent progress-notification subscriptions and switches. This is the data layer only: it detects no events, renders nothing and sends nothing. The model is a Workspace-level master switch (default off; only the panel changes it) AND a per-feature switch (default on); both must be on. on is used only when a human explicitly asks to subscribe the current Session's bound Workspace plus one feature, records its controller-p2p target, and is refused for subagents or any non-human source. off turns the feature switch off and drops its targets. status is read-only and returns the switches, targets, recent event state versions and controller binding state; when the controller has no binding or several p2p bindings, on reports the candidate bindings instead of writing a subscription. A subscription stores only { chatId, threadId }; dedupe is keyed by the state version of (chatId, workspace, feature, eventKind) and an unchanged version is not re-sent, including after a Host restart.", NOTIFY_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',

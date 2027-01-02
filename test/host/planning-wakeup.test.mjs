@@ -425,8 +425,9 @@ test('a directly written draft ticket is reminded once to the Domain Lead within
   assert.ok(Number.isFinite(Date.parse(records[0].remindedAt)))
 
   // The periodic check itself never sends another reminder for the same
-  // version: wait past one more default interval and count durable events.
-  await new Promise(resolve => setTimeout(resolve, 5600))
+  // version: full dedupe across intervals is unit-tested in planning-wakeup.test.ts;
+  // verify here that settling past a brief quiet window emits nothing further.
+  await new Promise(resolve => setTimeout(resolve, 1200))
   await waitIdle(agent)
   assert.equal(wakes.length - before, 1, 'repeated periodic checks do not wake again')
   assert.equal((await notificationCards(agent.id)).length, 1, 'no second Host notification card was delivered')

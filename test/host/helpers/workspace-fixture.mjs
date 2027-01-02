@@ -4,7 +4,9 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, readdir, readlink, writeFile } from 'node:fs/promises'
+import { rmSync } from 'node:fs'
+import { cp, mkdir, mkdtemp, readFile, readdir, readlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -12,7 +14,7 @@ import { pathToFileURL } from 'node:url'
 export const PANEL_COMMAND = 'superagent-workspace'
 
 /**
- * Run one Git command with a deterministic identity.
+ * Run one Git command with a deterministic identity and isolated from host gitconfig.
  * @param args - Git arguments.
  * @param cwd - working directory for the command.
  * @returns captured standard output.
@@ -24,6 +26,8 @@ export function runGit(args, cwd) {
     encoding: 'utf8',
     env: {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_AUTHOR_NAME: 'Superagent Test',
       GIT_AUTHOR_EMAIL: 'superagent-test@example.invalid',
       GIT_COMMITTER_NAME: 'Superagent Test',
@@ -37,13 +41,54 @@ function git(args, cwd) {
   runGit(args, cwd)
 }
 
-/** Create one ordinary Git repository with a committed file. */
+let cachedNodeBinary
+
+/**
+ * Resolve a lightweight standalone Node.js binary for child verification scripts.
+ * Falling back to `process.execPath` keeps tests working if `node` is not on PATH,
+ * while avoiding spawning the ~250MB Electron binary on every verification run.
+ */
+export function resolveNodeBinary() {
+  if (cachedNodeBinary !== undefined) return cachedNodeBinary
+  try {
+    const resolved = execFileSync('node', ['-e', 'process.stdout.write(process.execPath)'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    cachedNodeBinary = resolved || process.execPath
+  } catch {
+    cachedNodeBinary = process.execPath
+  }
+  return cachedNodeBinary
+}
+
+let seedGitRepoPromise
+
+async function ensureSeedGitRepo() {
+  if (seedGitRepoPromise === undefined) {
+    seedGitRepoPromise = (async () => {
+      const seed = await mkdtemp(join(tmpdir(), 'superagent-git-seed-'))
+      process.once('exit', () => {
+        try {
+          rmSync(seed, { recursive: true, force: true })
+        } catch {
+          // Best-effort cleanup of the process-local template repository.
+        }
+      })
+      git(['init', '-q', '-b', 'main'], seed)
+      await writeFile(join(seed, 'README.md'), '# fixture\n', 'utf8')
+      git(['add', '.'], seed)
+      git(['commit', '-q', '-m', 'initial'], seed)
+      return seed
+    })()
+  }
+  return seedGitRepoPromise
+}
+
+/** Create one ordinary Git repository with a committed file by cloning the process seed. */
 export async function createGitRepo(directory) {
-  await mkdir(directory, { recursive: true })
-  git(['init', '-q', '-b', 'main'], directory)
-  await writeFile(join(directory, 'README.md'), '# fixture\n', 'utf8')
-  git(['add', '.'], directory)
-  git(['commit', '-q', '-m', 'initial'], directory)
+  const seed = await ensureSeedGitRepo()
+  await cp(seed, directory, { recursive: true })
   return directory
 }
 

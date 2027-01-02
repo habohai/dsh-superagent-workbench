@@ -4,6 +4,8 @@
     "rootDir": ".",
     "outDir": ".test-build",
     "declaration": false,
+    "incremental": true,
+    "tsBuildInfoFile": ".test-build/.tsconfig.test.tsbuildinfo",
     "esModuleInterop": true,
     "lib": ["ES2023", "DOM"]
   },

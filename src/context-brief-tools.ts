@@ -14,7 +14,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const CONTEXT_BRIEF_TOOL_NAME = 'superagent_context_brief'
 
 /** Chinese text for the `superagent_context_brief` tool description. */
-export const CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH = "读取已绑定 Workspace 的当前有界上下文 brief：Workspace 标识与路径、仓库及当前分支、带完整索引指针的关键文档，以及最多五条最近的已确认或待补上下文记录（不超过 500 token）。只读：不会注入、唤醒 Session、更改工作目录或写入文件。只有已绑定的领域主责可以调用本工具；Worker/subagent Session 永远不会获得它。"
+export const CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH = "读取已绑定 Workspace 的当前有界上下文 brief：Workspace 标识与路径、仓库及当前分支、关键文档与完整索引指针，以及最多五条最近已确认 / 待补 Context 记录（不超过 500 token）。只读，不注入、不唤醒 Session、不更改工作目录或文件。只有绑定的领域主责可调用；Worker 与 subagent 永远不可用。"
 
 const BRIEF_RESULT_SCHEMA = {
   type: 'object',
@@ -34,7 +34,7 @@ const BRIEF_RESULT_SCHEMA = {
 export function registerContextBriefTools(ctx: Context, operations: ContextBriefOperations): void {
   registerHostTool(ctx, defineTool({
     name: CONTEXT_BRIEF_TOOL_NAME,
-    description: localizeHostText(ctx, 'Read the current bounded context brief for the bound Workspace: Workspace identity and path, repositories and current branches, key documents with the complete index pointer, and at most the five most recent confirmed or pending context records within 500 tokens. Read-only: it does not inject, wake the Session, change the working directory, or write files. Only the bound Domain Lead may call this tool; Worker/subagent Sessions never receive it.', CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, "Read the current bounded context brief for the bound Workspace: Workspace identity and path, repositories and current branches, key documents with the complete index pointer, and at most the five most recent confirmed or pending context records within 500 tokens. Read-only: it does not inject, wake the Session, change the working directory or write files. Only the bound Domain Lead may call it; Workers and subagents never get it.", CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: () => true,
     parameters: {},
     output: {

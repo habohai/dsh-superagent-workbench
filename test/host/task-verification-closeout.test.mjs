@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { callTool, createWorkbenchWorkspace, resolveNodeBinary } from './helpers/workspace-fixture.mjs'
 import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   deferred,
@@ -81,7 +81,7 @@ before(async () => {
   const scriptDir = await mkdtemp(join(host.home, 'verify-closeout-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
-  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  verifyCommand = `${shellQuote(resolveNodeBinary())} ${shellQuote(scriptPath)}`
   await ctx.plugin(pluginModule, pluginModule.Config({
     worker: { maxConcurrent: 1 },
     verify: {
