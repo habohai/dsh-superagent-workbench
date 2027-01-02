@@ -3272,3 +3272,191 @@ test('a substantively new written decision card invalidates the previous unanswe
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
+
+/** One version of a written decision used by the clarification-refresh host tests. */
+function clarificationDecisionEvent(workspace, id, version, overrides = {}) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    displayTitle: '登录改造',
+    stateVersion: `needs-human:${id}@v${version}`,
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version,
+      source: 'needs-decision',
+      task: '03-decide',
+      title: 'Should the write scope be widened?',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want another option.',
+      options: [
+        { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.' },
+        { id: 'keep', label: 'Keep the scope', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
+      ...overrides,
+    },
+  }
+}
+
+function hostCardButtons(card) {
+  return (card.body?.elements ?? [])
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column =>
+      (column.elements ?? []).filter(button => button.tag === 'button')))
+}
+
+test('a clarification-only written decision version refreshes the original card through the real lark-cli patch updater without sending a new message', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-clarify-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const firstEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify', 1)
+    const first = await runtime.sender.send(firstEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(first.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 0)
+    const sentState = await runtime.store.read()
+    const originalRecord = sentState.decisionCards[0]
+    const originalActionId = originalRecord.actionId
+    const originalButtons = hostCardButtons(runtime.calls[0].card)
+    assert.equal(originalButtons.length, 2)
+    assert.equal(originalButtons.every(button => button.behaviors[0].value.actionId === originalActionId), true)
+    assert.deepEqual(runtime.warnings, [])
+
+    // An empty token bucket for the chat must not matter: a written decision
+    // stays on the independent needs-human path, never rate limited or digested.
+    await runtime.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: NOW }
+    })
+    const clarified = clarificationDecisionEvent(workspace, 'hd-host-clarify', 2, {
+      decide: 'Allow src/outside-scope.ts to be edited for this rerun?',
+      whyNow: 'The ticket stopped because the write scope needs one additional file.',
+      recommendation: 'Widen the write scope for this file and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want to discuss another option.',
+    })
+    const second = await runtime.policy.submit(clarified)
+    assert.equal(second.outcome, 'sent', 'the clarified version is delivered through the needs-human priority path')
+    assert.equal(second.sends.length, 1)
+    assert.equal(second.sends[0].outcome, 'sent')
+    assert.equal(runtime.calls.length, 1, 'refreshing the original card sends no new message through lark-cli')
+    assert.equal(runtime.fakeLark.updates.length, 1, 'exactly one in-place patch is issued')
+    const patch = runtime.fakeLark.updates[0]
+    assert.equal(patch.messageId, 'om_host_card_1', 'the patch targets the original provider message id')
+    assert.equal(patch.as, 'bot')
+    const patchFlag = patch.argv.indexOf('--message-id')
+    assert.ok(patchFlag > 0)
+    assert.equal(patch.argv[patchFlag + 1], 'om_host_card_1')
+    assert.deepEqual(patch.argv.slice(patchFlag + 2), ['--data', '-'])
+    assert.deepEqual(Object.keys(patch.body), ['content'], 'lark-cli patch receives the documented content envelope')
+    assert.equal(patch.card.header.template, 'blue', 'the refreshed original stays the active blue card')
+    assert.equal(patch.card.header.title.content, 'Should the write scope be widened?', 'the question title is unchanged')
+    assert.ok(JSON.stringify(patch.card.body).includes('The ticket stopped because the write scope needs one additional file.'),
+      'the refreshed body shows the clarified whyNow')
+    assert.equal(JSON.stringify(patch.card.body).includes('the write scope is too narrow'), false, 'the old prose is gone')
+    const refreshedButtons = hostCardButtons(patch.card)
+    assert.deepEqual(refreshedButtons.map(button => button.text.content), ['Widen this one scope (Recommended)', 'Keep the scope'])
+    assert.deepEqual(refreshedButtons.map(button => button.type), ['primary', 'default'])
+    assert.deepEqual(refreshedButtons.map(button => button.behaviors[0].value), originalButtons.map(button => button.behaviors[0].value),
+      'every refreshed option button keeps the original actionId and callback choice')
+    assert.deepEqual(runtime.warnings, [])
+
+    const refreshedState = await runtime.store.read()
+    assert.equal(refreshedState.decisionCards.length, 1, 'no new card record is appended')
+    assert.equal(refreshedState.decisionCards[0].messageId, 'om_host_card_1')
+    assert.equal(refreshedState.decisionCards[0].actionId, originalActionId)
+    assert.equal(refreshedState.decisionCards[0].snapshot.decisionVersion, 2)
+    assert.equal(refreshedState.decisionCards[0].snapshot.stateVersion, 'needs-human:hd-host-clarify@v2')
+    assert.equal(refreshedState.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.')
+    assert.equal(refreshedState.cardActions[originalActionId].detail.version, 2)
+    assert.deepEqual(Object.values(refreshedState.lastSent), ['needs-human:hd-host-clarify@v2'])
+    assert.deepEqual(refreshedState.pending, [], 'no summary, digest or coalescing entry is created')
+    assert.deepEqual(refreshedState.bucket[CHAT], { tokens: 0, updatedAt: NOW }, 'no token is spent on the refresh')
+
+    // Replaying the clarified version neither patches nor sends again.
+    assert.equal((await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(runtime.calls.length, 1)
+    assert.equal(runtime.fakeLark.updates.length, 1)
+
+    // A later title change is substantive against the refreshed snapshot: it
+    // sends a new card and invalidates the original (now previous) card.
+    const thirdEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify', 3, {
+      title: 'Should the write scope be widened now?',
+    })
+    const third = await runtime.sender.send(thirdEvent, { chatId: CHAT, threadId: THREAD })
+    assert.equal(third.outcome, 'sent')
+    assert.equal(runtime.calls.length, 2, 'only the substantive new version is a new message')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates[1].messageId, 'om_host_card_1')
+    assert.equal(runtime.fakeLark.updates[1].card.header.template, 'grey')
+    assert.match(JSON.stringify(runtime.fakeLark.updates[1].card), /no longer active/iu)
+    assert.equal(runtime.calls[1].card.header.template, 'blue')
+    assert.equal(runtime.calls[1].card.header.title.content, 'Should the write scope be widened now?')
+    const afterThird = await runtime.store.read()
+    assert.deepEqual(afterThird.decisionCards.map(record => record.messageId), ['om_host_card_1', 'om_host_card_2'])
+    assert.equal(afterThird.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.',
+      'the refreshed snapshot stays with the original card')
+    assert.equal(afterThird.decisionCards[1].snapshot.title, 'Should the write scope be widened now?')
+    assert.deepEqual(runtime.warnings, [])
+    assert.equal(runtime.calls.every(message => message.shortcut === '+messages-send' || message.shortcut === '+messages-reply'), true,
+      'no recall or replacement message is ever sent')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a rejected in-place clarification patch only warns, sends no new card and leaves the version retryable', async () => {
+  const workspace = join(await mkdtemp(join(host.home, 'decision-card-clarify-fail-')), 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const runtime = await createRuntime(workspace, { cards: { isReady: () => true } })
+  try {
+    await subscribe(runtime, workspace)
+    const firstEvent = clarificationDecisionEvent(workspace, 'hd-host-clarify-fail', 1)
+    assert.equal((await runtime.sender.send(firstEvent, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(runtime.calls.length, 1)
+    const before = await runtime.store.read()
+    const originalRecord = before.decisionCards[0]
+    const originalAction = before.cardActions[originalRecord.actionId]
+
+    runtime.fakeLark.updateFailure = { exitCode: 1, stderr: 'patch permission denied' }
+    const clarified = clarificationDecisionEvent(workspace, 'hd-host-clarify-fail', 2, {
+      whyNow: 'The ticket stopped because the write scope needs one additional file.',
+    })
+    const failed = await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(failed.outcome, 'failed', 'the version is not reported as delivered when the patch is rejected')
+    assert.equal(runtime.calls.length, 1, 'a rejected refresh never falls back to a new card or text message')
+    assert.equal(runtime.fakeLark.updates.length, 1)
+    assert.equal(runtime.fakeLark.updates[0].messageId, 'om_host_card_1')
+    assert.equal(runtime.warnings.length, 1)
+    assert.match(runtime.warnings[0], /om_host_card_1/u)
+    assert.match(runtime.warnings[0], /patch permission denied|command-failed/u)
+    assert.match(runtime.warnings[0], /No new card was sent and the old message was not recalled/u)
+    let state = await runtime.store.read()
+    assert.deepEqual(state.decisionCards, before.decisionCards, 'the snapshot still describes what the original card shows')
+    assert.deepEqual(state.cardActions[originalRecord.actionId], originalAction)
+    assert.deepEqual(Object.values(state.lastSent), ['needs-human:hd-host-clarify-fail@v1'])
+
+    // Restoring the provider lets the same unsent version refresh the same original card.
+    runtime.fakeLark.updateFailure = undefined
+    const retried = await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(retried.outcome, 'sent')
+    assert.equal(runtime.calls.length, 1, 'even the successful retry sends no new message')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+    assert.equal(runtime.fakeLark.updates.every(patch => patch.messageId === 'om_host_card_1'), true)
+    assert.equal(runtime.warnings.length, 1, 'the successful retry adds no warning')
+    state = await runtime.store.read()
+    assert.equal(state.decisionCards.length, 1)
+    assert.equal(state.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope needs one additional file.')
+    assert.equal(state.cardActions[originalRecord.actionId].detail.version, 2)
+    assert.deepEqual(Object.values(state.lastSent), ['needs-human:hd-host-clarify-fail@v2'])
+    assert.equal((await runtime.sender.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(runtime.fakeLark.updates.length, 2)
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})

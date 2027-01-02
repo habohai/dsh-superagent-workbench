@@ -61,11 +61,14 @@ import type {
   NotifySubprocessSpawnSpec,
 } from '../src/notification-lark.js'
 import {
+  NEEDS_HUMAN_CARD_ACTION_KIND,
   createCardRoutingNotifyTransport,
   createLarkCliInteractiveCardTransport,
   renderSupersededHumanDecisionCard,
 } from '../src/notification-card.js'
 import type { FeishuCardJson, LarkCliCardMessageUpdater, LarkCliCardUpdateResult } from '../src/notification-card.js'
+import { createNeedsHumanCardCallbackHandler } from '../src/notification-card-callback.js'
+import type { HumanDecisionRequest } from '../src/human-decisions.js'
 import { Config as ConfigSchema } from '../src/config.js'
 
 const SESSION = 'main-session'
@@ -3062,6 +3065,31 @@ function recordingCardUpdater(
   }
 }
 
+/** The real option buttons of one active written-decision card, in rendered order. */
+function decisionCardButtons(card: FeishuCardJson): Array<{
+  label: string
+  type: string
+  actionId: string
+  choice: string
+}> {
+  const elements = (card.body as {
+    elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<Record<string, unknown>> }> }>
+  } | undefined)?.elements ?? []
+  return elements
+    .filter(element => element.tag === 'column_set')
+    .flatMap(element => (element.columns ?? []).flatMap(column =>
+      (column.elements ?? []).filter(button => button.tag === 'button').map((button) => {
+        const behavior = (button.behaviors as Array<{ value?: Record<string, unknown> }> | undefined)?.[0]
+        const value = behavior?.value ?? {}
+        return {
+          label: String((button.text as { content?: unknown } | undefined)?.content ?? ''),
+          type: String(button.type ?? ''),
+          actionId: String(value.actionId ?? ''),
+          choice: String(value.choice ?? ''),
+        }
+      })))
+}
+
 function decisionSender(
   h: Harness,
   transport: NotifyTransport,
@@ -3395,7 +3423,13 @@ test('without the optional by-id updater the old send path still sends new versi
   }
 })
 
-test('a clarification-only change does not invalidate the old card (ticket 15 boundary; refresh belongs to ticket 16)', async () => {
+/* -------------------------------------------------------------------------- */
+/* notification-experience/16: clarification-only refresh of the original card */
+/* -------------------------------------------------------------------------- */
+
+const CLARIFIED_WHY_NOW = 'The ticket stopped because the write scope needs one additional file.'
+
+test('a clarification-only change refreshes the original unanswered card in place without sending a new message', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -3403,20 +3437,487 @@ test('a clarification-only change does not invalidate the old card (ticket 15 bo
     const warnings: string[] = []
     const updater = recordingCardUpdater()
     const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
-    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
-    transport.state.messageId = 'om_prose_v2'
-    const clarified = decisionVersionEvent(h.workspace, 2, {
-      decide: 'Allow src/outside-scope.ts to be edited for this rerun?',
-      whyNow: 'The ticket stopped because the write scope needs one additional file.',
-      recommendation: 'Widen the write scope for this file and rerun the ticket.',
-      howToReply: 'Reply in the conversation if you want to discuss another option.',
-    })
-    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'sent',
-      'existing sending is unchanged by this ticket; ticket 16 owns the clarification refresh behaviour')
-    assert.equal(updater.calls.length, 0, 'a non-substantive change never invalidates the old card')
+
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(updater.calls.length, 0, 'the first card has no previous card to refresh')
+    const originalButtons = decisionCardButtons(transport.sent[0].card as FeishuCardJson)
+    assert.deepEqual(originalButtons.map(button => [button.label, button.type, button.choice]), [
+      ['Widen this one scope (Recommended)', 'primary', 'act'],
+      ['Keep the scope', 'default', 'hold'],
+    ])
+    const before = await h.store.read()
+    const originalRecord = before.decisionCards[0]
+    assert.equal(before.decisionCards.length, 1)
+    assert.ok(originalButtons.every(button => button.actionId === originalRecord.actionId))
+
+    // Only whyNow changes: same title, readable name, options, consequences and recommendation.
+    const clarified = decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW })
+    const result = await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(result.outcome, 'sent')
+    assert.deepEqual(Object.keys(result).sort(), ['chatId', 'eventKind', 'outcome', 'stateVersion', 'threadId'])
+    assert.equal(transport.sent.length, 1, 'no new message goes through the transport and no new card is produced')
+    assert.equal(updater.calls.length, 1, 'the original card is updated in place exactly once')
     assert.deepEqual(warnings, [])
+
+    const update = updater.calls[0]
+    assert.equal(update.messageId, 'om_prose_v1', 'the original persisted message id is patched')
+    assert.equal(update.chatId, CHAT)
+    const refreshed = update.card
+    assert.equal(cardHeaderTitle(refreshed), 'Should the write scope be widened?', 'the question title stays the same')
+    assert.equal((refreshed.header as { template?: string }).template, 'blue', 'the refreshed card stays the active blue card')
+    assert.ok(cardMarkdown(refreshed).includes(CLARIFIED_WHY_NOW), 'the body shows the clarified whyNow')
+    assert.equal(cardMarkdown(refreshed).includes('the write scope is too narrow'), false)
+    assert.deepEqual(decisionCardButtons(refreshed), originalButtons,
+      'same option buttons, labels, styles, roles, callback choices and original actionId')
+
+    const state = await h.store.read()
+    assert.equal(state.decisionCards.length, 1, 'refreshing appends no new decision-card record')
+    const refreshedRecord = state.decisionCards[0]
+    assert.equal(refreshedRecord.messageId, 'om_prose_v1')
+    assert.equal(refreshedRecord.actionId, originalRecord.actionId)
+    assert.equal(refreshedRecord.snapshot.stateVersion, clarified.stateVersion)
+    assert.equal(refreshedRecord.snapshot.decisionVersion, 2)
+    assert.equal(refreshedRecord.snapshot.whyNow, CLARIFIED_WHY_NOW, 'the sent snapshot moves to the content the card shows')
+    assert.equal(refreshedRecord.snapshot.title, originalRecord.snapshot.title)
+    assert.deepEqual(refreshedRecord.snapshot.options, originalRecord.snapshot.options)
+    assert.equal(refreshedRecord.snapshot.recommendedOptionId, originalRecord.snapshot.recommendedOptionId)
+    assert.equal(Object.keys(state.cardActions).length, 1, 'no second actionId is recorded')
+    const refreshedAction = state.cardActions[originalRecord.actionId]
+    assert.equal(refreshedAction.detail?.version, 2, 'the same action now answers the refreshed request version')
+    assert.equal(refreshedAction.detail?.whyNow, CLARIFIED_WHY_NOW)
+    assert.equal(refreshedAction.consumed, undefined)
+    assert.equal(refreshedAction.stateVersion, clarified.stateVersion)
+    const refreshedOptions = (refreshedAction as unknown as { options?: Array<{ label: string }> }).options
+    assert.deepEqual(refreshedOptions?.map(option => option.label), originalRecord.snapshot.options?.map(option => option.label))
+    const stored = key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' })
+    assert.equal(state.lastSent[dedupeKey(stored)], clarified.stateVersion, 'the clarified version is recorded for dedupe')
+
+    // Replaying the clarified version is suppressed and patches the card nothing again.
+    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(updater.calls.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('each supporting prose field alone refreshes the original card in place and updates what answers use', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_support_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const actionId = (await h.store.read()).decisionCards[0].actionId
+    const newDecide = 'Allow src/outside-scope.ts to be edited for this rerun?'
+    const newRecommendation = 'Widen the write scope for this file and rerun the ticket.'
+    const newHowToReply = 'Reply in the conversation if you want to discuss another option.'
+    const versions = [
+      { event: decisionVersionEvent(h.workspace, 2, { decide: newDecide }), field: 'decide', value: newDecide },
+      { event: decisionVersionEvent(h.workspace, 3, { decide: newDecide, recommendation: newRecommendation }), field: 'recommendation', value: newRecommendation },
+      { event: decisionVersionEvent(h.workspace, 4, { decide: newDecide, recommendation: newRecommendation, howToReply: newHowToReply }), field: 'howToReply', value: newHowToReply },
+    ] as const
+    let cards = updater.calls.length
+    for (const version of versions) {
+      assert.equal((await notifications.send(version.event, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+      cards += 1
+      assert.equal(transport.sent.length, 1, `${version.field}: no new message is sent`)
+      assert.equal(updater.calls.length, cards, `${version.field}: the original card is refreshed once more`)
+      assert.ok(updater.calls.every(call => call.messageId === 'om_support_v1'))
+      const state = await h.store.read()
+      assert.equal(state.decisionCards.length, 1)
+      assert.equal(state.decisionCards[0].messageId, 'om_support_v1')
+      assert.equal(state.decisionCards[0].actionId, actionId)
+      assert.equal(state.decisionCards[0].snapshot[version.field], version.value)
+      assert.equal(state.decisionCards[0].snapshot.decisionVersion, version.event.humanDecision?.version)
+      const action = state.cardActions[actionId]
+      assert.equal(action.detail?.version, version.event.humanDecision?.version)
+      assert.equal(state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))], version.event.stateVersion)
+    }
+    const finalState = await h.store.read()
+    const finalAction = finalState.cardActions[actionId]
+    assert.equal(finalAction.detail?.recommendation, newRecommendation)
+    assert.equal(finalAction.detail?.howToReply, newHowToReply)
+    assert.ok(finalAction.choiceSemantics.act.includes(newRecommendation),
+      'the refreshed action carries the updated recommendation wording')
+    assert.equal(finalState.decisionCards[0].snapshot.decide, newDecide)
+    assert.deepEqual(warnings, [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('after a refresh later versions compare against the card actual content, and a substantive change still sends a new card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_snapshot_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+
+    const second = decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW })
+    assert.equal((await notifications.send(second, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 1)
+    assert.equal(updater.calls.length, 1)
+
+    // whyNow returns to the original v1 wording. Against the refreshed snapshot
+    // (v2) that is still only a clarification, so the original card is refreshed
+    // again; comparing against the stale v1 snapshot would wrongly see no change.
+    const third = decisionVersionEvent(h.workspace, 3, { whyNow: 'The ticket stopped because the write scope is too narrow.' })
+    assert.equal((await notifications.send(third, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 1, 'the later clarification still produces no new message')
+    assert.equal(updater.calls.length, 2)
+    assert.ok(updater.calls.every(call => call.messageId === 'om_snapshot_v1'))
+    assert.ok(cardMarkdown(updater.calls[1].card).includes('the write scope is too narrow'))
+    let state = await h.store.read()
+    assert.equal(state.decisionCards.length, 1)
+    assert.equal(state.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope is too narrow.')
+    assert.equal(state.decisionCards[0].snapshot.stateVersion, third.stateVersion)
+
+    // A title change is substantive against the refreshed snapshot: new card,
+    // then the original (now previous) card is invalidated by its own message id.
+    transport.state.messageId = 'om_snapshot_v4'
+    const fourth = decisionVersionEvent(h.workspace, 4, { title: 'Should the write scope be widened now?' })
+    assert.equal((await notifications.send(fourth, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 2, 'a substantive change is delivered as a new message')
+    assert.equal(cardHeaderTitle(transport.sent[1].card as FeishuCardJson), 'Should the write scope be widened now?')
+    assert.equal(updater.calls.length, 3)
+    assert.equal(updater.calls[2].messageId, 'om_snapshot_v1')
+    assert.deepEqual(updater.calls[2].card, renderSupersededHumanDecisionCard({
+      title: 'Should the write scope be widened?',
+      requirementName: '登录改造',
+      language: 'en',
+    }))
+    state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_snapshot_v1', 'om_snapshot_v4'])
+    assert.equal(state.decisionCards[0].snapshot.whyNow, 'The ticket stopped because the write scope is too narrow.',
+      'the refreshed snapshot stays with the original card')
+    assert.equal(state.decisionCards[1].snapshot.title, 'Should the write scope be widened now?')
+    assert.deepEqual(warnings, [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('an answered old card keeps its receipt when a clarification-only version arrives', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_answered_prose_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const before = await h.store.read()
+    const oldRecord = before.decisionCards[0]
+    await h.store.run((state) => {
+      state.cardActions[oldRecord.actionId].consumed = {
+        eventId: 'evt-answered-old',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: true,
+      }
+    })
+    const answered = await h.store.read()
+
+    transport.state.messageId = 'om_answered_prose_v2'
+    const clarified = decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW })
+    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(updater.calls.length, 0, 'the answered old card keeps its receipt and is never refreshed')
+    assert.deepEqual(warnings, [])
+    assert.equal(transport.sent.length, 2, 'the new version keeps the existing new-card behaviour')
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), ['om_answered_prose_v1', 'om_answered_prose_v2'])
+    assert.deepEqual(state.decisionCards[0], oldRecord)
+    assert.deepEqual(state.cardActions[oldRecord.actionId], answered.cardActions[oldRecord.actionId])
+    assert.equal(isNotificationDecisionCardAnswered(state, state.decisionCards[0]), true)
+    assert.equal(isNotificationDecisionCardAnswered(state, state.decisionCards[1]), false)
+    assert.equal(state.decisionCards[1].snapshot.whyNow, CLARIFIED_WHY_NOW)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a clarification with no recorded card state or no update capability keeps the existing new-version behaviour', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    // No state: the first card returned no message id, so nothing was recorded.
+    const transport = recordingTransport()
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    assert.equal((await notifications.send(decisionVersionEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.deepEqual((await h.store.read()).decisionCards, [])
+    transport.state.messageId = 'om_stateless_prose_v2'
+    assert.equal(
+      (await notifications.send(decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW }), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(updater.calls.length, 0, 'without recorded state no message id is guessed or updated')
     assert.equal(transport.sent.length, 2)
-    assert.deepEqual((await h.store.read()).decisionCards.map(record => record.messageId), ['om_prose_v1', 'om_prose_v2'])
+    assert.deepEqual(warnings, [])
+    assert.deepEqual((await h.store.read()).decisionCards.map(record => record.messageId), ['om_stateless_prose_v2'])
+
+    // No update capability: the old send path keeps working unchanged.
+    const noCapability = recordingTransport({ messageId: 'om_no_capability_v1' })
+    const noCapabilityWarnings: string[] = []
+    const legacy = decisionSender(h, noCapability.transport, { warnings: noCapabilityWarnings })
+    assert.equal((await legacy.send(decisionVersionEvent(h.workspace, 10), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    noCapability.state.messageId = 'om_no_capability_v2'
+    assert.equal(
+      (await legacy.send(decisionVersionEvent(h.workspace, 11, { whyNow: CLARIFIED_WHY_NOW }), { chatId: CHAT, threadId: THREAD })).outcome,
+      'sent',
+    )
+    assert.equal(noCapability.sent.length, 2, 'without the optional updater the version is still sent as a new card')
+    assert.deepEqual(noCapabilityWarnings, [])
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards.map(record => record.messageId), [
+      'om_stateless_prose_v2',
+      'om_no_capability_v1',
+      'om_no_capability_v2',
+    ])
+    assert.equal(state.decisionCards[1].snapshot.whyNow, 'The ticket stopped because the write scope is too narrow.')
+    assert.equal(state.decisionCards[2].snapshot.whyNow, CLARIFIED_WHY_NOW)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a refused clarification refresh only warns: no new card, no recall, no state change, and a later retry refreshes the same card', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_refused_prose_v1' })
+    const warnings: string[] = []
+    let refuse = true
+    const updater = recordingCardUpdater(() => (refuse
+      ? { updated: false, code: 'command-failed', detail: 'the provider rejected the card patch' }
+      : { updated: true }))
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const before = await h.store.read()
+    const originalRecord = before.decisionCards[0]
+    const originalAction = before.cardActions[originalRecord.actionId]
+    transport.state.messageId = 'om_refused_should_not_be_sent'
+    const clarified = decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW })
+
+    const failed = await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(failed.outcome, 'failed', 'the version is not reported as delivered when the original card could not be updated')
+    assert.equal(failed.code, 'command-failed')
+    assert.equal(transport.sent.length, 1, 'a failed refresh never falls back to sending a new card or text')
+    assert.equal(updater.calls.length, 1, 'the update is attempted exactly once')
+    assert.equal(updater.calls[0].messageId, 'om_refused_prose_v1')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /om_refused_prose_v1/u)
+    assert.match(warnings[0], /command-failed/u)
+    assert.match(warnings[0], /the provider rejected the card patch/u)
+    assert.match(warnings[0], /No new card was sent and the old message was not recalled/u)
+    let state = await h.store.read()
+    assert.deepEqual(state.decisionCards, before.decisionCards, 'the snapshot stays at what the original card still shows')
+    assert.deepEqual(state.cardActions[originalRecord.actionId], originalAction, 'the old answer path stays unchanged')
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      first.stateVersion,
+      'the failed clarified version stays unsent so it can be retried',
+    )
+
+    // A later observation/retry of the same version refreshes the same original
+    // card once the provider accepts the patch again.
+    refuse = false
+    const retried = await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(retried.outcome, 'sent')
+    assert.equal(transport.sent.length, 1, 'even the successful retry sends no new message')
+    assert.equal(updater.calls.length, 2)
+    assert.ok(updater.calls.every(call => call.messageId === 'om_refused_prose_v1'))
+    assert.equal(warnings.length, 1, 'the successful retry adds no warning')
+    state = await h.store.read()
+    assert.equal(state.decisionCards.length, 1)
+    assert.equal(state.decisionCards[0].snapshot.whyNow, CLARIFIED_WHY_NOW)
+    assert.equal(state.cardActions[originalRecord.actionId].detail?.version, 2)
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      clarified.stateVersion,
+    )
+    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'suppressed')
+    assert.equal(updater.calls.length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a throwing clarification update only warns and leaves the original card state and send result without a new message', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_throwing_prose_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater(() => {
+      throw new Error('the clarification patch subprocess exploded')
+    })
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    const first = decisionVersionEvent(h.workspace, 1)
+    assert.equal((await notifications.send(first, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const before = await h.store.read()
+    const clarified = decisionVersionEvent(h.workspace, 2, { whyNow: CLARIFIED_WHY_NOW })
+    const failed = await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })
+    assert.equal(failed.outcome, 'failed')
+    assert.equal(updater.calls.length, 1)
+    assert.equal(updater.calls[0].messageId, 'om_throwing_prose_v1')
+    assert.equal(transport.sent.length, 1, 'a throwing update sends no replacement message and no text fallback')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /om_throwing_prose_v1/u)
+    assert.match(warnings[0], /the clarification patch subprocess exploded/u)
+    assert.match(warnings[0], /No new card was sent and the old message was not recalled/u)
+    const state = await h.store.read()
+    assert.deepEqual(state.decisionCards, before.decisionCards)
+    assert.deepEqual(state.cardActions, before.cardActions)
+    assert.equal(
+      state.lastSent[dedupeKey(key(h, { eventKind: 'run.needs-human', itemKey: 'decision:hd-aaa' }))],
+      first.stateVersion,
+    )
+  } finally {
+    await h.close()
+  }
+})
+
+test('the refreshed original card still authorizes the handoff once and duplicate clicks stay idempotent', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport({ messageId: 'om_auth_refresh_v1' })
+    const warnings: string[] = []
+    const updater = recordingCardUpdater()
+    const notifications = decisionSender(h, transport.transport, { updater: updater.updateCard, warnings })
+    assert.equal((await notifications.send(authorizationEvent(h.workspace, 1), { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    const before = await h.store.read()
+    const actionId = before.decisionCards[0].actionId
+
+    const clarified: NotifyEvent = {
+      ...authorizationEvent(h.workspace, 2),
+      humanDecision: {
+        ...(authorizationEvent(h.workspace, 2).humanDecision as NonNullable<NotifyEvent['humanDecision']>),
+        whyNow: 'The work is ready and the clarification only explains why authorization is needed now.',
+      },
+    }
+    assert.equal((await notifications.send(clarified, { chatId: CHAT, threadId: THREAD })).outcome, 'sent')
+    assert.equal(transport.sent.length, 1, 'the clarification is refreshed in place, not sent as a new authorization card')
+    assert.equal(updater.calls.length, 1)
+    assert.equal(updater.calls[0].messageId, 'om_auth_refresh_v1')
+    assert.deepEqual(decisionCardButtons(updater.calls[0].card).map(button => button.actionId), [actionId, actionId, actionId],
+      'every refreshed button still carries the original actionId')
+
+    const prompts: unknown[] = []
+    const handoffs: Array<{ decisionId: string; version: number; eventId: string; controllerSessionId: string }> = []
+    const receiptUpdates: FeishuCardJson[] = []
+    const callbackWarnings: string[] = []
+    const handler = createNeedsHumanCardCallbackHandler({
+      store: h.store,
+      chatAllowlist: [CHAT],
+      sessionController: {
+        async prompt(request) {
+          prompts.push(request)
+        },
+      },
+      controllerSessionId: async () => 'controller-session',
+      updateCard: async (input) => {
+        receiptUpdates.push(input.card)
+        return { updated: true }
+      },
+      readDecision: async (requestId) => (requestId === 'hd-auth'
+        ? {
+            id: 'hd-auth',
+            version: 2,
+            workspace: h.workspace,
+            feature: FEATURE,
+            source: { kind: 'authorization', task: 'authorization', title: 'Run authorization needed' },
+          } as unknown as HumanDecisionRequest
+        : undefined),
+      handoffAuthorizationCardClick: async (input) => {
+        handoffs.push({
+          decisionId: input.decisionId,
+          version: input.version,
+          eventId: input.eventId,
+          controllerSessionId: input.controllerSessionId,
+        })
+        return {
+          status: 'handed-to-controller',
+          delivered: true,
+          workspace: input.workspace,
+          workspaceTitle: 'Demo Workspace',
+          feature: input.feature,
+          controllerSessionId: input.controllerSessionId,
+          message: 'Delivered the human authorization-card handoff.',
+        }
+      },
+      now: () => Date.parse(NOW),
+      warn: (message) => { callbackWarnings.push(message) },
+    })
+    const click = (eventId: string): Record<string, unknown> => ({
+      type: 'card.action.trigger',
+      event_id: eventId,
+      operator_id: 'ou_operator_1',
+      chat_id: CHAT,
+      message_id: 'om_auth_refresh_v1',
+      token: 'callback-token-refreshed',
+      action_tag: 'button',
+      action_value: JSON.stringify({
+        kind: NEEDS_HUMAN_CARD_ACTION_KIND,
+        actionId,
+        choice: 'act',
+      }),
+    })
+
+    const accepted = await handler.handleEvent(click('evt-refreshed-1'))
+    assert.deepEqual(accepted, {
+      outcome: 'injected',
+      actionId,
+      eventId: 'evt-refreshed-1',
+      choice: 'act',
+      cardUpdated: true,
+    })
+    assert.equal(handoffs.length, 1)
+    assert.deepEqual(handoffs[0], {
+      decisionId: 'hd-auth',
+      version: 2,
+      eventId: 'evt-refreshed-1',
+      controllerSessionId: 'controller-session',
+    }, 'the refreshed original card authorizes the current request version through the existing handoff path')
+    assert.equal(prompts.length, 0, 'an authorization act is relayed, never injected as an ordinary reply')
+    assert.equal(receiptUpdates.length, 1, 'the answered original card becomes a receipt once')
+    assert.equal(JSON.stringify(receiptUpdates[0]).includes('"button"'), false)
+    assert.deepEqual(callbackWarnings, [])
+
+    assert.deepEqual(await handler.handleEvent(click('evt-refreshed-1')), {
+      outcome: 'ignored',
+      reason: 'action-already-consumed',
+      actionId,
+      eventId: 'evt-refreshed-1',
+    })
+    assert.deepEqual(await handler.handleEvent(click('evt-refreshed-2')), {
+      outcome: 'ignored',
+      reason: 'action-already-consumed',
+      actionId,
+      eventId: 'evt-refreshed-2',
+    })
+    assert.equal(handoffs.length, 1, 'repeated clicks never relay the handoff twice')
+    assert.equal(prompts.length, 0)
+    assert.equal(receiptUpdates.length, 1, 'repeated clicks never update the card again')
+    const state = await h.store.read()
+    assert.equal(state.cardActions[actionId].consumed?.injected, true)
+    assert.equal(state.cardActions[actionId].consumed?.cardUpdated, true)
+    assert.equal(isNotificationDecisionCardAnswered(state, state.decisionCards[0]), true)
   } finally {
     await h.close()
   }
