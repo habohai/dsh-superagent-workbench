@@ -22,8 +22,12 @@
  * one-sentence summary verbatim. There are no fixed result labels, headings,
  * bold markers, buttons, card actions or model-written summary. It never
  * carries a feature directory name, a ticket id, a status list, a count or an
- * automatic summary, and it is always its own message: the grouped renderers
- * below reject it. A
+ * automatic summary. A single delivery is always its own message; several
+ * deliveries that waited together for quiet hours to end are joined by
+ * {@link renderDeliverySummaryNotification} into one plain-text delivery
+ * summary (notification-experience/04), where every item keeps its own
+ * `已交付：<title>` line and written summary verbatim. The progress grouped
+ * renderers below still reject any delivery result. A
  * `run.orchestrator-failed` event is a short alert (what happened / what you
  * need to do), not a four-line decision card. A `run.lifecycle` event
  * (feishu-human-loop/01) is a plain, button-less milestone message: a pure
@@ -804,6 +808,39 @@ export function renderDeliveryNotification(event: NotifyEvent, language: HostLan
 }
 
 /**
+ * Render several deliveries that waited together for quiet hours to end as one
+ * plain-text delivery summary (notification-experience/04).
+ *
+ * Every item is the unchanged two-line delivery result: `已交付：<title>`
+ * (en: `Delivered: <title>`) followed by the Domain Lead's written summary
+ * verbatim, with one blank line between items. Nothing is counted, truncated,
+ * summarized, reworded or wrapped in a heading, bullet, bold label or fixed
+ * three-part template. A single delivery renders exactly like
+ * {@link renderDeliveryNotification}, so the 03 two-line format is unchanged.
+ * Only deliveries may enter; a decision card is never part of this message.
+ * @param events - the quiet-hours delivery backlog of one chat, in queue order.
+ * @param language - Host output language.
+ * @returns the plain-text body, with no trailing newline or blank last line.
+ */
+export function renderDeliverySummaryNotification(
+  events: readonly NotifyEvent[],
+  language: HostLanguage,
+): string {
+  const list = [...events]
+  if (list.length === 0) {
+    throw new TypeError('superagent-workbench: rendering a delivery summary requires at least one delivery.')
+  }
+  for (const event of list) {
+    if (event.kind !== 'run.completed') {
+      throw new TypeError(
+        `superagent-workbench: a delivery summary may carry only run.completed deliveries, got ${JSON.stringify(event.kind)}.`,
+      )
+    }
+  }
+  return list.map(event => renderDeliveryNotification(event, language)).join('\n\n')
+}
+
+/**
  * Render one system-level orchestrator failure as a short human alert
  * (human-friendly-notifications/04, notification-readability/02).
  *
@@ -1364,11 +1401,13 @@ function requireEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
 /**
  * A grouped message may not carry a delivery result.
  *
- * A delivery is exactly one two-line text message of its own
- * (notification-experience/03); folding it into a coalesced window or a
- * digest would emit a progress summary and could add a count or another
- * event's facts. The policy never groups one; this guard makes a regression
- * fail its send instead of leaking a merged message.
+ * A delivery is a two-line text message of its own (notification-experience/03)
+ * or, when several waited together for quiet hours to end, part of the one
+ * plain-text delivery summary rendered by
+ * {@link renderDeliverySummaryNotification} (notification-experience/04).
+ * Folding it into a coalesced window or a digest would emit a progress summary
+ * and could add a count out of another event's facts. This guard makes such a
+ * regression fail its send instead of leaking a merged progress message.
  */
 function requireGroupableEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
   const list = requireEvents(events)

@@ -46,6 +46,7 @@ import { writtenHumanRequest } from './notification-events.js'
 import type { NotifyEvent } from './notification-events.js'
 import {
   renderCoalescedNotification,
+  renderDeliverySummaryNotification,
   renderDigestNotification,
   renderNotification,
 } from './notification-render.js'
@@ -69,7 +70,12 @@ import {
 } from './notification-card.js'
 import type { FeishuCardJson, RenderedNeedsHumanCard } from './notification-card.js'
 
-export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
+export {
+  renderCoalescedNotification,
+  renderDeliverySummaryNotification,
+  renderDigestNotification,
+  renderNotification,
+} from './notification-render.js'
 
 /**
  * Host service name under which the plugin provides this sender
@@ -98,8 +104,14 @@ export interface NotificationSendResult {
   code?: string
 }
 
-/** Which grouped template {@link NotificationSender.sendMany} should use. */
-export type NotificationBatchMode = 'coalesced' | 'digest'
+/**
+ * Which template {@link NotificationSender.sendMany} should use.
+ *
+ * `delivery-summary` is the one plain-text delivery summary for several
+ * deliveries that waited together for quiet hours to end
+ * (notification-experience/04); it accepts `run.completed` events only.
+ */
+export type NotificationBatchMode = 'coalesced' | 'digest' | 'delivery-summary'
 
 /** Outcome of delivering several events as one message to one conversation. */
 export interface NotificationBatchSendResult {
@@ -135,7 +147,8 @@ export interface NotificationSender {
    * retry can still deliver the events a failed attempt did not record.
    * @param events - events covered by the message (at least one).
    * @param target - conversation to deliver to.
-   * @param options - `coalesced` for a window, `digest` for rate-limited overflow.
+   * @param options - `coalesced` for a window, `digest` for rate-limited overflow,
+   *   `delivery-summary` for several deliveries held by quiet hours.
    */
   sendMany(
     events: readonly NotifyEvent[],
@@ -429,9 +442,11 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     try {
       text = options.mode === 'digest'
         ? renderDigestNotification(needed, deps.language)
-        : (needed.length === 1
-          ? renderNotification(needed[0], deps.language)
-          : renderCoalescedNotification(needed, deps.language))
+        : (options.mode === 'delivery-summary'
+          ? renderDeliverySummaryNotification(needed, deps.language)
+          : (needed.length === 1
+            ? renderNotification(needed[0], deps.language)
+            : renderCoalescedNotification(needed, deps.language)))
     } catch (error) {
       const reason = `the notification template could not be rendered: ${errorText(error)}`
       warn(`superagent-workbench: the ${needed[0].kind} notification for feature ${feature} was not sent: ${reason}.`)

@@ -20,13 +20,18 @@
  *    `rate-limit` and is never folded into a coalesced message or digest
  *    (notification-experience/02). Several decisions are several cards, and
  *    the `deferred` flag no longer routes a written decision into the window.
- * 2. **Delivery results keep the anti-noise rules** — a delivery result is
- *    always one three-line message of its own (human-friendly-notifications/04)
+ * 2. **Delivery results keep the anti-noise rules** — by day a delivery result
+ *    is one two-line plain-text message of its own (notification-experience/03)
  *    and still obeys the per-chat token bucket. A delivery that is due while
  *    the bucket is empty is marked `rate-limit`, held until the next window
  *    and retried then as its own message; it is never folded into a digest.
- *    Generic non-decision events keep the coalescing window (ten minutes by
- *    default) and the digest path.
+ *    Deliveries that waited together for quiet hours to end are the one
+ *    exception: several of them leave at `digestAt` as one plain-text delivery
+ *    summary, one send and one token for the whole batch
+ *    (notification-experience/04). A lone quiet-held delivery keeps the 03
+ *    two-line message, and a delivery that was only rate limited or never
+ *    waited for quiet hours is never merged. Generic non-decision events keep
+ *    the coalescing window (ten minutes by default) and the digest path.
  * 3. **Per-chat token bucket** — one chat may send six non-decision messages
  *    per hour by default (capacity 6, one token refilled every ten minutes).
  *    Only non-decision notifications spend or are limited by tokens.
@@ -38,7 +43,10 @@
  *    or with a delivery summary; queued decisions an older Host left under
  *    the old `rate-limit`, coalesce or quiet-hours rules are recognised and
  *    sent as independent cards too (old `rate-limit` / coalesce entries when
- *    due, quiet entries at `digestAt`).
+ *    due, quiet entries at `digestAt`). Queued `run.completed` deliveries that
+ *    an older Host held under `quiet-hours` join the same dawn batch and are
+ *    merged into that one summary; old `rate-limit` delivery entries stay
+ *    separate messages.
  *
  * Upgrade cleanup: `pending` snapshots written by older Hosts are pruned as
  * soon as the policy reads the state (`submit`, `tick`, `flush` and
@@ -173,8 +181,9 @@ export interface NotificationPolicyTickResult {
   sent: NotificationBatchSendResult[]
   /**
    * Rate-limit digests sent by this tick (at most one per chat) for residual
-   * non-decision entries. Active decision cards and delivery results leave as
-   * independent messages in `sent`, so this stays empty for them.
+   * non-decision entries. Active decision cards and delivery results (including
+   * a merged quiet-hours delivery summary) leave as messages in `sent`, so
+   * this stays empty for them.
    */
   digests: NotificationBatchSendResult[]
   /** Pending entries still waiting after the tick. */
@@ -247,8 +256,10 @@ export interface NotificationPolicyDeps {
  * Only two kinds are active any more (notification-experience/01):
  * `run.needs-human` is handled earlier by the written-decision priority path
  * (notification-experience/02), and `run.completed` because a delivery result
- * is always one message of its own and must never be merged into a summary
- * (human-friendly-notifications/04). The retired `run.lifecycle` and
+ * is sent immediately by day as its own message and must never be merged into
+ * a progress summary (notification-experience/03; a quiet-hours backlog is
+ * handled separately by the dedicated delivery summary of
+ * notification-experience/04). The retired `run.lifecycle` and
  * `run.orchestrator-failed` kinds are refused before any scheduling happens.
  */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
@@ -785,11 +796,13 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * morning unless the chat's `allow` list explicitly lets it through.
    *
    * Delivery results and any residual non-decision entries spend at most the
-   * chat's available tokens. A delivery is always its own message and waits
-   * for a refilled token when the bucket is empty; generic windowed entries
-   * keep the coalesced / digest rules. When no token is available, those
-   * entries survive with a new `dueAt` and a `rate-limit` reason instead of
-   * being silently dropped.
+   * chat's available tokens. Daytime and rate-limit delivery backlog leaves as
+   * its own message; deliveries held by quiet hours leave at `digestAt` as one
+   * plain-text delivery summary per chat (or the two-line message when only one
+   * waited), one send and one token for the whole batch, and keep that batch
+   * together when no token is available yet. Generic windowed entries keep the
+   * coalesced / digest rules. When no token is available, those entries survive
+   * with a new `dueAt` instead of being silently dropped.
    * @param nowMs - current epoch milliseconds.
    * @param forceGroups - group keys whose window must be treated as due now.
    */
@@ -878,21 +891,88 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
       // digest a chat may receive this tick. If the chat is quiet again (a
       // missed digest after a long Host stop), the quiet entries wait for the
       // next digest instead of leaking out at night.
-      // A delivery result is never folded into a digest: it leaves as its own
-      // three-line message, so it is handled separately from every other kind.
+      // A delivery result is never folded into a digest: it is handled
+      // separately from every other kind. Several deliveries that were held by
+      // quiet hours and become due in the same batch leave as one plain-text
+      // delivery summary (notification-experience/04); a lone quiet-held
+      // delivery keeps the two-line 03 message, and a delivery that was only
+      // rate limited (or never waited at all) is never merged.
       const deliveryEntries = entries.filter(entry => entry.eventKind === 'run.completed')
       const otherEntries = entries.filter(entry => entry.eventKind !== 'run.completed'
         && !isDecisionPendingEntry(entry))
+      const quietDeliveries = deliveryEntries.filter(entry => entry.reason === 'quiet-hours')
+      let quietBatchHandled = false
       for (const entry of deliveryEntries) {
+        if (entry.reason === 'quiet-hours') {
+          // Every quiet-hours delivery due in this tick is one batch with the
+          // other quiet-hours deliveries of the same chat, across features.
+          // It is sent once, at the position of its first entry, and spends
+          // exactly one token for the whole summary.
+          if (quietBatchHandled) continue
+          quietBatchHandled = true
+          const events = eventsOf(quietDeliveries)
+          if (events.length === 0) {
+            for (const held of quietDeliveries) removals.add(pendingKey(held))
+            continue
+          }
+          if (quietNow) {
+            // The chat is still inside quiet hours (for example a saved
+            // setting extended the window after these entries became due):
+            // keep the whole batch for the next digest time, never leak it
+            // during quiet hours.
+            for (const held of quietDeliveries) {
+              reschedules.set(pendingKey(held), {
+                dueAt: assessment.digestAtMs,
+                reason: 'quiet-hours',
+              })
+            }
+            continue
+          }
+          if (bucket.tokens < 1) {
+            // No token yet: keep the whole quiet batch together, still marked
+            // `quiet-hours` so the retry after the next window is still one
+            // delivery summary instead of falling apart into separate sends.
+            for (const held of quietDeliveries) {
+              reschedules.set(pendingKey(held), {
+                dueAt: nowMs + config.coalesce.windowMs,
+                reason: 'quiet-hours',
+              })
+            }
+            continue
+          }
+          const result = await deps.sender.sendMany(events, targetOf(quietDeliveries[0]), {
+            mode: events.length > 1 ? 'delivery-summary' : 'coalesced',
+          })
+          if (result.outcome === 'sent') {
+            bucket.tokens -= 1
+            for (const held of quietDeliveries) removals.add(pendingKey(held))
+            sent.push(result)
+          } else if (result.outcome === 'suppressed') {
+            // Unsubscribed or every version already sent: keeping any entry of
+            // the batch would retry forever.
+            for (const held of quietDeliveries) removals.add(pendingKey(held))
+          } else {
+            // Transport or dedupe failure: keep every entry waiting together
+            // with their quiet-hours origin and retry the same batch later.
+            for (const held of quietDeliveries) {
+              reschedules.set(pendingKey(held), { dueAt: nowMs + config.coalesce.windowMs })
+            }
+          }
+          continue
+        }
         const event = eventOf(entry)
         if (event === undefined) {
           removals.add(pendingKey(entry))
           continue
         }
         if (quietNow) {
+          // A delivery that was already out of quiet hours (for example a
+          // daytime rate-limit backlog) is held until the morning digest, but
+          // keeps its non-quiet origin so it is not merged into that morning's
+          // quiet-hours delivery summary.
           reschedules.set(pendingKey(entry), {
             dueAt: assessment.digestAtMs,
-            reason: 'quiet-hours',
+            reason: 'rate-limit',
           })
           continue
         }

@@ -6,6 +6,7 @@ import {
   notificationFieldLabels,
   renderCoalescedNotification,
   renderDeliveryNotification,
+  renderDeliverySummaryNotification,
   renderDigestNotification,
   renderHumanDecisionDetail,
   renderNotification,
@@ -396,6 +397,86 @@ test('a delivery result is never coalesced or digested', () => {
     () => renderDigestNotification([completedEvent()], 'en'),
     /never\s+coalesced or digested/u,
   )
+})
+
+test('several overnight deliveries become one plain-text summary that keeps every item verbatim', () => {
+  const longSummary = `${'这是一句由负责人写下的具体交付说明，包含全部细节。'.repeat(40)}`
+  assert.ok(longSummary.length > 600, 'the fixture is longer than any storage or display limit')
+  const first = completedEvent({
+    feature: 'login-flow',
+    stateVersion: 'completed:review-2',
+    delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+  })
+  const second = completedEvent({
+    feature: 'export-center',
+    stateVersion: 'completed:review-3',
+    delivery: { title: '导出中心支持断点续传', summary: longSummary },
+  })
+  const third = completedEvent({
+    feature: 'billing',
+    stateVersion: 'completed:review-4',
+    delivery: { title: '账单对账已交付', summary: '对账结果现在可以直接在账单页下载。' },
+  })
+  const expectedZh = [
+    '已交付：登录改造已完成',
+    '新的登录流程已经上线，旧入口仍然可用。',
+    '',
+    '已交付：导出中心支持断点续传',
+    longSummary,
+    '',
+    '已交付：账单对账已交付',
+    '对账结果现在可以直接在账单页下载。',
+  ].join('\n')
+  const zh = renderDeliverySummaryNotification([first, second, third], 'zh')
+  assert.equal(zh, expectedZh, 'each item is the unchanged two-line delivery, one blank line apart')
+  assert.equal(zh.split('已交付：').length - 1, 3, 'every delivery keeps its own 已交付 prefix exactly once')
+  for (const event of [first, second, third]) {
+    assert.ok(zh.includes(`已交付：${event.delivery!.title}`), `${event.feature}: the written title is kept verbatim`)
+    assert.ok(zh.includes(event.delivery!.summary), `${event.feature}: the written summary is kept whole, never truncated`)
+  }
+  assert.ok(zh.includes(longSummary), 'a long written summary is not cut at any display or storage limit')
+  assert.equal(zh.endsWith('\n'), false, 'no trailing newline or blank last line')
+  assert.doesNotMatch(zh, /^#|\*\*|交付了什么|结果如何|是否需要人操作|整体验收通过|无需处理|"tag"|button|behaviors|actionId|另有|Progress summary|Recent progress/u,
+    'no heading, bold labels, fixed three-part template, count, card markup or model-style summary')
+  for (const event of [first, second, third]) {
+    assert.equal(zh.includes(event.feature), false, `${event.feature}: the internal directory name never appears`)
+  }
+
+  const expectedEn = [
+    'Delivered: 登录改造已完成',
+    '新的登录流程已经上线，旧入口仍然可用。',
+    '',
+    'Delivered: 导出中心支持断点续传',
+    longSummary,
+    '',
+    'Delivered: 账单对账已交付',
+    '对账结果现在可以直接在账单页下载。',
+  ].join('\n')
+  const en = renderDeliverySummaryNotification([first, second, third], 'en')
+  assert.equal(en, expectedEn, 'English keeps the same plain-text summary structure')
+  assert.equal(en.split('Delivered: ').length - 1, 3)
+  assert.ok(en.includes(longSummary), 'English never truncates the written summary either')
+  assert.doesNotMatch(en, /^#|\*\*|What was delivered|The result|Do you need to do anything|overall review passed|nothing to do|"tag"|button|behaviors|actionId/u)
+})
+
+test('a one-item delivery summary is exactly the 03 two-line message; non-deliveries and empty input are refused', () => {
+  const single = completedEvent()
+  for (const language of ['zh', 'en'] as const) {
+    assert.equal(
+      renderDeliverySummaryNotification([single], language),
+      renderDeliveryNotification(single, language),
+      `${language}: a lone quiet-held delivery keeps the unchanged two-line format`,
+    )
+    assert.equal(renderDeliverySummaryNotification([single], language).split('\n').length, 2)
+  }
+  assert.throws(() => renderDeliverySummaryNotification([], 'zh'), /requires at least one delivery/u)
+  for (const language of ['zh', 'en'] as const) {
+    assert.throws(
+      () => renderDeliverySummaryNotification([single, needsHumanEvent()], language),
+      /may carry only run\.completed/u,
+      `${language}: a decision request can never enter the delivery summary`,
+    )
+  }
 })
 
 test('an orchestrator failure is a short human alert: what happened and what you need to do', () => {

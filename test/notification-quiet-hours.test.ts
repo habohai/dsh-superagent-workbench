@@ -180,9 +180,12 @@ function ticket(feature: string, id: string, execution = 'done'): NotifyEvent['t
 /**
  * One delivery-complete event carrying the Domain Lead's written title + summary.
  *
- * A delivery message is exactly two plain-text lines, `Delivered: <title>` and
- * the written summary verbatim (notification-experience/03), so the event
- * carries no ticket fact and is always sent as its own message.
+ * A single delivery message is exactly two plain-text lines,
+ * `Delivered: <title>` and the written summary verbatim
+ * (notification-experience/03), so the event carries no ticket fact. Several
+ * deliveries held by the same quiet-hours batch merge into one plain-text
+ * summary, where every item keeps that two-line form
+ * (notification-experience/04).
  */
 function completedEvent(
   workspace: string,
@@ -576,6 +579,146 @@ test('allow: [] holds both active kinds at night and releases an independent dec
     const state = await h.store.read()
     assert.equal(Object.keys(state.lastSent).length, 2, 'the two active kinds are recorded')
     assert.equal((await h.pending()).length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('at 08:00 several quiet-held deliveries merge into one plain-text summary while the decision card stays independent', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const decision = writtenDecisionEvent(h.workspace, 'demo', 'd1', 'needs-human:d1@needs-decision#1')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    assert.equal((await h.policy.submit(decision)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(login)).outcome, 'buffered')
+    assert.equal((await h.policy.submit(exportCenter)).outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'the decision and both deliveries wait at night')
+    const held = await h.pending()
+    assert.equal(held.length, 3)
+    assert.ok(held.every(entry => entry.reason === 'quiet-hours' && entry.dueAt === new Date(AT_0800).toISOString()))
+
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'nothing enters a progress digest')
+    assert.equal(morning.sent.length, 2, 'one independent decision card plus one merged delivery summary')
+    assert.equal(h.sent.length, 2)
+    const decisionMessage = h.sent.find(message => /^## d1 decision$/mu.test(message.text))
+    assert.ok(decisionMessage, 'the written decision is still its own message with its written title')
+    assert.match(decisionMessage.text, /^\*\*What you need to decide:\*\* What should happen about d1\?$/mu)
+    assert.match(decisionMessage.text, /^\*\*Why this needs you now:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*My recommendation:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*How you can reply:\*\* /mu)
+    for (const forbidden of ['登录改造已完成', '导出中心支持断点续传', '新的登录流程已经上线', '大文件导出中断后', 'Delivered:']) {
+      assert.equal(decisionMessage.text.includes(forbidden), false, `the decision card carries no delivery content: ${forbidden}`)
+    }
+    assert.doesNotMatch(decisionMessage.text, /Progress summary|Recent progress|Needs your decision or action/u)
+
+    const summary = h.sent.find(message => message.text.includes('Delivered: 登录改造已完成'))
+    assert.ok(summary, 'the two deliveries leave as one delivery summary')
+    assert.equal(summary.text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'each delivery keeps its own Delivered line and written summary verbatim')
+    assert.equal(summary.text.split('Delivered: ').length - 1, 2, 'both deliveries are present exactly once')
+    assert.equal(summary.card, undefined, 'the summary is plain text')
+    for (const forbidden of ['d1 decision', 'What should happen about d1', 'Reply 1 to agree', '**', '## ', 'Progress summary', 'Recent progress']) {
+      assert.equal(summary.text.includes(forbidden), false, `the delivery summary carries no decision or digest content: ${forbidden}`)
+    }
+    assert.equal(h.sent.some(message => message.text === 'Delivered: 登录改造已完成\n新的登录流程已经上线，旧入口仍然可用。'), false,
+      'the merged deliveries do not also go out separately')
+    const state = await h.store.read()
+    assert.equal((await h.pending()).length, 0)
+    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'only the merged summary spends a token; the decision card spends none')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'needs-human:d1@needs-decision#1',
+    ], 'both deliveries and the independent decision are recorded exactly once')
+  } finally {
+    await h.close()
+  }
+})
+
+test('one quiet-held delivery in a mixed morning queue still leaves as the unchanged 03 two-line message', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'demo')
+    await h.subscribe(CHAT, 'login-flow')
+    assert.equal((await h.policy.submit(writtenDecisionEvent(h.workspace, 'demo', 'd2', 'needs-human:d2@needs-decision#1'))).outcome, 'buffered')
+    assert.equal((await h.policy.submit(completedEvent(h.workspace, 'login-flow', 'completed:review-2'))).outcome, 'buffered')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0)
+    assert.equal(morning.sent.length, 2, 'one decision card and one delivery, never merged together')
+    const delivery = h.sent.find(message => message.text.startsWith('Delivered: '))
+    assert.ok(delivery)
+    assert.deepEqual(delivery.text.split('\n'), [
+      'Delivered: login-flow delivery',
+      'Delivered the login-flow change and verified it end to end.',
+    ], 'a single delivery keeps exactly the two-line format')
+    assert.equal(delivery.text.includes('d2 decision'), false, 'the lone delivery never absorbs the decision')
+    assert.equal(h.sent.some(message => message.text.includes('Delivered: login-flow delivery\nDelivered the login-flow change') && message.text.includes('d2 decision')), false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a saved quiet-hours change re-reads a delivery batch: still held at the old digest, merged at the new end', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT, 'login-flow')
+    await h.subscribe(CHAT, 'export-center')
+    const login: NotifyEvent = {
+      ...completedEvent(h.workspace, 'login-flow', 'completed:review-2'),
+      delivery: { title: '登录改造已完成', summary: '新的登录流程已经上线，旧入口仍然可用。' },
+    }
+    const exportCenter: NotifyEvent = {
+      ...completedEvent(h.workspace, 'export-center', 'completed:review-3'),
+      delivery: { title: '导出中心支持断点续传', summary: '大文件导出中断后可以从上次的位置继续。' },
+    }
+    await h.policy.submit(login)
+    await h.policy.submit(exportCenter)
+    assert.equal((await h.pending()).length, 2)
+
+    // At 08:01 the default window would release the summary, but the saved
+    // setting now ends at 09:00: the same tick must keep the whole batch waiting.
+    h.setNow(AT_0801)
+    await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
+    const deferred = await h.policy.tick()
+    assert.equal(deferred.sent.length + deferred.digests.length, 0)
+    assert.equal(h.sent.length, 0, 'a delivery batch never leaks out during the extended quiet hours')
+    let pending = await h.pending()
+    assert.equal(pending.length, 2)
+    for (const entry of pending) {
+      assert.equal(entry.reason, 'quiet-hours')
+      assert.equal(entry.dueAt, new Date(Date.parse('2026-12-22T09:00:00+08:00')).toISOString())
+    }
+
+    h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
+    const released = await h.policy.tick()
+    assert.equal(released.digests.length, 0)
+    assert.equal(released.sent.length, 1, 'at the new end the whole batch leaves as one summary')
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    pending = await h.pending()
+    assert.equal(pending.length, 0)
   } finally {
     await h.close()
   }

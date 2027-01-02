@@ -46,6 +46,8 @@ interface Harness {
 async function harness(options: {
   config?: NotifyConfigInput
   cards?: { isReady: () => boolean }
+  /** Number of upcoming transport calls that fail before delivery resumes. */
+  failSends?: number
 } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-policy-'))
   const workspace = join(root, 'workspace')
@@ -57,9 +59,14 @@ async function harness(options: {
   let clock = NOW
   const sent: NotifyTransportMessage[] = []
   const warnings: string[] = []
+  let failNext = options.failSends ?? 0
   const transport: NotifyTransport = {
     name: 'recording',
     async send(message) {
+      if (failNext > 0) {
+        failNext -= 1
+        return { delivered: false, code: 'command-failed', detail: 'the recording transport refused this send' }
+      }
       sent.push(message)
       return { delivered: true }
     },
@@ -141,6 +148,25 @@ function completedEvent(
       title: `${feature} delivery`,
       summary: `Delivered the ${feature} change and verified it end to end.`,
     },
+  }
+}
+
+/** One delivery completion with explicit written title and summary text. */
+function deliveryEvent(
+  workspace: string,
+  feature: string,
+  version: string,
+  title: string,
+  summary: string,
+): NotifyEvent {
+  return {
+    kind: 'run.completed',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: [],
+    review: { verdict: 'pass', cycle: Number(version.split('-').at(-1) ?? 2) },
+    delivery: { title, summary },
   }
 }
 
@@ -385,6 +411,252 @@ test('non-decision deliveries still obey the per-chat token bucket and retry as 
     state = await h.store.read()
     assert.equal(state.pending.length, 0)
     assert.equal(state.bucket[CHAT].tokens, 0, 'the retried delivery spends its refilled token')
+  } finally {
+    await h.close()
+  }
+})
+
+// --- notification-experience/04: overnight delivery summary ---
+
+const NIGHT = Date.parse('2026-12-21T23:30:00+08:00')
+const DAWN = Date.parse('2026-12-22T08:00:00+08:00')
+
+test('deliveries held by quiet hours leave at digestAt as one plain-text summary, one send and one token', async () => {
+  const h = await harness()
+  try {
+    const deliveries = [
+      deliveryEvent(h.workspace, 'login-flow', 'completed:review-2', '登录改造已完成', '新的登录流程已经上线，旧入口仍然可用。'),
+      deliveryEvent(h.workspace, 'export-center', 'completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续，不会再从头开始。'),
+      deliveryEvent(h.workspace, 'billing', 'completed:review-4', '账单对账已交付', '对账结果现在可以直接在账单页下载。'),
+    ]
+    for (const delivery of deliveries) await h.subscribe(delivery.feature)
+    h.setNow(NIGHT)
+    for (const delivery of deliveries) {
+      const result = await h.policy.submit(delivery)
+      assert.equal(result.outcome, 'buffered', `${delivery.feature}: a night delivery waits for the morning`)
+      assert.equal(result.buffered, 1)
+    }
+    assert.equal(h.sent.length, 0, 'nothing leaves during quiet hours')
+    const held = await h.store.read()
+    assert.equal(held.pending.length, 3)
+    for (const entry of held.pending) {
+      assert.equal(entry.reason, 'quiet-hours')
+      assert.equal(entry.dueAt, new Date(DAWN).toISOString())
+    }
+    assert.equal(held.bucket[CHAT], undefined, 'holding deliveries at night spends no token')
+
+    h.setNow(DAWN)
+    const morning = await h.policy.tick({ now: DAWN })
+    assert.equal(morning.digests.length, 0, 'the merged delivery summary is never a progress digest')
+    assert.equal(morning.sent.length, 1, 'the whole quiet-hours delivery backlog leaves as one message')
+    assert.equal(h.sent.length, 1, 'exactly one transport call was made')
+    assert.deepEqual(h.sent[0].text.split('\n'), [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续，不会再从头开始。',
+      '',
+      'Delivered: 账单对账已交付',
+      '对账结果现在可以直接在账单页下载。',
+    ], 'each item keeps its 已交付 / Delivered prefix, written title and written summary verbatim')
+    assert.equal(h.sent[0].text.split('Delivered: ').length - 1, 3)
+    assert.equal(h.sent[0].card, undefined, 'the delivery summary is plain text, never a card')
+    assert.doesNotMatch(h.sent[0].text, /^#|\*\*|Progress summary|Recent progress|What was delivered|The result|Do you need to do anything|delivery summary|event\(s\)|folded/u,
+      'no heading, bold labels, digest wording, count or model-written introduction is added')
+    for (const delivery of deliveries) {
+      assert.ok(h.sent[0].text.includes(delivery.delivery!.title), `${delivery.feature}: title kept`)
+      assert.ok(h.sent[0].text.includes(delivery.delivery!.summary), `${delivery.feature}: summary kept whole`)
+      assert.equal(h.sent[0].text.includes(delivery.feature), false, `${delivery.feature}: internal directory name never appears`)
+    }
+
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'the whole batch is removed once the one summary is sent')
+    assert.equal(state.bucket[CHAT].tokens, 5, 'the merged summary spends exactly one of the six tokens')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'completed:review-4',
+    ], 'every covered delivery state version is recorded by the single send')
+  } finally {
+    await h.close()
+  }
+})
+
+test('daytime deliveries and rate-limit-only backlog are never merged into a summary', async () => {
+  const h = await harness({ config: { bucket: { capacity: 2, refillMs: 10 * MINUTE } } })
+  try {
+    await h.subscribe()
+    const single = 'Delivered: demo delivery\nDelivered the demo change and verified it end to end.'
+    for (const cycle of [2, 3]) {
+      const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, `completed:review-${cycle}`))
+      assert.equal(result.outcome, 'sent')
+    }
+    assert.equal(h.sent.length, 2, 'two daytime deliveries are two immediate messages')
+    for (const cycle of [4, 5]) {
+      const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, `completed:review-${cycle}`))
+      assert.equal(result.outcome, 'folded', 'the empty bucket holds the overflow as rate-limit')
+    }
+    assert.equal(h.sent.length, 2)
+    let state = await h.store.read()
+    assert.deepEqual(state.pending.map(entry => [entry.reason, entry.stateVersion]), [
+      ['rate-limit', 'completed:review-4'],
+      ['rate-limit', 'completed:review-5'],
+    ], 'only token-bucket overflow waits, with no quiet-hours origin')
+    for (const entry of state.pending) assert.equal(entry.eventKind, 'run.completed')
+
+    h.setNow(NOW + 10 * MINUTE)
+    const firstRetry = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(firstRetry.digests.length, 0)
+    assert.equal(firstRetry.sent.length, 1)
+    assert.equal(h.sent[2].text, single, 'a rate-limited delivery retries as its own two-line message')
+    assert.equal(h.sent[2].text.split('\n').length, 2)
+    state = await h.store.read()
+    assert.deepEqual(state.pending.map(entry => [entry.reason, entry.stateVersion]), [
+      ['rate-limit', 'completed:review-5'],
+    ], 'the remaining rate-limit delivery keeps waiting for the next token')
+
+    h.setNow(NOW + 20 * MINUTE)
+    const secondRetry = await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal(secondRetry.sent.length, 1)
+    assert.equal(h.sent[3].text, single, 'no rate-limit backlog delivery ever joins a summary')
+    assert.equal(h.sent[3].text.split('\n').length, 2)
+    state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(h.sent.every(message => message.text.split('\n').length === 2), true,
+      'every daytime or rate-limit delivery stays the unchanged 03 two-line message')
+    assert.equal(h.sent.every(message => message.text.split('Delivered: ').length - 1 === 1), true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a quiet-hours delivery batch with no token at dawn stays together and leaves as one summary once a token refills', async () => {
+  const h = await harness({ config: { bucket: { capacity: 1, refillMs: 10 * MINUTE } } })
+  try {
+    const first = deliveryEvent(h.workspace, 'login-flow', 'completed:review-2', '登录改造已完成', '新的登录流程已经上线，旧入口仍然可用。')
+    const second = deliveryEvent(h.workspace, 'export-center', 'completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    await h.subscribe(first.feature)
+    await h.subscribe(second.feature)
+    h.setNow(NIGHT)
+    await h.policy.submit(first)
+    await h.policy.submit(second)
+    // The single token was already spent before dawn and does not refill at 08:00.
+    h.setNow(DAWN)
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: new Date(DAWN).toISOString() }
+    })
+    const empty = await h.policy.tick({ now: DAWN })
+    assert.equal(empty.sent.length, 0, 'an empty bucket sends nothing')
+    assert.equal(empty.digests.length, 0)
+    assert.equal(h.sent.length, 0, 'no partial summary or single delivery leaks out')
+    let state = await h.store.read()
+    assert.deepEqual(state.pending.map(entry => [entry.eventKind, entry.reason, entry.dueAt]), [
+      ['run.completed', 'quiet-hours', new Date(DAWN + 10 * MINUTE).toISOString()],
+      ['run.completed', 'quiet-hours', new Date(DAWN + 10 * MINUTE).toISOString()],
+    ], 'both quiet-hours deliveries stay together for the next window')
+    assert.equal(state.bucket[CHAT].tokens, 0)
+
+    h.setNow(DAWN + 10 * MINUTE)
+    const retry = await h.policy.tick({ now: DAWN + 10 * MINUTE })
+    assert.equal(retry.sent.length, 1, 'the refilled token releases the whole batch as one summary')
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'))
+    state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT].tokens, 0, 'the single refilled token paid for the whole summary')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a failed quiet-hours delivery summary keeps every item and retries as the same one merged message', async () => {
+  const h = await harness({ failSends: 1 })
+  try {
+    const first = deliveryEvent(h.workspace, 'login-flow', 'completed:review-2', '登录改造已完成', '新的登录流程已经上线，旧入口仍然可用。')
+    const second = deliveryEvent(h.workspace, 'export-center', 'completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    await h.subscribe(first.feature)
+    await h.subscribe(second.feature)
+    h.setNow(NIGHT)
+    await h.policy.submit(first)
+    await h.policy.submit(second)
+    h.setNow(DAWN)
+    const failed = await h.policy.tick({ now: DAWN })
+    assert.equal(failed.sent.length, 0, 'the failed transport call delivers nothing')
+    assert.equal(failed.digests.length, 0)
+    assert.equal(h.sent.length, 0)
+    assert.ok(h.warnings.some(message => /were not delivered/u.test(message)), 'the failure is warned as before')
+    let state = await h.store.read()
+    assert.deepEqual(state.pending.map(entry => [entry.stateVersion, entry.reason, entry.dueAt]), [
+      ['completed:review-2', 'quiet-hours', new Date(DAWN + 10 * MINUTE).toISOString()],
+      ['completed:review-3', 'quiet-hours', new Date(DAWN + 10 * MINUTE).toISOString()],
+    ], 'a failed summary keeps every state version waiting together, still with its quiet-hours origin')
+    assert.deepEqual(state.lastSent, {}, 'a failed send records no state version as sent')
+
+    h.setNow(DAWN + 10 * MINUTE)
+    const retry = await h.policy.tick({ now: DAWN + 10 * MINUTE })
+    assert.equal(retry.sent.length, 1, 'the retry is one merged message, not two separate deliveries')
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'the successful retry carries every item completely')
+    state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.deepEqual(Object.values(state.lastSent).sort(), ['completed:review-2', 'completed:review-3'])
+    assert.equal(h.sent.length, 1, 'the retry does not duplicate the earlier failed message')
+  } finally {
+    await h.close()
+  }
+})
+
+test('old queued quiet-hours deliveries merge at dawn while an old rate-limit delivery stays its own message', async () => {
+  const h = await harness()
+  try {
+    const quietFirst = deliveryEvent(h.workspace, 'login-flow', 'completed:review-2', '登录改造已完成', '新的登录流程已经上线，旧入口仍然可用。')
+    const quietSecond = deliveryEvent(h.workspace, 'export-center', 'completed:review-3', '导出中心支持断点续传', '大文件导出中断后可以从上次的位置继续。')
+    const rateLimited = deliveryEvent(h.workspace, 'hourly-report', 'completed:review-4', '每小时报表已交付', '每小时报表现在会按时发送到你的邮箱。')
+    for (const delivery of [quietFirst, quietSecond, rateLimited]) await h.subscribe(delivery.feature)
+    // An older Host left two quiet-held deliveries and one rate-limit overflow
+    // in the queue, all due at the same morning tick.
+    await seedPending(h, [
+      { event: quietFirst, reason: 'quiet-hours', dueAt: DAWN },
+      { event: quietSecond, reason: 'quiet-hours', dueAt: DAWN },
+      { event: rateLimited, reason: 'rate-limit', dueAt: DAWN },
+    ])
+    h.setNow(DAWN)
+    const dawn = await h.policy.tick({ now: DAWN })
+    assert.equal(dawn.digests.length, 0)
+    assert.equal(dawn.sent.length, 2, 'the quiet batch is one summary and the rate-limit delivery is one separate message')
+    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent[0].text, [
+      'Delivered: 登录改造已完成',
+      '新的登录流程已经上线，旧入口仍然可用。',
+      '',
+      'Delivered: 导出中心支持断点续传',
+      '大文件导出中断后可以从上次的位置继续。',
+    ].join('\n'), 'only the quiet-hours backlog is merged')
+    assert.equal(h.sent[0].text.includes('每小时报表'), false, 'the rate-limit backlog never joins the quiet-hours summary')
+    assert.equal(h.sent[1].text, 'Delivered: 每小时报表已交付\n每小时报表现在会按时发送到你的邮箱。',
+      'the old rate-limit delivery stays its own unchanged two-line message')
+    assert.equal(h.sent[1].text.split('\n').length, 2)
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(state.bucket[CHAT].tokens, 4, 'the summary and the separate delivery each spend one token')
+    assert.deepEqual(Object.values(state.lastSent).sort(), [
+      'completed:review-2',
+      'completed:review-3',
+      'completed:review-4',
+    ])
   } finally {
     await h.close()
   }
