@@ -1347,39 +1347,6 @@ test('an authorization decision event keeps its generated concrete options and r
   assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'recommendedOptionId'), false)
 })
 
-test('a repair request human block keeps the structured options and recommendedOptionId written by ticket 08', () => {
-  const options: HumanDecisionOption[] = [
-    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
-    { id: 'keep', label: '保持原边界', role: 'decline' },
-    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
-  ]
-  const human = {
-    ...majorRepair().human!,
-    options,
-    recommendedOptionId: 'widen',
-  }
-  const state = notificationRepairRequestState(majorRepair({ human }))
-  assert.ok(state)
-  assert.deepEqual(state.options, options)
-  assert.equal(state.recommendedOptionId, 'widen')
-  const events = detectNotificationEvents(observation({ majorRepairRequests: [state] }))
-  assert.equal(events.length, 1)
-  assert.deepEqual(events[0]!.majorRepair?.options, options)
-  assert.equal(events[0]!.majorRepair?.recommendedOptionId, 'widen')
-  assert.deepEqual(writtenHumanRequest(events[0]!)?.options, options)
-  assert.equal(writtenHumanRequest(events[0]!)?.recommendedOptionId, 'widen')
-  assert.equal(events[0]!.stateVersion, 'needs-human:repair:rr-aaa@v1')
-
-  // A repair human block without the future fields keeps the exact legacy shape.
-  const legacyState = notificationRepairRequestState(majorRepair())
-  assert.ok(legacyState)
-  assert.equal(Object.hasOwn(legacyState, 'options'), false)
-  assert.equal(Object.hasOwn(legacyState, 'recommendedOptionId'), false)
-  const legacyEvent = detectNotificationEvents(observation({ majorRepairRequests: [legacyState] }))
-  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'options'), false)
-  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'recommendedOptionId'), false)
-})
-
 test('structured options written through requestRepair reach the repair event unchanged without entering the human text', () => {
   const options: HumanDecisionOption[] = [
     { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
@@ -1444,4 +1411,37 @@ test('structured options written through requestRepair reach the repair event un
   }
   assert.equal(rendered.includes(majorRepair().human!.title), true)
   assert.equal(rendered.includes(majorRepair().human!.decide), true)
+})
+
+test('a repair request human block keeps the structured options and recommendedOptionId written by ticket 08', () => {
+  const options: HumanDecisionOption[] = [
+    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+    { id: 'keep', label: '保持原边界', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+  ]
+  const human = {
+    ...majorRepair().human!,
+    options,
+    recommendedOptionId: 'widen',
+  }
+  const state = notificationRepairRequestState(majorRepair({ human }))
+  assert.ok(state)
+  assert.deepEqual(state.options, options)
+  assert.equal(state.recommendedOptionId, 'widen')
+  const events = detectNotificationEvents(observation({ majorRepairRequests: [state] }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0]!.majorRepair?.options, options)
+  assert.equal(events[0]!.majorRepair?.recommendedOptionId, 'widen')
+  assert.deepEqual(writtenHumanRequest(events[0]!)?.options, options)
+  assert.equal(writtenHumanRequest(events[0]!)?.recommendedOptionId, 'widen')
+  assert.equal(events[0]!.stateVersion, 'needs-human:repair:rr-aaa@v1')
+
+  // A repair human block without the future fields keeps the exact legacy shape.
+  const legacyState = notificationRepairRequestState(majorRepair())
+  assert.ok(legacyState)
+  assert.equal(Object.hasOwn(legacyState, 'options'), false)
+  assert.equal(Object.hasOwn(legacyState, 'recommendedOptionId'), false)
+  const legacyEvent = detectNotificationEvents(observation({ majorRepairRequests: [legacyState] }))
+  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'options'), false)
+  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'recommendedOptionId'), false)
 })
