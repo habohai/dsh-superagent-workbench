@@ -205,45 +205,67 @@ function completedEvent(
 }
 
 /**
- * A hand-built deferred needs-human state.
+ * A deferred written decision request.
  *
- * Detection no longer produces one (human-friendly-notifications/01 retired the
- * draft / review-findings triggers), but the policy still routes `deferred`
- * through the coalescing window and quiet hours, so the daytime-window tests
- * keep a literal event.
+ * No observation sets the reserved `deferred` flag any more, but the policy
+ * still routes it through the coalescing window and quiet hours. Using a real
+ * written decision keeps that path covered without a retired ticket snapshot.
  */
 function deferredHumanEvent(workspace: string, version: string): NotifyEvent {
+  const id = `hd-${version}`
   return {
     kind: 'run.needs-human',
     workspace,
     feature: FEATURE,
     stateVersion: version,
-    tickets: [{
-      id: '02-draft',
-      title: 'Draft follow-up',
-      execution: 'draft',
-      file: `.scratch/${FEATURE}/issues/02-draft.md`,
-    }],
-    review: { verdict: 'findings', cycle: 3 },
+    itemKey: `decision:${id}`,
+    tickets: [],
     deferred: true,
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${FEATURE}/03-decide`,
+      title: `Deferred decision ${version}`,
+      decide: 'Should this written decision wait for a later window?',
+      whyNow: 'The Domain Lead wrote this request for the person to decide.',
+      recommendation: 'Keep the current scope until the person replies.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
   }
 }
 
-function needsHumanEvent(
+/** One written human decision request, the active immediate needs-human source. */
+function writtenDecisionEvent(
   workspace: string,
   feature: string,
   id: string,
-  version: string,
+  version = 'needs-human:written@v1',
 ): NotifyEvent {
   return {
     kind: 'run.needs-human',
     workspace,
     feature,
     stateVersion: version,
-    tickets: [ticket(feature, id, 'blocked')],
+    itemKey: `decision:${id}`,
+    tickets: [],
+    humanDecision: {
+      id,
+      version: 1,
+      source: 'needs-decision',
+      sourceKind: 'needs-decision',
+      task: `${feature}/03-decide`,
+      title: `${id} decision`,
+      decide: `What should happen about ${id}?`,
+      whyNow: 'The Domain Lead stopped and wrote this request for the person.',
+      recommendation: 'Approve the suggested option and continue.',
+      howToReply: 'Reply 1 to agree / 2 to decline / 3 to hold.',
+    },
   }
 }
 
+/** A retired orchestrator-failure event, kept to check it is never sent. */
 function orchestratorFailedEvent(workspace: string, feature: string, version: string): NotifyEvent {
   return {
     kind: 'run.orchestrator-failed',
@@ -264,15 +286,16 @@ function bulletLines(text: string): number {
   return text.split('\n').filter(line => line.startsWith('- **')).length
 }
 
-/** Count the event items listed under one requirement's `###` heading. */
+/** Count the top-level event items listed under one requirement's `###` headings. */
 function featureBulletLines(text: string, feature: string): number {
-  const lines = text.split('\n')
-  const start = lines.findIndex(line => line.startsWith('### ') && line.includes(`requirement \`${feature}\``))
-  if (start < 0) return 0
   let count = 0
-  for (let index = start + 1; index < lines.length; index += 1) {
-    if (lines[index].startsWith('### ') || lines[index].startsWith('**')) break
-    if (lines[index].startsWith('- **')) count += 1
+  let inside = false
+  for (const line of text.split('\n')) {
+    if (line.startsWith('### ') || line.startsWith('**')) {
+      inside = line.startsWith('### ') && line.includes(`requirement \`${feature}\``)
+      continue
+    }
+    if (inside && line.startsWith('- **')) count += 1
   }
   return count
 }
@@ -389,20 +412,20 @@ test('per-chat overrides change only the named chat and inherit omitted fields',
     'the global switch cannot be re-enabled per chat')
 })
 
-test('at night nothing is delivered; every kind waits for the morning digest', async () => {
+test('at night both active kinds wait for the morning digest while a retired failure is suppressed', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
-    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    const human = await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     assert.equal(human.outcome, 'buffered', 'the old needs-human night exception is gone')
     const failed = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
-    assert.equal(failed.outcome, 'buffered')
+    assert.equal(failed.outcome, 'suppressed', 'orchestrator failures are no longer sent or buffered')
     const completed = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
     assert.equal(completed.outcome, 'buffered')
     assert.equal(h.sent.length, 0, 'no notification kind goes out at night')
 
     const pending = await h.pending()
-    assert.equal(pending.length, 3)
+    assert.equal(pending.length, 2)
     for (const entry of pending) {
       assert.equal(entry.reason, 'quiet-hours')
       assert.equal(entry.dueAt, new Date(AT_0800).toISOString())
@@ -410,30 +433,29 @@ test('at night nothing is delivered; every kind waits for the morning digest', a
     assert.deepEqual(pending.map(entry => entry.eventKind).sort(), [
       'run.completed',
       'run.needs-human',
-      'run.orchestrator-failed',
     ])
   } finally {
     await h.close()
   }
 })
 
-test('at 08:00 exactly one digest goes out, grouped by requirement with every event in plain language', async () => {
+test('at 08:00 exactly one digest goes out, naming each written decision under its requirement in plain language', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
       await h.subscribe(CHAT, feature)
     }
     const events: NotifyEvent[] = [
-      needsHumanEvent(h.workspace, 'feature-a', 'a1', 'needs-human:a1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a2', 'needs-human:a2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a3', 'needs-human:a3@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-a', 'a4', 'needs-human:a4@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-b', 'b1', 'needs-human:b1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-b', 'b2', 'needs-human:b2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-c', 'c1', 'needs-human:c1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd1', 'needs-human:d1@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd2', 'needs-human:d2@blocked#1'),
-      needsHumanEvent(h.workspace, 'feature-d', 'd3', 'needs-human:d3@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-a', 'a1', 'needs-human:a1@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-a', 'a2', 'needs-human:a2@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-a', 'a3', 'needs-human:a3@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-a', 'a4', 'needs-human:a4@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-b', 'b1', 'needs-human:b1@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-b', 'b2', 'needs-human:b2@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-c', 'c1', 'needs-human:c1@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-d', 'd1', 'needs-human:d1@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-d', 'd2', 'needs-human:d2@blocked#1'),
+      writtenDecisionEvent(h.workspace, 'feature-d', 'd3', 'needs-human:d3@blocked#1'),
     ]
     for (const event of events) await h.policy.submit(event)
     assert.equal(h.sent.length, 0, 'ten night events produce no message')
@@ -452,24 +474,32 @@ test('at 08:00 exactly one digest goes out, grouped by requirement with every ev
     assert.doesNotMatch(text, /\[Superagent|folded|more event\(s\)|feature feature-|has 10 event/u,
       'the digest no longer explains folding, caps or internal counts')
     assert.equal(bulletLines(text), 10, 'all ten events are listed as plain items, none capped or folded')
-    for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
-      assert.match(text, new RegExp(`^### Some items need your attention · requirement \`${feature}\`$`, 'mu'),
-        `${feature} is grouped under a readable requirement heading`)
+    const headings: Array<[string, string]> = [
+      ['a1', 'feature-a'], ['b1', 'feature-b'], ['c1', 'feature-c'], ['d1', 'feature-d'],
+    ]
+    for (const [id, feature] of headings) {
+      assert.match(text, new RegExp(`^### ${id} decision · requirement \`${feature}\`$`, 'mu'),
+        `${feature} opens under a readable requirement heading`)
+    }
+    for (const [id, feature] of [
+      ['a1', 'feature-a'], ['a2', 'feature-a'], ['a3', 'feature-a'], ['a4', 'feature-a'],
+      ['b1', 'feature-b'], ['b2', 'feature-b'], ['c1', 'feature-c'],
+      ['d1', 'feature-d'], ['d2', 'feature-d'], ['d3', 'feature-d'],
+    ] as Array<[string, string]>) {
+      assert.ok(text.includes(`- **${id} decision**`), `${id} stays listed under ${feature}`)
+      assert.ok(text.includes(`What should happen about ${id}?`), `${id} keeps its written decision line`)
     }
     assert.equal(featureBulletLines(text, 'feature-a'), 4, 'feature-a keeps all four events')
     assert.equal(featureBulletLines(text, 'feature-b'), 2, 'feature-b keeps both events')
     assert.equal(featureBulletLines(text, 'feature-c'), 1, 'feature-c keeps its single event')
     assert.equal(featureBulletLines(text, 'feature-d'), 3, 'feature-d keeps all three events')
-    for (const id of ['a1', 'a2', 'a3', 'a4', 'b1', 'b2', 'c1', 'd1', 'd2', 'd3']) {
-      assert.ok(text.includes('`' + id + '`'), `${id} is named once in the digest`)
-    }
     assert.doesNotMatch(text, /Nothing is needed from you right now|目前不需要你操作/u,
       'a digest with items needing a decision never claims no action is needed')
 
     assert.equal((await h.pending()).length, 0)
     const state = await h.store.read()
-    assert.equal(Object.keys(state.lastSent).length, 4,
-      'one run.needs-human dedupe slot per feature is recorded')
+    assert.equal(Object.keys(state.lastSent).length, 10,
+      'one run.needs-human dedupe slot per written decision request is recorded')
   } finally {
     await h.close()
   }
@@ -481,9 +511,9 @@ test('cross-midnight submissions at 02:00 and 05:00 share the 08:00 digest, whil
     await h.subscribe(CHAT, 'night-early')
     await h.subscribe(CHAT, 'night-late')
     await h.subscribe(CHAT, 'morning')
-    await h.policy.submit(needsHumanEvent(h.workspace, 'night-early', 'e1', 'needs-human:e1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'night-early', 'e1', 'needs-human:e1@blocked#1'))
     h.setNow(AT_0500)
-    await h.policy.submit(needsHumanEvent(h.workspace, 'night-late', 'l1', 'needs-human:l1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'night-late', 'l1', 'needs-human:l1@blocked#1'))
     let pending = await h.pending()
     assert.equal(pending.length, 2)
     assert.deepEqual(pending.map(entry => entry.reason), ['quiet-hours', 'quiet-hours'])
@@ -491,7 +521,7 @@ test('cross-midnight submissions at 02:00 and 05:00 share the 08:00 digest, whil
       [new Date(AT_0800).toISOString(), new Date(AT_0800).toISOString()])
 
     h.setNow(AT_0900)
-    await h.policy.submit(needsHumanEvent(h.workspace, 'morning', 'm1', 'needs-human:m1@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, 'morning', 'm1', 'needs-human:m1@blocked#1'))
     pending = await h.pending()
     const morning = pending.find(entry => entry.feature === 'morning')
     assert.equal(morning, undefined, '09:00 is not quiet; a needs-human event is immediate again')
@@ -528,59 +558,56 @@ test('the boundaries: 22:00 is quiet and 08:00 is not', async () => {
   }
 })
 
-test('allow: [] suppresses every kind at night and still emits one digest in the morning', async () => {
+test('allow: [] holds both active kinds at night and still emits one digest plus the delivery in the morning', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    const retired = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    assert.equal(retired.outcome, 'suppressed')
     assert.equal(h.sent.length, 0, 'an empty allow list lets nothing through')
-    assert.equal((await h.pending()).length, 3)
+    assert.equal((await h.pending()).length, 2)
 
     const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.digests.length, 1, 'the two non-delivery events are one digest')
+    assert.equal(digest.digests.length, 1, 'the written decision is the one non-delivery event in the digest')
     assert.equal(digest.sent.length, 1, 'the delivery result is its own three-line message')
     assert.equal(h.sent.length, 2)
     const digestMessage = h.sent.find(message => /^## Progress summary$/mu.test(message.text))
     assert.ok(digestMessage, 'the morning digest is a human-readable summary')
     assert.match(digestMessage.text, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.match(digestMessage.text, /Some items need your attention/u, 'the needs-human item is listed in plain language')
-    assert.match(digestMessage.text, /`01-first` · 01-first title — blocked: waiting for a human/u,
-      'the ticket line stays readable instead of using an internal kind label')
-    assert.match(digestMessage.text, /The automated work did not complete/u,
-      'the orchestrator failure is listed by its human title')
-    assert.match(digestMessage.text, /The assistant hit a model error and could not continue\./u)
-    assert.doesNotMatch(digestMessage.text, /\[Superagent|folded|feature feature-|`model-error`/u,
-      'no old machine prefix, folding wording or raw failure token appears')
+    assert.match(digestMessage.text, /^### 01-first decision · requirement `demo`$/mu, 'the written decision is listed in plain language')
+    assert.match(digestMessage.text, /01-first decision/u, 'the written title names the request')
+    assert.match(digestMessage.text, /What should happen about 01-first\?/u, 'the written lines travel into the digest')
+    assert.doesNotMatch(digestMessage.text, /\[Superagent|folded|feature feature-|`model-error`|The automated work did not complete/u,
+      'no old machine prefix, folding wording, raw failure token or retired failure alert appears')
     assert.ok(h.sent.some(message => /^## demo delivery$/mu.test(message.text)))
     const state = await h.store.read()
-    assert.equal(Object.keys(state.lastSent).length, 3, 'all three suppressed kinds are still recorded')
+    assert.equal(Object.keys(state.lastSent).length, 2, 'the two active kinds are recorded')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
   }
 })
 
-test('the retired failed allow spelling lets nothing through', async () => {
+test('the retired failed allow spelling lets nothing extra through', async () => {
   const h = await harness({
     clock: AT_2330,
     config: { quietHours: { allow: ['needs-human', 'failed'] } },
   })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
     await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
-    assert.equal(h.sent.length, 1, 'only needs-human is allowed now; failed names no event any more')
+    assert.equal(h.sent.length, 1, 'only the active written needs-human is allowed now; failed names no event any more')
     const pending = await h.pending()
-    assert.equal(pending.length, 2)
+    assert.equal(pending.length, 1)
     assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.deepEqual(pending.map(entry => entry.eventKind).sort(),
-      ['run.completed', 'run.orchestrator-failed'])
+    assert.deepEqual(pending.map(entry => entry.eventKind), ['run.completed'])
 
     await h.policy.tick({ now: AT_0800 })
-    assert.equal(h.sent.length, 3, 'the digest plus the delivery result leave in the morning')
+    assert.equal(h.sent.length, 2, 'the delivery result leaves in the morning and no retired failure joins it')
   } finally {
     await h.close()
   }
@@ -626,7 +653,7 @@ test('a perChat allow override lets needs-human through for that chat only', asy
   try {
     await h.subscribe(CHAT)
     await h.subscribe(OTHER)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
     assert.equal(h.sent.length, 1)
     assert.equal(h.sent[0].chatId, CHAT.chatId, 'only the chat that explicitly allows needs-human is sent')
     const pending = await h.pending()
@@ -646,11 +673,12 @@ test('enabled: false uses the daytime rules and creates no quiet-hours pending',
   const h = await harness({ clock: AT_2330, config: { quietHours: { enabled: false } } })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
-    await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    await h.policy.submit(writtenDecisionEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@needs-decision#1'))
+    const retired = await h.policy.submit(orchestratorFailedEvent(h.workspace, FEATURE, 'orchestrator-failed:model-error:2026-12-21T15:30:00.000Z'))
+    assert.equal(retired.outcome, 'suppressed')
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
     await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['01-first']))
-    assert.equal(h.sent.length, 4, 'the daytime rules apply: every immediate kind goes out')
+    assert.equal(h.sent.length, 3, 'the daytime rules apply: both active immediate kinds go out and the retired kind does not')
     const pending = await h.pending()
     assert.equal(pending.length, 0, 'no quiet-hours entry is created while the window is off')
     assert.ok(pending.every(entry => entry.reason !== 'quiet-hours'))
@@ -717,8 +745,8 @@ test('a daytime window that comes due after 22:00 is deferred to the morning dig
     assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
     assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
       'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[0].text, /overall review findings \(cycle 3\)/u)
-    assert.match(h.sent[0].text, /`02-draft` · Draft follow-up/u)
+    assert.match(h.sent[0].text, /Deferred decision review-findings-3/u)
+    assert.match(h.sent[0].text, /Should this written decision wait for a later window\?/u)
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
@@ -1302,47 +1330,43 @@ test('lifecycle and run.lifecycle are accepted allow spellings and resolve to th
   assert.deepEqual(normalizeQuietHoursAllow(['bogus']), [])
 })
 
-test('the default allow list keeps run.lifecycle interrupts inside quiet hours until the morning digest', async () => {
+test('retired run.lifecycle phases are suppressed at night even with the default allow list', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
-    const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
-    assert.equal(stopped.outcome, 'buffered')
-    const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
-    assert.equal(needsDecision.outcome, 'buffered')
-    assert.equal(h.sent.length, 0, 'no lifecycle interrupt bypasses the default empty allow list')
-
-    const pending = await h.pending()
-    assert.equal(pending.length, 2)
-    assert.ok(pending.every(entry => entry.reason === 'quiet-hours'))
-    assert.ok(pending.every(entry => entry.dueAt === new Date(AT_0800).toISOString()))
+    for (const phase of ['stopped', 'needs-decision', 'started', 'completed'] as const) {
+      const result = await h.policy.submit(runLifecycleEvent(h.workspace, phase))
+      assert.equal(result.outcome, 'suppressed', phase)
+    }
+    assert.equal(h.sent.length, 0, 'no lifecycle notice is sent or buffered')
+    assert.deepEqual(await h.pending(), [], 'nothing waits for the morning digest')
   } finally {
     await h.close()
   }
 })
 
-test('an explicit lifecycle allow delivers interrupts immediately at night while progress still waits', async () => {
+test('an explicit lifecycle allow no longer delivers or buffers retired lifecycle phases', async () => {
   const allowLists: Array<Array<'lifecycle' | 'run.lifecycle'>> = [['lifecycle'], ['run.lifecycle']]
   for (const allow of allowLists) {
     const h = await harness({ clock: AT_2330, config: { quietHours: { allow } } })
     try {
       await h.subscribe(CHAT)
-      const stopped = await h.policy.submit(runLifecycleEvent(h.workspace, 'stopped'))
-      assert.equal(stopped.outcome, 'sent', allow.join(','))
-      const needsDecision = await h.policy.submit(runLifecycleEvent(h.workspace, 'needs-decision'))
-      assert.equal(needsDecision.outcome, 'sent', allow.join(','))
-      assert.equal(h.sent.length, 2)
+      for (const phase of ['stopped', 'needs-decision', 'started', 'completed'] as const) {
+        const result = await h.policy.submit(runLifecycleEvent(h.workspace, phase))
+        assert.equal(result.outcome, 'suppressed', `${allow.join(',')} / ${phase}`)
+      }
+      assert.equal(h.sent.length, 0, 'no lifecycle notice is delivered at night')
+      assert.deepEqual(await h.pending(), [], 'no lifecycle notice waits for the digest')
 
-      const started = await h.policy.submit(runLifecycleEvent(h.workspace, 'started'))
-      assert.equal(started.outcome, 'buffered', 'progress stays quiet even when lifecycle is allowed')
-      assert.equal(h.sent.length, 2, 'no progress notice is delivered at night')
+      // The old lifecycle allow does not unlock the active written decision
+      // either: needs-human keeps its own allow spelling.
+      const decision = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-aaa', 1, 'Choose the write scope'))
+      assert.equal(decision.outcome, 'buffered')
       const pending = await h.pending()
       assert.equal(pending.length, 1)
       assert.equal(pending[0].reason, 'quiet-hours')
-      assert.equal(pending[0].eventKind, 'run.lifecycle')
-      assert.ok(pending[0].event?.lifecycle?.phase === 'started')
-      assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString(),
-        'progress waits for the digest time, not the ten-minute window')
+      assert.equal(pending[0].eventKind, 'run.needs-human')
+      assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
     } finally {
       await h.close()
     }

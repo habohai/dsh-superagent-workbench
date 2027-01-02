@@ -1,51 +1,53 @@
 /**
  * The notification policy between event detection and sending.
  *
- * Ticket 02 detects five event kinds and can send one event per message.
- * Sending every detected event would be noise, so this layer owns the two
- * anti-noise rules from the spec:
+ * Only two active sources reach this layer (notification-experience/01):
+ * written decision requests (`run.needs-human` carrying a written title and
+ * four lines) and delivery completions (`run.completed` with written delivery
+ * notes). Everything else — every `run.lifecycle` phase including findings,
+ * `run.orchestrator-failed` and ticket-shaped legacy `run.needs-human`
+ * snapshots — is refused before scheduling: no send, no pending entry and no
+ * dedupe record. Historical rendering and card callbacks remain in the sender
+ * for messages already delivered to a chat.
  *
- * 1. **Coalescing window** — deferred human-waiting events for one feature enter
+ * Sending every detected event would still be noise, so this layer owns the
+ * anti-noise rules:
+ *
+ * 1. **Coalescing window** — a deferred written decision request enters
  *    `pending` with `dueAt = now + windowMs` (ten minutes by default). When the
  *    window expires, or the buffer reaches its safety cap, the events are
- *    rendered as one message that still names every event. `run.needs-human`,
- *    `run.orchestrator-failed` and `run.completed` bypass the window and are
- *    sent immediately: a person is waiting on the first two, and a delivery
- *    result is always one three-line message of its own
- *    (human-friendly-notifications/04). A `run.lifecycle` interrupt
- *    (`stopped` / `needs-decision`) also bypasses the window; its pure-progress
- *    phases (`started` / `completed`) stay on the coalescing-window /
- *    quiet-hours pending path (feishu-human-loop/01). A `run.needs-human`
- *    event marked
- *    `deferred` would still take the coalescing-window / quiet-hours pending
- *    path; no observation sets that flag since human-friendly-notifications/01
- *    retired the deferred triggers (drafts and overall-review findings).
- *
- *    A delivery entry is never folded into a grouped message: at the morning
- *    digest it leaves as its own three-line message, while the other kinds keep
- *    the one-digest shape.
+ *    rendered as one message that still names every request. An ordinary
+ *    written decision bypasses the window and is sent immediately because a
+ *    person is waiting, and a delivery result is always one three-line message
+ *    of its own (human-friendly-notifications/04). A delivery entry is never
+ *    folded into a grouped message: at the morning digest it leaves as its own
+ *    message, while written decisions keep the one-digest shape.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
  *    events are marked `rate-limit`, held until the next window, and rendered
- *    as one digest ("另有 N 条事件被折叠").
+ *    as one digest.
+ * 3. **Quiet hours** — every active kind, including a written decision and a
+ *    delivery result, waits for `digestAt` unless a chat's `allow` list
+ *    explicitly names its kind. Retired kinds cannot be let through by an old
+ *    allow spelling.
+ *
+ * Upgrade cleanup: `pending` snapshots written by older Hosts are pruned as
+ * soon as the policy reads the state (`submit`, `tick`, `flush` and
+ * `retractDeferred`). Only snapshots that still reconstruct an active written
+ * decision or delivery completion are retained; retired or malformed snapshots
+ * are removed without sending, folding into a digest or rescheduling.
  *
  * Both rules are driven by the existing Host tick: this module exposes
  * `tick(now?)` and never starts a timer. `src/index.ts` hands that tick to the
  * Portfolio scheduler's already-running interval, so `dueAt` and token refill
- * are evaluated on the Host's existing cadence. Quiet hours (ticket 05) add a
- * third reason to the same `pending` buffer: every kind, including a night
- * decision and a delivery result, waits for `digestAt` unless a chat's `allow`
- * list explicitly names its kind.
+ * are evaluated on the Host's existing cadence.
  *
  * Delivery still goes through the ticket-02 sender. `sendMany` checks every
  * contained state version and records every version after one successful
  * transport call, so coalescing never weakens "same state is not re-sent".
- * Rendering is unchanged here: when a grouped message contains a
- * `run.needs-human` event its template is Feishu Markdown with event-specific
- * reply options (see `notification-render.ts`); the policy only owns timing.
+ * The policy only owns eligibility and timing.
  */
-
 import {
   DEFAULT_NOTIFY_BUCKET_CAPACITY,
   DEFAULT_NOTIFY_BUCKET_REFILL_MS,
@@ -75,6 +77,7 @@ import type {
   PendingNotification,
   PendingNotificationReason,
 } from './notification-store.js'
+import { writtenHumanRequest } from './notification-events.js'
 import type { NotifyEvent } from './notification-events.js'
 import type { NotifyOperations } from './notify-operations.js'
 import { eventKey, subscribedTargets } from './notification-send.js'
@@ -229,17 +232,64 @@ export interface NotificationPolicyDeps {
 /**
  * Event kinds that skip the coalescing window.
  *
- * `run.needs-human` / `run.orchestrator-failed` are sent immediately because a
- * person is waiting; `run.completed` because a delivery result is always one
- * three-line message of its own and must never be merged into a summary
- * (human-friendly-notifications/04). `run.lifecycle` is handled by phase
- * below: only its interrupt phases skip the window.
+ * Only two kinds are active any more (notification-experience/01):
+ * `run.needs-human` is sent immediately because a person is waiting on a
+ * written decision, and `run.completed` because a delivery result is always
+ * one message of its own and must never be merged into a summary
+ * (human-friendly-notifications/04). The retired `run.lifecycle` and
+ * `run.orchestrator-failed` kinds are refused before any scheduling happens.
  */
 const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
   'run.needs-human',
-  'run.orchestrator-failed',
   'run.completed',
 ]
+
+/**
+ * Whether one event is still an active notification source.
+ *
+ * Active sources are exactly two (notification-experience/01):
+ *
+ * - `run.needs-human` produced by a written decision request: the event
+ *   carries the written title + four lines as `humanDecision` or
+ *   `majorRepair`. A legacy ticket-shaped needs-human snapshot has neither and
+ *   is not a written decision.
+ * - `run.completed`, the delivery result.
+ *
+ * `run.lifecycle` (every phase, including findings), `run.orchestrator-failed`
+ * and legacy ticket-shaped `run.needs-human` events are retired: detection no
+ * longer produces them, and the policy neither sends a late submission nor a
+ * queued snapshot of one. Their historical rendering and card callbacks stay
+ * available for messages already delivered to a chat.
+ * @param event - one detected or stored notification event.
+ * @returns true only for a written decision request or a delivery completion.
+ */
+export function isActiveNotificationEvent(event: NotifyEvent): boolean {
+  if (event.kind === 'run.completed') return true
+  if (event.kind !== 'run.needs-human') return false
+  const written = writtenHumanRequest(event)
+  if (written === undefined) return false
+  return hasWrittenText(written)
+}
+
+/** Whether all five written values of a decision request are readable text. */
+function hasWrittenText(request: {
+  title?: unknown
+  decide?: unknown
+  whyNow?: unknown
+  recommendation?: unknown
+  howToReply?: unknown
+}): boolean {
+  return [request.title, request.decide, request.whyNow, request.recommendation, request.howToReply]
+    .every(value => typeof value === 'string' && value.trim() !== '')
+}
+
+/** Readable reason a retired or legacy event is not sent any more. */
+function retiredEventReason(event: NotifyEvent): string {
+  if (event.kind === 'run.needs-human') {
+    return 'a ticket-shaped needs-human snapshot is no longer an active notification source'
+  }
+  return `${event.kind} notifications are no longer produced or sent`
+}
 
 /**
  * Whether a `run.lifecycle` phase is pure progress.
@@ -410,6 +460,28 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   }
 
   /**
+   * Drop every pending snapshot that is no longer an active notification.
+   *
+   * Upgrade cleanup (notification-experience/01): older Hosts could leave
+   * `run.lifecycle`, findings, `run.orchestrator-failed` or ticket-shaped
+   * `run.needs-human` snapshots in `notifications.json`. They are removed
+   * without sending, folding into a digest or rescheduling; queued written
+   * decision requests and delivery completions stay untouched. Missing a
+   * snapshot for a kind that cannot be sent is the same as dropping it, so an
+   * absent event payload is retired too. Returns how many entries were
+   * removed; nothing is written when the queue is already clean.
+   */
+  async function pruneRetiredPending(): Promise<number> {
+    const state = await deps.store.read()
+    if (state.pending.every(isRetainedPendingEntry)) return 0
+    return await deps.store.run((fresh) => {
+      const before = fresh.pending.length
+      fresh.pending = fresh.pending.filter(isRetainedPendingEntry)
+      return before - fresh.pending.length
+    })
+  }
+
+  /**
    * Submit one event, splitting its target chats by their effective quiet
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
@@ -423,6 +495,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     quietHours: NotificationQuietHoursConfig,
   ): Promise<NotificationPolicySubmitResult> {
     assertEvent(event)
+    if (!isActiveNotificationEvent(event)) {
+      return suppressedResult(event, retiredEventReason(event))
+    }
     const { subscribed, needed } = await neededTargets(event)
     if (subscribed.length === 0) {
       return suppressedResult(event, 'no conversation subscribed to this feature')
@@ -639,6 +714,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   ): Promise<{ sent: NotificationBatchSendResult[]; digests: NotificationBatchSendResult[] }> {
     const state = await deps.store.read()
     const due = state.pending.filter((entry) => {
+      // Retired snapshots are never sent or folded, even if an early window
+      // flush runs before the next tick has pruned the buffer.
+      if (!isRetainedPendingEntry(entry)) return false
       // Quiet entries are due only by their own digest time; an early window
       // flush must never pull a night event into a daytime message.
       if (entry.reason !== 'rate-limit'
@@ -816,7 +894,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     await deps.store.run((fresh) => {
       for (const [chatId, bucket] of buckets) fresh.bucket[chatId] = bucket
       fresh.pending = fresh.pending
-        .filter(entry => !removals.has(pendingKey(entry)))
+        .filter(entry => !removals.has(pendingKey(entry)) && isRetainedPendingEntry(entry))
         .map((entry) => {
           const reschedule = reschedules.get(pendingKey(entry))
           if (reschedule === undefined) return entry
@@ -835,6 +913,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     return exclusive(async () => {
       const nowMs = now()
       try {
+        // A submission is also a chance to clear old snapshots before an
+        // early window flush could look at them.
+        await pruneRetiredPending()
         const quietHours = await currentQuietHours()
         return await submitOne(event, nowMs, quietHours)
       } catch (error) {
@@ -856,6 +937,10 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
         const before = state.pending.length
         state.pending = state.pending.filter((entry) => {
           if (entry.workspace !== input.workspace || entry.feature !== input.feature) return true
+          // Retired kinds (run.lifecycle / findings / run.orchestrator-failed)
+          // and legacy ticket-shaped needs-human snapshots are dropped here
+          // too, whatever the keep sets say.
+          if (!isRetainedPendingEntry(entry)) return false
           if (entry.eventKind === 'run.needs-human'
             && entry.event?.deferred === true
             && !keep.has(entry.stateVersion)) return false
@@ -871,6 +956,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     const nowMs = input.now ?? now()
     return exclusive(async () => {
       try {
+        // Upgrade cleanup happens before anything can be sent: old-type
+        // snapshots leave the queue silently and are never folded or retried.
+        await pruneRetiredPending()
         // Read the saved setting before deciding anything, so the tick's
         // quiet-hours split and any digest it sends use the latest values.
         const quietHours = await currentQuietHours()
@@ -1047,6 +1135,16 @@ function isFindingsLifecycleEntry(entry: PendingNotification): boolean {
   if (entry.eventKind !== 'run.lifecycle') return false
   return entry.event?.lifecycle?.phase === 'findings'
     || entry.stateVersion.startsWith('run-lifecycle:review:findings')
+}
+
+/**
+ * Whether one stored pending snapshot is still a notification the policy may
+ * send. Only a complete captured event of an active source qualifies; an old
+ * or incomplete retired snapshot is dropped by upgrade cleanup.
+ */
+function isRetainedPendingEntry(entry: PendingNotification): boolean {
+  const event = eventOf(entry)
+  return event !== undefined && isActiveNotificationEvent(event)
 }
 
 /** The captured event of one pending entry, when it is complete enough to render. */
