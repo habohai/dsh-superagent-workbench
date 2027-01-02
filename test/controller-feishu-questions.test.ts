@@ -7,6 +7,7 @@ import {
   CONTROLLER_FEISHU_QUESTION_SUBMIT_NAME_PREFIX,
   composeCardCallbackHandlers,
   controllerFeishuQuestionActionId,
+  controllerFeishuQuestionFallbackText,
   controllerFeishuQuestionFormFieldName,
   controllerFeishuQuestionIdempotencyKey,
   controllerFeishuQuestionIntentRole,
@@ -140,16 +141,43 @@ interface CardButton {
   value: { kind: string; actionId: string; questionId: string; label: string }
 }
 
-/** Every option button of a rendered Card 2.0 card, in body element order. */
+/**
+ * Every option button of a rendered Card 2.0 card, in body element order.
+ * Single-select option buttons live inside the one responsive `flow`
+ * `column_set`, so the helper flattens those columns.
+ */
 function cardButtons(card: Record<string, unknown>): CardButton[] {
   const body = card.body as { elements?: Record<string, unknown>[] } | undefined
   const elements = (body?.elements ?? []) as Record<string, unknown>[]
   return elements
-    .filter(element => element.tag === 'button')
+    .flatMap(element => {
+      if (element.tag === 'button') return [element]
+      if (element.tag !== 'column_set') return []
+      return ((element.columns ?? []) as { elements?: Record<string, unknown>[] }[])
+        .flatMap(column => column.elements ?? [])
+        .filter(child => child.tag === 'button')
+    })
     .map(element => {
       const button = element as unknown as Omit<CardButton, 'value'>
       return { ...button, value: button.behaviors[0]!.value }
     })
+}
+
+/** The Card 2.0 body elements of one rendered card. */
+function bodyElements(card: Record<string, unknown>): Record<string, unknown>[] {
+  const body = card.body as { elements?: Record<string, unknown>[] } | undefined
+  return body?.elements ?? []
+}
+
+/** The one responsive flow option row of a card (active or settled). */
+function optionFlowRow(card: Record<string, unknown>): {
+  tag: string
+  flex_mode: string
+  columns: { tag: string; width: string; elements: Record<string, unknown>[] }[]
+} {
+  const rows = bodyElements(card).filter(element => element.tag === 'column_set')
+  assert.equal(rows.length, 1, 'exactly one responsive option row')
+  return rows[0] as never
 }
 
 function clickEvent(button: { value: unknown }, overrides: Record<string, unknown> = {}) {
@@ -245,7 +273,7 @@ test('the support check accepts the full question shapes and rejects malformed o
   )
 })
 
-test('a rendered question card encodes one button per option with the raw label and one actionId', () => {
+test('a rendered question card is the unified decision card: question title, two-sentence body and one responsive option row', () => {
   const actionId = controllerFeishuQuestionActionId()
   assert.match(actionId, /^cq_[0-9a-f]{32}$/u)
   const rendered = renderControllerFeishuQuestionCard({
@@ -268,16 +296,25 @@ test('a rendered question card encodes one button per option with the raw label 
   assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
   const body = card.body as { elements: Record<string, unknown>[] }
   const elements = body.elements
-  assert.equal((card.header as { title: { content: string } }).title.content, 'Release channel')
-  assert.equal(elements.some(element => element.tag === 'markdown' && element.content === 'Which release channel?'), true)
-  assert.equal(elements.some(element => element.tag === 'markdown' && element.content === 'The current env supports both.'), true)
+  assert.equal((card.header as { title: { content: string } }).title.content, 'Which release channel?',
+    'the visible title is the question itself, not the old header title')
+  const texts = elements.filter(element => element.tag === 'markdown').map(element => String(element.content))
+  assert.equal(texts.includes('Which release channel?'), false, 'the question is not repeated in the body')
+  assert.equal(texts[0], 'You need to decide about “Release channel”. The current env supports both.',
+    'first sentence names the human header context, second is the question detail')
+  assert.equal((texts[0]!.match(/[.!?。！？]/gu) ?? []).length, 2, 'at most two sentences of main text')
+  assert.equal(texts.includes('**Stable** — Already shipped.'), true, 'real option descriptions stay supporting copy')
   const buttons = cardButtons(card)
   assert.deepEqual(buttons.map(button => button.text.content), ['Stable', 'Canary'])
-  // intro / question / detail / descriptions first, then one button per option
-  // in option order, then the hint last.
-  assert.deepEqual(elements.map(element => element.tag), [
-    'markdown', 'markdown', 'markdown', 'button', 'button', 'markdown',
-  ])
+  // main body / option descriptions / one responsive flow row / hint last.
+  assert.deepEqual(elements.map(element => element.tag), ['markdown', 'markdown', 'column_set', 'markdown'])
+  const row = elements[2] as {
+    flex_mode: string
+    columns: { width: string; elements: Record<string, unknown>[] }[]
+  }
+  assert.equal(row.flex_mode, 'flow', 'the option row flows and wraps at the available width')
+  assert.deepEqual(row.columns.map(column => column.width), ['auto', 'auto'])
+  assert.equal(row.columns.every(column => column.elements.length === 1), true, 'one direct button per column')
   assert.equal(
     (elements.at(-1) as { content: string }).content,
     'Click one option to answer. This card accepts a single answer.',
@@ -287,16 +324,237 @@ test('a rendered question card encodes one button per option with the raw label 
     assert.equal(button.value.actionId, actionId)
     assert.equal(button.value.questionId, 'q-choice')
     assert.equal(button.value.label, button.text.content)
-    assert.equal(button.width, 'fill', 'each option button fills the single column')
+    assert.equal(button.width, 'default', 'natural button width so the flow row can wrap')
+    assert.equal(button.type, 'default', 'no source-specific primary or danger button')
     assert.equal(button.behaviors[0]!.type, 'callback')
     assert.deepEqual(button.behaviors[0]!.value, button.value)
   }
-  for (const raw of elements.filter(element => element.tag === 'button')) {
-    assert.equal('value' in raw, false, 'Card 2.0 carries the callback value in behaviors, not the top level')
-    assert.equal('actions' in raw, false, 'Card 2.0 buttons are body elements, not Card 1.0 action rows')
-  }
   assert.deepEqual(rendered.buttons.map(button => button.label), ['Stable', 'Canary'])
+  assert.deepEqual(rendered.buttons.map(button => button.role), ['option', 'option'])
   assert.equal(JSON.stringify(card).includes('superagent-needs-human'), false)
+})
+test('internal decision markers are removed from every visible surface and the notification text while routing still recognizes the raw header', () => {
+  const marked = question({
+    header: '[DL-DECISION] 登录改造',
+    question: '[DL-DECISION] 要定稿吗？',
+    detail: '【定稿确认】定稿后才会开始执行。',
+    options: [{ label: '定稿（推荐）', description: '定稿后进入待办。' }, { label: '先放着' }],
+  })
+  assert.equal(isDomainLeadDecisionQuestion(marked as never), true, 'routing still reads the raw marked header')
+  for (const [header, name] of [
+    ['[dl-decision] 登录改造', '登录改造'],
+    ['【需要用户拍板】登录改造', '登录改造'],
+    ['[需要你拍板] 登录改造', '登录改造'],
+    ['【定稿确认】登录改造', '登录改造'],
+    ['[Decision needed] Login revamp', 'Login revamp'],
+  ]) {
+    assert.equal(isDomainLeadDecisionQuestion(question({ header }) as never), true, header)
+    const card = renderControllerFeishuQuestionCard({
+      question: question({
+        header,
+        question: '要定稿吗？',
+        detail: '定稿后才会开始执行。',
+        options: [{ label: '定稿（推荐）' }, { label: '先放着' }],
+      }) as never,
+      actionId: 'cq_marker_variant',
+      language: 'zh',
+      source: 'domain-lead',
+    }).card
+    assert.equal((card.header as { title: { content: string } }).title.content, '要定稿吗？', header)
+    assert.equal(markdownTexts(card)[1], `「${name}」需要你决定。定稿后才会开始执行。`, header)
+    assert.equal(/\[DL-DECISION\]|【需要用户拍板】|\[需要你拍板\]|【定稿确认】|\[Decision needed\]/iu.test(JSON.stringify(card)), false, header)
+  }
+
+  const rendered = renderControllerFeishuQuestionCard({
+    question: marked as never,
+    actionId: 'cq_marker',
+    language: 'zh',
+    source: 'domain-lead',
+  })
+  const card = rendered.card
+  assert.equal((card.header as { title: { content: string } }).title.content, '要定稿吗？',
+    'the title is the question without the internal marker')
+  assert.equal(markdownTexts(card)[0], '**来自：领域主责（DL）**')
+  assert.equal(markdownTexts(card)[1], '「登录改造」需要你决定。定稿后才会开始执行。',
+    'markers are gone from the human name and the detail-derived body too')
+  assert.equal(markdownTexts(card).some(text => text.includes('定稿确认')), false)
+  assert.deepEqual(rendered.buttons.map(button => button.text), ['定稿（推荐）', '先放着'],
+    'the recommendation is conveyed by the real option label itself')
+  assert.deepEqual(rendered.buttons.map(button => button.value.label), ['定稿（推荐）', '先放着'],
+    'the callback keeps the raw option labels')
+  const visible = JSON.stringify(card)
+  assert.equal(/\[DL-DECISION\]|【定稿确认】|【需要用户拍板】/iu.test(visible), false,
+    'no internal marker appears in title, body, options, buttons or descriptions')
+  assert.equal(cardButtons(card).every(button => button.type === 'default' && button.width === 'default'), true,
+    'real options only: no source-specific full-width or danger button')
+  assert.equal(rendered.buttons.every(button => button.role === 'option'), true,
+  'real options only: no generic extra button and no source-specific full-width or danger button')
+  for (const genericLabel of ['看详情', '我有其他想法', '按建议办']) {
+    assert.equal(visible.includes(genericLabel), false, `no generic button ${genericLabel}`)
+  }
+  assert.equal(visible.includes('superagent-needs-human'), false)
+
+  const fallback = domainLeadFeishuQuestionFallbackText(marked as never, 'zh')
+  assert.equal(fallback, '领域主责（DL）有一个决定需要你拍板。\n要定稿吗？')
+  assert.equal(/DL-DECISION|定稿确认/u.test(fallback), false)
+  const controllerFallback = controllerFeishuQuestionFallbackText(marked as never, 'zh')
+  assert.equal(/DL-DECISION|定稿确认/u.test(controllerFallback), false)
+  assert.match(controllerFallback, /要定稿吗？$/u)
+})
+
+test('the main body has at most two sentences: a usable human name first, the question detail as reason second, and never a slug, ticket id or log', () => {
+  const render = (overrides: Partial<Question>, language: 'en' | 'zh' = 'en') => renderControllerFeishuQuestionCard({
+    question: question(overrides) as never,
+    actionId: 'cq_body',
+    language,
+  })
+  const mainTexts = (overrides: Partial<Question>, language: 'en' | 'zh' = 'en') => markdownTexts(render(overrides, language).card)
+
+  // Usable human header + short detail: exactly two sentences.
+  assert.deepEqual(mainTexts({
+    header: 'Release channel', question: 'Which release channel should I use?', detail: 'The current env supports both.',
+  }), ['You need to decide about “Release channel”. The current env supports both.',
+    'Click one option to answer. This card accepts a single answer.'])
+  // A usable name without detail stays one shorter sentence.
+  assert.equal(mainTexts({ header: '[DL-DECISION] Login revamp', question: 'Finalise the plan?', detail: undefined })[0],
+    'You need to decide about “Login revamp”.')
+  // Short detail without a usable name stays one shorter sentence: no invented name.
+  assert.equal(mainTexts({ header: undefined, question: 'Which release channel?', detail: 'The current env supports both.' })[0],
+    'The current env supports both.')
+  assert.deepEqual(mainTexts({ header: undefined, question: 'Which release channel?', detail: undefined }),
+    ['Click one option to answer. This card accepts a single answer.'], 'no usable name or detail: no main text at all')
+  // The detail alone is used verbatim when it is already one short sentence.
+  assert.equal(mainTexts({ header: 'Release channel', question: 'Which?', detail: 'Stable is already in production.' })[0],
+    'You need to decide about “Release channel”. Stable is already in production.')
+
+  // Non-human contexts are never forced into the first sentence.
+  for (const header of [
+    'notification-experience',
+    'notification_experience',
+    'notification-experience/12',
+    '12',
+    '12-domain-lead-question-card',
+    'src/controller-feishu-questions.ts',
+    'data/logs/run.log',
+    'ERROR run failed at 2027-01-02T16:00:00Z',
+    'demo',
+    'x'.repeat(81),
+  ]) {
+    const texts = mainTexts({ header, question: 'Which release channel?', detail: 'Tickets are ready.' })
+    assert.equal(texts[0], 'Tickets are ready.', `${header}: no non-human context is used as a name`)
+    assert.equal(texts[0]!.includes('需要你决定'), false, header)
+    assert.equal(texts[0]!.includes('You need to decide'), false, header)
+    const cardJson = JSON.stringify(render({ header, question: 'Which release channel?', detail: 'Tickets are ready.' }))
+    assert.equal(cardJson.includes(header), false, `${header}: the non-human context never leaks onto the card`)
+  }
+
+  // A marker-only header is no name either.
+  assert.equal(mainTexts({ header: '[DL-DECISION]', question: 'Which?', detail: 'Tickets are ready.' })[0], 'Tickets are ready.')
+  // Chinese wording mirrors the written decision card.
+  assert.equal(mainTexts({ header: '[DL-DECISION] 登录改造', question: '要定稿吗？', detail: '定稿后才会开始执行。' }, 'zh')[0],
+    '「登录改造」需要你决定。定稿后才会开始执行。')
+  assert.equal(mainTexts({ header: undefined, question: '要定稿吗？', detail: '定稿后才会开始执行。' }, 'zh')[0],
+    '定稿后才会开始执行。')
+})
+
+test('a long, multi-sentence or Markdown detail stays complete in collapsed secondary details and never stretches the main body', () => {
+  const longReason = 'The release pipeline has been paused for two days while the access request is reviewed, so the team cannot ship the fix to customers until you decide whether the emergency exception should be granted today and who will own it.'
+  const long = renderControllerFeishuQuestionCard({
+    question: question({
+      header: '[DL-DECISION] Checkout hotfix',
+      question: 'Should we grant the emergency exception?',
+      detail: longReason,
+    }) as never,
+    actionId: 'cq_long',
+    language: 'en',
+    source: 'domain-lead',
+  }).card
+  const texts = markdownTexts(long)
+  assert.equal(texts[1], 'You need to decide about “Checkout hotfix”.',
+    'the main body keeps only the human-name sentence; the long reason is not poured into it')
+  assert.equal(texts.some(text => text.includes(longReason)), false)
+  const panels = bodyElements(long).filter(element => element.tag === 'collapsible_panel')
+  assert.equal(panels.length, 1)
+  assert.equal(panels[0]!.expanded, false, 'secondary details are collapsed by default')
+  assert.deepEqual(panels[0]!.elements, [{ tag: 'markdown', content: longReason }],
+    'the complete original detail stays available unchanged (after marker removal)')
+  assert.ok(bodyElements(long).findIndex(element => element.tag === 'collapsible_panel')
+    < bodyElements(long).findIndex(element => element.tag === 'column_set'), 'details sit before the options')
+  assert.equal(cardButtons(long).every(button => button.text.content === button.value.label), true)
+
+  // Multi-sentence and Markdown-block details are long too.
+  for (const detail of [
+    'First reason sentence. Second reason sentence.',
+    '# Plan\n- step one\n- step two',
+    '```\nraw log block\n```',
+    '- one item',
+  ]) {
+    const card = renderControllerFeishuQuestionCard({
+      question: question({ header: 'Release channel', question: 'Which?', detail }) as never,
+      actionId: 'cq_long_kind',
+      language: 'en',
+    }).card
+    assert.equal(markdownTexts(card)[0], 'You need to decide about “Release channel”.', detail)
+    const panel = bodyElements(card).find(element => element.tag === 'collapsible_panel')
+    assert.ok(panel, `secondary details exist for: ${detail}`)
+    assert.equal(panel.expanded, false)
+    assert.deepEqual(panel.elements, [{ tag: 'markdown', content: detail }])
+    assert.equal(markdownTexts(card).some(text => text.includes(detail)), false)
+  }
+
+  // A short detail is part of the main body and has no secondary panel.
+  const short = renderControllerFeishuQuestionCard({
+    question: question({ header: 'Release channel', question: 'Which?', detail: 'Tickets are ready.' }) as never,
+    actionId: 'cq_short',
+    language: 'en',
+  }).card
+  assert.equal(bodyElements(short).some(element => element.tag === 'collapsible_panel'), false)
+  assert.equal(markdownTexts(short)[0], 'You need to decide about “Release channel”. Tickets are ready.')
+})
+
+test('approval intents use the localized question and detail, prefer the human subject name, and still keep raw option callbacks', () => {
+  const approvalQuestion = (languageName: string) => question({
+    id: 'approval-localized',
+    header: '[DL-DECISION] Ignored heading',
+    question: 'Allow this access?',
+    detail: 'Read /tmp/x.',
+    options: [{ label: 'Allow once' }, { label: 'Deny once' }],
+    intent: {
+      kind: 'approval',
+      approve: 'Allow once',
+      reject: 'Deny once',
+      subject: { name: languageName },
+      display: {
+        question: { en: 'Allow reading /tmp/x?', zh: '允许读取 /tmp/x 吗？' },
+        detail: { en: 'The tool needs read access.', zh: '工具需要读取权限。' },
+        approve: { en: 'Allow once', zh: '允许一次' },
+      },
+    },
+  })
+  const zh = renderControllerFeishuQuestionCard({
+    question: approvalQuestion('登录改造') as never, actionId: 'cq_approval_zh', language: 'zh', source: 'domain-lead',
+  })
+  assert.equal((zh.card.header as { title: { content: string } }).title.content, '允许读取 /tmp/x 吗？')
+  assert.equal(markdownTexts(zh.card)[1], '「登录改造」需要你决定。工具需要读取权限。',
+    'the subject name wins over the raw header and the localized detail is the reason')
+  assert.equal(markdownTexts(zh.card).some(text => text.includes('Ignored heading') || text.includes('DL-DECISION')), false)
+  assert.deepEqual(zh.buttons.map(button => button.value.label), ['Allow once', 'Deny once'],
+    'the callback keeps the raw protocol labels even under localization')
+  assert.deepEqual(zh.buttons.map(button => button.role), ['approve', 'reject'])
+  assert.deepEqual(zh.buttons.map(button => button.text), ['允许一次', '拒绝'],
+    'existing role-aware visible labels stay; only the layout is unified')
+  assert.equal(cardButtons(zh.card).every(button => button.type === 'default' && button.width === 'default'), true)
+
+  const en = renderControllerFeishuQuestionCard({
+    question: approvalQuestion('Login revamp') as never, actionId: 'cq_approval_en', language: 'en', source: 'domain-lead',
+  })
+  assert.equal((en.card.header as { title: { content: string } }).title.content, 'Allow reading /tmp/x?')
+  assert.equal(markdownTexts(en.card)[1], 'You need to decide about “Login revamp”. The tool needs read access.')
+  assert.deepEqual(en.buttons.map(button => button.value.label), ['Allow once', 'Deny once'])
+  assert.deepEqual(en.buttons.map(button => button.role), ['approve', 'reject'])
+  assert.deepEqual(en.buttons.map(button => button.text), ['Allow once', 'Reject'])
+  assert.equal(cardButtons(en.card).every(button => button.type === 'default' && button.width === 'default'), true)
+  assert.equal(JSON.stringify(en.card).includes('danger'), false)
 })
 
 test('the actionId idempotency key is stable, short enough and distinct per action', () => {
@@ -835,10 +1093,10 @@ test('optionless and multi-select questions both take a custom text answer', asy
   assert.deepEqual(freeQuestion.send.card.config, { update_multi: true, width_mode: 'default' })
   assert.equal(freeQuestion.send.card.elements, undefined)
   const freeElements = (freeQuestion.send.card.body as { elements: Record<string, unknown>[] }).elements
-  assert.deepEqual(freeElements.map(element => element.tag), ['markdown', 'markdown'],
-    'an optionless card has no controls: just the question and the hint')
-  assert.equal(freeElements[0]!.content, 'What should I call it?')
-  assert.equal(freeElements[1]!.content, 'Reply in this Feishu chat with a text message to answer.')
+  assert.deepEqual(freeElements.map(element => element.tag), ['markdown'],
+    'an optionless card has no controls: the question is the title, only the hint remains without a name or detail')
+  assert.equal((freeQuestion.send.card.header as { title: { content: string } }).title.content, 'What should I call it?')
+  assert.equal(freeElements[0]!.content, 'Reply in this Feishu chat with a text message to answer.')
   assert.equal(await free.bridge.handleInboundText(inbound({
     messageId: 'om_free_text', text: 'Call it Aurora',
   })), true)
@@ -921,7 +1179,7 @@ test('a multi-question request sends one card at a time and returns all answers 
   assert.equal(settled(), true)
 })
 
-test('plan-review intent renders approve/reject controls while the answer stays the verbatim option label', async () => {
+test('plan-review intent uses the question title, keeps its role-aware option text and neutral responsive buttons, and parks the full plan detail in secondary details', async () => {
   const h = harness()
   const planQuestion = {
     id: 'plan-review',
@@ -932,7 +1190,8 @@ test('plan-review intent renders approve/reject controls while the answer stays 
   }
   const { answer, buttons } = await startQuestion(h, request({ questions: [planQuestion] }))
   const card = h.sent[0]!.card
-  assert.equal((card.header as { title: { content: string } }).title.content, 'Plan ready for review')
+  assert.equal((card.header as { title: { content: string } }).title.content, 'Do you approve this plan?',
+    'the title is the question itself, not the old intent placeholder title')
   assert.deepEqual(buttons.map(button => controllerFeishuQuestionIntentRole(
     planQuestion as never,
     button.value.label,
@@ -946,9 +1205,20 @@ test('plan-review intent renders approve/reject controls while the answer stays 
     false,
     'the display text is decorated, the value is raw',
   )
-  assert.equal(buttons[0]!.type, 'primary')
-  assert.equal(buttons[1]!.type, 'danger')
-  assert.ok(JSON.stringify(card).includes('# The plan'))
+  assert.equal(buttons[0]!.type, 'default', 'approve is no longer a source-specific primary layout')
+  assert.equal(buttons[1]!.type, 'default', 'reject is no longer a danger layout')
+  assert.equal(buttons.every(button => button.width === 'default'), true)
+  const texts = markdownTexts(card as Record<string, unknown>)
+  assert.equal(texts.includes('Do you approve this plan?'), false, 'the question is the title, not body text')
+  assert.deepEqual(texts, ['Approve the plan, reject it, or reply with change requests in text.'],
+    'without a human name or short detail there is no main body text: the long plan is not poured into it')
+  assert.equal(texts.some(text => text.includes('# The plan')), false)
+  const panels = (card.body as { elements: Record<string, unknown>[] }).elements
+    .filter(element => element.tag === 'collapsible_panel')
+  assert.equal(panels.length, 1)
+  assert.equal(panels[0]!.expanded, false, 'the complete plan stays in collapsed secondary details')
+  assert.equal((panels[0]!.header as { title: { content: string } }).title.content, 'Details')
+  assert.deepEqual(panels[0]!.elements, [{ tag: 'markdown', content: '# The plan\n1. Do the thing.' }])
 
   const outcome = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-plan-approve' }))
   assert.equal(outcome?.outcome, 'answered')
@@ -984,7 +1254,8 @@ test('approval intent renders approve/reject roles with its display copy; free t
     })],
   }))
   const card = h.sent[0]!.card
-  assert.equal((card.header as { title: { content: string } }).title.content, 'Approval needed')
+  assert.equal((card.header as { title: { content: string } }).title.content, 'Allow reading /tmp/x?',
+    'an approval intent uses its localized display question as the title')
   const approvalQuestion = {
     id: 'approval-q',
     question: 'Allow this access?',
@@ -1011,13 +1282,21 @@ test('approval intent renders approve/reject roles with its display copy; free t
   const cardText = JSON.stringify(card)
   assert.ok(cardText.includes('Allow reading /tmp/x?'), 'the approval display question is shown')
   assert.ok(cardText.includes('The tool needs read access.'), 'the approval display detail is shown')
+  const texts = markdownTexts(card as Record<string, unknown>)
+  assert.equal(texts[0], 'The tool needs read access.',
+    'without a usable human name the body is only the short localized detail, never an invented first sentence')
   assert.match(buttons[1]!.text.content, /Reject/u)
   assert.match(buttons[2]!.text.content, /Always approve/u)
   assert.match(buttons[3]!.text.content, /Always reject/u)
-  assert.equal(buttons[0]!.type, 'primary')
-  assert.equal(buttons[1]!.type, 'danger')
-  assert.equal(buttons[2]!.type, 'primary')
-  assert.equal(buttons[3]!.type, 'danger')
+  assert.equal(buttons[0]!.type, 'default')
+  assert.equal(buttons[1]!.type, 'default')
+  assert.equal(buttons[2]!.type, 'default')
+  assert.equal(buttons[3]!.type, 'default')
+  assert.equal(buttons.every(button => button.width === 'default'), true,
+    'intent options share the neutral responsive layout instead of primary/danger or full-width buttons')
+  assert.deepEqual(buttons.map(button => button.value.label), [
+    'Allow once', 'Deny once', 'Always allow', 'Never allow',
+  ], 'the callback still carries the raw option label')
 
   // An approval intent is a fixed action question: text is not claimed and
   // stays an ordinary human message.
@@ -1215,10 +1494,10 @@ test('only explicit Domain Lead decision headers are recognized; ordinary header
   }) as never), false)
 })
 
-test('the Domain Lead card names DL as its source, keeps Card 2.0 default width and never claims to be the controller', () => {
+test('the Domain Lead card uses the same unified title/body/flow-row rules, names DL as its source and never shows internal markers', () => {
   const actionId = 'cq_dl_source'
   const q = question({
-    header: '[DL-DECISION] Finalise the plan?',
+    header: '[DL-DECISION] Login revamp',
     question: 'Finalise this requirement?',
     detail: 'Tickets are ready.',
     options: [{ label: 'Finalise' }, { label: 'Revise' }],
@@ -1228,12 +1507,22 @@ test('the Domain Lead card names DL as its source, keeps Card 2.0 default width 
   })
   assert.equal(rendered.card.schema, '2.0')
   assert.deepEqual(rendered.card.config, { update_multi: true, width_mode: 'default' })
+  assert.equal((rendered.card.header as { title: { content: string } }).title.content, 'Finalise this requirement?',
+    'the visible title is the question, never the marker or the old placeholder title')
   const texts = markdownTexts(rendered.card as Record<string, unknown>)
   assert.equal(texts[0], '**From: Domain Lead (DL)**')
+  assert.equal(texts[1], 'You need to decide about “Login revamp”. Tickets are ready.',
+    'the marker-free human header names the requirement and the detail is the reason')
+  assert.equal(JSON.stringify(rendered.card).includes('DL-DECISION'), false,
+    'the internal routing marker is not displayed anywhere on the card')
   assert.equal(JSON.stringify(rendered.card).includes('controller is waiting'), false)
   assert.equal(JSON.stringify(rendered.card).includes('The controller'), false)
   const buttons = cardButtons(rendered.card as Record<string, unknown>)
   assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+  assert.equal(buttons.every(button => button.type === 'default' && button.width === 'default'), true)
+  const row = (rendered.card.body as { elements: Record<string, unknown>[] }).elements
+    .find(element => element.tag === 'column_set')
+  assert.equal(row?.flex_mode, 'flow')
   assert.equal(new Set(buttons.map(button => button.value.actionId)).size, 1, 'one actionId for the one request')
   assert.equal(buttons.every(button => button.value.actionId === actionId), true)
 
@@ -1242,15 +1531,19 @@ test('the Domain Lead card names DL as its source, keeps Card 2.0 default width 
     actionId, language: 'zh', source: 'domain-lead',
   })
   const zhJson = JSON.stringify(zh.card)
-  assert.match(zhJson, /领域主责在等你拍板/u)
+  assert.equal((zh.card.header as { title: { content: string } }).title.content, '要定稿吗？',
+    'without intent localization the Chinese title is the question itself')
+  assert.equal(zhJson.includes('领域主责在等你拍板'), false, 'the old placeholder title is gone')
+  assert.equal(zhJson.includes('总控在等你回答'), false)
   assert.match(zhJson, /来自：领域主责（DL）/u)
   assert.equal(zhJson.includes('总控'), false)
   assert.match(domainLeadFeishuQuestionFallbackText(question({ question: '要定稿吗？' }) as never, 'zh'), /领域主责（DL）/u)
-  // Controller rendering stays untouched (including its default title copy).
+  // Controller rendering uses the same unified rules but never claims to be DL.
   const controller = renderControllerFeishuQuestionCard({
     question: question({ question: '要定稿吗？', header: undefined }) as never, actionId, language: 'zh',
   })
-  assert.equal(JSON.stringify(controller.card).includes('总控在等你回答'), true)
+  assert.equal((controller.card.header as { title: { content: string } }).title.content, '要定稿吗？')
+  assert.equal(JSON.stringify(controller.card).includes('总控在等你回答'), false)
   assert.equal(JSON.stringify(controller.card).includes('来自：领域主责'), false)
   assert.equal(JSON.stringify(controller.card).includes('领域主责在等你拍板'), false)
 })
@@ -1266,12 +1559,22 @@ test('settled Domain Lead cards disable option buttons and multi-select controls
     answeredVia: 'dsh',
   })
   assert.equal(answered.schema, '2.0')
+  assert.equal((answered.header as { title: { content: string } }).title.content, 'Which release channel should I use?',
+    'the settled card keeps the question title without the routing marker')
+  assert.equal(markdownTexts(answered as Record<string, unknown>)[1], 'You need to decide about “Pick”.',
+    'the settled card keeps the unified body')
+  assert.equal(JSON.stringify(answered).includes('DL-DECISION'), false)
+  const answeredRow = optionFlowRow(answered as Record<string, unknown>)
+  assert.equal(answeredRow.flex_mode, 'flow')
+  assert.deepEqual(answeredRow.columns.map(column => column.width), ['auto', 'auto'])
+  assert.equal(answeredRow.columns.every(column => column.elements[0]!.width === 'default'), true)
   const buttons = cardButtons(answered as Record<string, unknown>)
   assert.equal(buttons.length, 2)
   assert.equal(buttons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
   assert.equal(buttons[0]!.text.content, 'One')
   assert.equal(buttons[1]!.text.content, '✓ Two')
   assert.equal((buttons[1] as unknown as { type: string }).type, 'primary')
+  assert.equal((buttons[0] as unknown as { type: string }).type, 'default')
   assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* Two/u)
   assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered in DSH/u)
 
@@ -1285,6 +1588,8 @@ test('settled Domain Lead cards disable option buttons and multi-select controls
     answeredVia: 'feishu',
   })
   const checkers = formCheckers(settledMulti as Record<string, unknown>)
+  assert.equal(JSON.stringify(settledMulti).includes('DL-DECISION'), false)
+  assert.equal(markdownTexts(settledMulti as Record<string, unknown>)[1], 'You need to decide about “Pick many”.')
   assert.deepEqual(checkers.map(checker => ({ checked: checker.checked, disabled: checker.disabled })), [
     { checked: false, disabled: true },
     { checked: true, disabled: true },

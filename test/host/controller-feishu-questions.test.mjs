@@ -194,10 +194,18 @@ async function dlDecisionCardSends(text) {
   return (await cardSends()).filter(send => send.stdin.includes(text))
 }
 
-/** One card's option buttons: Card 2.0 body-level buttons in element order. */
+/**
+ * One card's option buttons: Card 2.0 body-level buttons plus the buttons
+ * inside the one responsive `flow` `column_set`, in element order.
+ */
 function cardButtons(card) {
   return (card.body?.elements ?? [])
-    .filter(element => element.tag === 'button')
+    .flatMap(element => {
+      if (element.tag === 'button') return [element]
+      if (element.tag !== 'column_set') return []
+      return (element.columns ?? []).flatMap(column => column.elements ?? [])
+        .filter(child => child.tag === 'button')
+    })
     .map(element => ({ ...element, value: element.behaviors?.[0]?.value }))
 }
 
@@ -547,27 +555,38 @@ test('a Feishu-triggered controller ask_user_question is answered by a Feishu ca
   assert.equal(hostFlagValue(send.args, '--profile'), PROFILE)
   assert.equal(send.args.includes('--markdown'), false)
   const card = JSON.parse(send.stdin)
-  assert.equal(card.header.title.content, 'Release channel')
+  assert.equal(card.header.title.content, QUESTION_TEXT, 'the visible title is the question itself, not the old header title')
   assert.equal(card.schema, '2.0', 'a single-select question is a Card 2.0 card')
   assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
   assert.equal(card.elements, undefined, 'Card 2.0 elements live in body.elements')
   assert.deepEqual(card.body.elements.map(element => element.tag), [
-    'markdown', 'markdown', 'button', 'button', 'markdown',
+    'markdown', 'markdown', 'column_set', 'markdown',
   ])
+  const initialTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(initialTexts[0], 'You need to decide about “Release channel”.',
+    'the main body names the marker-free human header context; no short detail means no invented second sentence')
+  assert.equal(initialTexts[1], '**Stable** — The already shipped channel.\n**Canary** — Early access to the next release.',
+    'real option descriptions stay supporting copy')
+  assert.equal(initialTexts.some(text => text.includes(QUESTION_TEXT)), false, 'the question is the title, not repeated body text')
   const cardText = JSON.stringify(card)
   assert.ok(cardText.includes(QUESTION_TEXT))
   assert.equal(cardText.includes('superagent-needs-human'), false, 'a question card is not a needs-human card')
   const buttons = cardButtons(card)
   assert.deepEqual(buttons.map(button => button.text.content), ['Stable', 'Canary'])
+  const optionRow = card.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(optionRow.flex_mode, 'flow', 'the option row flows and wraps at the available width')
+  assert.deepEqual(optionRow.columns.map(column => column.width), ['auto', 'auto'])
+  assert.equal(optionRow.columns.every(column => column.elements.length === 1), true)
   for (const button of buttons) {
     assert.equal(button.value.kind, 'superagent-controller-question')
     assert.equal(button.value.questionId, QUESTION_ID)
     assert.equal(button.value.label, button.text.content)
-    assert.equal(button.width, 'fill', 'each option button spans the single column')
+    assert.equal(button.width, 'default', 'natural button width so the flow row can wrap; no full-width source layout')
+    assert.equal(button.type, 'default', 'no primary or danger button by source')
     assert.equal(button.behaviors?.[0]?.type, 'callback')
     assert.equal('actions' in button, false, 'Card 2.0 buttons are not Card 1.0 action rows')
   }
-  for (const raw of card.body.elements.filter(element => element.tag === 'button')) {
+  for (const raw of optionRow.columns.flatMap(column => column.elements)) {
     assert.equal('value' in raw, false, 'Card 2.0 carries the callback value in behaviors, not the top level')
   }
   assert.equal(buttons[0].value.actionId, buttons[1].value.actionId,
@@ -654,6 +673,13 @@ test('the existing needs-human card callback still runs through the composed han
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+      // Unified written decision card (notification-experience/10): real
+      // structured options; only options-bearing cards carry option callbacks.
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
   const published = await sender.publish(event)
@@ -664,9 +690,15 @@ test('the existing needs-human card callback still runs through the composed han
   assert.ok(needsSend, 'the needs-human decision card was sent')
   const card = JSON.parse(needsSend.stdin)
   assert.equal(card.schema, '2.0', 'a human decision card is Card 2.0')
+  assert.equal(card.header.title.content, 'Choose the write scope')
   const act = decisionCardButtons(card)
     .find(button => button.behaviors?.[0]?.value?.choice === 'act')
-  assert.ok(act, 'the needs-human card has its act button')
+  assert.ok(act, 'the needs-human card has its real act option button')
+  assert.equal(act.text.content, 'Widen the write scope (Recommended)',
+    'the recommended real option carries the unified recommended suffix')
+  assert.deepEqual(decisionCardButtons(card).map(button => button.text.content),
+    ['Widen the write scope (Recommended)', 'Keep the current scope'])
+  assert.equal(decisionCardButtons(card).every(button => button.width === 'default'), true)
 
   const before = await ctx.sessionQuery.readSession(CONTROLLER_SESSION)
   const choiceActionId = act.behaviors[0].value.actionId
@@ -882,7 +914,7 @@ test('a waiting ask_user_question takes a bound p2p text as its custom answer, n
   await finishFeishuTurn()
 })
 
-test('plan-review and approval intents present approve/reject controls and return the chosen label', async () => {
+test('plan-review and approval intents use the unified question title and neutral responsive option row while returning the chosen raw label', async () => {
   await startFeishuTurn('om_question_trigger_intent_1', 'Please ask me about the plan')
 
   const planBefore = (await cardSends()).length
@@ -903,12 +935,22 @@ test('plan-review and approval intents present approve/reject controls and retur
   assert.ok(planSend.stdin.includes('Do you approve this plan?'))
   assert.ok(planSend.stdin.includes('# The plan'))
   const planCard = JSON.parse(planSend.stdin)
+  assert.equal(planCard.header.title.content, 'Do you approve this plan?', 'the title is the question, not an intent placeholder')
+  const planBodyTexts = planCard.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(planBodyTexts.some(text => text.includes('# The plan')), false, 'the full plan is not poured into the main body')
+  const planDetails = planCard.body.elements.find(element => element.tag === 'collapsible_panel')
+  assert.equal(planDetails?.expanded, false, 'the complete plan stays in collapsed secondary details')
+  assert.equal(planDetails.header.title.content, 'Details')
+  assert.deepEqual(planDetails.elements, [{ tag: 'markdown', content: '# The plan\n- one step' }])
   const planButtons = cardButtons(planCard)
   assert.deepEqual(planButtons.map(button => button.value.label), ['Approve plan', 'Request changes'])
   assert.match(planButtons[0].text.content, /Approve/u)
   assert.match(planButtons[1].text.content, /Reject/u)
-  assert.equal(planButtons[0].type, 'primary')
-  assert.equal(planButtons[1].type, 'danger')
+  assert.equal(planButtons.every(button => button.type === 'default' && button.width === 'default'), true,
+    'intent options share the neutral responsive layout instead of primary/danger or full-width buttons')
+  const planRow = planCard.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(planRow.flex_mode, 'flow')
+  assert.deepEqual(planRow.columns.map(column => column.width), ['auto', 'auto'])
 
   await appendEvent(CARD_EVENT, optionClickEvent(planButtons[0], 'evt-question-intent-plan-1'))
   assert.deepEqual(await planAsked, {
@@ -932,12 +974,18 @@ test('plan-review and approval intents present approve/reject controls and retur
   const approvalSend = (await cardSends()).at(-1)
   assert.ok(approvalSend.stdin.includes('Allow this access?'))
   const approvalCard = JSON.parse(approvalSend.stdin)
+  assert.equal(approvalCard.header.title.content, 'Allow this access?')
+  const approvalBodyTexts = approvalCard.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+  assert.equal(approvalBodyTexts[0], 'You need to decide about “Approval”. Read /tmp/host-approval.txt.',
+    'the human header names the context and the question detail is the reason')
   const approvalButtons = cardButtons(approvalCard)
   assert.deepEqual(approvalButtons.map(button => button.value.label), ['Allow once', 'Deny once'])
   assert.match(approvalButtons[0].text.content, /Approve/u)
   assert.match(approvalButtons[1].text.content, /Reject/u)
-  assert.equal(approvalButtons[0].type, 'primary')
-  assert.equal(approvalButtons[1].type, 'danger')
+  assert.equal(approvalButtons.every(button => button.type === 'default' && button.width === 'default'), true)
+  const approvalRow = approvalCard.body.elements.find(element => element.tag === 'column_set')
+  assert.equal(approvalRow.flex_mode, 'flow')
+  assert.deepEqual(approvalRow.columns.map(column => column.width), ['auto', 'auto'])
 
   await appendEvent(CARD_EVENT, optionClickEvent(approvalButtons[1], 'evt-question-intent-approval-1'))
   assert.deepEqual(await approvalAsked, {
@@ -980,13 +1028,23 @@ test('real Host: a marked DL decision is shown to DSH and Feishu; a DSH-first an
     const card = JSON.parse(send.stdin)
     assert.equal(card.schema, '2.0')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
-    assert.equal(card.header.title.content, '[DL-DECISION] Finalise the plan?')
+    assert.equal(card.header.title.content, text,
+      'the visible title is the question itself, with no [DL-DECISION] marker or placeholder title')
     const initialTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
     assert.equal(initialTexts[0], '**From: Domain Lead (DL)**')
+    assert.equal(initialTexts[1], 'You need to decide about “Finalise the plan?”.',
+      'the marker-free human header names the requirement; there is no short detail for a second sentence')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false,
+      'the internal routing marker appears nowhere on the card while routing still recognized the raw header')
     assert.equal(JSON.stringify(card).includes('The controller is waiting'), false)
     assert.equal(JSON.stringify(card).includes('总控在等你回答'), false)
     const buttons = cardButtons(card)
     assert.deepEqual(buttons.map(button => button.value.label), ['Finalise', 'Revise'])
+    assert.equal(buttons.every(button => button.type === 'default' && button.width === 'default'), true,
+      'the unified responsive option row: neutral natural-width buttons')
+    const optionRow = card.body.elements.find(element => element.tag === 'column_set')
+    assert.equal(optionRow.flex_mode, 'flow')
+    assert.deepEqual(optionRow.columns.map(column => column.width), ['auto', 'auto'])
     assert.equal(buttons[0].value.actionId, buttons[1].value.actionId)
     assert.match(buttons[0].value.actionId, /^cq_[0-9a-f]{32}$/u)
 
@@ -1153,6 +1211,11 @@ test('real Host: a Feishu form submit answers a multi-select DL decision and dis
     const card = JSON.parse(send.stdin)
     assert.equal(card.schema, '2.0')
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
+    assert.equal(card.header.title.content, text, 'the real-time DL question is the title, not the marked header')
+    const multiTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+    assert.equal(multiTexts[0], '**From: Domain Lead (DL)**')
+    assert.equal(multiTexts[1], 'You need to decide about “Select tickets”.')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false)
     const { fields, submit } = formOf(card)
     assert.deepEqual(fields.map(field => field.text.content), ['T1', 'T2', 'T3'])
     assert.match(submit.name, /^sa_cq_submit_cq_[0-9a-f]{32}$/u)
@@ -1233,6 +1296,10 @@ test('real Host: bound p2p text answers an optionless DL decision as custom, the
     assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' })
     assert.equal(cardButtons(card).length, 0, 'an optionless decision has no answer buttons')
     assert.equal(JSON.stringify(card).includes('From: Domain Lead (DL)'), true)
+    assert.equal(card.header.title.content, text)
+    const customTexts = card.body.elements.filter(element => element.tag === 'markdown').map(element => element.content)
+    assert.equal(customTexts[1], 'You need to decide about “Explain the scope”.')
+    assert.equal(JSON.stringify(card).includes('DL-DECISION'), false)
     await waitFor(() => observed.length === 1, 'the ordinary DSH answerer for the optionless DL question')
     const observedSignal = observed[0].signal
     assert.ok(observedSignal instanceof AbortSignal)
