@@ -650,6 +650,12 @@ test('the existing needs-human card callback still runs after the approval bridg
       whyNow: 'The ticket stopped because the write scope is too narrow.',
       recommendation: 'Widen the write scope and rerun the ticket.',
       howToReply: 'Reply 1 to agree / 2 to say something else / 3 to leave it for now.',
+      options: [
+        { id: 'widen', label: 'Widen the write scope', role: 'act' },
+        { id: 'keep', label: 'Keep the current scope', role: 'decline' },
+        { id: 'later', label: 'Decide later', role: 'hold' },
+      ],
+      recommendedOptionId: 'widen',
     },
   }
   const published = await sender.publish(event)
