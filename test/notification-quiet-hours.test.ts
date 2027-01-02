@@ -649,7 +649,7 @@ test('at 08:00 several quiet-held deliveries merge into one plain-text summary w
       'the merged deliveries do not also go out separately')
     const state = await h.store.read()
     assert.equal((await h.pending()).length, 0)
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'only the merged summary spends a token; the decision card spends none')
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'only the merged summary spends a token; the decision card spends none')
     assert.deepEqual(Object.values(state.lastSent).sort(), [
       'completed:review-2',
       'completed:review-3',
@@ -1633,7 +1633,7 @@ test('recalculate releases quiet-held decisions and merged deliveries immediatel
     assert.equal(summary.text.includes('d1 decision'), false, 'the decision never joins the delivery summary')
     const state = await h.store.read()
     assert.deepEqual(state.pending, [])
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'the merged summary spends one token; the decision card spends none')
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'the merged summary spends one token; the decision card spends none')
     assert.equal(Object.keys(state.lastSent).length, 3, 'each released state version is marked sent once')
     const sentVersions = JSON.stringify(state.lastSent)
 
@@ -1644,7 +1644,7 @@ test('recalculate releases quiet-held decisions and merged deliveries immediatel
     assert.equal(repeated.pending, 0)
     const afterRepeat = await h.store.read()
     assert.equal(h.sent.length, 2)
-    assert.equal(afterRepeat.bucket[CHAT.chatId].tokens, 5)
+    assert.equal(afterRepeat.bucket[CHAT.chatId].tokens, 29)
     assert.equal(JSON.stringify(afterRepeat.lastSent), sentVersions, 'already-sent versions are not rewritten or cleared')
     assert.deepEqual(afterRepeat.pending, [])
 
@@ -1809,7 +1809,7 @@ test('recalculate applies a changed time zone to held entries without rewriting 
     }
     const state = await h.store.read()
     assert.deepEqual(state.pending, [])
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'only the merged delivery summary spends a token')
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'only the merged delivery summary spends a token')
     assert.equal(state.bucket[OTHER.chatId], undefined, 'decision cards never create a bucket record')
     assert.equal(await h.quietHoursStore.read(), undefined, 'recalculation itself never writes a saved setting')
   } finally {
@@ -1879,7 +1879,7 @@ test('recalculated decision cards stay independent and clickable while quiet-hel
 
     const state = await h.store.read()
     assert.deepEqual(state.pending, [])
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5, 'the merged summary spends one token; both cards spend none')
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29, 'the merged summary spends one token; both cards spend none')
     assert.equal(Object.keys(state.cardActions).length, 2, 'each recalculated decision card records its own clickable action mapping')
   } finally {
     await h.close()
@@ -1887,7 +1887,9 @@ test('recalculated decision cards stay independent and clickable while quiet-hel
 })
 
 test('recalculate keeps delivery rate limiting: a decision card leaves immediately while a quiet-held delivery batch waits for the next token', async () => {
-  const h = await harness({ clock: AT_2330 })
+  // Explicit one-token-per-ten-minutes bucket so the assertion below checks
+  // the wait for exactly one refill token, independent of the default cadence.
+  const h = await harness({ clock: AT_2330, config: { bucket: { capacity: 1, refillMs: 600_000 } } })
   try {
     await h.subscribe(CHAT, 'demo')
     await h.subscribe(CHAT, 'login-flow')
@@ -2063,7 +2065,7 @@ test('the controller save command recalculates the running policy immediately wi
     ].join('\n'))
     let state = await store.read()
     assert.deepEqual(state.pending, [])
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5)
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29)
     const sentRecords = JSON.stringify(state.lastSent)
 
     // Saving again changes nothing: no resend, no duplicate, no loss.
@@ -2076,7 +2078,7 @@ test('the controller save command recalculates the running policy immediately wi
     }).recalculated, { sent: 0, digests: 0, pending: 0 })
     assert.equal(sent.length, 2)
     state = await store.read()
-    assert.equal(state.bucket[CHAT.chatId].tokens, 5)
+    assert.equal(state.bucket[CHAT.chatId].tokens, 29)
     assert.equal(JSON.stringify(state.lastSent), sentRecords)
     assert.deepEqual(state.pending, [])
     const later = await policy.tick({ now: AT_0800 })

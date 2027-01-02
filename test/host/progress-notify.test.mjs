@@ -956,7 +956,7 @@ test('quiet hours hold several deliveries, then release them at 08:00 as one pla
 
     const sent = await runtime.store.read()
     assert.equal(sent.pending.length, 0, 'the whole batch is cleared once delivered')
-    assert.equal(sent.bucket[CHAT].tokens, 5, 'the merged summary spends exactly one token and the decision spends none')
+    assert.equal(sent.bucket[CHAT].tokens, 29, 'the merged summary spends exactly one token and the decision spends none')
     assert.deepEqual(Object.values(sent.lastSent).sort(), [
       'completed:review-2',
       'completed:review-3',
@@ -3029,7 +3029,7 @@ test('saving quiet hours through the real controller command recalculates held d
       'completed:review-3',
       'needs-human:hd-host-recalc@needs-decision#1',
     ], 'every released state version is recorded as sent in the real Host state')
-    assert.equal(state.bucket[CHAT].tokens, 5, 'the merged summary spends one token; the decision spends none')
+    assert.equal(state.bucket[CHAT].tokens, 29, 'the merged summary spends one token; the decision spends none')
 
     // Saving the same setting again touches nothing already sent.
     const again = await callPanel(secondHost.ctx, controllerHandle.agent, {
@@ -3044,7 +3044,7 @@ test('saving quiet hours through the real controller command recalculates held d
     assert.equal(sendsAfterRepeat.length, 2, 'a repeated save never duplicates or reorders already-sent messages')
     const stateAfterRepeat = JSON.parse(await readFile(join(seeded.dataDir, 'notifications.json'), 'utf8'))
     assert.deepEqual(stateAfterRepeat.pending, [])
-    assert.equal(stateAfterRepeat.bucket[CHAT].tokens, 5)
+    assert.equal(stateAfterRepeat.bucket[CHAT].tokens, 29)
     assert.deepEqual(stateAfterRepeat.lastSent, state.lastSent)
   } finally {
     await controllerHandle?.dispose()

@@ -232,13 +232,14 @@ function orchestratorFailedEvent(workspace: string, version: string): NotifyEven
 test('the policy config defaults match the spec and can be overridden', () => {
   assert.deepEqual(normalizeNotifyConfig(), DEFAULT_NOTIFY_CONFIG)
   assert.equal(normalizeNotifyConfig().coalesce.windowMs, 600_000)
-  assert.equal(normalizeNotifyConfig().bucket.capacity, 6)
+  assert.equal(normalizeNotifyConfig().bucket.capacity, 30)
+  assert.equal(normalizeNotifyConfig().bucket.refillMs, 120_000)
   assert.deepEqual(normalizeNotifyConfig({
     coalesce: { windowMs: 1_000 },
     bucket: { capacity: 2 },
   }), {
     coalesce: { windowMs: 1_000, maxEvents: 10 },
-    bucket: { capacity: 2, refillMs: 600_000 },
+    bucket: { capacity: 2, refillMs: 120_000 },
     quietHours: DEFAULT_NOTIFY_CONFIG.quietHours,
   })
   assert.equal(normalizeNotifyConfig().quietHours.enabled, true)
@@ -273,7 +274,7 @@ test('the Host tick refills an existing bucket even when nothing is pending', as
     await h.store.run((state) => {
       state.bucket[CHAT] = { tokens: 0, updatedAt: new Date(NOW).toISOString() }
     })
-    const tick = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    const tick = await h.policy.tick({ now: NOW + 2 * MINUTE })
     assert.equal(tick.buckets[CHAT], 1, 'one whole refill interval restores one token')
     assert.equal(tick.pending, 0)
     assert.equal((await h.store.read()).bucket[CHAT].tokens, 1, 'the refill is persisted')
@@ -388,7 +389,7 @@ test('written decisions are sent one card at a time beyond the bucket capacity a
 })
 
 test('non-decision deliveries still obey the per-chat token bucket and retry as their own messages', async () => {
-  const h = await harness({ config: { bucket: { capacity: 2 } } })
+  const h = await harness({ config: { bucket: { capacity: 2, refillMs: 10 * MINUTE } } })
   try {
     await h.subscribe()
     for (const cycle of [2, 3, 4]) {
@@ -472,7 +473,7 @@ test('deliveries held by quiet hours leave at digestAt as one plain-text summary
 
     const state = await h.store.read()
     assert.deepEqual(state.pending, [], 'the whole batch is removed once the one summary is sent')
-    assert.equal(state.bucket[CHAT].tokens, 5, 'the merged summary spends exactly one of the six tokens')
+    assert.equal(state.bucket[CHAT].tokens, 29, 'the merged summary spends exactly one of the thirty tokens')
     assert.deepEqual(Object.values(state.lastSent).sort(), [
       'completed:review-2',
       'completed:review-3',
@@ -651,7 +652,7 @@ test('old queued quiet-hours deliveries merge at dawn while an old rate-limit de
     assert.equal(h.sent[1].text.split('\n').length, 2)
     const state = await h.store.read()
     assert.deepEqual(state.pending, [])
-    assert.equal(state.bucket[CHAT].tokens, 4, 'the summary and the separate delivery each spend one token')
+    assert.equal(state.bucket[CHAT].tokens, 28, 'the summary and the separate delivery each spend one of the thirty tokens')
     assert.deepEqual(Object.values(state.lastSent).sort(), [
       'completed:review-2',
       'completed:review-3',

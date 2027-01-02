@@ -49,11 +49,11 @@ export const DEFAULT_NOTIFY_COALESCE_WINDOW_MS = 600_000
  */
 export const DEFAULT_NOTIFY_COALESCE_MAX_EVENTS = 10
 
-/** Default per-chat token bucket capacity: six messages per hour. */
-export const DEFAULT_NOTIFY_BUCKET_CAPACITY = 6
+/** Default per-chat token bucket capacity: thirty messages per hour. */
+export const DEFAULT_NOTIFY_BUCKET_CAPACITY = 30
 
-/** Default token refill cadence: one token every ten minutes (six per hour). */
-export const DEFAULT_NOTIFY_BUCKET_REFILL_MS = 600_000
+/** Default token refill cadence: one token every two minutes (thirty per hour). */
+export const DEFAULT_NOTIFY_BUCKET_REFILL_MS = 120_000
 
 /** Default quiet-hours start, local time and inclusive. */
 export const DEFAULT_NOTIFY_QUIET_HOURS_START = '22:00'
