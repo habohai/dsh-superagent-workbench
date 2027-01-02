@@ -121,28 +121,6 @@ function commandError(text: string): RemoteResult<CommandExecution> {
   }
 }
 
-/**
- * Status payload the fake `controller-feishu-binding-status` command answers.
- * The route fixture below uses a different chatId, so each scenario proves
- * which channel produced the binding the section shows.
- */
-const BINDING_STATUS_COMMAND_VALUE = {
-  action: 'controller-feishu-binding-status',
-  bound: true,
-  state: 'bound',
-  binding: {
-    chatId: 'oc_command',
-    profile: 'free-bot',
-    botOpenId: 'ou_dedicated',
-    source: 'manual',
-    boundAt: '2026-12-30T00:00:00.000Z',
-  },
-  profile: 'free-bot',
-  botOpenId: 'ou_dedicated',
-  candidates: [{ chatId: 'oc_command', name: 'Owner chat' }],
-  message: 'controller Feishu binding status',
-}
-
 function initWorkspace(workspace: WorkspaceRecord) {
   return {
     root: workspace.root,
@@ -299,9 +277,6 @@ function createHarness(
       return commandSuccess(workspace === undefined
         ? { workspace: '', tasks: [] }
         : { workspace: workspace.root, tasks: [] })
-    }
-    if (request.action === 'controller-feishu-binding-status') {
-      return commandSuccess(BINDING_STATUS_COMMAND_VALUE)
     }
     return commandError(`Unsupported Workspace action ${request.action}`)
   }
@@ -890,7 +865,7 @@ test('write actions stay on the session command while the read route is availabl
   })
 })
 
-test('notify-status and notify-quiet-hours use the read route and fall back to commands when it is unavailable', async () => {
+test('notify-status uses the read route and falls back to commands while the removed quiet-hours read is never requested', async () => {
   const workspace = newWorkspace({ title: 'Notify Remote' })
   const harness = createHarness([workspace], {
     '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, range: 1, source: 'state' }),
@@ -908,13 +883,10 @@ test('notify-status and notify-quiet-hours use the read route and fall back to c
     },
     message: 'notification state',
   }
-  const quietHours = {
-    action: 'quiet-hours',
-    settings: { enabled: true, start: '22:00', end: '08:00' },
-    digestAt: '08:00',
-    stored: false,
-    message: 'defaults',
-  }
+  const isRemovedAction = (action: unknown): boolean => (
+    String(action).startsWith('notify-quiet-hours')
+    || String(action).startsWith('controller-feishu-binding-')
+  )
   const notifyFetch = (notifyAvailable: boolean): FakeFetch =>
     createFetch(async (url) => {
       const action = url.searchParams.get('action')
@@ -938,11 +910,11 @@ test('notify-status and notify-quiet-hours use the read route and fall back to c
         })
       }
       if (notifyAvailable && action === 'notify-status') return jsonResponse(notifyStatus)
-      if (notifyAvailable && action === 'notify-quiet-hours') return jsonResponse(quietHours)
       return { ok: false, status: 404, text: async () => '' }
     }, [])
 
-  // With a read transport the two notify reads use the route, not commands.
+  // With a read transport notify-status uses the route; the removed
+  // quiet-hours and binding reads are neither attempted nor rendered.
   const routeCalls: FetchCall[] = []
   const routeFetch = (url: string, init?: RequestInit): Promise<FakeResponse> => {
     routeCalls.push({ url, ...(init === undefined ? {} : { init }) })
@@ -953,41 +925,52 @@ test('notify-status and notify-quiet-hours use the read route and fall back to c
     await settle()
     const actions = routeCalls.map(call => new URL(call.url).searchParams.get('action'))
     assert.ok(actions.includes('notify-status'), 'the panel reads notify-status through the route')
-    assert.ok(actions.includes('notify-quiet-hours'), 'the controller reads quiet hours through the route')
+    assert.equal(
+      routeCalls.some(call => isRemovedAction(new URL(call.url).searchParams.get('action'))),
+      false,
+      'the controller never asks the read route for quiet hours or the Feishu binding status',
+    )
     const statusUrl = new URL(routeCalls.find(call => new URL(call.url).searchParams.get('action') === 'notify-status')!.url)
     assert.equal(statusUrl.searchParams.get('sessionId'), 'session-1')
     assert.equal(statusUrl.searchParams.get('workspace'), workspace.root)
     assert.deepEqual(
-      harness.parsedRequests().map(request => request.action)
-        .filter(action => action === 'notify-status' || action === 'notify-quiet-hours'),
+      harness.parsedRequests().map(request => request.action).filter(isRemovedAction),
       [],
-      'neither read-only notify action reaches commands.execute',
+      'no removed notify or binding action reaches commands.execute',
     )
     assert.ok(container.querySelector('[data-notify-toggle]'), 'the route-provided status rendered the switch')
-    assert.ok(container.querySelector('[data-quiet-hours]'), 'the route-provided quiet hours rendered the form')
+    assert.equal(container.querySelector('[data-quiet-hours]'), null, 'the quiet-hours form is gone')
+    assert.equal(container.querySelector('[data-controller-feishu-binding]'), null, 'the Feishu binding editor is gone')
   })
 
-  // Without a usable route (404), the same reads fall back to the session commands.
+  // Without a usable route (404), notify-status still falls back to its
+  // session command, but the removed quiet-hours read is never tried.
   const fallbackCalls: FetchCall[] = []
   const fallbackFetch = (url: string, init?: RequestInit): Promise<FakeResponse> => {
     fallbackCalls.push({ url, ...(init === undefined ? {} : { init }) })
     return notifyFetch(false)(url, init)
   }
   const fallbackMod = loadClient({ fetch: fallbackFetch })
-  await renderPanel(fallbackMod, harness, {}, async () => {
+  await renderPanel(fallbackMod, harness, {}, async (container) => {
     await settle()
     const attempted = fallbackCalls.map(call => new URL(call.url).searchParams.get('action'))
-    assert.ok(attempted.includes('notify-status'), 'the unavailable route was tried first')
-    assert.ok(attempted.includes('notify-quiet-hours'), 'the quiet-hours read was tried first')
+    assert.ok(attempted.includes('notify-status'), 'the unavailable route was tried first for notify-status')
+    assert.equal(
+      fallbackCalls.some(call => isRemovedAction(new URL(call.url).searchParams.get('action'))),
+      false,
+      'the unavailable route is never asked for the removed settings reads',
+    )
     const commands = harness.parsedRequests().map(request => request.action)
     assert.ok(commands.includes('notify-status'), 'a missing route falls back to the notify-status command')
-    assert.ok(commands.includes('notify-quiet-hours'), 'a missing route falls back to the quiet-hours command')
+    assert.equal(commands.some(isRemovedAction), false, 'no quiet-hours or binding command is ever sent')
+    assert.equal(container.querySelector('[data-quiet-hours]'), null)
+    assert.equal(container.querySelector('[data-controller-feishu-binding]'), null)
   })
 })
 
 /**
- * Answer the route reads a controller panel makes around the Feishu channel
- * section, so a binding-status scenario only has to shadow that one action.
+ * Answer the route reads a controller panel still makes around its other
+ * sections (overview, need-you, authority and notification status).
  */
 function controllerReadResponse(
   url: URL,
@@ -1004,7 +987,10 @@ function controllerReadResponse(
     return jsonResponse({
       role: 'controller',
       status: { openDecisions: [], message: 'no run authority' },
-      options: { workspaces: [], message: 'no option' },
+      options: {
+        workspaces: [{ root: workspace.root, title: workspace.title, features: ['demo'] }],
+        message: 'options',
+      },
     })
   }
   if (action === 'notify-status') {
@@ -1021,155 +1007,74 @@ function controllerReadResponse(
       message: 'notification state',
     })
   }
-  if (action === 'notify-quiet-hours') {
-    return jsonResponse({
-      action: 'quiet-hours',
-      settings: { enabled: false, start: '22:00', end: '08:00' },
-      digestAt: '08:00',
-      stored: false,
-      message: 'defaults',
-    })
-  }
   return undefined
 }
 
-test('the controller binding status read uses the read route, falls back to its command when the route is missing and surfaces a real route error', async () => {
+test('the controller workbench never reads or renders the removed Feishu binding status on mount, reload or route fallback', async () => {
   const workspace = newWorkspace({ title: 'Binding Remote' })
   const harness = createHarness([workspace], {
     '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, source: 'state' }),
   })
-  const routeStatus = {
-    action: 'controller-feishu-binding-status',
-    bound: true,
-    state: 'bound',
-    binding: {
-      chatId: 'oc_route',
-      profile: 'free-bot',
-      botOpenId: 'ou_dedicated',
-      source: 'manual',
-      boundAt: '2026-12-30T00:00:00.000Z',
-    },
-    profile: 'free-bot',
-    botOpenId: 'ou_dedicated',
-    candidates: [{ chatId: 'oc_route', name: 'Owner chat' }],
-    message: 'controller Feishu binding status',
-  }
-  const bindingCommandCount = () => harness.parsedRequests()
-    .filter(request => request.action === 'controller-feishu-binding-status').length
-  const bindingReads = (calls: FetchCall[]) => calls.filter(
-    call => new URL(call.url).searchParams.get('action') === 'controller-feishu-binding-status',
+  const isRemovedAction = (action: unknown): boolean => (
+    String(action).startsWith('controller-feishu-binding-')
+    || String(action).startsWith('notify-quiet-hours')
+  )
+  const removedReads = (calls: FetchCall[]) => calls.filter(
+    call => isRemovedAction(new URL(call.url).searchParams.get('action')),
   )
 
-  // 1. The route answers: the mount read and the manual reload never reach
-  //    commands.execute, so no `Superagent 工作台` command record is produced.
+  // 1. Mount and a second mount (reload) with a working read route: the
+  //    surviving reads use the route, and the old binding status is never read.
   const routeCalls: FetchCall[] = []
   const routeFetch = createFetch(async (url) => {
     const shared = controllerReadResponse(url, harness, workspace)
     if (shared !== undefined) return shared
-    assert.equal(url.searchParams.get('action'), 'controller-feishu-binding-status')
-    return jsonResponse(routeStatus)
+    assert.fail(`unexpected route read ${url.pathname}?${url.searchParams.toString()}`)
   }, routeCalls)
   const routeMod = loadClient({ fetch: routeFetch })
-  await renderPanel(routeMod, harness, {}, async (container) => {
-    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
-    assert.ok(section, 'the controller panel renders the Feishu channel section')
-    assert.match(
-      section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '',
-      /oc_route/,
-      'the route payload is shown after the existing readControllerFeishuBindingStatus validation',
-    )
-    assert.equal(bindingCommandCount(), 0, 'the mount read never calls commands.execute')
+  for (const pass of ['mount', 'reload'] as const) {
+    await renderPanel(routeMod, harness, {}, async (container) => {
+      assert.equal(
+        container.querySelector('[data-controller-feishu-binding]'),
+        null,
+        `${pass}: no Feishu channel binding editor is rendered`,
+      )
+      assert.equal(
+        container.querySelector('[data-controller-feishu-binding-reload]'),
+        null,
+        `${pass}: no old binding reload button is rendered`,
+      )
+      assert.equal(container.querySelector('[data-quiet-hours]'), null, `${pass}: no quiet-hours editor is rendered`)
+      assert.deepEqual(
+        removedReads(routeCalls),
+        [],
+        `${pass}: no controller-feishu-binding-status or quiet-hours read-route call is made`,
+      )
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action).filter(isRemovedAction),
+        [],
+        `${pass}: no removed binding or quiet-hours command reaches commands.execute`,
+      )
+      assert.ok(
+        container.querySelector(`[data-notify-workspace="${workspace.root}"]`),
+        `${pass}: the surviving notification section still renders`,
+      )
+    })
+  }
 
-    const reads = bindingReads(routeCalls)
-    assert.equal(reads.length, 1, 'the mount read uses the route exactly once')
-    const readUrl = new URL(reads[0]!.url)
-    assert.equal(readUrl.pathname, READ_PATH)
-    assert.equal(readUrl.searchParams.get('sessionId'), 'session-1')
-    assert.equal(readUrl.searchParams.get('path'), null, 'the route read carries no request field')
-    assert.equal(readUrl.searchParams.get('chatId'), null, 'the read never sends the write-only chatId')
-
-    await click(buttonByText(section, 'Reload'))
-    assert.equal(bindingReads(routeCalls).length, 2, 'the manual reload is another route read')
-    assert.equal(bindingCommandCount(), 0, 'the reload never calls commands.execute either')
-    assert.match(section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '', /oc_route/)
-  })
-
-  // 2. The route is not registered (404): the same read falls back to the
-  //    existing superagent-workspace command, whose payload is shown.
+  // 2. The read route is unavailable (404 on every read): surviving reads fall
+  //    back to their commands, while the old settings actions stay absent from
+  //    both the route and commands.execute.
   const fallbackCalls: FetchCall[] = []
-  const fallbackFetch = createFetch(async (url) => {
-    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
-      return { ok: false, status: 404, text: async () => '' }
-    }
-    const shared = controllerReadResponse(url, harness, workspace)
-    assert.ok(shared, `unexpected route read ${url.pathname}`)
-    return shared
-  }, fallbackCalls)
+  const fallbackFetch = createFetch(async () => ({ ok: false, status: 404, text: async () => '' }), fallbackCalls)
   const fallbackMod = loadClient({ fetch: fallbackFetch })
   await renderPanel(fallbackMod, harness, {}, async (container) => {
-    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
-    assert.ok(section, 'the fallback still renders the Feishu channel section')
-    assert.equal(bindingReads(fallbackCalls).length, 1, 'the unavailable route was tried first')
-    assert.match(
-      section.querySelector('[data-controller-feishu-binding-chat-id]')?.textContent ?? '',
-      /oc_command/,
-      'a missing route falls back to the binding status command payload',
-    )
-    assert.equal(bindingCommandCount(), 1, 'exactly one binding status command is sent')
-  })
-
-  // 3. A real route error (a non-controller Session) is shown and never
-  //    silently retried as a command.
-  const errorCalls: FetchCall[] = []
-  const errorFetch = createFetch(async (url) => {
-    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
-      return jsonResponse({
-        error: {
-          code: 'not-main-session',
-          message: 'Only the current Portfolio Controller Session may read the controller Feishu binding.',
-        },
-      }, 403)
-    }
-    const shared = controllerReadResponse(url, harness, workspace)
-    assert.ok(shared, `unexpected route read ${url.pathname}`)
-    return shared
-  }, errorCalls)
-  const errorMod = loadClient({ fetch: errorFetch })
-  await renderPanel(errorMod, harness, {}, async (container) => {
-    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
-    assert.ok(section, 'the real error keeps the Feishu channel section')
-    const alert = section.querySelector('[data-controller-feishu-binding-read-error]')
-    assert.ok(alert, 'a real route error renders the readable read error')
-    assert.equal(alert.getAttribute('role'), 'alert')
-    assert.match(alert.textContent ?? '', /Only the current Portfolio Controller Session may read/)
-    assert.equal(section.querySelector('[data-controller-feishu-binding-body]'), null, 'no binding is fabricated')
-    assert.equal(bindingReads(errorCalls).length, 1, 'the route was attempted once')
-    assert.equal(bindingCommandCount(), 1, 'a real route error never falls back to the command')
-  })
-
-  // 4. A route payload that breaks the existing shape is rejected by the same
-  //    readControllerFeishuBindingStatus validation, not rendered.
-  const malformedCalls: FetchCall[] = []
-  const malformedFetch = createFetch(async (url) => {
-    if (url.searchParams.get('action') === 'controller-feishu-binding-status') {
-      return jsonResponse({ action: 'controller-feishu-binding-status', state: 'bound', message: 'broken' })
-    }
-    const shared = controllerReadResponse(url, harness, workspace)
-    assert.ok(shared, `unexpected route read ${url.pathname}`)
-    return shared
-  }, malformedCalls)
-  const malformedMod = loadClient({ fetch: malformedFetch })
-  await renderPanel(malformedMod, harness, {}, async (container) => {
-    const section = container.querySelector<HTMLElement>('[data-controller-feishu-binding]')
-    assert.ok(section, 'the section stays mounted for a rejected payload')
-    const alert = section.querySelector('[data-controller-feishu-binding-read-error]')
-    assert.ok(alert, 'a malformed route payload renders the read error')
-    assert.match(
-      alert.textContent ?? '',
-      /Unexpected response from the controller Feishu binding status operation/,
-      'the route payload still goes through readControllerFeishuBindingStatus',
-    )
-    assert.equal(section.querySelector('[data-controller-feishu-binding-body]'), null)
-    assert.equal(bindingCommandCount(), 1, 'a malformed payload does not fall back to the command either')
+    await settle()
+    assert.equal(container.querySelector('[data-controller-feishu-binding]'), null)
+    assert.equal(container.querySelector('[data-quiet-hours]'), null)
+    assert.deepEqual(removedReads(fallbackCalls), [], 'the unavailable route is never asked for the old reads')
+    const commands = harness.parsedRequests().map(request => request.action)
+    assert.equal(commands.some(isRemovedAction), false, 'no old binding or quiet-hours command is sent as a fallback')
+    assert.ok(commands.includes('overview'), 'the surviving overview read still falls back to its command')
   })
 })
