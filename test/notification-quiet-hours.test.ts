@@ -439,62 +439,48 @@ test('at night both active kinds wait for the morning digest while a retired fai
   }
 })
 
-test('at 08:00 exactly one digest goes out, naming each written decision under its requirement in plain language', async () => {
+test('at 08:00 every night-held written decision leaves as its own card, never one digest', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
       await h.subscribe(CHAT, feature)
     }
-    const events: NotifyEvent[] = [
-      writtenDecisionEvent(h.workspace, 'feature-a', 'a1', 'needs-human:a1@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-a', 'a2', 'needs-human:a2@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-a', 'a3', 'needs-human:a3@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-a', 'a4', 'needs-human:a4@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-b', 'b1', 'needs-human:b1@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-b', 'b2', 'needs-human:b2@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-c', 'c1', 'needs-human:c1@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-d', 'd1', 'needs-human:d1@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-d', 'd2', 'needs-human:d2@blocked#1'),
-      writtenDecisionEvent(h.workspace, 'feature-d', 'd3', 'needs-human:d3@blocked#1'),
+    const decisions: Array<[string, string]> = [
+      ['feature-a', 'a1'], ['feature-a', 'a2'], ['feature-a', 'a3'], ['feature-a', 'a4'],
+      ['feature-b', 'b1'], ['feature-b', 'b2'],
+      ['feature-c', 'c1'],
+      ['feature-d', 'd1'], ['feature-d', 'd2'], ['feature-d', 'd3'],
     ]
-    for (const event of events) await h.policy.submit(event)
+    for (const [feature, id] of decisions) {
+      await h.policy.submit(writtenDecisionEvent(h.workspace, feature, id, `needs-human:${id}@blocked#1`))
+    }
     assert.equal(h.sent.length, 0, 'ten night events produce no message')
     assert.equal((await h.pending()).length, 10)
 
     const early = await h.policy.tick({ now: AT_0759 })
     assert.equal(early.sent.length, 0, 'nothing goes out one minute early')
+    assert.equal(early.digests.length, 0)
     assert.equal(h.sent.length, 0)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning emits exactly one digest')
-    assert.equal(h.sent.length, 1)
-    const text = h.sent[0].text
-    assert.match(text, /^## Progress summary$/mu, 'the digest has a human heading, never the old machine prefix')
-    assert.match(text, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.doesNotMatch(text, /\[Superagent|folded|more event\(s\)|feature feature-|has 10 event/u,
-      'the digest no longer explains folding, caps or internal counts')
-    assert.equal(bulletLines(text), 10, 'all ten events are listed as plain items, none capped or folded')
-    const headings: Array<[string, string]> = [
-      ['a1', 'feature-a'], ['b1', 'feature-b'], ['c1', 'feature-c'], ['d1', 'feature-d'],
-    ]
-    for (const [id, feature] of headings) {
-      assert.match(text, new RegExp(`^### ${id} decision · requirement \`${feature}\`$`, 'mu'),
-        `${feature} opens under a readable requirement heading`)
-    }
-    for (const [id, feature] of [
-      ['a1', 'feature-a'], ['a2', 'feature-a'], ['a3', 'feature-a'], ['a4', 'feature-a'],
-      ['b1', 'feature-b'], ['b2', 'feature-b'], ['c1', 'feature-c'],
-      ['d1', 'feature-d'], ['d2', 'feature-d'], ['d3', 'feature-d'],
-    ] as Array<[string, string]>) {
-      assert.ok(text.includes(`- **${id} decision**`), `${id} stays listed under ${feature}`)
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the morning folds no written decision into a digest')
+    assert.equal(morning.sent.length, 10, 'ten held decisions leave as ten independent messages')
+    assert.equal(h.sent.length, 10)
+    for (const [index, [feature, id]] of decisions.entries()) {
+      const text = h.sent[index].text
+      assert.match(text, new RegExp(`^## ${id} decision$`, 'mu'), `${id} of ${feature} keeps its written title as its own heading`)
       assert.ok(text.includes(`What should happen about ${id}?`), `${id} keeps its written decision line`)
+      assert.match(text, /^\*\*Why this needs you now:\*\* /mu)
+      assert.match(text, /^\*\*My recommendation:\*\* /mu)
+      assert.match(text, /^\*\*You can reply like this:\*\* |^\*\*How you can reply:\*\* /mu)
+      assert.doesNotMatch(text, /Progress summary|Recent progress|Needs your decision or action/u,
+        `${id} is never merged into a digest or grouped message`)
+      for (const [otherFeature, otherId] of decisions) {
+        if (otherId === id) continue
+        assert.equal(text.includes(`${otherId} decision`), false,
+          `${id} of ${feature} does not carry ${otherId} of ${otherFeature}`)
+      }
     }
-    assert.equal(featureBulletLines(text, 'feature-a'), 4, 'feature-a keeps all four events')
-    assert.equal(featureBulletLines(text, 'feature-b'), 2, 'feature-b keeps both events')
-    assert.equal(featureBulletLines(text, 'feature-c'), 1, 'feature-c keeps its single event')
-    assert.equal(featureBulletLines(text, 'feature-d'), 3, 'feature-d keeps all three events')
-    assert.doesNotMatch(text, /Nothing is needed from you right now|目前不需要你操作/u,
-      'a digest with items needing a decision never claims no action is needed')
 
     assert.equal((await h.pending()).length, 0)
     const state = await h.store.read()
@@ -558,7 +544,7 @@ test('the boundaries: 22:00 is quiet and 08:00 is not', async () => {
   }
 })
 
-test('allow: [] holds both active kinds at night and still emits one digest plus the delivery in the morning', async () => {
+test('allow: [] holds both active kinds at night and releases an independent decision card plus the delivery in the morning', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
@@ -569,19 +555,23 @@ test('allow: [] holds both active kinds at night and still emits one digest plus
     assert.equal(h.sent.length, 0, 'an empty allow list lets nothing through')
     assert.equal((await h.pending()).length, 2)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.digests.length, 1, 'the written decision is the one non-delivery event in the digest')
-    assert.equal(digest.sent.length, 1, 'the delivery result is its own three-line message')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the written decision is never folded into a digest')
+    assert.equal(morning.sent.length, 2, 'the written decision and the delivery result each leave as their own message')
     assert.equal(h.sent.length, 2)
-    const digestMessage = h.sent.find(message => /^## Progress summary$/mu.test(message.text))
-    assert.ok(digestMessage, 'the morning digest is a human-readable summary')
-    assert.match(digestMessage.text, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.match(digestMessage.text, /^### 01-first decision · requirement `demo`$/mu, 'the written decision is listed in plain language')
-    assert.match(digestMessage.text, /01-first decision/u, 'the written title names the request')
-    assert.match(digestMessage.text, /What should happen about 01-first\?/u, 'the written lines travel into the digest')
-    assert.doesNotMatch(digestMessage.text, /\[Superagent|folded|feature feature-|`model-error`|The automated work did not complete/u,
-      'no old machine prefix, folding wording, raw failure token or retired failure alert appears')
-    assert.ok(h.sent.some(message => /^## demo delivery$/mu.test(message.text)))
+    const decisionMessage = h.sent.find(message => /^## 01-first decision$/mu.test(message.text))
+    assert.ok(decisionMessage, 'the written decision leaves as its own message with its written title')
+    assert.match(decisionMessage.text, /^\*\*What you need to decide:\*\* What should happen about 01-first\?$/mu,
+      'the written decision line stays on the independent card')
+    assert.match(decisionMessage.text, /^\*\*Why this needs you now:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*My recommendation:\*\* /mu)
+    assert.match(decisionMessage.text, /^\*\*How you can reply:\*\* /mu)
+    assert.doesNotMatch(decisionMessage.text,
+      /Progress summary|Recent progress|Needs your decision or action|\[Superagent|folded|`model-error`|demo delivery/u,
+      'the decision card is neither a digest nor mixed with the delivery summary or a retired failure alert')
+    const deliveryMessage = h.sent.find(message => /^## demo delivery$/mu.test(message.text))
+    assert.ok(deliveryMessage, 'the delivery result is still its own three-line message')
+    assert.equal(deliveryMessage.text.includes('01-first decision'), false, 'the delivery summary carries no decision')
     const state = await h.store.read()
     assert.equal(Object.keys(state.lastSent).length, 2, 'the two active kinds are recorded')
     assert.equal((await h.pending()).length, 0)
@@ -724,29 +714,47 @@ test('events queued at night are not sent again after the digest records their v
   }
 })
 
-test('a daytime window that comes due after 22:00 is deferred to the morning digest', async () => {
+test('an old queued coalesce-window decision that comes due after 22:00 waits for the morning card', async () => {
   const h = await harness({ clock: AT_2155 })
   try {
     await h.subscribe(CHAT)
-    await h.policy.submit(deferredHumanEvent(h.workspace, 'review-findings-3'))
+    h.setNow(AT_2155)
+    const event = deferredHumanEvent(h.workspace, 'review-findings-3')
+    // An older Host left this written decision waiting in the coalescing window.
+    await h.store.run((state) => {
+      state.pending.push({
+        chatId: CHAT.chatId,
+        threadId: CHAT.threadId,
+        workspace: h.workspace,
+        feature: FEATURE,
+        eventKind: event.kind,
+        stateVersion: event.stateVersion,
+        createdAt: new Date(AT_2155).toISOString(),
+        dueAt: new Date(AT_2155 + 10 * 60_000).toISOString(),
+        event,
+        reason: 'coalesce-window',
+      })
+    })
     let pending = await h.pending()
     assert.equal(pending[0].reason, 'coalesce-window')
     assert.equal(pending[0].dueAt, new Date(AT_2155 + 10 * 60_000).toISOString())
 
     const quietTick = await h.policy.tick({ now: AT_2155 + 10 * 60_000 })
     assert.equal(quietTick.sent.length, 0, 'the window expired inside quiet hours, so nothing is sent')
+    assert.equal(quietTick.digests.length, 0)
     pending = await h.pending()
     assert.equal(pending.length, 1)
     assert.equal(pending[0].reason, 'quiet-hours')
     assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
 
-    await h.policy.tick({ now: AT_0800 })
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the old window entry is never folded into a digest')
+    assert.equal(morning.sent.length, 1, 'the old queued decision leaves as its own card')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
-    assert.doesNotMatch(h.sent[0].text, /folded|more event\(s\)|\[Superagent/u,
-      'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[0].text, /Deferred decision review-findings-3/u)
-    assert.match(h.sent[0].text, /Should this written decision wait for a later window\?/u)
+    assert.match(h.sent[0].text, /^## Deferred decision review-findings-3$/mu, 'the written title is the card heading')
+    assert.match(h.sent[0].text, /^\*\*What you need to decide:\*\* Should this written decision wait for a later window\?$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$|Recent progress|folded|\[Superagent/u,
+      'the card is neither a digest nor a grouped summary')
     assert.equal((await h.pending()).length, 0)
   } finally {
     await h.close()
@@ -866,18 +874,15 @@ test('a saved quiet-hours setting is used by the next submit without restarting 
   try {
     await h.subscribe(CHAT)
     h.setNow(AT_2330)
-    // 23:30 is outside 01:00–05:00, so a completed event takes the normal
-    // coalescing window instead of becoming a quiet-hours entry.
+    // 23:30 is outside 01:00–05:00, so a written decision leaves immediately
+    // instead of becoming a quiet-hours entry.
     await h.quietHoursStore.save({ enabled: true, start: '01:00', end: '05:00' })
     const submitted = await h.policy.submit(deferredHumanEvent(h.workspace, 'saved-day-1'))
-    assert.equal(submitted.outcome, 'buffered')
+    assert.equal(submitted.outcome, 'sent', 'outside the saved window the written decision is an immediate card')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## Deferred decision saved-day-1$/mu)
     let pending = await h.pending()
-    assert.equal(pending.length, 1)
-    assert.equal(pending[0]?.reason, 'coalesce-window')
-
-    h.setNow(AT_2330 + 11 * 60_000)
-    const tick = await h.policy.tick()
-    assert.equal(tick.sent.length, 1, 'the window expires eleven minutes later and the message goes out')
+    assert.equal(pending.length, 0, 'no pending entry is created outside the saved quiet window')
 
     // Saving the default night window back makes the next event wait for the
     // morning digest, still without rebuilding the policy.
@@ -888,13 +893,16 @@ test('a saved quiet-hours setting is used by the next submit without restarting 
     const night = pending.find(entry => entry.event?.stateVersion === 'saved-night-2')
     assert.equal(night?.reason, 'quiet-hours')
     assert.equal(night?.dueAt, new Date(AT_0800).toISOString())
+    assert.equal(h.sent.length, 1, 'nothing leaves while the saved setting holds it at night')
 
     // Turning quiet hours off is picked up by the next submit as well.
     await h.quietHoursStore.save({ enabled: false, start: '22:00', end: '08:00' })
     const third = await h.policy.submit(deferredHumanEvent(h.workspace, 'saved-off-3'))
-    assert.equal(third.outcome, 'buffered')
+    assert.equal(third.outcome, 'sent', 'with quiet hours turned off the next written decision leaves at once')
+    assert.equal(h.sent.length, 2)
     pending = await h.pending()
-    assert.equal(pending.find(entry => entry.event?.stateVersion === 'saved-off-3')?.reason, 'coalesce-window')
+    assert.equal(pending.some(entry => entry.event?.stateVersion === 'saved-off-3'), false,
+      'the third decision never enters pending')
   } finally {
     await h.close()
   }
@@ -908,7 +916,7 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
     await h.policy.submit(deferredHumanEvent(h.workspace, 'tick-quiet-1'))
     assert.equal((await h.pending())[0]?.reason, 'quiet-hours')
 
-    // At 08:01 the default window would release the digest, but the saved
+    // At 08:01 the default window would release the card, but the saved
     // setting now ends at 09:00: the same tick must keep it waiting.
     h.setNow(AT_0801)
     await h.quietHoursStore.save({ enabled: true, start: '22:00', end: '09:00' })
@@ -926,9 +934,11 @@ test('a tick re-reads the saved quiet-hours window before sending due entries', 
 
     h.setNow(Date.parse('2026-12-22T09:01:00+08:00'))
     const released = await h.policy.tick()
-    assert.equal(released.digests.length, 1, 'the still-quiet deferred state leaves in one digest')
-    assert.equal(released.sent.length, 0)
+    assert.equal(released.digests.length, 0, 'the held written decision leaves no digest')
+    assert.equal(released.sent.length, 1, 'the held written decision leaves as its own card')
     assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /^## Deferred decision tick-quiet-1$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$/mu)
     pending = await h.pending()
     assert.equal(pending.length, 0)
   } finally {
@@ -1125,7 +1135,7 @@ function decisionEvent(
   }
 }
 
-test('an escalated decision request waits for the morning digest by default', async () => {
+test('an escalated decision request waits for quiet hours by default and leaves at dawn as its own card', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1137,18 +1147,21 @@ test('an escalated decision request waits for the morning digest by default', as
     assert.equal(pending[0].reason, 'quiet-hours')
     assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
 
-    await h.policy.tick({ now: AT_0800 })
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the morning folds no decision into a digest')
+    assert.equal(morning.sent.length, 1, 'the held decision leaves as its own message')
     assert.equal(h.sent.length, 1)
     const text = h.sent[0].text
-    assert.match(text, /Choose the write scope/u)
-    assert.match(text, /Allow src\/outside-scope\.ts\?/u)
+    assert.match(text, /^## Choose the write scope$/mu)
+    assert.match(text, /^\*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
     assert.equal(text.includes('03-decide'), false)
   } finally {
     await h.close()
   }
 })
 
-test('a decision request held back by an empty allow list waits for the morning digest with its four lines', async () => {
+test('a decision request held back by an empty allow list waits for the morning and leaves as its own card with its four lines', async () => {
   const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
   try {
     await h.subscribe(CHAT)
@@ -1162,15 +1175,17 @@ test('a decision request held back by an empty allow list waits for the morning 
 
     h.setNow(AT_0800)
     const ticked = await h.policy.tick({ now: AT_0800 })
-    assert.equal(ticked.sent.length + ticked.digests.length, 1,
-      'the morning digest carries exactly one message')
+    assert.equal(ticked.digests.length, 0, 'the morning carries no digest')
+    assert.equal(ticked.sent.length, 1, 'the morning carries the decision as its own message')
     const text = h.sent[0].text
-    assert.match(text, /Choose the write scope/u)
+    assert.match(text, /^## Choose the write scope$/mu)
     assert.match(text, /Allow src\/outside-scope\.ts\?/u)
     assert.match(text, /The ticket stopped because the write scope is too narrow\./u)
     assert.match(text, /Widen the write scope and rerun the ticket\./u)
     assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
-    assert.equal(text.includes('03-decide'), false, 'the digest still keeps ticket facts out')
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u,
+      'the independent card is not a progress summary')
+    assert.equal(text.includes('03-decide'), false, 'the card still keeps ticket facts out')
     assert.deepEqual(await h.pending(), [])
   } finally {
     await h.close()
@@ -1205,7 +1220,7 @@ function repairEvent(
   }
 }
 
-test('a major repair request waits for the morning digest and keeps its four lines', async () => {
+test('a major repair request waits for the morning and leaves as its own card with its four lines', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1220,14 +1235,16 @@ test('a major repair request waits for the morning digest and keeps its four lin
 
     h.setNow(AT_0800)
     const ticked = await h.policy.tick({ now: AT_0800 })
-    assert.equal(ticked.sent.length + ticked.digests.length, 1, 'one morning message carries the request')
+    assert.equal(ticked.digests.length, 0, 'the morning carries no digest')
+    assert.equal(ticked.sent.length, 1, 'one independent morning card carries the request')
     const text = h.sent[0].text
-    assert.match(text, /Allow the extra write scope/u)
+    assert.match(text, /^## Allow the extra write scope$/mu)
     assert.match(text, /May this repair touch code outside the ticket write scope\?/u)
     assert.match(text, /Without it the rerun is refused again\./u)
     assert.match(text, /Widen this one scope, then let the Domain Lead close it\./u)
     assert.match(text, /Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\./u)
-    assert.equal(text.includes('06'), false, 'no ticket id reaches the digest')
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
+    assert.equal(text.includes('06'), false, 'no ticket id reaches the card')
   } finally {
     await h.close()
   }
@@ -1257,7 +1274,7 @@ function authorizationEvent(workspace: string, feature: string, version: number)
   }
 }
 
-test('an authorization request obeys quiet hours, carries its four lines into the digest and never repeats', async () => {
+test('an authorization request obeys quiet hours, leaves as its own card with its four lines and never repeats', async () => {
   const h = await harness({ clock: AT_2330 })
   try {
     await h.subscribe(CHAT)
@@ -1276,19 +1293,21 @@ test('an authorization request obeys quiet hours, carries its four lines into th
     assert.equal(replay.buffered, 0, 'the waiting entry is not duplicated')
     assert.equal((await h.pending()).length, 1)
 
-    const digest = await h.policy.tick({ now: AT_0800 })
-    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning carries exactly one message')
+    const morning = await h.policy.tick({ now: AT_0800 })
+    assert.equal(morning.digests.length, 0, 'the authorization request is never folded into a digest')
+    assert.equal(morning.sent.length, 1, 'the morning carries exactly one independent message')
     const text = h.sent[0].text
-    assert.match(text, /Run authorization needed/u)
+    assert.match(text, /^## Run authorization needed$/mu)
     assert.match(text, /Should I authorize one run for this work now\?/u)
     assert.match(text, /The work is ready, but no run authorization covers it/u)
     assert.match(text, /authorize one run so the ready work can start/u)
     assert.match(text, /Act on the suggestion/u)
+    assert.doesNotMatch(text, /^## Progress summary$|Recent progress|Needs your decision or action/u)
     assert.deepEqual(await h.pending(), [])
 
     const later = await h.policy.tick({ now: AT_0900 })
     assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1, 'nothing nags after the digest')
+    assert.equal(h.sent.length, 1, 'nothing nags after the morning card')
   } finally {
     await h.close()
   }

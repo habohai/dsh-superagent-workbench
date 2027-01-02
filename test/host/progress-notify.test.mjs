@@ -709,7 +709,7 @@ test('a detected orchestrator failure is ignored by detection and never reaches 
   }
 })
 
-test('the coalescing window sends one message containing every event of one feature', async () => {
+test('each written decision is its own immediate message and never enters the coalescing window', async () => {
   const { workspace } = await createFeatureWorkspace('policy-coalesce')
   await addTicket(workspace, '02-second')
   const runtime = await createRuntime(workspace)
@@ -721,25 +721,33 @@ test('the coalescing window sends one message containing every event of one feat
 
     const early = await runtime.policy.tick({ now: Date.parse(NOW) + 9 * 60_000 })
     assert.equal(early.sent.length, 0)
-    assert.equal(calls.length, 0, 'nothing goes out before the ten-minute window expires')
+    assert.equal(calls.length, 2, 'both deferred-flagged written decisions already left at submit time')
+    assert.equal(calls[0].title, 'Deferred decision 2', 'the first written title heads its own message')
+    assert.equal(calls[1].title, 'Deferred decision 3', 'the second written title heads its own message')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Should follow-up 2 wait for a later window?',
+      '**Why this needs you now:** The Domain Lead wrote this request for the person to decide.',
+      '**My recommendation:** Keep the current scope until the person replies.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the first decision keeps exactly its written four lines')
+    assert.deepEqual(calls[1].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Should follow-up 3 wait for a later window?',
+      '**Why this needs you now:** The Domain Lead wrote this request for the person to decide.',
+      '**My recommendation:** Keep the current scope until the person replies.',
+      '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+    ], 'the second decision keeps exactly its written four lines')
+    assert.equal(calls[0].markdown.includes('Deferred decision 3'), false, 'no decision is folded into another')
+    assert.equal(calls[0].markdown.includes('**Needs your decision or action**'), false,
+      'no decision becomes a grouped progress summary')
 
     const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
-    assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].title, 'Recent progress', 'the coalesced heading is the human post title')
-    assert.match(calls[0].markdown, /^\*\*Needs your decision or action\*\*$/mu, 'items needing a person come first')
-    assert.match(calls[0].markdown, /^### Deferred decision 2 · requirement `demo`$/mu,
-      'the requirement heading is human and the slug stays a secondary identifier')
-    assert.match(calls[0].markdown, /^- \*\*Deferred decision 2\*\*$/mu)
-    assert.match(calls[0].markdown, /^  - \*\*What you need to decide:\*\* Should follow-up 2 wait for a later window\?$/mu)
-    assert.match(calls[0].markdown, /^- \*\*Deferred decision 3\*\*$/mu)
-    assert.match(calls[0].markdown, /^  - \*\*What you need to decide:\*\* Should follow-up 3 wait for a later window\?$/mu)
-    assert.match(calls[0].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to agree \/ 2 to decline \/ 3 to hold\.$/mu)
-    assert.doesNotMatch(calls[0].markdown, /\[Superagent|event\(s\)|folded|coalescing window|feature demo|has 2 event|review findings|Draft follow-up/u,
-      'no raw prefix, counts, scheduling wording or retired findings content survives')
+    assert.equal(due.sent.length, 0, 'the old ten-minute window releases nothing more')
+    assert.equal(due.digests.length, 0)
+    assert.equal(calls.length, 2, 'no coalesced message is ever sent for the two decisions')
 
     const state = await runtime.store.read()
     assert.equal(state.pending.length, 0)
+    assert.deepEqual(state.bucket, {}, 'decision cards spend no token and create no bucket record')
     assert.equal(Object.keys(state.lastSent).length, 2,
       'each written decision request records its own dedupe version')
   } finally {
@@ -747,7 +755,7 @@ test('the coalescing window sends one message containing every event of one feat
   }
 })
 
-test('the token bucket folds the seventh message into one digest delivered on the Host tick', async () => {
+test('written decisions beyond the old bucket capacity all leave individually and create no digest or rate-limit pending', async () => {
   const { workspace } = await createFeatureWorkspace('policy-bucket')
   const runtime = await createRuntime(workspace)
   const calls = runtime.calls
@@ -777,30 +785,38 @@ test('the token bucket folds the seventh message into one digest delivered on th
       })
     }
 
-    assert.equal(calls.length, 6, 'the first six messages spend the per-chat bucket')
+    assert.equal(calls.length, 7, 'all seven written decisions leave at once, past the old capacity of six')
+    for (const [index, feature] of features.entries()) {
+      assert.equal(calls[index].title, `${feature} decision`, `${feature} keeps its own written title`)
+      assert.deepEqual(calls[index].markdown.trimEnd().split('\n'), [
+        `**What you need to decide:** Should ${feature} proceed?`,
+        '**Why this needs you now:** The Domain Lead stopped and wrote this request for the person.',
+        '**My recommendation:** Approve the suggested option and continue.',
+        '**How you can reply:** Reply 1 to agree / 2 to decline / 3 to hold.',
+      ], `${feature} keeps exactly its own four written lines`)
+      assert.equal(calls[index].markdown.includes('Progress summary'), false, 'no decision is a digest')
+      assert.equal(calls[index].markdown.includes('**Needs your decision or action**'), false,
+        'no decision is a grouped summary')
+      for (const other of features) {
+        if (other !== feature) {
+          assert.equal(calls[index].markdown.includes(`${other} decision`), false, `${feature} does not carry ${other}`)
+        }
+      }
+    }
     const waiting = await runtime.store.read()
-    assert.equal(waiting.pending.length, 1)
-    assert.equal(waiting.pending[0].reason, 'rate-limit')
+    assert.equal(waiting.pending.length, 0, 'no decision waits in rate-limit pending')
+    assert.deepEqual(waiting.bucket, {}, 'decision cards never spend or reserve a token')
 
     const tick = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
-    assert.equal(tick.digests.length, 1)
-    assert.equal(calls.length, 7)
-    assert.equal(calls[6].title, 'Progress summary')
-    assert.match(calls[6].markdown, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.match(calls[6].markdown, /^### bucket-6 decision · requirement `bucket-6`$/mu)
-    assert.match(calls[6].markdown, /^- \*\*bucket-6 decision\*\*$/mu)
-    assert.match(calls[6].markdown, /^  - \*\*What you need to decide:\*\* Should bucket-6 proceed\?$/mu)
-    assert.match(calls[6].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to agree \/ 2 to decline \/ 3 to hold\.$/mu)
-    assert.match(calls[6].markdown, /bucket-6 decision/u)
-    assert.doesNotMatch(calls[6].markdown, /\[Superagent|folded|coalescing window|event\(s\)|feature bucket-6|needs-decision|waiting for your decision/u,
-      'the digest is human copy without scheduling jargon or retired ticket wording')
-    assert.equal((await runtime.store.read()).pending.length, 0)
+    assert.equal(tick.digests.length, 0, 'the Host tick sends no digest')
+    assert.equal(tick.sent.length, 0)
+    assert.equal(calls.length, 7, 'the tick adds no message')
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
   }
 })
 
-test('quiet hours hold every kind at night, then send one digest plus the delivery result at 08:00', async () => {
+test('quiet hours hold every kind at night, then release an independent decision card plus the delivery result at 08:00', async () => {
   const { workspace } = await createFeatureWorkspace('policy-quiet-hours')
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
@@ -838,27 +854,34 @@ test('quiet hours hold every kind at night, then send one digest plus the delive
     assert.equal(calls.length, 0)
 
     const tick = await runtime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'one digest covers the written decision')
-    assert.equal(tick.sent.length, 1, 'the delivery result is its own message')
+    assert.equal(tick.digests.length, 0, 'the written decision is never folded into a digest')
+    assert.equal(tick.sent.length, 2, 'the written decision and the delivery result are each their own message')
     assert.equal(calls.length, 2)
-    assert.equal(calls[0].title, '登录改造已完成', 'the delivery result carries the written title')
-    assert.equal(calls[0].markdown.trimEnd().split('\n').length, 3, 'three result lines')
-    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'interactive',
+    assert.equal(calls[0].title, 'Choose the write scope', 'the written decision keeps its own written title')
+    assert.equal(hostFlagValue(calls[0].argv, '--msg-type'), 'post',
+      'without a card consumer the independent decision falls back to its four-line Markdown post')
+    assert.deepEqual(calls[0].markdown.trimEnd().split('\n'), [
+      '**What you need to decide:** Allow src/outside-scope.ts?',
+      '**Why this needs you now:** The ticket stopped because the write scope is too narrow.',
+      '**My recommendation:** Widen the write scope and rerun the ticket.',
+      '**How you can reply:** Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    ], 'the decision leaves as its own four-line card text')
+    assert.equal(calls[1].title, '登录改造已完成', 'the delivery result carries the written title')
+    assert.equal(calls[1].markdown.trimEnd().split('\n').length, 3, 'three result lines')
+    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'interactive',
       'the morning delivery leaves as its own display card even though it passed through sendMany')
-    assert.equal(calls[0].card.schema, '2.0')
-    assert.equal(calls[0].card.header.template, 'green')
-    assert.equal(JSON.stringify(calls[0].card).includes('"tag":"button"'), false, 'the delivery card is button-less')
-    assert.equal(calls[1].title, 'Progress summary', 'the digest heading is the human post title')
-    assert.equal(hostFlagValue(calls[1].argv, '--msg-type'), 'post',
-      'the morning digest with the written decision stays a post')
+    assert.equal(calls[1].card.schema, '2.0')
+    assert.equal(calls[1].card.header.template, 'green')
+    assert.equal(JSON.stringify(calls[1].card).includes('"tag":"button"'), false, 'the delivery card is button-less')
     assert.equal(runtime.warnings.length, 0, 'no callback-not-ready warning for the display card')
-    assert.match(calls[1].markdown, /^\*\*Needs your decision or action\*\*$/mu)
-    assert.match(calls[1].markdown, /^### Choose the write scope · requirement `demo`$/mu)
-    assert.match(calls[1].markdown, /^- \*\*Choose the write scope\*\*$/mu)
-    assert.match(calls[1].markdown, /^  - \*\*What you need to decide:\*\* Allow src\/outside-scope\.ts\?$/mu)
-    assert.match(calls[1].markdown, /^  - \*\*How you can reply:\*\* Reply 1 to widen it \/ 2 to keep it \/ 3 to hold\.$/mu)
-    assert.doesNotMatch(calls[1].markdown, /\[Superagent|needs a human|orchestrator failed|automated work did not complete|folded|feature demo|model-error|the orchestrator stopped/u,
-      'no raw template prefix, kind, retired failure content, technical reason or scheduling wording')
+    assert.equal(calls[0].markdown.includes('登录改造已完成'), false, 'the decision card is not mixed with the delivery')
+    assert.equal(calls[1].markdown.includes('Choose the write scope'), false, 'the delivery carries no decision')
+    for (const call of calls) {
+      assert.doesNotMatch(call.markdown, /Progress summary|Recent progress|\*\*Needs your decision or action\*\*/u,
+        'neither message is a digest or grouped summary')
+      assert.doesNotMatch(call.markdown, /\[Superagent|needs a human|orchestrator failed|automated work did not complete|folded|feature demo|model-error|the orchestrator stopped/u,
+        'no raw template prefix, kind, retired failure content, technical reason or scheduling wording')
+    }
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     await rm(runtime.root, { recursive: true, force: true })
@@ -1724,7 +1747,7 @@ test('a conversation question is one four-line message without any needs-decisio
     await rm(runtime.root, { recursive: true, force: true })
   }
 
-  // Night: the same question obeys quiet hours and reaches the morning digest.
+  // Night: the same question obeys quiet hours and leaves at dawn as its own message.
   const night = Date.parse('2026-12-21T23:30:00+08:00')
   const morning = Date.parse('2026-12-22T08:00:00+08:00')
   const nightRuntime = await createRuntime(workspace, { now: night })
@@ -1735,12 +1758,20 @@ test('a conversation question is one four-line message without any needs-decisio
     assert.equal(nightRuntime.calls.length, 0, 'nothing is delivered at night')
     nightRuntime.clock.now = morning
     const tick = await nightRuntime.policy.tick({ now: morning })
-    assert.equal(tick.digests.length, 1, 'the morning digest carries the conversation question')
+    assert.equal(tick.digests.length, 0, 'the morning folds no question into a digest')
+    assert.equal(tick.sent.length, 1, 'the question leaves as its own morning message')
     assert.equal(nightRuntime.calls.length, 1)
-    assert.ok(nightRuntime.calls[0].markdown.includes(text.title), 'the digest keeps the written title')
-    assert.ok(nightRuntime.calls[0].markdown.includes(text.decide), 'the digest keeps the four lines')
+    assert.equal(nightRuntime.calls[0].title, text.title, 'the independent message keeps the written title')
+    assert.deepEqual(nightRuntime.calls[0].markdown.trimEnd().split('\n'), [
+      `**What you need to decide:** ${text.decide}`,
+      `**Why this needs you now:** ${text.whyNow}`,
+      `**My recommendation:** ${text.recommendation}`,
+      `**How you can reply:** ${text.howToReply}`,
+    ], 'the morning message keeps exactly the four written lines')
+    assert.equal(nightRuntime.calls[0].markdown.includes('Progress summary'), false)
+    assert.equal(nightRuntime.calls[0].markdown.includes('**Needs your decision or action**'), false)
     assert.equal(nightRuntime.calls[0].markdown.includes('open-repair-ticket'), false,
-      'the digest stays free of the internal topic handle')
+      'the independent message stays free of the internal topic handle')
   } finally {
     await rm(nightRuntime.root, { recursive: true, force: true })
   }

@@ -43,7 +43,10 @@ interface Harness {
   close: () => Promise<void>
 }
 
-async function harness(options: { config?: NotifyConfigInput } = {}): Promise<Harness> {
+async function harness(options: {
+  config?: NotifyConfigInput
+  cards?: { isReady: () => boolean }
+} = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'notification-policy-'))
   const workspace = join(root, 'workspace')
   const directory = createMemoryConversationDirectory([{
@@ -72,6 +75,7 @@ async function harness(options: { config?: NotifyConfigInput } = {}): Promise<Ha
     operations,
     transport,
     language: 'en',
+    ...(options.cards === undefined ? {} : { cards: options.cards }),
     warn: message => warnings.push(message),
   })
   const policy = createNotificationPolicy({
@@ -326,96 +330,134 @@ test('retired kinds and ticket-shaped snapshots are suppressed on submit and nev
   }
 })
 
-test('from the seventh message within an hour the bucket folds overflow into one digest', async () => {
-  const h = await harness()
-  try {
-    const features = Array.from({ length: 7 }, (_, index) => `feature-${index}`)
-    for (const feature of features) await h.subscribe(feature)
-    for (const feature of features) {
-      const result = await h.policy.submit(decisionEvent(
-        h.workspace,
-        feature,
-        `${feature}-decision`,
-        1,
-        `${feature} decision`,
-      ))
-      assert.equal(result.outcome === 'sent' || result.outcome === 'folded', true, feature)
-    }
-
-    assert.equal(h.sent.length, 6, 'the first six messages spend the bucket')
-    const overflow = await h.store.read()
-    assert.equal(overflow.pending.length, 1)
-    assert.equal(overflow.pending[0].reason, 'rate-limit')
-    assert.equal(overflow.pending[0].feature, 'feature-6')
-
-    const digestTick = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(digestTick.digests.length, 1, 'the seventh message becomes one digest')
-    assert.equal(h.sent.length, 7)
-    assert.match(h.sent[6].text, /^## Progress summary$/mu, 'the overflow becomes one human-readable summary')
-    assert.doesNotMatch(h.sent[6].text, /folded|more event\(s\)|\[Superagent/u,
-      'the digest no longer speaks of folding or internal counts')
-    assert.match(h.sent[6].text, /feature-6 decision/u)
-    assert.equal((await h.store.read()).pending.length, 0)
-
-    const afterDigest = await h.store.read()
-    assert.equal(afterDigest.bucket[CHAT].tokens, 0, 'the digest also spends a token')
-
-    const refillTick = await h.policy.tick({ now: NOW + 20 * MINUTE })
-    assert.equal(refillTick.buckets[CHAT], 1, 'the Host tick refills one token')
-    assert.equal(h.sent.length, 7, 'refill alone sends nothing')
-  } finally {
-    await h.close()
-  }
-})
-
-test('reaching the pending-buffer cap flushes the window early as one message', async () => {
-  const h = await harness({ config: { coalesce: { maxEvents: 2 } } })
-  try {
-    await h.subscribe()
-    await h.policy.submit(deferredDecisionEvent(h.workspace, 2))
-    assert.equal(h.sent.length, 0)
-    const result = await h.policy.submit(deferredDecisionEvent(h.workspace, 3))
-
-    assert.equal(result.outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /Deferred decision 2/u, 'the early flush is one message covering both waiting events')
-    assert.match(h.sent[0].text, /Deferred decision 3/u)
-    assert.equal((await h.store.read()).pending.length, 0)
-  } finally {
-    await h.close()
-  }
-})
-
-test('a Config-overridden window changes when the coalesced message goes out', async () => {
-  const h = await harness({ config: { coalesce: { windowMs: 1_000 } } })
-  try {
-    await h.subscribe()
-    await h.policy.submit(deferredDecisionEvent(h.workspace, 2))
-    assert.equal((await h.store.read()).pending[0].dueAt, new Date(NOW + 1_000).toISOString())
-
-    await h.policy.tick({ now: NOW + 999 })
-    assert.equal(h.sent.length, 0)
-    await h.policy.tick({ now: NOW + 1_000 })
-    assert.equal(h.sent.length, 1)
-  } finally {
-    await h.close()
-  }
-})
-
-test('a Config-overridden bucket capacity folds the next message earlier', async () => {
+test('written decisions are sent one card at a time beyond the bucket capacity and spend no tokens', async () => {
   const h = await harness({ config: { bucket: { capacity: 2 } } })
   try {
-    const features = ['one', 'two', 'three']
+    const features = ['one', 'two', 'three', 'four']
     for (const feature of features) await h.subscribe(feature)
-    for (const feature of features) {
-      await h.policy.submit(decisionEvent(h.workspace, feature, `${feature}-decision`, 1, `${feature} decision`))
+    const events = features.map(feature => decisionEvent(
+      h.workspace,
+      feature,
+      `${feature}-decision`,
+      1,
+      `${feature} decision`,
+    ))
+    const results = await h.policy.submitAll(events)
+    assert.deepEqual(results.map(result => result.outcome), ['sent', 'sent', 'sent', 'sent'],
+      'a written decision is never folded because earlier decisions spent the bucket')
+    assert.equal(h.sent.length, 4, 'four decisions are four independent messages, past the capacity of two')
+    for (const [index, feature] of features.entries()) {
+      assert.match(h.sent[index].text, new RegExp(`^## ${feature} decision$`, 'mu'))
+      assert.equal(h.sent[index].text.includes('Progress summary'), false, 'no decision becomes a digest')
+      assert.equal(h.sent[index].text.includes('Recent progress'), false, 'no decision is coalesced')
     }
-    assert.equal(h.sent.length, 2, 'the overridden capacity is two')
-    assert.equal((await h.store.read()).pending.length, 1)
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'no decision waits in rate-limit pending or a coalescing window')
+    assert.equal(state.bucket[CHAT], undefined, 'decision cards never create or spend a token bucket')
+  } finally {
+    await h.close()
+  }
+})
 
-    await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(h.sent.length, 3, 'the third message is one digest, not one more per-event send')
-    assert.match(h.sent[2].text, /three decision/u)
+test('non-decision deliveries still obey the per-chat token bucket and retry as their own messages', async () => {
+  const h = await harness({ config: { bucket: { capacity: 2 } } })
+  try {
+    await h.subscribe()
+    for (const cycle of [2, 3, 4]) {
+      await h.policy.submit(completedEvent(h.workspace, FEATURE, `completed:review-${cycle}`))
+    }
+    assert.equal(h.sent.length, 2, 'the first two deliveries spend the overridden capacity of two')
+    let state = await h.store.read()
+    assert.equal(state.pending.length, 1, 'the third delivery is held by the empty bucket')
+    assert.equal(state.pending[0].reason, 'rate-limit')
+    assert.equal(state.pending[0].eventKind, 'run.completed')
+    assert.equal(state.pending[0].stateVersion, 'completed:review-4')
+    assert.equal(state.bucket[CHAT].tokens, 0)
+
+    const retry = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(retry.sent.length, 1, 'the held delivery retries as its own message once a token is refilled')
+    assert.equal(retry.digests.length, 0, 'a delivery is never folded into a digest')
+    assert.equal(h.sent.length, 3)
+    assert.match(h.sent[2].text, /^## demo delivery$/mu)
+    assert.doesNotMatch(h.sent[2].text, /Progress summary|Recent progress/u)
+    state = await h.store.read()
+    assert.equal(state.pending.length, 0)
+    assert.equal(state.bucket[CHAT].tokens, 0, 'the retried delivery spends its refilled token')
+  } finally {
+    await h.close()
+  }
+})
+
+test('written decisions never enter the pending buffer even when the coalesce cap is tiny', async () => {
+  const h = await harness({ config: { coalesce: { maxEvents: 1, windowMs: 1_000 } } })
+  try {
+    await h.subscribe()
+    const results = await h.policy.submitAll([
+      deferredDecisionEvent(h.workspace, 2),
+      deferredDecisionEvent(h.workspace, 3),
+    ])
+    assert.deepEqual(results.map(result => result.outcome), ['sent', 'sent'],
+      'even a deferred-flagged written decision bypasses the window and its cap')
+    assert.equal(h.sent.length, 2, 'two decisions are two independent cards')
+    assert.match(h.sent[0].text, /^## Deferred decision 2$/mu)
+    assert.match(h.sent[1].text, /^## Deferred decision 3$/mu)
+    assert.equal(h.sent[0].text.includes('Deferred decision 3'), false)
+    assert.equal(h.sent[1].text.includes('Deferred decision 2'), false)
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'no decision is buffered for a window or early flush')
+    assert.equal(state.bucket[CHAT], undefined, 'no token was spent or reserved')
+    assert.equal((await h.policy.tick({ now: NOW + 9 * MINUTE })).sent.length, 0)
+    assert.equal(h.sent.length, 2, 'a later tick sends no duplicate')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a Config-overridden window is ignored by written decisions, which still go out immediately', async () => {
+  const h = await harness({ config: { coalesce: { windowMs: 6 * HOUR } } })
+  try {
+    await h.subscribe()
+    const result = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-window', 1, 'No waiting window'))
+    assert.equal(result.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'the six-hour window never delays a written decision')
+    assert.match(h.sent[0].text, /^## No waiting window$/mu)
+    assert.deepEqual((await h.store.read()).pending, [])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a Config-overridden bucket capacity constrains only deliveries, never decisions arriving beside them', async () => {
+  const h = await harness({ config: { bucket: { capacity: 2 } } })
+  try {
+    await h.subscribe()
+    const completed = (cycle: number) => completedEvent(h.workspace, FEATURE, `completed:review-${cycle}`)
+    await h.policy.submit(completed(2))
+    await h.policy.submit(completed(3))
+    const third = await h.policy.submit(completed(4))
+    assert.equal(third.outcome, 'folded', 'the third delivery overflows the capacity of two')
+    let state = await h.store.read()
+    assert.equal(state.pending.length, 1)
+    assert.equal(state.pending[0].reason, 'rate-limit')
+    assert.equal(state.bucket[CHAT].tokens, 0)
+
+    // The bucket is empty, yet every written decision still leaves at once and
+    // the held delivery is untouched.
+    const decision = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-bucket', 1, 'Decide despite the empty bucket'))
+    assert.equal(decision.outcome, 'sent')
+    state = await h.store.read()
+    assert.equal(state.bucket[CHAT].tokens, 0, 'the decision neither spent nor refilled a token')
+    assert.equal(state.pending.length, 1)
+    assert.equal(state.pending[0].eventKind, 'run.completed')
+    assert.equal(h.sent.length, 3)
+    assert.match(h.sent[2].text, /^## Decide despite the empty bucket$/mu)
+
+    const retry = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(retry.sent.length, 1, 'only the held delivery retries after a token is refilled')
+    assert.equal(retry.digests.length, 0)
+    assert.equal(h.sent.length, 4)
+    assert.match(h.sent[3].text, /^## demo delivery$/mu)
+    assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()
   }
@@ -570,7 +612,7 @@ function deferredDecisionEvent(workspace: string, version: number): NotifyEvent 
   }
 }
 
-test('a deferred written decision uses the coalescing window by day and dedupes by state version', async () => {
+test('a deferred-flagged written decision still sends immediately by day and dedupes by state version', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -579,43 +621,32 @@ test('a deferred written decision uses the coalescing window by day and dedupes 
     assert.equal(event.deferred, true)
 
     const first = await h.policy.submit(event)
-    assert.equal(first.outcome, 'buffered', 'a deferred written decision waits for the coalescing window')
-    assert.equal(h.sent.length, 0, 'it is not sent immediately by day')
-
+    assert.equal(first.outcome, 'sent', 'the reserved deferred flag no longer sends a decision to the window')
+    assert.equal(first.buffered, 0)
+    assert.equal(h.sent.length, 1, 'the written decision is one immediate card')
+    assert.match(h.sent[0].text, /^## Deferred decision 3$/mu)
+    assert.match(h.sent[0].text, /^\*\*What you need to decide:\*\* Should this written decision wait for a later window\?$/mu)
+    assert.equal(h.sent[0].text.includes('Progress summary'), false)
     const state = await h.store.read()
-    assert.equal(state.pending.length, 1)
-    assert.equal(state.pending[0].eventKind, 'run.needs-human')
-    assert.equal(state.pending[0].stateVersion, event.stateVersion)
-    assert.equal(state.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+    assert.deepEqual(state.pending, [], 'nothing waits for a coalescing window')
+    assert.equal(state.bucket[CHAT], undefined, 'the decision spends no token')
 
     const repeat = await h.policy.submit(event)
-    assert.equal(repeat.outcome, 'buffered')
-    assert.equal(repeat.buffered, 0, 'the same deferred state does not buffer twice')
-    assert.equal((await h.store.read()).pending.length, 1)
-
-    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
-    assert.equal(early.sent.length, 0)
-    assert.equal(h.sent.length, 0)
-    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
-    assert.equal(due.sent.length, 1)
+    assert.equal(repeat.outcome, 'suppressed', 'the sent state version is not re-sent')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /Deferred decision 3/u)
-    assert.equal((await h.store.read()).pending.length, 0)
-
-    assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
-    assert.equal(h.sent.length, 1, 'the sent state version is not re-sent')
 
     const nextVersion = deferredDecisionEvent(h.workspace, 4)
     assert.notEqual(nextVersion.stateVersion, event.stateVersion)
-    assert.equal((await h.policy.submit(nextVersion)).outcome, 'buffered', 'a new written version notifies again')
-    await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal((await h.policy.submit(nextVersion)).outcome, 'sent', 'a new written version notifies again')
     assert.equal(h.sent.length, 2)
+    await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal(h.sent.length, 2, 'later ticks never resend or fold the cards')
   } finally {
     await h.close()
   }
 })
 
-test('a deferred written decision waits for the morning digest during quiet hours', async () => {
+test('a deferred-flagged written decision held by quiet hours leaves at dawn as its own card, never a digest', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -626,33 +657,35 @@ test('a deferred written decision waits for the morning digest during quiet hour
 
     const result = await h.policy.submit(event)
     assert.equal(result.outcome, 'buffered')
-    assert.equal(h.sent.length, 0, 'the deferred state is not pushed immediately at night')
+    assert.equal(h.sent.length, 0, 'the written decision is not pushed immediately at night')
 
     const waiting = await h.store.read()
     assert.equal(waiting.pending.length, 1)
     assert.equal(waiting.pending[0].reason, 'quiet-hours')
     assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+    assert.equal((await h.policy.submit(event)).buffered, 0, 'the same night version is not queued twice')
 
     const early = await h.policy.tick({ now: morning - MINUTE })
     assert.equal(early.sent.length, 0)
     assert.equal(early.digests.length, 0)
     assert.equal(h.sent.length, 0, 'nothing goes out before digestAt')
     const due = await h.policy.tick({ now: morning })
-    assert.equal(due.digests.length, 1)
-    assert.equal(due.sent.length, 0)
+    assert.equal(due.digests.length, 0, 'the morning releases no digest')
+    assert.equal(due.sent.length, 1, 'the held decision leaves as its own card')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
-    assert.match(h.sent[0].text, /Deferred decision 3/u)
+    assert.match(h.sent[0].text, /^## Deferred decision 3$/mu, 'the card keeps its written title')
+    assert.match(h.sent[0].text, /^\*\*What you need to decide:\*\* Should this written decision wait for a later window\?$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$/mu)
     assert.equal((await h.store.read()).pending.length, 0)
 
     assert.equal((await h.policy.submit(event)).outcome, 'suppressed')
-    assert.equal(h.sent.length, 1, 'the morning digest state version is not re-sent')
+    assert.equal(h.sent.length, 1, 'the morning card state version is not re-sent')
   } finally {
     await h.close()
   }
 })
 
-test('a deferred written decision window that comes due inside quiet hours is deferred to the morning digest', async () => {
+test('an old queued coalesce-window decision that comes due inside quiet hours waits for the morning card', async () => {
   const h = await harness()
   try {
     await h.subscribe()
@@ -660,11 +693,11 @@ test('a deferred written decision window that comes due inside quiet hours is de
     const morning = Date.parse('2026-12-22T08:00:00+08:00')
     h.setNow(evening)
     const event = deferredDecisionEvent(h.workspace, 3)
-    assert.equal((await h.policy.submit(event)).outcome, 'buffered')
-    assert.equal(h.sent.length, 0)
+    // An older Host left this written decision in the coalescing window.
+    await seedPending(h, [{ event, reason: 'coalesce-window', dueAt: evening + 10 * MINUTE }])
 
     const insideQuiet = await h.policy.tick({ now: evening + 15 * MINUTE })
-    assert.equal(insideQuiet.sent.length, 0, 'a deferred event never leaks out at night')
+    assert.equal(insideQuiet.sent.length, 0, 'the old window entry never leaks out at night')
     assert.equal(insideQuiet.digests.length, 0)
     assert.equal(h.sent.length, 0)
     const waiting = await h.store.read()
@@ -673,10 +706,12 @@ test('a deferred written decision window that comes due inside quiet hours is de
     assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
 
     const due = await h.policy.tick({ now: morning })
-    assert.equal(due.digests.length, 1)
+    assert.equal(due.digests.length, 0, 'the morning releases no digest')
+    assert.equal(due.sent.length, 1, 'the old queued decision leaves as an independent card')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0].text, /^## Progress summary$/mu, 'the morning digest is a human-readable summary')
-    assert.match(h.sent[0].text, /Deferred decision 3/u)
+    assert.match(h.sent[0].text, /^## Deferred decision 3$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$/mu)
+    assert.deepEqual((await h.store.read()).pending, [])
   } finally {
     await h.close()
   }
@@ -716,35 +751,38 @@ test('the scheduler policy tick throttle calls immediately, skips inside 60s and
   assert.deepEqual(calls, [NOW, NOW + MINUTE, NOW + 2 * MINUTE])
 })
 
-test('the throttled scheduler tick delivers a due coalesced window at most one minute late', async () => {
+test('the throttled scheduler tick delivers a due held decision card at most one minute late', async () => {
   const h = await harness()
   try {
     await h.subscribe()
     let clock = NOW
     h.setNow(clock)
-    const event = deferredDecisionEvent(h.workspace, 2)
-    assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    // A written decision an older Host queued with its own later due time.
+    const event = decisionEvent(h.workspace, FEATURE, 'hd-queued', 1, 'Queued decision card')
+    await seedPending(h, [{ event, reason: 'quiet-hours', dueAt: NOW + 10 * MINUTE }])
 
     const throttle = createNotificationPolicyTickThrottle(input => h.policy.tick(input), { now: () => clock })
     await throttle()
-    assert.equal(h.sent.length, 0, 'the first scheduler tick is immediate but the window is not due yet')
+    assert.equal(h.sent.length, 0, 'the first scheduler tick is immediate but the entry is not due yet')
 
     clock = NOW + 10 * MINUTE - 30_000
     h.setNow(clock)
     await throttle()
-    assert.equal(h.sent.length, 0, 'the window is still not due')
+    assert.equal(h.sent.length, 0, 'the held decision due time has not arrived')
 
     clock = NOW + 10 * MINUTE
     h.setNow(clock)
-    assert.equal(await throttle(), undefined, 'the due window waits for the 60-second throttle')
+    assert.equal(await throttle(), undefined, 'the due entry waits for the 60-second throttle')
     assert.equal(h.sent.length, 0, 'no message inside the same throttle minute')
 
     clock = NOW + 10 * MINUTE + 30_000
     h.setNow(clock)
     const flush = await throttle()
     assert.equal(flush?.sent.length, 1)
-    assert.equal(h.sent.length, 1, 'the message goes out at the next allowed tick, 30 seconds after dueAt')
-    assert.match(h.sent[0].text, /Deferred decision 2/u)
+    assert.equal(flush?.digests.length, 0, 'the queued decision is never folded into a digest')
+    assert.equal(h.sent.length, 1, 'the card goes out at the next allowed tick, 30 seconds after dueAt')
+    assert.match(h.sent[0].text, /^## Queued decision card$/mu)
+    assert.doesNotMatch(h.sent[0].text, /^## Progress summary$/mu)
     assert.doesNotMatch(h.sent[0].text, /^Entry: |\.scratch\//mu, 'the rendered message carries no local entry path')
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
@@ -917,6 +955,158 @@ test('an authorization request is one immediate message and is deduped by id and
 })
 
 
+test('consecutive written decisions all leave when the token bucket is empty, leaving the bucket untouched', async () => {
+  const h = await harness({ config: { bucket: { capacity: 1, refillMs: HOUR } } })
+  try {
+    await h.subscribe()
+    const emptyAt = new Date(NOW).toISOString()
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: emptyAt }
+    })
+    const first = decisionEvent(h.workspace, FEATURE, 'hd-empty-1', 1, 'First empty-bucket decision')
+    const second = decisionEvent(h.workspace, FEATURE, 'hd-empty-2', 1, 'Second empty-bucket decision')
+    const third = repairEvent(h.workspace, FEATURE, 'rr-empty-3', 1, 'Third empty-bucket repair')
+
+    const results = await h.policy.submitAll([first, second, third])
+    assert.deepEqual(results.map(result => result.outcome), ['sent', 'sent', 'sent'],
+      'an empty bucket neither drops nor rate-limits a written decision')
+    assert.equal(h.sent.length, 3, 'each decision is its own message')
+    assert.match(h.sent[0].text, /^## First empty-bucket decision$/mu)
+    assert.match(h.sent[1].text, /^## Second empty-bucket decision$/mu)
+    assert.match(h.sent[2].text, /^## Third empty-bucket repair$/mu)
+    for (const message of h.sent) {
+      assert.equal(message.text.includes('Progress summary'), false)
+      assert.equal(message.text.includes('empty-bucket'), true)
+    }
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'nothing enters rate-limit pending')
+    assert.deepEqual(state.bucket[CHAT], { tokens: 0, updatedAt: emptyAt },
+      'the empty bucket is neither spent nor refilled nor rewritten by decision cards')
+  } finally {
+    await h.close()
+  }
+})
+
+test('old queued written decisions under rate-limit, window and quiet-hours reasons all leave as independent clickable cards', async () => {
+  const h = await harness({
+    config: { bucket: { capacity: 1, refillMs: HOUR } },
+    cards: { isReady: () => true },
+  })
+  try {
+    await h.subscribe()
+    const emptyAt = new Date(NOW).toISOString()
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: emptyAt }
+    })
+    const rateLimited = decisionEvent(h.workspace, FEATURE, 'hd-old-rate', 1, 'Old rate-limited decision')
+    const windowed = deferredDecisionEvent(h.workspace, 2)
+    const quietHeld = repairEvent(h.workspace, FEATURE, 'rr-old-quiet', 1, 'Old quiet-held repair')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    await seedPending(h, [
+      { event: rateLimited, reason: 'rate-limit', dueAt: NOW },
+      { event: windowed, reason: 'coalesce-window', dueAt: NOW },
+      { event: quietHeld, reason: 'quiet-hours', dueAt: morning },
+    ])
+
+    const ticked = await h.policy.tick({ now: morning })
+    assert.equal(ticked.digests.length, 0, 'no old-rule queue entry is digested')
+    assert.equal(ticked.sent.length, 3, 'each old queued decision leaves as its own message')
+    assert.equal(h.sent.length, 3)
+    const titles = ['Old rate-limited decision', 'Deferred decision 2', 'Old quiet-held repair']
+    for (const [index, title] of titles.entries()) {
+      const message = h.sent[index]
+      assert.ok(message.card !== undefined, `${title}: leaves as an interactive card`)
+      const card = message.card as {
+        schema?: string
+        header?: { title?: { content?: string } }
+      }
+      assert.equal(card.schema, '2.0')
+      assert.equal(card.header?.title?.content, title)
+      assert.equal(JSON.stringify(card).includes('"tag":"button"'), true, `${title}: the card is clickable`)
+      const serialized = JSON.stringify(card)
+      for (const other of titles) {
+        if (other !== title) assert.equal(serialized.includes(other), false, `${title}: no other decision is merged in`)
+      }
+      assert.equal(message.text.includes('Progress summary'), false)
+    }
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [], 'all old pending decisions are cleared once sent')
+    assert.equal(state.bucket[CHAT].tokens, 1,
+      'the ordinary tick refilled the one-token bucket and the old queued decisions left it unspent')
+    assert.equal(Object.keys(state.cardActions).length, 3, 'each clickable card records its own action mapping')
+  } finally {
+    await h.close()
+  }
+})
+
+test('an old rate-limit or window decision queued for a later time is released on the next tick without waiting or spending a token', async () => {
+  const h = await harness({ config: { bucket: { capacity: 1, refillMs: HOUR } } })
+  try {
+    await h.subscribe()
+    const emptyAt = new Date(NOW).toISOString()
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: emptyAt }
+    })
+    const rateLimited = decisionEvent(h.workspace, FEATURE, 'hd-later-rate', 1, 'Rate-limit backlog decision')
+    const windowed = deferredDecisionEvent(h.workspace, 7)
+    await seedPending(h, [
+      { event: rateLimited, reason: 'rate-limit', dueAt: NOW + 10 * MINUTE },
+      { event: windowed, reason: 'coalesce-window', dueAt: NOW + HOUR },
+    ])
+
+    const ticked = await h.policy.tick({ now: NOW + MINUTE })
+    assert.equal(ticked.digests.length, 0, 'neither old backlog entry is folded into a digest')
+    assert.equal(ticked.sent.length, 2, 'both old backlog decisions leave at the first tick, before their old due times')
+    assert.equal(h.sent.length, 2)
+    assert.match(h.sent[0].text, /^## Rate-limit backlog decision$/mu)
+    assert.match(h.sent[1].text, /^## Deferred decision 7$/mu)
+    for (const message of h.sent) {
+      assert.doesNotMatch(message.text, /Progress summary|Recent progress|Needs your decision or action/u)
+    }
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.deepEqual(state.bucket[CHAT], { tokens: 0, updatedAt: emptyAt },
+      'the empty bucket is untouched by the released decision cards')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a written decision held by quiet hours leaves at dawn as an independent clickable card', async () => {
+  const h = await harness({ cards: { isReady: () => true } })
+  try {
+    await h.subscribe()
+    const night = Date.parse('2026-12-21T23:30:00+08:00')
+    const morning = Date.parse('2026-12-22T08:00:00+08:00')
+    h.setNow(night)
+    const event = decisionEvent(h.workspace, FEATURE, 'hd-night-card', 1, 'Choose the night scope')
+    assert.equal((await h.policy.submit(event)).outcome, 'buffered')
+    assert.equal(h.sent.length, 0, 'quiet hours still hold the decision at night')
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'quiet-hours')
+    assert.equal(waiting.pending[0].dueAt, new Date(morning).toISOString())
+    assert.deepEqual(waiting.cardActions, {}, 'no card is sent or recorded while held')
+
+    const due = await h.policy.tick({ now: morning })
+    assert.equal(due.digests.length, 0, 'the morning does not fold the decision into a digest')
+    assert.equal(due.sent.length, 1)
+    assert.equal(h.sent.length, 1)
+    const message = h.sent[0]
+    assert.ok(message.card !== undefined, 'the held decision leaves as an interactive card')
+    const card = message.card as { schema?: string; header?: { title?: { content?: string } } }
+    assert.equal(card.schema, '2.0')
+    assert.equal(card.header?.title?.content, 'Choose the night scope')
+    assert.equal(JSON.stringify(card).includes('"tag":"button"'), true, 'the dawn card is clickable')
+    assert.doesNotMatch(message.text, /^## Progress summary$/mu)
+    const state = await h.store.read()
+    assert.deepEqual(state.pending, [])
+    assert.equal(Object.keys(state.cardActions).length, 1, 'the clickable card records its action mapping')
+  } finally {
+    await h.close()
+  }
+})
+
 // --- retired run.lifecycle / findings / orchestrator-failed notices ---
 
 /** One historical run.lifecycle event, kept to seed old queues and check suppression. */
@@ -1031,13 +1221,16 @@ test('upgrade cleanup keeps queued written decisions and delivery completions be
     ])
 
     const dawn = await h.policy.tick({ now: morning })
-    assert.equal(dawn.digests.length, 1, 'the written decision still leaves in the morning digest')
-    assert.equal(dawn.sent.length, 1, 'the delivery completion still leaves as its own message')
+    assert.equal(dawn.digests.length, 0, 'the written decision no longer enters a digest')
+    assert.equal(dawn.sent.length, 2, 'the written decision and the delivery completion each leave as their own message')
     assert.equal(h.sent.length, 2, 'only the still-valid written decision and delivery completion are sent')
     const texts = h.sent.map(message => message.text).join('\n')
-    assert.match(texts, /Choose the write scope/u, 'the written decision survives the cleanup')
+    assert.match(texts, /^## Choose the write scope$/mu, 'the written decision survives the cleanup as its own card')
     assert.match(texts, /Allow src\/outside-scope\.ts\?/u)
     assert.match(texts, /demo delivery/u, 'the real delivery result survives the cleanup')
+    assert.doesNotMatch(texts, /Progress summary|Recent progress/u, 'the morning emits no merged summary')
+    assert.equal(h.sent[0].text.includes('demo delivery'), false, 'the decision card is independent of the delivery')
+    assert.equal(h.sent[1].text.includes('Choose the write scope'), false, 'the delivery is independent of the decision')
     assert.doesNotMatch(texts,
       /overall review \(cycle|still has issues to address|This work has paused|automated work did not complete|02-draft title|Work has started|This round of work is complete/u,
       'no retired snapshot leaks into a message')
@@ -1099,11 +1292,12 @@ test('retractDeferred drops retired snapshots regardless of keep sets and keeps 
     )
 
     const dawn = await h.policy.tick({ now: morning })
-    assert.equal(dawn.digests.length, 1)
-    assert.equal(dawn.sent.length, 0)
+    assert.equal(dawn.digests.length, 0, 'the held written decision is never folded into a digest')
+    assert.equal(dawn.sent.length, 1, 'the held written decision leaves as its own card')
     assert.equal(h.sent.length, 1)
-    assert.match(h.sent[0]!.text, /^## Progress summary$/mu)
-    assert.match(h.sent[0]!.text, /Deferred decision 2/u, 'the active written decision still leaves once at dawn')
+    assert.match(h.sent[0]!.text, /^## Deferred decision 2$/mu,
+      'the active written decision still leaves once at dawn, with its written title')
+    assert.match(h.sent[0]!.text, /^\*\*What you need to decide:\*\* /mu, 'the card keeps its four written lines')
     assert.doesNotMatch(h.sent[0]!.text, /overall review|Work has started on a new request/u, 'no retired snapshot leaves')
     assert.deepEqual((await h.store.read()).pending, [])
   } finally {
@@ -1115,11 +1309,10 @@ test('a rate-limit or coalesce buffer full of retired snapshots sends and digest
   const h = await harness({ config: { bucket: { capacity: 1 } } })
   try {
     await h.subscribe()
-    // Spend the single token on a real written decision so the bucket is empty.
-    const spent = await h.policy.submit(decisionEvent(h.workspace, FEATURE, 'hd-spend', 1, 'Spend the token'))
-    assert.equal(spent.outcome, 'sent')
-    assert.equal(h.sent.length, 1)
-    assert.equal((await h.store.read()).bucket[CHAT]!.tokens, 0)
+    // An empty bucket is the worst case for the old rate-limit snapshots.
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: new Date(NOW).toISOString() }
+    })
 
     await seedPending(h, [
       { event: lifecycleEvent(h.workspace, 'findings', { cycle: 3 }), reason: 'rate-limit', dueAt: NOW + 10 * MINUTE },
@@ -1136,12 +1329,12 @@ test('a rate-limit or coalesce buffer full of retired snapshots sends and digest
     assert.equal(due.digests.length, 0, 'no digest is built from retired snapshots')
     assert.equal(due.sent.length, 0, 'no window message is built from retired snapshots')
     assert.equal(due.pending, 0)
-    assert.equal(h.sent.length, 1, 'only the earlier real written decision was ever sent')
+    assert.equal(h.sent.length, 0, 'retired snapshots never reach a channel')
     assert.deepEqual((await h.store.read()).pending, [])
 
     const later = await h.policy.tick({ now: NOW + 20 * MINUTE })
     assert.equal(later.sent.length + later.digests.length, 0)
-    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent.length, 0)
   } finally {
     await h.close()
   }
