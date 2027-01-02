@@ -94,6 +94,15 @@
  * rejects with the signal reason, so a late click is ignored just like a
  * consumed action. The abort ends the whole multi-question sequence; no
  * further question card is sent and no partial answer is returned.
+ *
+ * A Domain Lead question card that settles (either channel answered it, or
+ * the request timed out / was cancelled / the bridge was disposed) is updated
+ * once, by its own message_id through the existing card-update seam, to the
+ * short button-less receipt rendered by
+ * {@link renderSettledDomainLeadFeishuQuestionCard}. It shows the question and
+ * the actual answer (or the unanswered expired state) and keeps no controls.
+ * The message is never recalled and no replacement message is sent; later or
+ * competing settlements do not update the card again.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -1018,13 +1027,22 @@ export function renderControllerFeishuQuestionCard(input: {
 }
 
 /**
- * Render the closed state of one Domain Lead decision card after either channel
- * settled the same request, or after it timed out / was cancelled. It keeps the
- * same unified title, two-sentence body and secondary-details rules as the
- * active card. Controls stay in place but are disabled, use the same
- * responsive `flow` option row with natural-width buttons, and the recorded
- * answer (or the expiry) is shown plainly. Pure: no Host or Feishu state is
- * read.
+ * Render the settled state of one Domain Lead decision card after either
+ * channel answered the same request, or after it timed out / was cancelled /
+ * disposed (notification-experience/13).
+ *
+ * The original message is replaced in place with a short, button-less
+ * receipt: a grey header carrying the marker-free question title and a body
+ * with one markdown line that shows the actual answer (the chosen option
+ * label, every chosen multi-select label, or the free-text answer) or the
+ * unanswered expired / skipped state. It carries no button (not even a grey
+ * `disabled` one), no form / checker / submit control, no `column_set`, no
+ * `behaviors` / callback value, no actionId, no check mark, no source line, no
+ * main-body reason, no option descriptions, no secondary-details panel and no
+ * channel / operator / timestamp note. Pure: no Host or Feishu state is read.
+ *
+ * The original `actionId` and `answeredVia` inputs are still accepted so the
+ * existing update protocol and callers stay compatible; neither is rendered.
  */
 export function renderSettledDomainLeadFeishuQuestionCard(input: {
   question: AskUserQuestionItem
@@ -1033,121 +1051,52 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
   /** `answered` carries the winning answer item; `expired` means timeout/cancel/dispose/error. */
   status: 'answered' | 'expired'
   answer?: AskUserQuestionAnswerItem
-  /** Which entry supplied an answered result. */
+  /** Which entry supplied an answered result (accepted for compatibility; never shown on the receipt). */
   answeredVia?: 'feishu' | 'dsh'
 }): FeishuCardJson {
-  const { question, actionId, language, status } = input
+  const { question, language, status } = input
   const copy = DOMAIN_LEAD_CARD_COPY[language]
   const zh = language === 'zh'
   const shownQuestion = questionDisplayTitle(question, language, copy.title)
-  const { body: mainBody, secondaryDetail } = questionCardCopyParts(question, language, shownQuestion)
   const options = question.options ?? []
-  const described = options.filter(option => (
-    typeof option.description === 'string' && inlineQuestionCopy(option.description) !== ''
-  ))
   const selected = new Set(status === 'answered' ? input.answer?.selected ?? [] : [])
   const custom = status === 'answered' && typeof input.answer?.custom === 'string'
-    ? input.answer.custom.trim()
+    ? stripInternalDecisionMarkers(input.answer.custom).trim()
     : ''
-  const intro: Record<string, unknown>[] = [{ tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] }]
-  if (mainBody !== undefined) intro.push({ tag: 'markdown', content: mainBody })
-  if (described.length > 0) {
-    intro.push({
-      tag: 'markdown',
-      content: described
-        .map(option => `**${inlineQuestionCopy(option.label)}** — ${inlineQuestionCopy(option.description as string)}`)
-        .join('\n'),
-    })
-  }
-  if (secondaryDetail !== undefined) {
-    intro.push(questionSecondaryDetailsPanel(secondaryDetail, language))
-  }
 
   let statusLine: string
   if (status === 'expired') {
     statusLine = zh
-      ? '**已失效：** 问题已取消或超时，这张卡片不再接受回答。'
-      : '**Expired:** The question was cancelled or timed out; this card no longer accepts answers.'
-  } else if (selected.size === 0 && custom === '') {
-    statusLine = zh ? '**已跳过：** 这个问题已结算，不再接受回答。' : '**Skipped:** This question is settled and no longer accepts answers.'
+      ? '**已失效：** 问题已取消或超时，未回答。'
+      : '**Expired:** The question was cancelled or timed out; no answer was recorded.'
   } else {
+    const offered = new Set(options.map(option => option.label))
+    // Real option labels in option order, then any other actually returned
+    // labels, then the free-text answer. Nothing is invented for a missing
+    // answer and no marker reaches the receipt.
     const parts = [
-      ...options.filter(option => selected.has(option.label)).map(option => inlineQuestionCopy(option.label)),
+      ...options
+        .filter(option => selected.has(option.label))
+        .map(option => inlineQuestionCopy(option.label))
+        .filter(label => label !== ''),
+      ...[...selected]
+        .filter(label => typeof label === 'string' && !offered.has(label))
+        .map(label => inlineQuestionCopy(label))
+        .filter(label => label !== ''),
       ...(custom === '' ? [] : [custom]),
     ]
-    const answerLine = zh ? `**已回答：** ${parts.join('、')}` : `**Answered:** ${parts.join(', ')}`
-    const viaLine = input.answeredVia === 'feishu'
-      ? (zh ? '已在飞书回答，DSH 中的同一问题已结算。' : 'Answered in Feishu; the same question in DSH is settled.')
-      : (zh ? '已在 DSH 回答，这张飞书卡片不再接受回答。' : 'Answered in DSH; this Feishu card no longer accepts answers.')
-    statusLine = `${answerLine}\n${viaLine}`
+    statusLine = parts.length === 0
+      ? (zh ? '**已跳过：** 没有记录答案。' : '**Skipped:** No answer was recorded.')
+      : (zh ? `**已回答：** ${parts.join('、')}` : `**Answered:** ${parts.join(', ')}`)
   }
-  const shownStatus = { tag: 'markdown', content: statusLine }
-  const header = { template: 'grey', title: { tag: 'plain_text', content: shownQuestion } }
-
-  if (question.multiSelect === true && options.length > 0) {
-    const fields = options.map((option, index) => ({
-      name: controllerFeishuQuestionFormFieldName(index),
-      label: option.label,
-    }))
-    const submitName = controllerFeishuQuestionSubmitName(actionId)
-    const formElements: Record<string, unknown>[] = fields.map(field => ({
-      tag: 'checker',
-      name: field.name,
-      checked: selected.has(field.label),
-      disabled: true,
-      text: { tag: 'plain_text', content: inlineQuestionCopy(field.label) },
-    }))
-    formElements.push({
-      tag: 'button',
-      name: submitName,
-      text: { tag: 'plain_text', content: copy.submit },
-      type: 'primary_filled',
-      width: 'fill',
-      form_action_type: 'submit',
-      disabled: true,
-    })
-    return {
-      schema: '2.0',
-      config: { update_multi: true, width_mode: 'default' },
-      header,
-      body: {
-        elements: [
-          ...intro,
-          shownStatus,
-          { tag: 'form', name: 'domain-lead-question-form', elements: formElements },
-        ],
-      },
-    }
-  }
-
-  const elements: Record<string, unknown>[] = [...intro, shownStatus]
-  const settledButtons: Record<string, unknown>[] = options.map(option => {
-    const role = controllerFeishuQuestionIntentRole(question, option.label)
-    const chosen = selected.has(option.label)
-    const baseText = inlineQuestionCopy(optionButtonContent(question, option.label, role, language, copy))
-    return {
-      tag: 'button',
-      text: { tag: 'plain_text', content: chosen ? `✓ ${baseText}` : baseText },
-      type: chosen ? 'primary' : 'default',
-      width: 'default',
-      disabled: true,
-      behaviors: [{
-        type: 'callback',
-        value: {
-          kind: CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
-          actionId,
-          questionId: question.id,
-          label: option.label,
-        },
-      }],
-    }
-  })
-  if (settledButtons.length > 0) elements.push(questionOptionFlowRow(settledButtons))
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default' },
-    header,
-    body: { elements },
+    header: { template: 'grey', title: { tag: 'plain_text', content: shownQuestion } },
+    body: {
+      padding: '12px 12px 20px 12px',
+      elements: [{ tag: 'markdown', content: statusLine }],
+    },
   }
 }
 
@@ -1626,7 +1575,7 @@ export function createControllerFeishuQuestionBridge(
    * `{ prepend: true }`, which puts this bridge outermost so it wraps the
    * signal before calling `next()` into the real forwarder (or any other
    * answerer). The first settlement wins and is idempotent; the Feishu card
-   * is patched by message_id to a disabled settled state.
+   * is patched once by message_id to a button-less receipt / expired state.
    */
   async function handleDomainLeadDual(
     request: ControllerFeishuQuestionRequest,
