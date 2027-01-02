@@ -283,7 +283,7 @@ test('GET needs no sessionId: it returns quiet hours, binding status/candidates 
       rtk: { enabled: true },
       notify: {
         coalesce: { windowMs: 600_000, maxEvents: 10 },
-        bucket: { capacity: 6, refillMs: 600_000 },
+        bucket: { capacity: 30, refillMs: 120_000 },
         quietHours: {
           enabled: true,
           start: '22:00',
