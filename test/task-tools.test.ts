@@ -17,11 +17,15 @@ import type { TaskWorktreeOperations, TaskWorktreeResult } from '../src/task-wor
 import type { TaskIntegrationOperations } from '../src/task-integration-operations.js'
 import type { ExternalIssueOperations } from '../src/external-issue-operations.js'
 import type { ExternalIssueImportOperations } from '../src/external-issue-import-operations.js'
+import type { HumanDecisionOption } from '../src/human-decisions.js'
 
 interface StateSchema {
   type?: string
   enum?: string[]
   description?: string
+  items?: StateSchema
+  properties?: Record<string, StateSchema>
+  additionalProperties?: boolean
 }
 
 interface TaskParameters {
@@ -413,6 +417,19 @@ function conversationDecisionResult(): TaskHumanDecisionResult {
   }
 }
 
+/** Two concrete choices for a ticket escalation, in the shared 07 shape. */
+const DECISION_OPTIONS: HumanDecisionOption[] = [
+  { id: 'widen-scope', label: 'Widen the write scope', role: 'act', consequence: 'Allow src/outside-scope.ts and rerun the ticket.' },
+  { id: 'keep-scope', label: 'Keep the current scope', role: 'hold' },
+]
+
+/** Three concrete choices for a conversation question, in the shared 07 shape. */
+const CONVERSATION_OPTIONS: HumanDecisionOption[] = [
+  { id: 'open-repair', label: 'Open a separate repair ticket', role: 'act', consequence: 'Track the integration fix in its own ticket.' },
+  { id: 'skip-repair', label: 'Keep this feature closed', role: 'decline' },
+  { id: 'hold', label: 'Leave it for now', role: 'hold' },
+]
+
 test('request_human_decision is a documented action with the four required lines', () => {
   for (const preference of ['en', 'zh'] as const) {
     const definition = registeredTaskTool(preference)
@@ -429,6 +446,24 @@ test('request_human_decision is a documented action with the four required lines
       assert.equal(properties[field]?.type, 'string', `${preference}: ${field} is a string parameter`)
       assert.ok((properties[field]?.description ?? '').trim() !== '', `${preference}: ${field} is documented`)
     }
+    assert.equal(properties.options?.type, 'array', `${preference}: options is an optional array parameter`)
+    assert.equal(properties.options?.items?.type, 'object', `${preference}: each option is an object`)
+    const optionProperties = properties.options?.items?.properties ?? {}
+    assert.deepEqual(
+      Object.keys(optionProperties).sort(),
+      ['consequence', 'id', 'label', 'role'],
+      `${preference}: an option carries id, label, role and optional consequence`,
+    )
+    assert.deepEqual(optionProperties.role?.enum, ['act', 'decline', 'hold'],
+      `${preference}: option roles map to the existing three callback semantics`)
+    for (const field of ['id', 'label', 'role', 'consequence'] as const) {
+      assert.ok((optionProperties[field]?.description ?? '').trim() !== '',
+        `${preference}: option.${field} is documented`)
+    }
+    assert.equal(properties.recommendedOptionId?.type, 'string',
+      `${preference}: recommendedOptionId is an optional string parameter`)
+    assert.ok((properties.recommendedOptionId?.description ?? '').trim() !== '',
+      `${preference}: recommendedOptionId is documented`)
     assert.match(properties.topic?.description ?? '', /request_human_decision/u)
     assert.match(properties.detail?.description ?? '', /see-details|详情/u)
     assert.deepEqual(
@@ -460,6 +495,52 @@ test('request_human_decision is a documented action with the four required lines
       [],
       `${preference}: the public schema accepts the conversation form`,
     )
+    assert.deepEqual(
+      validateJsonSchemaValue(definition.parameters, {
+        action: 'request_human_decision',
+        feature: 'demo',
+        task: 'demo/10',
+        title: 'Widen the write scope for demo/10?',
+        decide: 'Allow src/outside-scope.ts?',
+        whyNow: 'The ticket stopped.',
+        recommendation: 'Widen the scope.',
+        howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        options: DECISION_OPTIONS,
+        recommendedOptionId: 'widen-scope',
+      }),
+      [],
+      `${preference}: the public schema accepts structured options and a recommendation on a ticket question`,
+    )
+    assert.deepEqual(
+      validateJsonSchemaValue(definition.parameters, {
+        action: 'request_human_decision',
+        feature: 'demo',
+        topic: 'open-repair-ticket',
+        title: 'Open a separate repair ticket?',
+        decide: 'Should this become its own repair ticket?',
+        whyNow: 'The repair touches another feature.',
+        recommendation: 'Open one repair ticket.',
+        howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+        options: CONVERSATION_OPTIONS,
+        recommendedOptionId: 'open-repair',
+      }),
+      [],
+      `${preference}: the public schema accepts structured options and a recommendation on a conversation question`,
+    )
+    assert.ok(
+      validateJsonSchemaValue(definition.parameters, {
+        action: 'request_human_decision',
+        feature: 'demo',
+        task: 'demo/10',
+        title: 'Widen the scope?',
+        decide: 'Allow it?',
+        whyNow: 'Now.',
+        recommendation: 'Widen it.',
+        howToReply: 'Reply 1 or 2.',
+        options: [{ id: 'only-one', label: 'Only one option', role: 'approve' }],
+      }).length > 0,
+      `${preference}: the public schema rejects an invalid role and an option object missing its required fields`,
+    )
   }
 })
 
@@ -473,6 +554,23 @@ test('the Chinese request_human_decision copy names the four lines and the no-st
   assert.match(properties.whyNow?.description ?? '', /为什么现在需要你/u)
   assert.match(properties.recommendation?.description ?? '', /我的建议/u)
   assert.match(properties.howToReply?.description ?? '', /你可以怎么回/u)
+  assert.match(properties.title?.description ?? '', /卡片标题/u)
+  assert.match(properties.title?.description ?? '', /直接写出要人决定的问题/u)
+  assert.match(properties.options?.description ?? '', /2–3 个/u)
+  assert.match(properties.options?.description ?? '', /具体选项/u)
+  assert.match(properties.options?.description ?? '', /可选/u)
+  assert.match(properties.options?.description ?? '', /四个文本行仍然全部必填/u)
+  assert.match(properties.options?.description ?? '', /绝不补造选项/u)
+  assert.match(properties.recommendedOptionId?.description ?? '', /推荐项/u)
+  assert.match(properties.recommendedOptionId?.description ?? '', /options/u)
+  assert.match(properties.howToReply?.description ?? '', /即使提供了结构化选项也仍然必填/u)
+  assert.match(definition.description, /直接写出要人决定的问题/u)
+  assert.match(definition.description, /2–3 个具体选项/u)
+  assert.match(definition.description, /推荐项 recommendedOptionId|recommendedOptionId（推荐项的 id/u)
+  assert.match(definition.description, /四个文本行仍然全部必填/u)
+  assert.match(definition.description, /不提供 options 与推荐项时旧调用照常有效/u)
+  assert.match(definition.description, /绝不要求或替调用方补造选项/u)
+  assert.match(definition.description, /标题、四行、结构化选项或推荐项变化才再发一条/u)
   assert.match(definition.description, /不改变票的执行状态/u)
   assert.match(definition.description, /Worker 报 needs-decision/u)
   assert.match(definition.description, /会话里拍板/u)
@@ -515,6 +613,23 @@ test('the English superagent_task description distinguishes persistent decisions
   assert.match(definition.description, /never includes \/workspace-dispatch, a dispatch choice, or an authorization question/u)
   assert.doesNotMatch(definition.description, /only human escalation/u)
   assert.doesNotMatch(definition.description, /every question a person must settle in the session has to go through this entry/u)
+  const properties = taskParameters(definition).properties ?? {}
+  assert.match(properties.title?.description ?? '', /card title of a request_human_decision/u)
+  assert.match(properties.title?.description ?? '', /directly states the question the person must decide/u)
+  assert.match(properties.options?.description ?? '', /2-3 concrete options/u)
+  assert.match(properties.options?.description ?? '', /Optional structured choices/u)
+  assert.match(properties.options?.description ?? '', /four lines stay mandatory/u)
+  assert.match(properties.options?.description ?? '', /never invent choices/u)
+  assert.match(properties.recommendedOptionId?.description ?? '', /recommended/u)
+  assert.match(properties.recommendedOptionId?.description ?? '', /request_human_decision\.options/u)
+  assert.match(properties.howToReply?.description ?? '', /stays mandatory when structured options are provided/u)
+  assert.match(definition.description, /title that directly states the question the person must decide/u)
+  assert.match(definition.description, /optional structured options \(2-3 concrete choices/u)
+  assert.match(definition.description, /recommendedOptionId/u)
+  assert.match(definition.description, /four lines stay mandatory with or without options/u)
+  assert.match(definition.description, /omitting options and the recommendation keeps the old call valid/u)
+  assert.match(definition.description, /never asks you to invent choices/u)
+  assert.match(definition.description, /a changed title, line, option or recommendation sends one new message/u)
 })
 
 test('report_bug tells the Domain Lead to use the marked explicit decision question before finalising to pending', async () => {
@@ -575,6 +690,9 @@ test('request_human_decision forwards the written text and returns the record wi
   assert.equal(calls[0]?.whyNow, 'The ticket stopped because the write scope is too narrow.')
   assert.equal(calls[0]?.recommendation, 'Widen the write scope and rerun the ticket.')
   assert.equal(calls[0]?.howToReply, 'Reply 1 to widen it / 2 to keep it / 3 to hold.')
+  assert.equal(Object.hasOwn(calls[0] ?? {}, 'options'), false,
+    'a legacy call forwards no options key and is never asked to invent choices')
+  assert.equal(Object.hasOwn(calls[0] ?? {}, 'recommendedOptionId'), false)
   assert.equal(value.changed, true)
   assert.equal(value.task.execution, 'needs-decision')
   assert.deepEqual(value.humanDecision, {
@@ -590,6 +708,9 @@ test('request_human_decision forwards the written text and returns the record wi
     created: true,
     versionChanged: true,
   })
+  assert.equal(Object.hasOwn(value.humanDecision, 'options'), false,
+    'the legacy readback keeps its exact old shape without fabricated options')
+  assert.equal(Object.hasOwn(value.humanDecision, 'recommendedOptionId'), false)
   assert.match(value.message, /Created human decision request/u)
   assert.match(value.message, /execution stays needs-decision/u)
   assert.deepEqual(validateJsonSchemaValue(definition.output.schema, value), [])
@@ -612,6 +733,21 @@ test('request_human_decision refuses to run without its written text', async () 
       title: 'Choose',
     }, toolExec()),
     /decide is required for request_human_decision/u,
+  )
+  await assert.rejects(
+    () => definition.execute({
+      action: 'request_human_decision',
+      feature: 'demo',
+      task: 'demo/10',
+      title: 'Choose',
+      decide: 'Allow it?',
+      whyNow: 'The ticket stopped.',
+      recommendation: 'Widen it.',
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'widen-scope',
+    }, toolExec()),
+    /howToReply is required for request_human_decision/u,
+    'structured options never replace the four mandatory lines',
   )
 })
 
@@ -652,6 +788,89 @@ test('request_human_decision forwards a conversation question without any ticket
   assert.match(value.message, /conversation topic/u)
   assert.match(value.message, /ordinary conversation text does not/u)
   assert.deepEqual(validateJsonSchemaValue(definition.output.schema, value), [])
+})
+
+test('request_human_decision forwards structured options and the recommendation for both entries and reads them back', async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const ticketOptions: HumanDecisionOption[] = DECISION_OPTIONS
+  const conversationOptions: HumanDecisionOption[] = CONVERSATION_OPTIONS
+  const operations = {
+    async requestHumanDecision(input: Record<string, unknown>) {
+      calls.push(input)
+      if (input.task !== undefined) {
+        const base = humanDecisionResult()
+        return {
+          ...base,
+          decision: {
+            ...base.decision,
+            options: ticketOptions,
+            recommendedOptionId: 'widen-scope',
+          },
+        }
+      }
+      const base = conversationDecisionResult()
+      return {
+        ...base,
+        decision: {
+          ...base.decision,
+          options: conversationOptions,
+          recommendedOptionId: 'open-repair',
+        },
+      }
+    },
+  } as unknown as TaskOperations
+  const definition = registeredTaskDefinition(operations, {} as TaskWorktreeOperations)
+
+  const ticketText = {
+    action: 'request_human_decision',
+    feature: 'demo',
+    task: 'demo/10',
+    title: 'Widen the write scope for demo/10?',
+    decide: 'Allow src/outside-scope.ts?',
+    whyNow: 'The ticket stopped because the write scope is too narrow.',
+    recommendation: 'Widen the write scope and rerun the ticket.',
+    howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+  }
+  const ticketValue = await definition.execute({
+    ...ticketText,
+    options: DECISION_OPTIONS,
+    recommendedOptionId: 'widen-scope',
+  }, toolExec()) as {
+    humanDecision: Record<string, unknown>
+    task: TaskView
+  }
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0]?.options, DECISION_OPTIONS, 'the ticket form forwards options unchanged')
+  assert.equal(calls[0]?.recommendedOptionId, 'widen-scope')
+  assert.deepEqual(ticketValue.humanDecision.options, DECISION_OPTIONS, 'the tool reads the saved options back')
+  assert.equal(ticketValue.humanDecision.recommendedOptionId, 'widen-scope')
+  assert.equal(ticketValue.task.execution, 'needs-decision', 'options never change the execution state')
+  assert.deepEqual(validateJsonSchemaValue(definition.output.schema, ticketValue), [])
+
+  const conversationValue = await definition.execute({
+    action: 'request_human_decision',
+    feature: 'demo',
+    topic: 'open-repair-ticket',
+    title: 'Open a separate repair ticket?',
+    decide: 'Should this acceptance fix become its own repair ticket?',
+    whyNow: 'The repair would touch the integration script, outside this feature.',
+    recommendation: 'Open one repair ticket and keep this feature closed.',
+    howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+    options: CONVERSATION_OPTIONS,
+    recommendedOptionId: 'open-repair',
+  }, toolExec()) as {
+    humanDecision: Record<string, unknown>
+    task?: TaskView
+  }
+  assert.equal(calls.length, 2)
+  assert.equal('task' in (calls[1] ?? {}), false, 'a conversation question still belongs to no ticket')
+  assert.deepEqual(calls[1]?.options, CONVERSATION_OPTIONS,
+    'the topic-only form forwards its three options unchanged')
+  assert.equal(calls[1]?.recommendedOptionId, 'open-repair')
+  assert.deepEqual(conversationValue.humanDecision.options, CONVERSATION_OPTIONS)
+  assert.equal(conversationValue.humanDecision.recommendedOptionId, 'open-repair')
+  assert.equal(conversationValue.task, undefined)
+  assert.deepEqual(validateJsonSchemaValue(definition.output.schema, conversationValue), [])
 })
 
 test('request_human_decision refuses a mixed or missing identity', async () => {

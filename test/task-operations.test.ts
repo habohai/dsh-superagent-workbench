@@ -21,8 +21,10 @@ import {
   AUTHORIZATION_WORK_TITLE_LIMIT,
   HUMAN_DECISION_LINE_LIMIT,
   HUMAN_DECISION_TITLE_LIMIT,
+  HumanDecisionError,
   HumanDecisionStore,
 } from '../src/human-decisions.js'
+import type { HumanDecisionOption } from '../src/human-decisions.js'
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
@@ -1475,6 +1477,19 @@ test('the first finalisation names the fixed orchestrator and keeps it for the d
   })
 })
 
+/** Two concrete choices for a ticket escalation, in the shared 07 shape. */
+const DECISION_OPTIONS: HumanDecisionOption[] = [
+  { id: 'widen-scope', label: '扩大写范围', role: 'act', consequence: '允许改动 src/outside-scope.ts 后重跑。' },
+  { id: 'keep-scope', label: '保持原范围', role: 'hold' },
+]
+
+/** Three concrete choices for a conversation question, in the shared 07 shape. */
+const CONVERSATION_OPTIONS: HumanDecisionOption[] = [
+  { id: 'open-repair', label: '另开修复票', role: 'act', consequence: '把集成脚本的修复放进单独的修复票。' },
+  { id: 'skip-repair', label: '关闭本需求', role: 'decline' },
+  { id: 'hold', label: '先放着', role: 'hold', consequence: '暂不决定，保持现状。' },
+]
+
 test('request_human_decision records the four lines, keeps the execution state and survives a restart', async () => {
   await withHome('task-human-decision-record', async (root, tasks, agent) => {
     await writeFeature(root, 'demo', [
@@ -1524,6 +1539,9 @@ test('request_human_decision records the four lines, keeps the execution state a
       },
       text,
     )
+    assert.equal(Object.hasOwn(stored, 'options'), false,
+      'a legacy call without options stores no options key and never fabricates choices')
+    assert.equal(Object.hasOwn(stored, 'recommendedOptionId'), false)
 
     const again = await tasks.requestHumanDecision({ agent, feature: 'demo', task: 'demo/03', ...text })
     assert.equal(again.created, false)
@@ -1563,6 +1581,8 @@ test('request_human_decision refuses every ticket that is not needs-decision', a
           whyNow: 'It is needed now.',
           recommendation: 'Do the safe thing.',
           howToReply: 'Reply 1 or 2.',
+          options: DECISION_OPTIONS,
+          recommendedOptionId: 'widen-scope',
         }),
         (error: unknown) => error instanceof TaskOperationError
           && error.code === 'invalid-transition'
@@ -1587,6 +1607,8 @@ test('request_human_decision refuses a caller that is not the bound Domain Lead'
         whyNow: 'It is needed now.',
         recommendation: 'Do the safe thing.',
         howToReply: 'Reply 1 or 2.',
+        options: DECISION_OPTIONS,
+        recommendedOptionId: 'widen-scope',
       }),
       /not-main-session/u,
     )
@@ -1600,6 +1622,8 @@ test('request_human_decision refuses a caller that is not the bound Domain Lead'
         whyNow: 'It is needed now.',
         recommendation: 'Do the safe thing.',
         howToReply: 'Reply 1 or 2.',
+        options: CONVERSATION_OPTIONS,
+        recommendedOptionId: 'open-repair',
       }),
       /not-main-session/u,
       'a conversation question is refused for a caller that is not the bound Domain Lead, too',
@@ -1664,6 +1688,8 @@ test('request_human_decision needs exactly one identity and a real feature for a
       whyNow: 'It is needed now.',
       recommendation: 'Do the safe thing.',
       howToReply: 'Reply 1 or 2.',
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'widen-scope',
     }
     await assert.rejects(
       () => tasks.requestHumanDecision({ agent, feature: 'demo', ...text }),
@@ -1711,6 +1737,8 @@ test('request_human_decision requires a title and all four non-empty lines', asy
           whyNow: 'It is needed now.',
           recommendation: 'Do the safe thing.',
           howToReply: 'Reply 1 or 2.',
+          options: DECISION_OPTIONS,
+          recommendedOptionId: 'widen-scope',
           [field]: '   ',
         }),
         (error: unknown) => error instanceof TaskOperationError
@@ -1720,6 +1748,316 @@ test('request_human_decision requires a title and all four non-empty lines', asy
       )
     }
     assert.deepEqual((await new HumanDecisionStore().read()).requests, {})
+  })
+})
+
+test('request_human_decision persists options and recommendation for a ticket, and only selection changes bump the version', async () => {
+  await withHome('task-human-decision-options-ticket', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03', execution: 'needs-decision', title: 'Choose the write scope' },
+    ])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '03-task.md')
+    const before = await readFile(ticketPath, 'utf8')
+    const text = {
+      title: 'Widen the write scope for demo/03?',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+    }
+    const first = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'widen-scope',
+    })
+    assert.equal(first.created, true)
+    assert.equal(first.versionChanged, true)
+    assert.equal(first.changed, true)
+    assert.equal(first.decision.version, 1)
+    assert.deepEqual(first.decision.options, DECISION_OPTIONS)
+    assert.equal(first.decision.recommendedOptionId, 'widen-scope')
+    assert.equal(first.sourceKind, 'needs-decision')
+    assert.equal(first.decision.source.kind, 'needs-decision')
+    assert.equal(first.task?.execution, 'needs-decision', 'options never change the execution state')
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'options are never written into the ticket file')
+
+    // A fresh store reads the saved selection back: it survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[first.decision.id]
+    assert.ok(stored)
+    assert.deepEqual(stored.options, DECISION_OPTIONS)
+    assert.equal(stored.recommendedOptionId, 'widen-scope')
+    assert.equal(stored.title, text.title)
+    assert.equal(stored.howToReply, text.howToReply)
+
+    const same = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'widen-scope',
+    })
+    assert.equal(same.created, false)
+    assert.equal(same.versionChanged, false)
+    assert.equal(same.changed, false)
+    assert.equal(same.decision.version, 1, 'identical options and recommendation do not notify again')
+
+    // Refreshing only audit/detail data keeps the version: nothing is re-sent.
+    const audited = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'widen-scope',
+      detail: '只进详情的补充说明',
+    })
+    assert.equal(audited.decision.version, 1)
+    assert.equal(audited.versionChanged, false)
+    assert.equal(audited.changed, true)
+    assert.deepEqual(audited.decision.options, DECISION_OPTIONS)
+    assert.equal(audited.decision.recommendedOptionId, 'widen-scope')
+
+    // Moving only the recommendation bumps the version.
+    const moved = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: DECISION_OPTIONS,
+      recommendedOptionId: 'keep-scope',
+    })
+    assert.equal(moved.decision.id, first.decision.id, 'the stable id survives an options change')
+    assert.equal(moved.decision.version, 2)
+    assert.equal(moved.versionChanged, true)
+    assert.equal(moved.decision.recommendedOptionId, 'keep-scope')
+    assert.deepEqual(moved.decision.options, DECISION_OPTIONS)
+
+    // Changing a label or consequence bumps the version again.
+    const revised: HumanDecisionOption[] = [
+      {
+        ...DECISION_OPTIONS[0]!,
+        label: '扩大这张票的写范围',
+        consequence: '允许改动 src/outside-scope.ts 后重跑一次。',
+      },
+      DECISION_OPTIONS[1]!,
+    ]
+    const relabeled = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: revised,
+      recommendedOptionId: 'keep-scope',
+    })
+    assert.equal(relabeled.decision.version, 3)
+    assert.equal(relabeled.versionChanged, true)
+    assert.deepEqual(relabeled.decision.options, revised)
+    assert.equal(relabeled.task?.execution, 'needs-decision')
+
+    // A third option is accepted and removing the recommendation is a change too.
+    const three: HumanDecisionOption[] = [
+      revised[0]!,
+      revised[1]!,
+      { id: 'decline-scope', label: '暂不扩大', role: 'decline' },
+    ]
+    const widened = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      task: 'demo/03',
+      ...text,
+      options: three,
+    })
+    assert.equal(widened.decision.version, 4)
+    assert.equal(widened.versionChanged, true)
+    assert.deepEqual(widened.decision.options, three)
+    assert.equal(Object.hasOwn(widened.decision, 'recommendedOptionId'), false,
+      'omitting the recommendation stores no recommended id')
+    const storedAfter = (await new HumanDecisionStore().read()).requests[first.decision.id]
+    assert.ok(storedAfter)
+    assert.deepEqual(storedAfter.options, three)
+    assert.equal(Object.hasOwn(storedAfter, 'recommendedOptionId'), false)
+    assert.equal(storedAfter.version, 4)
+  })
+})
+
+test('request_human_decision persists two or three options and the recommendation for a conversation question', async () => {
+  await withHome('task-human-decision-options-conversation', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done', title: 'Delivered work' }])
+    const text = {
+      topic: 'open-repair-ticket',
+      title: 'Open a separate repair ticket?',
+      decide: 'Should this acceptance fix become its own repair ticket?',
+      whyNow: 'The repair would touch the integration script, outside this feature.',
+      recommendation: 'Open one repair ticket and keep this feature closed.',
+      howToReply: 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+      detail: 'The repair touches the integration script.',
+    }
+    const first = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      options: CONVERSATION_OPTIONS,
+      recommendedOptionId: 'open-repair',
+    })
+    assert.equal(first.sourceKind, 'conversation')
+    assert.equal(first.task, undefined, 'a conversation question returns no Task view')
+    assert.equal(first.created, true)
+    assert.equal(first.versionChanged, true)
+    assert.equal(first.decision.version, 1)
+    assert.equal(first.decision.topic, 'open-repair-ticket')
+    assert.deepEqual(first.decision.options, CONVERSATION_OPTIONS, 'all three options are returned')
+    assert.equal(first.decision.recommendedOptionId, 'open-repair')
+    assert.equal(first.decision.details?.note, text.detail)
+
+    // A fresh store reads the saved selection back: it survives a restart.
+    const reopened = await new HumanDecisionStore().read()
+    const stored = reopened.requests[first.decision.id]
+    assert.ok(stored)
+    assert.deepEqual(stored.options, CONVERSATION_OPTIONS)
+    assert.equal(stored.recommendedOptionId, 'open-repair')
+    assert.equal(stored.decide, text.decide)
+    assert.equal(stored.details?.note, text.detail)
+
+    const same = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      options: CONVERSATION_OPTIONS,
+      recommendedOptionId: 'open-repair',
+    })
+    assert.equal(same.created, false)
+    assert.equal(same.versionChanged, false)
+    assert.equal(same.decision.version, 1, 'identical options do not notify again')
+
+    // Moving only the recommendation bumps the same conversation request.
+    const moved = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      options: CONVERSATION_OPTIONS,
+      recommendedOptionId: 'hold',
+    })
+    assert.equal(moved.decision.id, first.decision.id, 'the same topic updates the same request')
+    assert.equal(moved.decision.version, 2)
+    assert.equal(moved.versionChanged, true)
+    assert.equal(moved.decision.recommendedOptionId, 'hold')
+
+    // Changing one consequence bumps it again; the two-option form is accepted.
+    const revised: HumanDecisionOption[] = [
+      { ...CONVERSATION_OPTIONS[0]!, consequence: '把集成脚本的修复放进单独的修复票并重跑一次。' },
+      CONVERSATION_OPTIONS[2]!,
+    ]
+    const changed = await tasks.requestHumanDecision({
+      agent,
+      feature: 'demo',
+      ...text,
+      options: revised,
+      recommendedOptionId: 'hold',
+    })
+    assert.equal(changed.decision.version, 3)
+    assert.equal(changed.versionChanged, true)
+    assert.deepEqual(changed.decision.options, revised)
+    assert.equal(changed.sourceKind, 'conversation')
+    const storedAfter = (await new HumanDecisionStore().read()).requests[first.decision.id]
+    assert.ok(storedAfter)
+    assert.deepEqual(storedAfter.options, revised)
+    assert.equal(storedAfter.recommendedOptionId, 'hold')
+    assert.equal(storedAfter.version, 3)
+  })
+})
+
+test('request_human_decision refuses invalid options through the shared 07 validation for both entries without writing', async () => {
+  await withHome('task-human-decision-options-invalid', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '03', execution: 'needs-decision' }])
+    interface InvalidCase {
+      name: string
+      options?: unknown
+      recommendedOptionId?: unknown
+      pattern: RegExp
+    }
+    const oneOption: HumanDecisionOption[] = [DECISION_OPTIONS[0]!]
+    const fourOptions: HumanDecisionOption[] = [
+      ...CONVERSATION_OPTIONS,
+      { id: 'extra', label: '再多一个', role: 'hold' },
+    ]
+    const duplicateId: HumanDecisionOption[] = [
+      DECISION_OPTIONS[0]!,
+      { ...DECISION_OPTIONS[1]!, id: 'widen-scope' },
+    ]
+    const duplicateRole: HumanDecisionOption[] = [
+      DECISION_OPTIONS[0]!,
+      { ...DECISION_OPTIONS[1]!, role: 'act' },
+    ]
+    const invalidRole = [
+      DECISION_OPTIONS[0]!,
+      { ...DECISION_OPTIONS[1]!, role: 'approve' },
+    ]
+    const blankLabel: HumanDecisionOption[] = [
+      DECISION_OPTIONS[0]!,
+      { ...DECISION_OPTIONS[1]!, label: '   ' },
+    ]
+    const cases: InvalidCase[] = [
+      { name: 'one option', options: oneOption, pattern: /between 2 and 3 options; got 1/u },
+      { name: 'four options', options: fourOptions, pattern: /between 2 and 3 options; got 4/u },
+      { name: 'non-array options', options: 'widen-scope', pattern: /must be an array/u },
+      { name: 'duplicate option id', options: duplicateId, pattern: /cannot repeat option id/u },
+      { name: 'duplicate role', options: duplicateRole, pattern: /role "act" at most once/u },
+      { name: 'invalid role', options: invalidRole, pattern: /option role must be one of/u },
+      { name: 'blank label', options: blankLabel, pattern: /non-empty options\[1\]\.label/u },
+      {
+        name: 'recommendation outside options',
+        options: DECISION_OPTIONS,
+        recommendedOptionId: 'missing-option',
+        pattern: /not one of the request's options/u,
+      },
+      {
+        name: 'recommendation without options',
+        recommendedOptionId: 'widen-scope',
+        pattern: /recommendation requires options/u,
+      },
+    ]
+    const text = {
+      title: 'A decision',
+      decide: 'Decide this.',
+      whyNow: 'It is needed now.',
+      recommendation: 'Do the safe thing.',
+      howToReply: 'Reply 1 or 2.',
+    }
+    for (const entry of [
+      { name: 'ticket', identity: { task: 'demo/03' } },
+      { name: 'conversation', identity: { topic: 'open-repair-ticket' } },
+    ] as const) {
+      for (const candidate of cases) {
+        await assert.rejects(
+          () => tasks.requestHumanDecision({
+            agent,
+            feature: 'demo',
+            ...entry.identity,
+            ...text,
+            ...(candidate.options === undefined
+              ? {}
+              : { options: candidate.options as readonly HumanDecisionOption[] }),
+            ...(candidate.recommendedOptionId === undefined
+              ? {}
+              : { recommendedOptionId: candidate.recommendedOptionId as string }),
+          }),
+          (error: unknown) => {
+            assert.ok(error instanceof HumanDecisionError, `${entry.name}/${candidate.name}: shared 07 error`)
+            assert.equal(error.code, 'invalid-request')
+            assert.match(error.message, candidate.pattern)
+            return true
+          },
+          `${entry.name}: ${candidate.name}`,
+        )
+      }
+    }
+    assert.deepEqual((await new HumanDecisionStore().read()).requests, {},
+      'a refused invalid selection writes nothing for either entry')
   })
 })
 

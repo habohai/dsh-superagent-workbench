@@ -1381,3 +1381,44 @@ test('a repair request human block passes options and recommendedOptionId throug
   assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'options'), false)
   assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'recommendedOptionId'), false)
 })
+
+test('a ticket-less conversation question carrying options and a recommendation keeps them on its event and state version', () => {
+  const options: HumanDecisionOption[] = [
+    { id: 'open-repair', label: '另开修复票', role: 'act', consequence: '把集成脚本的修复放进单独的修复票。' },
+    { id: 'skip-repair', label: '关闭本需求', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold' },
+  ]
+  const conversation = {
+    id: 'hd-conv',
+    version: 1,
+    source: 'conversation' as const,
+    sourceKind: 'conversation' as const,
+    topic: 'open-repair-ticket',
+    title: 'Open a separate repair ticket?',
+    decide: 'Should this acceptance fix become its own repair ticket?',
+    whyNow: 'The repair would touch the integration script, outside this feature.',
+    recommendation: 'Open one repair ticket and keep this feature closed.',
+    howToReply: 'Reply 1 to open it / 2 to close / 3 to hold.',
+    options,
+    recommendedOptionId: 'open-repair',
+  }
+  const events = detectNotificationEvents(observation({ humanDecisions: [conversation] }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0]!.kind, 'run.needs-human')
+  assert.equal(events[0]!.itemKey, 'decision:hd-conv')
+  assert.equal(events[0]!.humanDecision?.topic, 'open-repair-ticket')
+  assert.deepEqual(events[0]!.humanDecision?.options, options)
+  assert.equal(events[0]!.humanDecision?.recommendedOptionId, 'open-repair')
+  assert.equal(events[0]!.stateVersion, 'needs-human:hd-conv@v1')
+
+  // The record writer (request_human_decision) bumps the stored version when
+  // only the recommendation moves; the event state version follows it.
+  const moved = detectNotificationEvents(observation({
+    humanDecisions: [{ ...conversation, version: 2, recommendedOptionId: 'hold' }],
+  }))
+  assert.equal(moved.length, 1)
+  assert.equal(moved[0]!.itemKey, events[0]!.itemKey, 'the conversation keeps its dedupe slot across versions')
+  assert.equal(moved[0]!.stateVersion, 'needs-human:hd-conv@v2')
+  assert.deepEqual(moved[0]!.humanDecision?.options, options)
+  assert.equal(moved[0]!.humanDecision?.recommendedOptionId, 'hold')
+})
