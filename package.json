@@ -35,7 +35,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
     "test:unit": "node scripts/clean-test-build.mjs && tsc -p tsconfig.test.json && node --test \".test-build/test/*.test.js\"",
     "test": "pnpm build:client && pnpm test:unit",
-    "test:host": "ELECTRON_RUN_AS_NODE=1 \"$DSH_NODE_EXECUTABLE\" --test --test-concurrency=${TEST_HOST_CONCURRENCY:-3} \"test/host/*.test.mjs\"",
+    "test:host": "node scripts/test-host.mjs",
     "test:host:changed": "node scripts/test-host-changed.mjs",
     "check:fast": "pnpm build && pnpm test:unit",
     "check:changed": "pnpm build && pnpm test:unit && pnpm test:host:changed",

@@ -5,7 +5,7 @@ import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { callTool, createWorkbenchWorkspace, resolveNodeBinary, runGit } from './helpers/workspace-fixture.mjs'
 import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   deferred,
@@ -138,11 +138,12 @@ before(async () => {
   const scriptDir = await mkdtemp(join(host.home, 'verify-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
-  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  const nodeBin = resolveNodeBinary()
+  verifyCommand = `${shellQuote(nodeBin)} ${shellQuote(scriptPath)}`
   const workspaceScriptPath = join(scriptDir, 'workspace-verify.mjs')
   await writeFile(workspaceScriptPath, WORKSPACE_VERIFY_SCRIPT, 'utf8')
   workspaceVerifyCommand = (tag) =>
-    `${shellQuote(process.execPath)} ${shellQuote(workspaceScriptPath)} ${shellQuote(tag)}`
+    `${shellQuote(nodeBin)} ${shellQuote(workspaceScriptPath)} ${shellQuote(tag)}`
   await ctx.plugin(pluginModule, pluginModule.Config({
     verify: {
       timing: 'each',

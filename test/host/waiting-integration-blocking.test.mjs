@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { callTool, createWorkbenchWorkspace, resolveNodeBinary, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   lastUserNotificationCard, latestNotificationGrantId,
@@ -97,7 +97,7 @@ before(async () => {
   const scriptDir = await mkdtemp(join(host.home, 'block-wait-verify-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
-  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  verifyCommand = `${shellQuote(resolveNodeBinary())} ${shellQuote(scriptPath)}`
   await ctx.plugin(pluginModule, pluginModule.Config({
     worker: { maxConcurrent: 1 },
     verify: {
@@ -410,6 +410,10 @@ for (const mode of ['soft', 'hard']) {
     const record = await readRecord()
     assert.equal(record.stopReason, mode === 'soft' ? 'soft-stop' : 'hard-stop')
     assert.ok(record.stoppedAt)
+    await waitUntil(
+      async () => (await readGrant())?.status === 'revoked',
+      `the ${mode}-stopped run to revoke its grant`,
+    )
     assert.equal((await readGrant())?.status, 'revoked', 'a terminal stopped run revokes its grant')
     assert.equal(await exists(join(workspace, '.verify-gate')), false,
       'the run ended while the gated verification was still blocked')
@@ -492,7 +496,7 @@ process.exit(0)
     const scriptDir = await mkdtemp(join(first.home, 'restart-verify-script-'))
     verifyScriptPath = join(scriptDir, 'verify.mjs')
     await writeFile(verifyScriptPath, SLOW_VERIFY, 'utf8')
-    const command = `${shellQuote(process.execPath)} ${shellQuote(verifyScriptPath)}`
+    const command = `${shellQuote(resolveNodeBinary())} ${shellQuote(verifyScriptPath)}`
     await firstCtx.plugin(firstPlugin, firstPlugin.Config({
       worker: { maxConcurrent: 1 },
       verify: { timing: 'each', repos: { 'repo-a': { command, timeoutMs: 30000 } } },
@@ -618,7 +622,7 @@ process.exit(0)
         timing: 'each',
         repos: {
           'repo-a': {
-            command: `${shellQuote(process.execPath)} ${shellQuote(verifyScriptPath)}`,
+            command: `${shellQuote(resolveNodeBinary())} ${shellQuote(verifyScriptPath)}`,
             timeoutMs: 30000,
           },
         },
@@ -694,7 +698,7 @@ process.exit(0)
     worker: { maxConcurrent: 1 },
     verify: {
       timing: 'each',
-      repos: { 'repo-a': { command: `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`, timeoutMs: 30000 } },
+      repos: { 'repo-a': { command: `${shellQuote(resolveNodeBinary())} ${shellQuote(scriptPath)}`, timeoutMs: 30000 } },
     },
   }
   let workspace

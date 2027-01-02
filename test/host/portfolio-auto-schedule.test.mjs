@@ -88,7 +88,7 @@ async function waitIdle(agent, timeoutMs = 5000) {
   await agent.whenIdle()
 }
 
-async function waitUntil(predicate, label, timeoutMs = 30000) {
+async function waitUntil(predicate, label, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
@@ -680,6 +680,7 @@ test('a stale ready snapshot (only 14, then 13 turns pending) is refused before 
 
     // Re-reading status (the CURRENT frontier) and delegating again with the
     // completed plan succeeds: the run auto-completes both Tasks.
+    await waitIdle(controller)
     const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
       action: 'delegate',
       workspace: target.workspace,

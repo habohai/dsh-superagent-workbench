@@ -8,6 +8,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -93,7 +94,8 @@ if (!dshNode) {
   process.exit(1)
 }
 
-const concurrency = process.env.TEST_HOST_CONCURRENCY || '3'
+const defaultConcurrency = Math.min(5, Math.max(3, Math.floor(availableParallelism() * 0.5)))
+const concurrency = process.env.TEST_HOST_CONCURRENCY || String(defaultConcurrency)
 console.log(`[test:host:changed] Running ${files.length} host test file(s) (concurrency=${concurrency}):\n  ${files.join('\n  ')}`)
 
 const result = spawnSync(

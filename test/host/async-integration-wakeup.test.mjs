@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { callTool, createWorkbenchWorkspace, resolveNodeBinary, runGit } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   latestNotificationGrantId,
@@ -96,7 +96,7 @@ before(async () => {
   const scriptDir = await mkdtemp(join(host.home, 'async-verify-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
-  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  verifyCommand = `${shellQuote(resolveNodeBinary())} ${shellQuote(scriptPath)}`
   await ctx.plugin(pluginModule, pluginModule.Config({
     worker: { maxConcurrent: 1 },
     verify: {

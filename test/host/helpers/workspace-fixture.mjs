@@ -41,6 +41,27 @@ function git(args, cwd) {
   runGit(args, cwd)
 }
 
+let cachedNodeBinary
+
+/**
+ * Resolve a lightweight standalone Node.js binary for child verification scripts.
+ * Falling back to `process.execPath` keeps tests working if `node` is not on PATH,
+ * while avoiding spawning the ~250MB Electron binary on every verification run.
+ */
+export function resolveNodeBinary() {
+  if (cachedNodeBinary !== undefined) return cachedNodeBinary
+  try {
+    const resolved = execFileSync('node', ['-e', 'process.stdout.write(process.execPath)'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    cachedNodeBinary = resolved || process.execPath
+  } catch {
+    cachedNodeBinary = process.execPath
+  }
+  return cachedNodeBinary
+}
+
 let seedGitRepoPromise
 
 async function ensureSeedGitRepo() {

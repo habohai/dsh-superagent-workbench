@@ -697,11 +697,30 @@ test('the run authority survives a real Host restart and is read back on the nex
     assert.equal(ensured.ok, true, ensured.text)
     assert.equal(ensured.value.sessionId, firstSessionId, 'the one controller Session survives the restart')
 
-    resumed = await secondCtx.agents.resume({
-      resumeSessionId: firstSessionId,
-      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
-    })
-    const status = await callTool(secondCtx, resumed.agent, PORTFOLIO_TOOL, { action: 'authority_status' })
+    // The controller-session panel call or auto-scheduler may already have
+    // resumed (or be mid-flight resuming) the persisted Session into
+    // secondCtx.agents; reuse it instead of racing on a second write handle.
+    let controllerAgent = secondCtx.agents.get(firstSessionId)
+    if (controllerAgent === undefined) {
+      try {
+        resumed = await secondCtx.agents.resume({
+          resumeSessionId: firstSessionId,
+          agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+        })
+        controllerAgent = resumed.agent
+      } catch (error) {
+        if (error?.name !== 'SessionAlreadyOwnedError') throw error
+        await waitUntil(
+          () => {
+            controllerAgent = secondCtx.agents.get(firstSessionId)
+            return controllerAgent !== undefined
+          },
+          'the in-flight controller Session resume to finish',
+        )
+      }
+    }
+    await waitIdle(controllerAgent)
+    const status = await callTool(secondCtx, controllerAgent, PORTFOLIO_TOOL, { action: 'authority_status' })
     assert.equal(status.isError, false, status.text)
     const authority = status.result.value.authority
     assert.equal(authority.id, record.id, 'the granted authority is read back after the restart')
@@ -713,7 +732,7 @@ test('the run authority survives a real Host restart and is read back on the nex
       items: [{ workspace, feature: 'resume' }],
     })
 
-    const delegated = await callTool(secondCtx, resumed.agent, PORTFOLIO_TOOL, {
+    const delegated = await callTool(secondCtx, controllerAgent, PORTFOLIO_TOOL, {
       action: 'delegate',
       workspace,
       feature: 'resume',
