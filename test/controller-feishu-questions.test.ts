@@ -1457,6 +1457,26 @@ function markdownTexts(card: Record<string, unknown>): string[] {
     .map(element => String(element.content))
 }
 
+/** Assert one settled card is the short button-less receipt; return its single line. */
+function buttonlessReceiptLine(card: Record<string, unknown>, label: string): string {
+  const text = JSON.stringify(card)
+  assert.equal(card.schema, '2.0', `${label}: Card 2.0`)
+  assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' }, `${label}: default width`)
+  assert.equal((card.header as { template: string }).template, 'grey', `${label}: grey header`)
+  const elements = bodyElements(card)
+  assert.equal(elements.length, 1, `${label}: the receipt body has exactly one element`)
+  assert.equal(elements[0]!.tag, 'markdown', `${label}: only a plain receipt line`)
+  for (const forbidden of [
+    '"button"', '"disabled"', '"behaviors"', '"callback"', '"column_set"', '"form"', '"checker"', '✓',
+    'Answered in DSH', 'Answered in Feishu', '已在 DSH 回答', '已在飞书回答', 'DL-DECISION',
+  ]) {
+    assert.equal(text.includes(forbidden), false, `${label}: receipt must not contain ${forbidden}`)
+  }
+  assert.equal(cardButtons(card).length, 0, `${label}: no buttons`)
+  assert.equal(formCheckers(card).length, 0, `${label}: no form checkers`)
+  return String(elements[0]!.content)
+}
+
 test('only explicit Domain Lead decision headers are recognized; ordinary headers and body text are not', () => {
   const marked = [
     '[DL-DECISION] Finalise the plan?',
@@ -1548,7 +1568,31 @@ test('the Domain Lead card uses the same unified title/body/flow-row rules, name
   assert.equal(JSON.stringify(controller.card).includes('领域主责在等你拍板'), false)
 })
 
-test('settled Domain Lead cards disable option buttons and multi-select controls, marking the recorded answer', () => {
+test('settled Domain Lead cards become short button-less receipts showing the question and actual answer', () => {
+  const assertButtonlessReceipt = (card: Record<string, unknown>, label: string): string => {
+    const text = JSON.stringify(card)
+    assert.equal(card.schema, '2.0', `${label}: Card 2.0`)
+    assert.deepEqual(card.config, { update_multi: true, width_mode: 'default' }, `${label}: default width`)
+    assert.equal((card.header as { template: string }).template, 'grey', `${label}: grey receipt header`)
+    const body = card.body as { elements: Record<string, unknown>[] }
+    assert.equal(body.elements.length, 1, `${label}: the receipt body has one element`)
+    assert.equal(body.elements[0]!.tag, 'markdown', `${label}: only the receipt line`)
+    for (const forbidden of [
+      '"button"', '"disabled"', '"behaviors"', '"callback"', '"actionId"',
+      '"column_set"', '"form"', '"checker"', '"submit"', '"flow"', '"primary"',
+      '✓', 'Enabled', 'disabled', 'button', 'DL-DECISION', 'cq_settled', 'cq_expired', 'cq_custom',
+    ]) {
+      assert.equal(text.includes(forbidden), false, `${label}: receipt must not contain ${forbidden}`)
+    }
+    for (const oldCopy of ['Answered in DSH', 'Answered in Feishu', '已在 DSH 回答', '已在飞书回答', '不再接受回答', 'no longer accepts answers']) {
+      assert.equal(text.includes(oldCopy), false, `${label}: old settled copy ${oldCopy} is gone`)
+    }
+    assert.equal(cardButtons(card).length, 0, `${label}: no option buttons`)
+    assert.equal(formCheckers(card).length, 0, `${label}: no form checkers`)
+    assert.equal(text.includes('"tag":"markdown"'), true, `${label}: plain markdown body`)
+    return String(body.elements[0]!.content)
+  }
+
   const q = question({ header: '[DL-DECISION] Pick', options: [{ label: 'One' }, { label: 'Two' }] })
   const answered = renderSettledDomainLeadFeishuQuestionCard({
     question: q as never,
@@ -1558,61 +1602,89 @@ test('settled Domain Lead cards disable option buttons and multi-select controls
     answer: { id: 'q-choice', selected: ['Two'] },
     answeredVia: 'dsh',
   })
-  assert.equal(answered.schema, '2.0')
+  const answeredBody = assertButtonlessReceipt(answered as Record<string, unknown>, 'single-select DSH answer')
   assert.equal((answered.header as { title: { content: string } }).title.content, 'Which release channel should I use?',
-    'the settled card keeps the question title without the routing marker')
-  assert.equal(markdownTexts(answered as Record<string, unknown>)[1], 'You need to decide about “Pick”.',
-    'the settled card keeps the unified body')
-  assert.equal(JSON.stringify(answered).includes('DL-DECISION'), false)
-  const answeredRow = optionFlowRow(answered as Record<string, unknown>)
-  assert.equal(answeredRow.flex_mode, 'flow')
-  assert.deepEqual(answeredRow.columns.map(column => column.width), ['auto', 'auto'])
-  assert.equal(answeredRow.columns.every(column => column.elements[0]!.width === 'default'), true)
-  const buttons = cardButtons(answered as Record<string, unknown>)
-  assert.equal(buttons.length, 2)
-  assert.equal(buttons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
-  assert.equal(buttons[0]!.text.content, 'One')
-  assert.equal(buttons[1]!.text.content, '✓ Two')
-  assert.equal((buttons[1] as unknown as { type: string }).type, 'primary')
-  assert.equal((buttons[0] as unknown as { type: string }).type, 'default')
-  assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* Two/u)
-  assert.match(markdownTexts(answered as Record<string, unknown>).at(-1) ?? '', /Answered in DSH/u)
+    'the receipt header keeps the question itself without the routing marker')
+  assert.equal(answeredBody, '**Answered:** Two',
+    'a single-select receipt shows only the chosen real option label, not a check mark or channel note')
 
-  const multi = question({ header: '[DL-DECISION] Pick many', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })
+  const answeredZh = renderSettledDomainLeadFeishuQuestionCard({
+    question: q as never,
+    actionId: 'cq_settled',
+    language: 'zh',
+    status: 'answered',
+    answer: { id: 'q-choice', selected: ['Two'] },
+    answeredVia: 'feishu',
+  })
+  assert.equal(assertButtonlessReceipt(answeredZh as Record<string, unknown>, 'zh single-select answer'), '**已回答：** Two')
+
+  const multi = question({
+    header: '[DL-DECISION] Pick many',
+    multiSelect: true,
+    options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }],
+  })
   const settledMulti = renderSettledDomainLeadFeishuQuestionCard({
     question: multi as never,
     actionId: 'cq_settled_multi',
     language: 'en',
     status: 'answered',
-    answer: { id: 'q-choice', selected: ['B'] },
+    answer: { id: 'q-choice', selected: ['C', 'A'] },
     answeredVia: 'feishu',
   })
-  const checkers = formCheckers(settledMulti as Record<string, unknown>)
-  assert.equal(JSON.stringify(settledMulti).includes('DL-DECISION'), false)
-  assert.equal(markdownTexts(settledMulti as Record<string, unknown>)[1], 'You need to decide about “Pick many”.')
-  assert.deepEqual(checkers.map(checker => ({ checked: checker.checked, disabled: checker.disabled })), [
-    { checked: false, disabled: true },
-    { checked: true, disabled: true },
-  ])
-  const body = multi && (settledMulti as { body: { elements: Record<string, unknown>[] } }).body.elements
-  const form = body.find(element => element.tag === 'form') as { elements: Record<string, unknown>[] }
-  const submit = form.elements.find(element => element.tag === 'button')!
-  assert.equal(submit.disabled, true)
-  assert.match(markdownTexts(settledMulti as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* B/u)
+  assert.equal(assertButtonlessReceipt(settledMulti as Record<string, unknown>, 'multi-select answer'),
+    '**Answered:** A, C', 'a multi-select receipt lists every chosen label, in option order, with no form controls left')
+  assert.equal((settledMulti.header as { title: { content: string } }).title.content, 'Which release channel should I use?')
+
+  const multiZh = renderSettledDomainLeadFeishuQuestionCard({
+    question: multi as never,
+    actionId: 'cq_settled_multi',
+    language: 'zh',
+    status: 'answered',
+    answer: { id: 'q-choice', selected: ['A', 'C'] },
+    answeredVia: 'feishu',
+  })
+  assert.equal(assertButtonlessReceipt(multiZh as Record<string, unknown>, 'zh multi-select answer'), '**已回答：** A、C')
+
+  const custom = renderSettledDomainLeadFeishuQuestionCard({
+    question: question({ header: '[DL-DECISION] Why?', question: 'Why keep this scope?', options: undefined }) as never,
+    actionId: 'cq_custom', language: 'en', status: 'answered',
+    answer: { id: 'q-choice', selected: [], custom: 'Because it is ready.' }, answeredVia: 'feishu',
+  })
+  assert.equal(assertButtonlessReceipt(custom as Record<string, unknown>, 'free-text answer'),
+    '**Answered:** Because it is ready.', 'a free-text receipt shows the actual input text')
+  assert.equal((custom.header as { title: { content: string } }).title.content, 'Why keep this scope?',
+    'the receipt shows the question as well as the free-text answer')
+
+  const customZh = renderSettledDomainLeadFeishuQuestionCard({
+    question: question({ header: '[DL-DECISION] 为什么？', question: '为什么保留这个范围？', options: [] }) as never,
+    actionId: 'cq_custom', language: 'zh', status: 'answered',
+    answer: { id: 'q-choice', selected: [], custom: '因为第一版要稳定。' }, answeredVia: 'feishu',
+  })
+  assert.equal(assertButtonlessReceipt(customZh as Record<string, unknown>, 'zh free-text answer'),
+    '**已回答：** 因为第一版要稳定。')
 
   const expired = renderSettledDomainLeadFeishuQuestionCard({
     question: q as never, actionId: 'cq_expired', language: 'zh', status: 'expired',
   })
-  assert.equal(JSON.stringify(expired).includes('已失效'), true)
-  assert.equal(cardButtons(expired as Record<string, unknown>).every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(assertButtonlessReceipt(expired as Record<string, unknown>, 'zh expired receipt'),
+    '**已失效：** 问题已取消或超时，未回答。', 'cancellation / timeout shows the unanswered expired state and no fabricated answer')
+  assert.equal(JSON.stringify(expired).includes('One'), false)
+  assert.equal(JSON.stringify(expired).includes('Two'), false)
 
-  const custom = renderSettledDomainLeadFeishuQuestionCard({
-    question: question({ header: '[DL-DECISION] Why?', options: undefined }) as never,
-    actionId: 'cq_custom', language: 'en', status: 'answered',
-    answer: { id: 'q-choice', selected: [], custom: 'Because it is ready.' }, answeredVia: 'feishu',
+  const expiredEn = renderSettledDomainLeadFeishuQuestionCard({
+    question: q as never, actionId: 'cq_expired', language: 'en', status: 'expired',
   })
-  assert.match(markdownTexts(custom as Record<string, unknown>).at(-1) ?? '', /Answered:\*\* Because it is ready\./u)
-  assert.equal(cardButtons(custom as Record<string, unknown>).length, 0)
+  assert.equal(assertButtonlessReceipt(expiredEn as Record<string, unknown>, 'en expired receipt'),
+    '**Expired:** The question was cancelled or timed out; no answer was recorded.')
+  assert.equal(JSON.stringify(expiredEn).includes('One'), false)
+  assert.equal(JSON.stringify(expiredEn).includes('Two'), false)
+
+  const skipped = renderSettledDomainLeadFeishuQuestionCard({
+    question: q as never, actionId: 'cq_expired', language: 'en', status: 'answered',
+    answer: { id: 'q-choice', selected: [] }, answeredVia: 'dsh',
+  })
+  assert.equal(assertButtonlessReceipt(skipped as Record<string, unknown>, 'answered without an answer'),
+    '**Skipped:** No answer was recorded.', 'an empty answer is never turned into a fabricated option')
 })
 
 test('unmarked questions and non-Domain-Lead sessions never produce a Feishu card or replace next()', async () => {
@@ -1642,7 +1714,7 @@ test('unmarked questions and non-Domain-Lead sessions never produce a Feishu car
   }
 })
 
-test('a marked DL question shows in DSH and Feishu; a Feishu click wins, cancels the DSH wait and disables the card', async () => {
+test('a marked DL question shows in DSH and Feishu; a Feishu click wins, cancels the DSH wait and turns the card into a button-less receipt', async () => {
   let nextCallsWhenSending = -1
   const h = dlHarness({
     sendCard: async (message) => {
@@ -1677,11 +1749,11 @@ test('a marked DL question shows in DSH and Feishu; a Feishu click wins, cancels
   assert.equal(h.updates.length, 1)
   assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
   assert.equal(h.updates[0]!.chatId, CHAT)
-  const settledButtons = cardButtons(h.updates[0]!.card)
-  assert.equal(settledButtons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
-  assert.equal(settledButtons[0]!.text.content, '✓ Finalise')
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Finalise/u)
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in Feishu/u)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'Feishu-first DL answer'), '**Answered:** Finalise')
+  assert.equal((h.updates[0]!.card.header as { title: { content: string } }).title.content,
+    'Finalise this requirement and start the run?')
+  assert.equal(JSON.stringify(h.updates[0]!.card).includes('Revise'), false,
+    'the receipt records only the winning answer, not the other offered options')
 
   // Duplicate / replayed clicks and a late DSH answer cannot take effect again.
   const duplicate = await h.bridge.handleEvent(clickEvent(buttons[1]!, { event_id: 'evt-dl-click-2' }))
@@ -1694,7 +1766,7 @@ test('a marked DL question shows in DSH and Feishu; a Feishu click wins, cancels
   assert.equal(h.bridge.pendingCount(), 0)
 })
 
-test('a DSH-first answer wins, is returned to DL, and patches the Feishu card by message_id to a disabled settled state', async () => {
+test('a DSH-first answer wins, is returned to DL, and patches the Feishu card by message_id to a button-less receipt', async () => {
   const h = dlHarness()
   const { answer, buttons, req } = await startDual(h)
   const downstreamSignal = req.signal as AbortSignal
@@ -1705,22 +1777,18 @@ test('a DSH-first answer wins, is returned to DL, and patches the Feishu card by
   assert.equal(downstreamSignal.aborted, false, 'the winning DSH answer is not cancelled')
   assert.equal(h.updates.length, 1)
   assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
-  const settledButtons = cardButtons(h.updates[0]!.card)
-  assert.equal(settledButtons.every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
-  assert.equal(settledButtons[1]!.text.content, '✓ Revise')
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Revise/u)
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in DSH/u)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'DSH-first DL answer'), '**Answered:** Revise')
   assert.equal(h.bridge.pendingCount(), 0)
 
   // A click after DSH settled is ignored; the DL answer and the card stay as-is.
   const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-late' }))
   assert.equal(late && 'outcome' in late ? late.outcome : undefined, 'ignored')
   assert.equal(h.updates.length, 1)
-  assert.equal(JSON.stringify(h.updates[0]!.card).includes('Finalise'), true)
-  assert.equal(markdownTexts(h.updates[0]!.card).at(-1)?.includes('Answered:** Revise'), true)
+  assert.equal(markdownTexts(h.updates[0]!.card).at(-1), '**Answered:** Revise',
+    'the late Feishu click does not replace the recorded DSH answer')
 })
 
-test('multi-select DL questions submit through the existing form callback and settle the card with disabled checkers', async () => {
+test('multi-select DL questions submit through the existing form callback and settle to a button-less receipt listing every choice', async () => {
   const h = dlHarness()
   const req = dlRequest({
     questions: [question({
@@ -1747,15 +1815,9 @@ test('multi-select DL questions submit through the existing form callback and se
   assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['T1', 'T3'] }] })
   await tick()
   assert.equal(h.updates.length, 1)
-  const settledCheckers = formCheckers(h.updates[0]!.card)
-  assert.deepEqual(settledCheckers.map(checker => ({ checked: checker.checked, disabled: checker.disabled })), [
-    { checked: true, disabled: true },
-    { checked: false, disabled: true },
-    { checked: true, disabled: true },
-  ])
-  const elements = (h.updates[0]!.card.body as { elements: Record<string, unknown>[] }).elements
-  const form = elements.find(element => element.tag === 'form') as { elements: Record<string, unknown>[] }
-  assert.equal(form.elements.find(element => element.tag === 'button')!.disabled, true)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'multi-select DL answer'), '**Answered:** T1, T3',
+    'both selected labels are shown and every checker / submit control is gone')
+  assert.equal(JSON.stringify(h.updates[0]!.card).includes('T2'), false, 'an unselected option is not shown as an answer')
 })
 
 /** The one actionId encoded by a DL card's submit name/buttons. */
@@ -1770,7 +1832,7 @@ function controllerFeishuQuestionActionIdFromCard(card: Record<string, unknown>)
   return cardButtons(card)[0]!.value.actionId
 }
 
-test('an optionless DL decision accepts custom text only for the waiting DL question, then disables the card', async () => {
+test('an optionless DL decision accepts custom text only for the waiting DL question, then becomes a button-less receipt', async () => {
   const h = dlHarness()
   const req = dlRequest({
     questions: [question({
@@ -1792,7 +1854,9 @@ test('an optionless DL decision accepts custom text only for the waiting DL ques
   assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: [], custom: 'Keep the API stable.' }] })
   await tick()
   assert.equal(h.updates.length, 1)
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered:\*\* Keep the API stable\./u)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'custom DL answer'), '**Answered:** Keep the API stable.',
+    'the free-text receipt shows the actual input text')
+  assert.equal((h.updates[0]!.card.header as { title: { content: string } }).title.content, 'Explain the scope you want.')
   assert.equal(h.bridge.pendingCount(), 0)
   // A replay of the claimed message stays owned instead of becoming a new human turn.
   assert.equal(await h.bridge.handleInboundText(baseInbound), true)
@@ -1821,7 +1885,7 @@ test('text is not consumed for a DL question that does not accept custom (approv
   assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Allow'] }] })
 })
 
-test('timeout or cancellation of the DL question disables the Feishu card, rejects the wait and ignores late answers', async () => {
+test('timeout or cancellation of the DL question expires the Feishu card to an unanswered button-less receipt, rejects the wait and ignores late answers', async () => {
   const controller = new AbortController()
   const h = dlHarness()
   const req = dlRequest({ signal: controller.signal })
@@ -1837,8 +1901,8 @@ test('timeout or cancellation of the DL question disables the Feishu card, rejec
   assert.equal(h.bridge.pendingCount(), 0)
   assert.equal(h.updates.length, 1)
   assert.equal(h.updates[0]!.messageId, 'om_dl_question_1')
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Expired/u)
-  assert.equal(cardButtons(h.updates[0]!.card).every(button => (button as unknown as { disabled?: boolean }).disabled === true), true)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'expired DL card'),
+    '**Expired:** The question was cancelled or timed out; no answer was recorded.')
   assert.equal(cardButtons(send.card).length, buttons.length)
   const late = await h.bridge.handleEvent(clickEvent(buttons[0]!, { event_id: 'evt-dl-after-abort' }))
   assert.equal(late && 'outcome' in late ? late.outcome : undefined, 'ignored')
@@ -1858,7 +1922,8 @@ test('disposing the bridge closes a waiting DL Feishu card and rejects its pendi
   assert.equal(downstreamSignal.aborted, true)
   assert.equal(h.bridge.pendingCount(), 0)
   assert.equal(h.updates.length, 1)
-  assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Expired/u)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'disposed DL card'),
+    '**Expired:** The question was cancelled or timed out; no answer was recorded.')
 })
 
 test('a failed card send or missing message_id leaves the DL question entirely to DSH without waiting on Feishu', async () => {
@@ -1901,6 +1966,69 @@ test('a card update failure is reported as a warning but never discards the winn
   assert.equal(h.warnings.some(warning => /updating the Domain Lead Feishu question card om_dl_question_1 failed: patch rejected/u.test(warning)), true)
 })
 
+test('settling one DL question updates only its own card once; other pending cards and earlier receipts are never batch-rewritten', async () => {
+  const messageIds = ['om_dl_pending_a', 'om_dl_pending_b']
+  const h = dlHarness({
+    sendCard: async (message) => {
+      h.sent.push(message)
+      return { delivered: true, messageId: messageIds[h.sent.length - 1]! }
+    },
+  })
+  const reqA = dlRequest({
+    questions: [question({
+      id: 'q-a',
+      header: '[DL-DECISION] First choice',
+      question: 'Which first option?',
+      options: [{ label: 'Alpha' }, { label: 'Beta' }],
+    })],
+  })
+  const reqB = dlRequest({
+    questions: [question({
+      id: 'q-b',
+      header: '[DL-DECISION] Second choice',
+      question: 'Which second option?',
+      options: [{ label: 'Gamma' }, { label: 'Delta' }],
+    })],
+  })
+  const answerA = h.bridge.handleRequest(reqA as never, h.next as never)
+  const answerB = h.bridge.handleRequest(reqB as never, h.next as never)
+  await tick()
+  assert.equal(h.sent.length, 2)
+  assert.equal(h.bridge.pendingCount(), 2)
+  assert.equal(h.updates.length, 0, 'two still-pending cards are not rewritten')
+  const buttonsA = cardButtons(h.sent[0]!.card)
+  const buttonsB = cardButtons(h.sent[1]!.card)
+  assert.deepEqual(buttonsA.map(button => button.value.questionId), ['q-a', 'q-a'])
+  assert.deepEqual(buttonsB.map(button => button.value.questionId), ['q-b', 'q-b'])
+
+  const clickedA = await h.bridge.handleEvent(clickEvent(buttonsA[0]!, { event_id: 'evt-dl-multi-card-a' }))
+  assert.equal(clickedA && 'outcome' in clickedA ? clickedA.outcome : undefined, 'answered')
+  assert.deepEqual(await answerA, { answers: [{ id: 'q-a', selected: ['Alpha'] }] })
+  await tick()
+  assert.equal(h.updates.length, 1, 'only the settled card is updated')
+  assert.equal(h.updates[0]!.messageId, 'om_dl_pending_a')
+  assert.equal(h.updates[0]!.chatId, CHAT)
+  assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'first pending card receipt'), '**Answered:** Alpha')
+  assert.equal((h.updates[0]!.card.header as { title: { content: string } }).title.content, 'Which first option?')
+  assert.equal(JSON.stringify(h.updates[0]!.card).includes('Which second option?'), false)
+  assert.equal(JSON.stringify(h.updates[0]!.card).includes('Gamma'), false)
+  assert.equal(h.bridge.pendingCount(), 1, 'the other question stays pending')
+  const firstReceipt = JSON.stringify(h.updates[0]!.card)
+
+  // The other card is still active and answerable; its eventual settlement
+  // updates only that card and leaves the first receipt byte-for-byte intact.
+  const clickedB = await h.bridge.handleEvent(clickEvent(buttonsB[1]!, { event_id: 'evt-dl-multi-card-b' }))
+  assert.equal(clickedB && 'outcome' in clickedB ? clickedB.outcome : undefined, 'answered')
+  assert.deepEqual(await answerB, { answers: [{ id: 'q-b', selected: ['Delta'] }] })
+  await tick()
+  assert.equal(h.updates.length, 2)
+  assert.equal(h.updates[1]!.messageId, 'om_dl_pending_b')
+  assert.equal(buttonlessReceiptLine(h.updates[1]!.card, 'second pending card receipt'), '**Answered:** Delta')
+  assert.equal(JSON.stringify(h.updates[0]!.card), firstReceipt, 'the earlier receipt was not rewritten')
+  assert.equal(h.bridge.pendingCount(), 0)
+  assert.equal(h.sent.length, 2, 'settlement never sends a replacement message')
+})
+
 test('same-tick DSH and Feishu answers settle once: only the side that claims first wins and patches', async () => {
   // DSH resolution and a click are both initiated in the same tick: whichever
   // claim wins, only that side is returned, patched and recorded.
@@ -1916,13 +2044,10 @@ test('same-tick DSH and Feishu answers settle once: only the side that claims fi
     })
     await tick()
     assert.equal(h.updates.length, 1)
-    assert.match(
-      markdownTexts(h.updates[0]!.card).at(-1) ?? '',
-      feishuWon ? /Answered in Feishu/u : /Answered in DSH/u,
-    )
     assert.equal(
-      cardButtons(h.updates[0]!.card)[feishuWon ? 0 : 1]!.text.content,
-      feishuWon ? '✓ Finalise' : '✓ Revise',
+      buttonlessReceiptLine(h.updates[0]!.card, 'same-tick race receipt'),
+      feishuWon ? '**Answered:** Finalise' : '**Answered:** Revise',
+      'only the side that claimed first is recorded on the receipt',
     )
     assert.equal(h.bridge.pendingCount(), 0)
   }
@@ -1937,8 +2062,7 @@ test('same-tick DSH and Feishu answers settle once: only the side that claims fi
     assert.deepEqual(await answer, { answers: [{ id: 'q-choice', selected: ['Finalise'] }] })
     await tick()
     assert.equal(h.updates.length, 1)
-    assert.match(markdownTexts(h.updates[0]!.card).at(-1) ?? '', /Answered in Feishu/u)
-    assert.equal(cardButtons(h.updates[0]!.card)[0]!.text.content, '✓ Finalise')
+    assert.equal(buttonlessReceiptLine(h.updates[0]!.card, 'Feishu race receipt'), '**Answered:** Finalise')
     assert.equal(h.bridge.pendingCount(), 0)
     // The losing DSH answer resolving later changed nothing.
     h.dsh.resolve({ answers: [{ id: 'q-choice', selected: ['Revise'] }] })
