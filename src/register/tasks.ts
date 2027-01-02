@@ -565,7 +565,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
 
-  const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const workerPolicies = createWorkerPolicyRegistry(ctx, workspaceOperations)
   const globalWorkerCapacity = new GlobalWorkerCapacityLimiter(shared.config.worker.globalMaxConcurrent)
   const workerOperations = createWorkerOperations(ctx, {
     tasks: taskOperations,

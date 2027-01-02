@@ -162,7 +162,7 @@ test('only the bound Domain Lead can write it; every other Session is refused wi
     summary: SUMMARY,
   })
   assert.equal(refused.isError, true, 'another Session in the Workspace is not the Domain Lead')
-  assert.match(refused.text, /not-main-session/u)
+  assert.match(refused.text, /ordinary unbound Session|tool-only/u)
   assert.equal(await storedSummary(workspace), undefined, 'a refused write persists nothing')
 
   assert.equal(await storedSummary(workspace), undefined)

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 
 const RUN_TOOL = 'superagent_run'
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -85,6 +86,9 @@ async function createWorkspace(label) {
   const agent = await newAgent(`${label}-main`, base)
   const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
   assert.equal(entered.isError, false, entered.text)
+  // A production Domain Lead no longer sees superagent_run. These tests inspect
+  // the run status formatter through the test-only orchestrator role instead.
+  await enableTestOrchestratorRole(agent)
   return { base, workspace: canonical, agent }
 }
 

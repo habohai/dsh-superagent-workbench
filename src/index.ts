@@ -212,6 +212,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   registerWorkspace(ctx, shared)
   registerTasks(ctx, shared)
+  // Top-level tool visibility follows the durable Domain Lead bindings. Load
+  // that membership before the later domains or the scheduler can prompt a
+  // restored Session; the policy registry also listens for later binding
+  // changes and refreshes ordinary / Domain Lead Sessions in place.
+  try {
+    await requireTasksRegistration(shared).workerPolicies.refreshTopLevelToolRoles()
+  } catch (error) {
+    ctx.logger.warn('superagent: loading Domain Lead tool visibility failed: %o', error)
+  }
   registerRuns(ctx, shared)
   registerPortfolio(ctx, shared)
   completeDeferredRegistrations(shared)

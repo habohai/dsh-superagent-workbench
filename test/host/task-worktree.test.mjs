@@ -941,7 +941,7 @@ test('only the bound Domain Lead can create or clean Task worktrees', async () =
       repos: ['repo-a'],
     })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|Domain Lead/i)
+    assert.match(rejected.text, /Worker|subagent|ordinary unbound Session|Domain Lead/i)
   }
   assert.equal(await pathExists(taskRoot), false)
   assert.equal(branchExists(requirement, taskBranch), false)
@@ -970,7 +970,7 @@ test('only the bound Domain Lead can create or clean Task worktrees', async () =
       task: 'demo/10',
     })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|Domain Lead/i)
+    assert.match(rejected.text, /Worker|subagent|ordinary unbound Session|Domain Lead/i)
   }
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
   assert.equal(branchExists(requirement, taskBranch), true)

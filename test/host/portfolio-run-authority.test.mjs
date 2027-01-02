@@ -563,7 +563,7 @@ test('an active run authority authorizes only the controller; the Domain Lead st
     plan: [runPlan('manual', '01')],
   })
   assert.equal(refused.isError, true)
-  assert.equal(errorCode(refused), 'controller-authorization-required')
+  assert.equal(errorCode(refused), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
   const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
   assert.equal(
     Object.values((await new RunGrantStore().read()).grants)
@@ -593,7 +593,7 @@ test('an active run authority authorizes only the controller; the Domain Lead st
     plan: [runPlan('manual', '01')],
   })
   assert.equal(again.isError, true)
-  assert.equal(errorCode(again), 'controller-authorization-required')
+  assert.equal(errorCode(again), 'DOMAIN_LEAD_TOOL_NOT_ALLOWED')
   assert.equal(
     Object.values((await new RunGrantStore().read()).grants)
       .some(grant => grant.workspace === target.workspace && grant.feature === 'manual'),

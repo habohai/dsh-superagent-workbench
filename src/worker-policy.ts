@@ -34,6 +34,12 @@ import {
   portfolioControllerToolDenial,
   refreshPortfolioControllerScopes,
 } from './portfolio-controller.js'
+import {
+  topLevelDeniedPluginTools,
+  topLevelToolDenial,
+  topLevelToolRole,
+  type TopLevelToolRole,
+} from './top-level-tool-policy.js'
 
 /** Plugin skill ids that must never be available to Workers. */
 export const PLUGIN_SKILL_IDS = [
@@ -72,6 +78,14 @@ export interface WorkerToolPolicy {
   readonly allowedSkills: ReadonlySet<string>
 }
 
+/** Durable Workspace binding membership consumed by the top-level role policy. */
+export interface TopLevelToolRoleSource {
+  /** Every Session id currently bound as a Workspace Domain Lead. */
+  domainLeadSessionIds(): Promise<readonly string[]>
+  /** Observe a durable binding change; the listener re-reads membership. */
+  onDomainLeadChange(listener: () => void | Promise<void>): () => void
+}
+
 /** Operation surface used by Worker dispatch and the policy guards. */
 export interface WorkerPolicyRegistry {
   /** Reserve a policy for the pre-minted Worker Session id before launch. */
@@ -86,6 +100,8 @@ export interface WorkerPolicyRegistry {
   registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]): void
   /** Drop a reserved reviewer policy when launch fails before publication. */
   discardReadOnlyReviewer(reviewerId: string): void
+  /** Re-read Workspace bindings and refresh every live top-level Session. */
+  refreshTopLevelToolRoles(): Promise<void>
 }
 
 const WORKER_SKILL_SHADOW_CONTENT = 'This Superagent plugin skill is not available to Worker subagents.'
@@ -99,9 +115,14 @@ function requestedSkillName(args: unknown): string | undefined {
 /**
  * Create the Worker policy registry and install its Host listeners and guards.
  * @param ctx - real DSH Host context.
+ * @param roleSource - durable binding membership for Domain Lead / ordinary
+ * top-level Sessions. Omit only in isolated policy tests.
  * @returns the registry used by Worker operations.
  */
-export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
+export function createWorkerPolicyRegistry(
+  ctx: Context,
+  roleSource?: TopLevelToolRoleSource,
+): WorkerPolicyRegistry {
   const policies = new Map<string, WorkerToolPolicy>()
   const pendingRoots = new Map<string, WorkerToolPolicy>()
   const pendingReviewers = new Map<string, WorkerToolPolicy>()
@@ -113,6 +134,14 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     readonly deny: ReadonlySet<string>
   }
   const restrictions = new Map<string, InstalledRestriction>()
+  interface InstalledTopLevelRestriction {
+    readonly agent: Agent
+    readonly role: TopLevelToolRole
+    readonly release: () => void
+    readonly deny: ReadonlySet<string>
+  }
+  const topLevelRestrictions = new Map<string, InstalledTopLevelRestriction>()
+  let domainLeadSessionIds = new Set<string>()
   /** Re-entrancy latch: our own restrict/release calls emit `tools/change`. */
   let updatingRestrictions = false
   const skillShadows = new Map<string, (() => void)[]>()
@@ -126,6 +155,15 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
         restriction.release()
       } catch (error) {
         ctx.logger.warn('superagent: releasing Worker tool restriction failed: %o', error)
+      }
+    }
+    const topLevelRestriction = topLevelRestrictions.get(agentId)
+    if (topLevelRestriction !== undefined) {
+      topLevelRestrictions.delete(agentId)
+      try {
+        topLevelRestriction.release()
+      } catch (error) {
+        ctx.logger.warn('superagent: releasing top-level tool restriction failed: %o', error)
       }
     }
     const shadows = skillShadows.get(agentId)
@@ -257,6 +295,88 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     }
   }
 
+  function sameDenySet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+    if (left.size !== right.size) return false
+    for (const name of left) {
+      if (!right.has(name)) return false
+    }
+    return true
+  }
+
+  /**
+   * Keep only the top-level role's plugin tools model-visible. The deny mask
+   * names the plugin namespace alone; the DSH native tool list stays intact.
+   * Coverage is cumulative only through `tools/change`, which recomputes the
+   * set from the registry, so a late `superagent_*` registration is handled.
+   */
+  function applyTopLevelToolPolicy(agent: Agent, agentId: string, role: TopLevelToolRole): void {
+    if (updatingRestrictions) return
+    updatingRestrictions = true
+    try {
+      if (portfolioControllerScopes.has(agentId) || orchestratorScopes.has(agentId)) {
+        const existing = topLevelRestrictions.get(agentId)
+        if (existing !== undefined) {
+          topLevelRestrictions.delete(agentId)
+          try {
+            existing.release()
+          } catch (error) {
+            ctx.logger.warn('superagent: releasing a superseded top-level role restriction failed: %o', error)
+          }
+        }
+        return
+      }
+      const names = new Set<string>()
+      try {
+        for (const definition of ctx.tools.getAll()) names.add(definition.name)
+      } catch (error) {
+        ctx.logger.warn('superagent: reading global tools for the top-level role restriction failed: %o', error)
+      }
+      try {
+        for (const definition of ctx.tools.getAll(agent)) names.add(definition.name)
+      } catch (error) {
+        ctx.logger.warn('superagent: reading Session tools for the top-level role restriction failed: %o', error)
+      }
+      const deny = new Set(topLevelDeniedPluginTools(role, names))
+      const existing = topLevelRestrictions.get(agentId)
+      if (existing !== undefined && existing.role === role && sameDenySet(existing.deny, deny)) return
+      let release: () => void
+      try {
+        // Install the new mask before lifting the old one so the Session is
+        // never unrestricted even transiently during elevation or demotion.
+        release = agent.ctx.tools.restrict({ deny: [...deny] })
+      } catch (error) {
+        ctx.logger.warn('superagent: restricting top-level Session tools failed: %o', error)
+        return
+      }
+      if (existing !== undefined) {
+        try {
+          existing.release()
+        } catch (error) {
+          ctx.logger.warn('superagent: releasing superseded top-level tool restriction failed: %o', error)
+        }
+      }
+      topLevelRestrictions.set(agentId, { agent, role, release, deny })
+    } finally {
+      updatingRestrictions = false
+    }
+  }
+
+  let topLevelRefreshQueue: Promise<void> = Promise.resolve()
+
+  function refreshTopLevelToolRoles(): Promise<void> {
+    const next = topLevelRefreshQueue.catch(() => undefined).then(async () => {
+      const ids = roleSource === undefined ? [] : await roleSource.domainLeadSessionIds()
+      domainLeadSessionIds = new Set(ids.map(String))
+      for (const agent of ctx.agents.list()) {
+        const agentId = String(agent.id)
+        if (agent.session.header.origin === 'subagent') continue
+        applyTopLevelToolPolicy(agent, agentId, topLevelToolRole(domainLeadSessionIds.has(agentId)))
+      }
+    })
+    topLevelRefreshQueue = next
+    return next
+  }
+
   async function handleAgentCreated(agent: Agent): Promise<void> {
     const agentId = String(agent.id)
     if (!portfolioControllerScopes.has(agentId)) {
@@ -314,6 +434,9 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     if (policy !== undefined) {
       applyToolPolicy(agent, agentId, policy)
     }
+    if (!isSubagent) {
+      applyTopLevelToolPolicy(agent, agentId, topLevelToolRole(domainLeadSessionIds.has(agentId)))
+    }
     if (isSubagent) {
       await applySkillShadows(agent, agentId, policy)
     }
@@ -324,6 +447,16 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       void applySkillShadows(agent, String(agent.id), undefined)
     }
   }
+
+  const unsubscribeRoleSource = roleSource === undefined
+    ? undefined
+    : roleSource.onDomainLeadChange(() => refreshTopLevelToolRoles())
+  // Existing sessions may have been restored before this plugin mounted. Load
+  // the durable membership now; the queued refresh also covers a concurrent
+  // creation event without letting an older snapshot overwrite a newer one.
+  void refreshTopLevelToolRoles().catch((error: unknown) => {
+    ctx.logger.warn('superagent: restoring Domain Lead tool visibility failed: %o', error)
+  })
 
   ctx.on('agent/created', async ({ agent }) => {
     await handleAgentCreated(agent)
@@ -342,6 +475,10 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       if (restrictions.get(agentId) !== restriction) continue
       applyToolPolicy(restriction.agent, agentId, restriction.policy)
     }
+    for (const [agentId, restriction] of [...topLevelRestrictions]) {
+      if (topLevelRestrictions.get(agentId) !== restriction) continue
+      applyTopLevelToolPolicy(restriction.agent, agentId, restriction.role)
+    }
   })
 
   // Tools may be restricted per Agent scope, but the guard is the monotonic
@@ -353,7 +490,25 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     if (portfolioControllerScopes.has(String(agent.id))) {
       return portfolioControllerToolDenial(String(agent.id), exec.name, exec.arguments)
     }
-    if (agent.session.header.origin !== 'subagent') return undefined
+    if (agent.session.header.origin !== 'subagent') {
+      const denial = topLevelToolDenial(
+        topLevelToolRole(domainLeadSessionIds.has(String(agent.id))),
+        exec.name,
+      )
+      if (denial === undefined) return undefined
+      // Legacy Host conformance fixtures lend a bound top-level Domain Lead a
+      // test orchestrator scope so they can drive the run loop. Production
+      // orchestrators are always subagent-origin. Keep that fixture able to
+      // call the two orchestration-only tools without changing a real Domain
+      // Lead's visibility or the normal top-level role guard.
+      if (
+        orchestratorScopes.has(String(agent.id))
+        && (exec.name === 'superagent_run' || exec.name === 'superagent_worker')
+      ) {
+        return orchestratorToolDenial(String(agent.id), exec.name, exec.arguments)
+      }
+      return denial
+    }
     if (orchestratorScopes.has(String(agent.id))) {
       // Role-aware whitelist: the orchestrator may use the dispatch, integration and
       // review tool families and read-only tools, but every definition-
@@ -413,11 +568,13 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   })
 
   ctx.effect(() => () => {
+    unsubscribeRoleSource?.()
     for (const agentId of [
       ...policies.keys(),
       ...pendingRoots.keys(),
       ...pendingReviewers.keys(),
       ...restrictions.keys(),
+      ...topLevelRestrictions.keys(),
       ...skillShadows.keys(),
     ]) {
       cleanupAgent(agentId)
@@ -440,5 +597,6 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     discardReadOnlyReviewer(reviewerId) {
       cleanupAgent(reviewerId)
     },
+    refreshTopLevelToolRoles,
   }
 }

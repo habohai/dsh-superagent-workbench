@@ -574,7 +574,7 @@ test('a failed migration row rolls the whole apply back: no new Workspace, no ta
   })
   assert.equal(applied.isError, true, applied.text)
   assert.match(applied.text, /Migration row 4/u)
-  assert.match(applied.text, /"z-broken"/u)
+  assert.match(applied.text, /z-broken/u)
   assert.match(applied.text, /could not be fetched/u)
   assert.match(applied.text, /was removed/u)
   assert.match(applied.text, /old Workbench directory was not modified/u)

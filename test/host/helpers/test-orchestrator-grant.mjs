@@ -72,6 +72,10 @@ export async function provisionTestOrchestrator(agent, feature, plan = [], orche
       startedAt: new Date().toISOString(),
       started: false,
     })
+    // This top-level Session is a test-only stand-in for the subagent-origin
+    // orchestrator. Its role now takes precedence over the Domain Lead tool
+    // mask, which the visibility policy recomputes on `tools/change`.
+    agent.ctx.emit('tools/change')
   }
   return { grantId: grant.id, workspace: record.root, feature: featureName, grant }
 }
@@ -125,6 +129,7 @@ export async function enableTestOrchestratorRole(agent) {
     startedAt: new Date().toISOString(),
     started: true,
   })
+  agent.ctx.emit('tools/change')
 }
 
 /**

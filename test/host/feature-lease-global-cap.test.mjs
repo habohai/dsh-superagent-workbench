@@ -400,11 +400,9 @@ test('worker.globalMaxConcurrent caps Workers across all runs and overflow queue
   assert.match(waiting.waitReason, /globalMaxConcurrent=2/iu)
   assert.match(waiting.waitReason, /global Worker cap|queued/iu)
 
-  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status', feature: waitingFeature })
-  assert.equal(status.isError, false, status.text)
-  assert.equal(status.result.value.run.waitReason, waiting.waitReason)
-  assert.match(status.text, /Waiting for a Worker slot/u)
-  assert.match(status.text, /globalMaxConcurrent=2/u)
+  // A Domain Lead no longer sees the run tool; the readable queue reason is
+  // still persisted on the run record observed through the Host state.
+  assert.equal(waiting.waitReason, (await readRun(workspace, waitingFeature))?.waitReason)
 
   gates[starts[0]].resolve()
   await waitFor(() => starts.length === 3, 'the queued third Worker after a global slot frees', 30000)
