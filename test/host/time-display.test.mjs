@@ -139,9 +139,18 @@ async function status(agent) {
   return result.result.value
 }
 
+let sharedFixture
+
+async function getSharedFixture() {
+  if (sharedFixture === undefined) {
+    sharedFixture = await createWorkspace('shared-time-display')
+    await writeRunRecord(sharedFixture.workspace, sharedFixture.agent)
+  }
+  return sharedFixture
+}
+
 test('status formats message times in the time-context configured zone and keeps result fields ISO UTC', async () => {
-  const { workspace, agent } = await createWorkspace('configured')
-  await writeRunRecord(workspace, agent)
+  const { agent } = await getSharedFixture()
 
   const value = await status(agent)
   assert.equal(value.run.startedAt, STARTED_AT)
@@ -158,8 +167,7 @@ test('status formats message times in the time-context configured zone and keeps
 })
 
 test('the current turn clientTimeZone takes precedence over the configured zone', async () => {
-  const { workspace, agent } = await createWorkspace('client')
-  await writeRunRecord(workspace, agent)
+  const { agent } = await getSharedFixture()
   appendClientTurn(agent, ['Asia/Tokyo'])
 
   const value = await status(agent)
@@ -169,8 +177,7 @@ test('the current turn clientTimeZone takes precedence over the configured zone'
 })
 
 test('missing, mixed, or invalid clientTimeZone falls back to the configured zone', async () => {
-  const { workspace, agent } = await createWorkspace('fallback')
-  await writeRunRecord(workspace, agent)
+  const { agent } = await getSharedFixture()
 
   appendClientTurn(agent, [undefined])
   let value = await status(agent)

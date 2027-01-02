@@ -487,3 +487,104 @@ test('a fixed orchestrator whose in-memory scope was dropped syncs the controlle
   assert.ok(workerHeaders.length > 0)
   assert.equal(workerHeaders.at(-1).data.header.config.model, 'fake-model-next')
 })
+
+test('a completed delegated run is not recorded as run-start-failed after its orchestrator scope is released', async () => {
+  const provider = nextProvider('completed-scope-race')
+  const finishGate = deferred()
+  registerAdapter(provider, sameActivationRunDirector(finishGate))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-scope-race', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the delegated run to complete')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+
+  orchestratorModule.orchestratorScopes.release(value.orchestrator)
+  finishGate.resolve()
+  await waitUntil(() => ctx.agents.get(value.orchestrator) === undefined, 'the orchestrator session to settle')
+  await new Promise(resolve => setTimeout(resolve, 150))
+
+  assert.deepEqual(
+    await orchestratorModule.readOrchestratorFailures(workspace),
+    [],
+    'a completed run leaves no orchestrator-failure record',
+  )
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('orchestrator-failure:')),
+    false,
+    'a completed run leaves no orchestrator-failure need-you row',
+  )
+})
+
+test('after a run the subagent catalog distinguishes Orchestrator and Worker labels and shows the name-path hierarchy', async () => {
+  const provider = nextProvider('labels')
+  const finishGate = deferred()
+  registerAdapter(provider, sameActivationRunDirector(finishGate))
+  const { workspace } = await createBoundWorkspaceWithRepos('subagent-labels', ['repo-a'], provider)
+  await writeTestSpec(workspace, 'demo')
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the delegated run to complete')
+
+  try {
+    const entries = await ctx.subagents.listDescendants(controller.id)
+    const rows = entries.filter(entry => entry.kind === 'child')
+
+    const orchestrator = rows.find(row => row.id === value.orchestrator)
+    assert.ok(orchestrator, 'the controller Session catalog lists the orchestrator')
+    assert.equal(orchestrator.label, 'Orchestrator · demo')
+    assert.match(value.orchestratorName, /^orchestrator-demo-[a-z0-9]{8}$/u)
+    assert.equal(orchestrator.name, value.orchestratorName)
+    assert.equal(orchestrator.path, value.orchestratorName, 'the orchestrator is the first named path segment')
+    assert.equal(orchestrator.depth, 1)
+
+    const workers = rows.filter(row => row.parentId === value.orchestrator)
+    assert.equal(workers.length, 1, 'the orchestrator catalog lists its Worker')
+    const worker = workers[0]
+    assert.equal(worker.label, 'Worker · demo/01')
+    assert.match(worker.name, /^worker-demo-01-[a-z0-9]{8}$/u)
+    assert.equal(worker.depth, 2)
+    assert.equal(worker.parentId, value.orchestrator)
+    assert.equal(
+      worker.path,
+      `${value.orchestratorName}/${worker.name}`,
+      'the Worker path starts at the orchestrator and then the worker- prefix',
+    )
+    assert.notEqual(orchestrator.label, worker.label, 'the flat subagent column can tell the roles apart')
+  } finally {
+    finishGate.resolve()
+  }
+
+  await waitUntil(() => ctx.agents.get(value.orchestrator) === undefined, 'the orchestrator Session to settle')
+})

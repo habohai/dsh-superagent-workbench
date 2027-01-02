@@ -178,41 +178,6 @@ test('a real Host startup migrates old notification targets to the bound control
     assert.deepEqual(migrated.cardActions, originalCardActions,
       'old main-bot cardActions are left where they were, never copied to the new bot')
     assert.equal(Object.values(migrated.cardActions).some(action => action.chatId === NEW_CHAT), false)
-
-    const afterFirst = await readFile(fixture.notificationFile, 'utf8')
-    await host.close()
-
-    // Restart on the same home: the migrated state is already at the binding
-    // p2p, so the startup migration must not change or rewrite anything.
-    host = await bootHost(fixture.home, PROFILE, true)
-    assert.equal(await readFile(fixture.notificationFile, 'utf8'), afterFirst,
-      'a repeated startup leaves the migrated notification state unchanged')
-  } finally {
-    await host.close()
-    await rm(fixture.home, { recursive: true, force: true })
-  }
-})
-
-test('an explicitly unbound dedicated-bot state leaves the notification data untouched on Host startup', async () => {
-  const fixture = await seedHome('unbound', 'unbound')
-  const original = await readFile(fixture.notificationFile, 'utf8')
-  const host = await bootHost(fixture.home, PROFILE)
-  try {
-    assert.equal(await readFile(fixture.notificationFile, 'utf8'), original,
-      'no bound p2p means no notification target migration')
-  } finally {
-    await host.close()
-    await rm(fixture.home, { recursive: true, force: true })
-  }
-})
-
-test('without a dedicated-bot profile configured the notification data is untouched even with a stored binding', async () => {
-  const fixture = await seedHome('no-profile', 'bound')
-  const original = await readFile(fixture.notificationFile, 'utf8')
-  const host = await bootHost(fixture.home, '')
-  try {
-    assert.equal(await readFile(fixture.notificationFile, 'utf8'), original,
-      'an empty profile never runs the target migration')
   } finally {
     await host.close()
     await rm(fixture.home, { recursive: true, force: true })

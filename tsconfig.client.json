@@ -7,6 +7,8 @@
     "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".tsconfig.client.tsbuildinfo",
     "skipLibCheck": true,
     "types": ["react", "react-dom", "node"],
     "forceConsistentCasingInFileNames": true

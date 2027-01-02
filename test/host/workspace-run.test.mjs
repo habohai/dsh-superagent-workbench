@@ -1937,7 +1937,7 @@ test('a worker-timeout run stops instead of waiting for an unclaimed new-ticket 
     const otherCtx = otherHost.ctx
     const otherPlugin = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'index.js')).href)
     await otherCtx.plugin(otherPlugin, otherPlugin.Config({
-      worker: { timeoutMs: 6000 },
+      worker: { timeoutMs: 1200 },
       run: { heartbeatIntervalMs: 100 },
     }))
     queueModule = await import(pathToFileURL(join(otherHost.workspace, 'lib', 'integration-queue.js')).href)
