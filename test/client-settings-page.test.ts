@@ -239,11 +239,7 @@ const DEPLOYMENT = {
     coalesce: { windowMs: 600_000, maxEvents: 10 },
     bucket: { capacity: 30, refillMs: 120_000 },
     quietHours: {
-      enabled: true,
-      start: '22:00',
-      end: '08:00',
       allow: [],
-      digestAt: '08:00',
       timeZone: 'Asia/Shanghai',
       perChat: {
         oc_group: { enabled: false, start: '01:00', end: '02:00', allow: ['completed'] },
@@ -544,6 +540,104 @@ test('quiet hours validate HH:MM and start !== end locally, preview cross-midnig
     assert.match(quiet().querySelector('[data-settings-quiet-hours-midnight]')?.textContent ?? '', /23:30.*07:05/)
     assert.match(quiet().querySelector('[data-settings-quiet-hours-digest]')?.textContent ?? '', /\(07:05\)/)
     assert.deepEqual(host.state().quietHours.settings, { enabled: false, start: '23:30', end: '07:05' })
+  })
+})
+
+test('saving 23:00–07:00 shows the window only in the editable group; the read-only deployment area keeps only the advanced fields and no controls', async () => {
+  const host = createSettingsHost(readBody({
+    quietHours: quietHoursFixture({
+      settings: { enabled: false, start: '22:00', end: '08:00' },
+      digestAt: '08:00',
+    }),
+  }))
+  const t = createTranslator(en)
+  await renderSettings({ t, fetch: host.fetch }, async (container) => {
+    const quiet = () => container.querySelector('[data-settings-quiet-hours]')!
+    const deployment = () => container.querySelector('[data-settings-deployment]')!
+    const sourceBefore = deployment().querySelector('[data-settings-deployment-source]')?.textContent ?? ''
+    const scopeBefore = deployment().querySelector('[data-settings-deployment-scope-note]')?.textContent ?? ''
+    assert.match(sourceBefore, /profile Config/)
+    assert.match(sourceBefore, /cordis\.patch/)
+    assert.match(sourceBefore, /read-only|never writes/i)
+
+    const enabled = input(quiet(), '[data-settings-quiet-hours-enabled]')
+    if (!enabled.checked) await click(enabled)
+    await typeInto(input(quiet(), '[data-settings-quiet-hours-start]'), '23:00')
+    await typeInto(input(quiet(), '[data-settings-quiet-hours-end]'), '07:00')
+    await click(button(quiet(), '[data-settings-quiet-hours-save]'))
+
+    assert.equal(host.calls.length, 2, 'the save is one POST without a re-read')
+    assert.deepEqual(postBody(host.calls[1]!), {
+      action: 'quiet-hours-set',
+      enabled: true,
+      start: '23:00',
+      end: '07:00',
+    })
+
+    // Editable group: the saved window and digestAt following end.
+    assert.equal(input(quiet(), '[data-settings-quiet-hours-enabled]').checked, true)
+    assert.equal(input(quiet(), '[data-settings-quiet-hours-start]').value, '23:00')
+    assert.equal(input(quiet(), '[data-settings-quiet-hours-end]').value, '07:00')
+    assert.match(quiet().querySelector('[data-settings-quiet-hours-digest]')?.textContent ?? '', /\(07:00\)/)
+    assert.match(quiet().querySelector('[data-settings-quiet-hours-midnight]')?.textContent ?? '', /23:00.*07:00/)
+    assert.match(quiet().querySelector('[data-settings-quiet-hours-digest]')?.textContent ?? '', /digest at the end time/)
+    assert.match(quiet().querySelector('[data-settings-quiet-hours-notice]')?.textContent ?? '', /Quiet hours saved/)
+    assert.deepEqual(host.state().quietHours.settings, { enabled: true, start: '23:00', end: '07:00' })
+    assert.equal(host.state().quietHours.digestAt, '07:00')
+
+    // Read-only deployment area: only the advanced snapshot leaves remain.
+    const rows: Record<string, string> = {}
+    for (const item of Array.from(deployment().querySelectorAll('[data-settings-deployment-item]'))) {
+      const path = item.getAttribute('data-settings-deployment-item') ?? ''
+      rows[path] = item.querySelector(`[data-settings-deployment-value="${path}"]`)?.textContent?.trim() ?? ''
+    }
+    const quietHoursRows = Object.fromEntries(
+      Object.entries(rows).filter(([path]) => path.startsWith('notify.quietHours.')),
+    )
+    assert.deepEqual(quietHoursRows, {
+      'notify.quietHours.allow': '[]',
+      'notify.quietHours.timeZone': 'Asia/Shanghai',
+      'notify.quietHours.perChat.oc_group.enabled': 'false',
+      'notify.quietHours.perChat.oc_group.start': '01:00',
+      'notify.quietHours.perChat.oc_group.end': '02:00',
+      'notify.quietHours.perChat.oc_group.allow': '["completed"]',
+    })
+    for (const removed of ['enabled', 'start', 'end', 'digestAt']) {
+      assert.equal(`notify.quietHours.${removed}` in rows, false, `the read-only area renders no ${removed} row`)
+      assert.equal(
+        deployment().querySelector(`[data-settings-deployment-item="notify.quietHours.${removed}"]`),
+        null,
+        `the read-only area has no notify.quietHours.${removed} node`,
+      )
+      assert.equal(deployment().querySelector(`[data-settings-deployment-key="notify.quietHours.${removed}"]`), null)
+    }
+    const notificationText = deployment().querySelector('[data-settings-deployment-group="notification"]')?.textContent ?? ''
+    for (const forbidden of ['notify.quietHours.enabled', 'notify.quietHours.start', 'notify.quietHours.end', 'notify.quietHours.digestAt']) {
+      assert.equal(notificationText.includes(forbidden), false, `the notification group never labels ${forbidden}`)
+    }
+    // Neither the saved 23:00–07:00 window nor the old value appears as an effective value in the read-only area.
+    const deploymentText = deployment().textContent ?? ''
+    for (const windowTime of ['23:00', '07:00']) {
+      assert.equal(deploymentText.includes(windowTime), false, `the read-only area never shows window time ${windowTime}`)
+    }
+    // No editable control and the source / scope notes are unchanged by the save.
+    assert.equal(deployment().querySelectorAll('input, textarea, select, button, [contenteditable]').length, 0)
+    assert.equal(deployment().querySelector('[role="textbox"]'), null)
+    assert.equal(deployment().querySelector('[data-settings-deployment-source]')?.textContent, sourceBefore)
+    assert.equal(deployment().querySelector('[data-settings-deployment-scope-note]')?.textContent, scopeBefore)
+    // The advanced-only fixture represents what the Host returns; the same
+    // saved values stay readable in the editable group after a reload.
+    host.setState(readBody({
+      quietHours: quietHoursFixture({ settings: { enabled: true, start: '23:00', end: '07:00' }, digestAt: '07:00' }),
+    }))
+    await click(button(container.querySelector('[data-settings-feishu]')!, '[data-settings-feishu-reload]'))
+    assert.equal(input(quiet(), '[data-settings-quiet-hours-start]').value, '23:00')
+    assert.equal(input(quiet(), '[data-settings-quiet-hours-end]').value, '07:00')
+    assert.match(quiet().querySelector('[data-settings-quiet-hours-digest]')?.textContent ?? '', /\(07:00\)/)
+    assert.equal(deployment().querySelector('[data-settings-deployment-item="notify.quietHours.enabled"]'), null)
+    assert.equal(deployment().querySelector('[data-settings-deployment-item="notify.quietHours.start"]'), null)
+    assert.equal(deployment().querySelector('[data-settings-deployment-item="notify.quietHours.end"]'), null)
+    assert.equal(deployment().querySelector('[data-settings-deployment-item="notify.quietHours.digestAt"]'), null)
   })
 })
 
@@ -923,11 +1017,7 @@ test('the deployment section renders every snapshot leaf in runtime / notificati
         'notify.coalesce.maxEvents': '10',
         'notify.bucket.capacity': '30',
         'notify.bucket.refillMs': '120000',
-        'notify.quietHours.enabled': 'true',
-        'notify.quietHours.start': '22:00',
-        'notify.quietHours.end': '08:00',
         'notify.quietHours.allow': '[]',
-        'notify.quietHours.digestAt': '08:00',
         'notify.quietHours.timeZone': 'Asia/Shanghai',
         'notify.quietHours.perChat.oc_group.enabled': 'false',
         'notify.quietHours.perChat.oc_group.start': '01:00',
@@ -947,6 +1037,26 @@ test('the deployment section renders every snapshot leaf in runtime / notificati
         'verify.repos.contract.timeoutMs': '900000',
       },
     })
+
+    // The overlaid Config window is never rendered as an effective value: the
+    // read-only area shows only the snapshot leaves the Host actually returns.
+    const notificationRows = actual.notification ?? {}
+    for (const removed of ['enabled', 'start', 'end', 'digestAt']) {
+      assert.equal(
+        `notify.quietHours.${removed}` in notificationRows,
+        false,
+        `the read-only area renders no notify.quietHours.${removed} row`,
+      )
+    }
+    assert.equal(deployment.querySelector('[data-settings-deployment-item="notify.quietHours.enabled"]'), null)
+    assert.equal(deployment.querySelector('[data-settings-deployment-item="notify.quietHours.start"]'), null)
+    assert.equal(deployment.querySelector('[data-settings-deployment-item="notify.quietHours.end"]'), null)
+    assert.equal(deployment.querySelector('[data-settings-deployment-item="notify.quietHours.digestAt"]'), null)
+    const notificationText = deployment.querySelector('[data-settings-deployment-group="notification"]')?.textContent ?? ''
+    assert.equal(notificationText.includes('notify.quietHours.enabled'), false)
+    assert.equal(notificationText.includes('notify.quietHours.start'), false)
+    assert.equal(notificationText.includes('notify.quietHours.end'), false)
+    assert.equal(notificationText.includes('notify.quietHours.digestAt'), false)
 
     assert.equal(
       deployment.querySelectorAll('input, textarea, select, button, [contenteditable]').length,

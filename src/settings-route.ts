@@ -31,10 +31,15 @@
  *   the current controller id when one exists);
  * - `deployment` is a read-only snapshot of the effective plugin `Config` at
  *   apply time: `worker`, `git`, `run`, `rtk.enabled`, `notify` (`coalesce`,
- *   `bucket`, the read-only advanced `quietHours` fields, `larkCli`) and the
- *   profile defaults `verify.timing` / `verify.repos`.  Workspace verification
- *   overrides are never read or presented as global values.  Nothing here
- *   writes `cordis.patch`.
+ *   `bucket`, the read-only advanced `quietHours` fields `timeZone` / `allow`
+ *   / `perChat`, `larkCli`) and the profile defaults `verify.timing` /
+ *   `verify.repos`.  `notify.quietHours` deliberately omits `enabled` /
+ *   `start` / `end` / `digestAt`: the runtime overlays the owner's saved
+ *   `notification-quiet-hours.json` on those Config values and sets
+ *   `digestAt = end`, so the Config window is never the effective one.  The
+ *   editable quiet-hours group in Settings shows the effective window instead.
+ *   Workspace verification overrides are never read or presented as global
+ *   values.  Nothing here writes `cordis.patch`.
  *
  * **POST** accepts exactly three actions in a JSON object body
  * (`content-type: application/json`):
@@ -62,7 +67,11 @@ import type {
   ControllerFeishuBindingOwnerStatusResult,
   ControllerFeishuBindingUnbindResult,
 } from './controller-feishu-binding.js'
-import type { Config, NotificationQuietHoursChatConfig } from './config.js'
+import type {
+  Config,
+  NotificationQuietHoursChatConfig,
+  NotificationQuietHoursConfig,
+} from './config.js'
 import { QuietHoursSettingsError } from './notification-quiet-hours.js'
 import type {
   PluginQuietHoursSaveResult,
@@ -91,16 +100,41 @@ export const SETTINGS_POST_ACTIONS = [
 export type SettingsPostAction = (typeof SETTINGS_POST_ACTIONS)[number]
 
 /**
- * Read-only snapshot of the effective plugin Config, shaped exactly like the
- * matching `Config` blocks.  It is a deep copy: mutating anything the route
- * returned cannot change the live plugin Config or a later snapshot.
+ * Read-only advanced quiet-hours fields: the only parts of `notify.quietHours`
+ * that still come from profile Config at runtime.
+ *
+ * The effective window (`enabled` / `start` / `end`) and its `digestAt` are
+ * deliberately absent.  The runtime overlays the owner's saved
+ * `notification-quiet-hours.json` on those Config values and derives
+ * `digestAt` from the saved `end`, so presenting the Config window here would
+ * label values that are not in effect.  The editable quiet-hours group in
+ * Settings shows the effective window; this snapshot only carries the fields
+ * the overlay never replaces.
+ */
+export interface SettingsDeploymentQuietHours {
+  allow: NotificationQuietHoursConfig['allow']
+  timeZone: NotificationQuietHoursConfig['timeZone']
+  perChat: Record<string, NotificationQuietHoursChatConfig>
+}
+
+/**
+ * Read-only snapshot of the effective plugin Config, shaped like the matching
+ * `Config` blocks except for `notify.quietHours`, which keeps only the
+ * advanced fields Config still controls (`timeZone` / `allow` / `perChat`).
+ * It is a deep copy: mutating anything the route returned cannot change the
+ * live plugin Config or a later snapshot.
  */
 export interface SettingsDeploymentSnapshot {
   worker: Config['worker']
   git: Config['git']
   run: Config['run']
   rtk: Config['rtk']
-  notify: Config['notify']
+  notify: {
+    coalesce: Config['notify']['coalesce']
+    bucket: Config['notify']['bucket']
+    quietHours: SettingsDeploymentQuietHours
+    larkCli: Config['notify']['larkCli']
+  }
   verify: Config['verify']
 }
 
@@ -163,11 +197,7 @@ function cloneDeployment(source: SettingsDeploymentSnapshot): SettingsDeployment
         refillMs: source.notify.bucket.refillMs,
       },
       quietHours: {
-        enabled: quietHours.enabled,
-        start: quietHours.start,
-        end: quietHours.end,
         allow: [...quietHours.allow],
-        ...(quietHours.digestAt === undefined ? {} : { digestAt: quietHours.digestAt }),
         timeZone: quietHours.timeZone,
         perChat: clonePerChat(quietHours.perChat),
       },
@@ -195,7 +225,10 @@ function cloneDeployment(source: SettingsDeploymentSnapshot): SettingsDeployment
  * Build the read-only deployment snapshot from the current effective plugin
  * Config.  Only the profile-level blocks listed in the spec are copied; the
  * Workspace verification overrides live in Workspace records and are not
- * reachable from `Config`, so they can never leak into this snapshot.
+ * reachable from `Config`, so they can never leak into this snapshot.  The
+ * quiet-hours window (`enabled` / `start` / `end` / `digestAt`) is not copied:
+ * the saved owner setting overrides it at runtime, and the editable Settings
+ * group is its only presentation.
  * @param config - validated effective plugin Config used by this plugin fiber.
  * @returns a deep copy of the profile-level deployment parameters.
  */

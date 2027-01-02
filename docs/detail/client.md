@@ -539,6 +539,14 @@ Settings 原先没有 Superagent 自己的分区与导航图标：工作台页�
 8. **测试。** `test/client-settings-page.test.ts` 通过 esbuild 加载 `.tsx` 源码并用 JSDOM 渲染，覆盖：挂载只发一次 `GET /superagent-workbench/api/settings`（无 query / sessionId / body）并渲染三组；加载态；勿扰本地 HH:MM 与 `start !== end` 校验（失败不发 POST）、跨零点与 `digestAt` 跟随 `end`、保存只发一个 `action: 'quiet-hours-set'` POST 且采用返回的规范值；勿扰保存被拒与畸形成功体显示错误而非成功；飞书 bind / rebind / reload / unbind 的 POST 形式、写后 GET 重读与外部状态刷新；lark-cli 绑定失败与候选发现失败 / 无候选可读且不伪装成功；无当前总控时绑定控件禁用并说明原因而解绑仍可用；只读区逐叶子分组展示完整快照且无任何可编辑控件、空值显式展示；404 / 传输失败 / 错误包 / 重读失败的可读状态与重试恢复。`test/client-messages.test.ts` 覆盖全部 `settings.*` 中英文词条、占位符、翻译与关键措辞。
 
 
+#### 决策记录：只读部署区不再展示会被覆盖的勿扰时段（superagent-settings/07）
+
+运行时的勿扰窗口以 `notification-quiet-hours.json` 覆盖 profile Config 的 `enabled` / `start` / `end` 并令 `digestAt = end`，所以 Settings 的只读部署参数区不能继续把 Config 的这四个字段当作“当前生效”展示。本票只收窄只读快照契约并同步文案与测试，不改 Config schema、保存字段或通知策略，也不改客户端渲染代码。
+
+1. **有效窗口来自可编辑的勿扰时段组。** `settings.quietHours.*` 文案继续说明勿扰时段是 Owner 在本页编辑的全局设置，`data-settings-quiet-hours-digest` 的 `digestAt` 跟随当前 `end`（含未保存预览），保存 23:00–07:00 后该组显示 `start=23:00` / `end=07:00` 与 `digestAt=07:00`，`data-settings-quiet-hours-advanced` 仍提示只有时区、放行列表与按群覆盖来自下方只读部署参数。
+2. **只读区只渲染快照实际返回的叶子。** `data-settings-deployment` 的 `deploymentGroups` / `flattenDeployment` 保持逐叶子递归渲染原样；Host 在 `superagent-settings/07` 中已不再返回 `notify.quietHours.enabled` / `start` / `end` / `digestAt`，因此通知组只出现 `notify.quietHours.allow`、`notify.quietHours.timeZone` 与 `notify.quietHours.perChat.*` 子叶子，不再出现这四个 key 的 `data-settings-deployment-item` / `-key` / `-value` 节点。`settings.deployment.title` / `source` / `scopeNote` 文案不变：来源仍是 profile Config、修改需改 `cordis.patch` 并重启、本页不写入，Workspace 级设置不在此处编辑；只读区仍没有任何 `input` / `textarea` / `select` / `button` / `contenteditable`。
+3. **测试同步。** `test/client-settings-page.test.ts` 的 `DEPLOYMENT` 夹具与“渲染每个快照叶子”用例的逐叶子期望移除 `notify.quietHours.enabled` / `start` / `end` / `digestAt`，保留 `allow` / `timeZone` / `perChat` 子项，并断言通知组没有这四个 key 的节点或标签；空值用例继续覆盖空 `allow`（`[]`）与空 `perChat`（`{}`）。新增用例从初始值编辑并保存 23:00–07:00（POST 载荷 `enabled: true, start: '23:00', end: '07:00'`），断言可编辑组显示 23:00 / 07:00、跨零点说明与 `digestAt=07:00`，只读部署区只有高级字段与 `perChat` 子项、四个 key 均无对应行或标签、不显示 23:00 / 07:00 窗口时间、无任何可编辑控件，且来源与范围说明与保存前逐字相同；重新读取后同一结论成立。
+
 #### 决策记录：总控工作台移除飞书通道与勿扰时段旧编辑入口（superagent-settings/05）
 
 总控工作台原先在面板顶部渲染「飞书通道」绑定区（`ControllerFeishuBindingSection`，根节点 `data-controller-feishu-binding`）和「勿扰时段」表单（`QuietHoursSection`，根节点 `data-quiet-hours`），并在挂载、切换会话、重新读取以及写后刷新时自动读取 `controller-feishu-binding-status` 与 `notify-quiet-hours`。本票把这两块旧编辑 UI 及它们专用的读取 / 写入调用从 `src/client/panel.tsx` 删除：`QuietHoursSection`、`ControllerFeishuBindingSection` 以及仅服务它们的 `QuietHoursFormState`、`readQuietHoursSettings`、`quietHoursClock` 与三个 `readControllerFeishuBinding*` 客户端导入都不再存在。总控工作台现在不渲染 `[data-quiet-hours]`、`[data-quiet-hours-*]`、`[data-controller-feishu-binding]`、`[data-controller-feishu-binding-*]` 中的任何节点，也不保留只读状态或重复控件；中文和英文界面都不再出现这两块编辑区。

@@ -285,11 +285,7 @@ test('GET needs no sessionId: it returns quiet hours, binding status/candidates 
         coalesce: { windowMs: 600_000, maxEvents: 10 },
         bucket: { capacity: 30, refillMs: 120_000 },
         quietHours: {
-          enabled: true,
-          start: '22:00',
-          end: '08:00',
           allow: [],
-          digestAt: '08:00',
           timeZone: 'Asia/Shanghai',
           perChat: {},
         },
@@ -303,6 +299,11 @@ test('GET needs no sessionId: it returns quiet hours, binding status/candidates 
       },
       verify: { timing: 'each', repos: {} },
     })
+    assert.deepEqual(
+      Object.keys(result.value.deployment.notify.quietHours).sort(),
+      ['allow', 'perChat', 'timeZone'],
+      'the snapshot quietHours carries only the read-only advanced fields',
+    )
     assert.equal(result.text.includes('sessionId'), false, 'the response never carries a session id')
     assert.equal(result.headers.get('cache-control'), 'no-store')
     assert.equal(await fileText(stores.quietFile), quietBefore, 'GET leaves quiet hours byte-for-byte intact')
@@ -378,11 +379,7 @@ test('the deployment snapshot mirrors the effective Config overrides and stays r
         coalesce: { windowMs: 120_000, maxEvents: 7 },
         bucket: { capacity: 4, refillMs: 90_000 },
         quietHours: {
-          enabled: false,
-          start: '23:30',
-          end: '06:15',
           allow: ['needs-human'],
-          digestAt: '06:45',
           timeZone: 'UTC',
           perChat: { oc_group: { enabled: false, start: '01:00', end: '02:00', allow: ['completed'] } },
         },
@@ -407,6 +404,28 @@ test('the deployment snapshot mirrors the effective Config overrides and stays r
       Object.keys(result.value.deployment.notify).sort(),
       ['bucket', 'coalesce', 'larkCli', 'quietHours'],
     )
+    assert.deepEqual(
+      Object.keys(result.value.deployment.notify.quietHours).sort(),
+      ['allow', 'perChat', 'timeZone'],
+      'the overlaid Config window enabled/start/end/digestAt is not part of the snapshot',
+    )
+    for (const removed of ['enabled', 'start', 'end', 'digestAt']) {
+      assert.equal(
+        removed in result.value.deployment.notify.quietHours,
+        false,
+        `deployment.notify.quietHours.${removed} is never returned`,
+      )
+    }
+    const snapshotJson = JSON.stringify(result.value.deployment.notify.quietHours)
+    for (const configWindow of ['23:30', '06:15', '06:45']) {
+      assert.equal(snapshotJson.includes(configWindow), false, `the Config window value ${configWindow} is not in the snapshot`)
+    }
+    // The profile Config itself still keeps the configured window for the
+    // runtime overlay and policy normalisation.
+    assert.equal(effective.notify.quietHours.enabled, false)
+    assert.equal(effective.notify.quietHours.start, '23:30')
+    assert.equal(effective.notify.quietHours.end, '06:15')
+    assert.equal(effective.notify.quietHours.digestAt, '06:45')
     const originalDeployment = JSON.parse(result.text).deployment as SettingsDeploymentSnapshot
     // The response is a copy: mutating it cannot change the effective Config
     // or the next GET's snapshot.
@@ -455,6 +474,65 @@ test('POST quiet-hours-set saves only enabled/start/end, canonicalizes values an
     assert.equal(crossMidnight.status, 200, crossMidnight.text)
     assert.deepEqual(crossMidnight.value.settings, { enabled: true, start: '22:00', end: '07:00' })
     assert.equal(crossMidnight.value.digestAt, '07:00')
+  } finally {
+    await rm(stores.root, { recursive: true, force: true })
+  }
+})
+
+test('a saved window is shown by the editable quiet-hours view only; the Read snapshot never exposes Config or saved window values', async () => {
+  const stores = await tempStores()
+  try {
+    // The profile Config still configures the full window; the runtime overlay
+    // ignores it once the owner saves a setting.
+    const effective = ConfigSchema({
+      notify: {
+        quietHours: {
+          enabled: false,
+          start: '23:30',
+          end: '06:15',
+          allow: ['needs-human'],
+          digestAt: '06:45',
+          timeZone: 'UTC',
+          perChat: { oc_group: { enabled: false, start: '01:00', end: '02:00', allow: ['completed'] } },
+        },
+      },
+    } as unknown as Config)
+    const operations = operationsFor(stores, discoverySubprocess())
+    const saved = await route(operations, createSettingsDeploymentSnapshot(effective), quietSave(true, '23:00', '07:00'))
+    assert.equal(saved.status, 200, saved.text)
+    assert.deepEqual(saved.value.settings, { enabled: true, start: '23:00', end: '07:00' })
+    assert.equal(saved.value.digestAt, '07:00')
+
+    const read = await route(operations, createSettingsDeploymentSnapshot(effective), getRequest())
+    assert.equal(read.status, 200, read.text)
+    // The editable view reports the saved window with digestAt following end.
+    assert.deepEqual(read.value.quietHours.settings, { enabled: true, start: '23:00', end: '07:00' })
+    assert.equal(read.value.quietHours.digestAt, '07:00')
+    // The read-only snapshot carries only the advanced fields that stay in effect.
+    assert.deepEqual(read.value.deployment.notify.quietHours, {
+      allow: ['needs-human'],
+      timeZone: 'UTC',
+      perChat: { oc_group: { enabled: false, start: '01:00', end: '02:00', allow: ['completed'] } },
+    })
+    assert.deepEqual(Object.keys(read.value.deployment.notify.quietHours).sort(), ['allow', 'perChat', 'timeZone'])
+    for (const removed of ['enabled', 'start', 'end', 'digestAt']) {
+      assert.equal(removed in read.value.deployment.notify.quietHours, false, `no ${removed} key after saving a window`)
+    }
+    const snapshotJson = JSON.stringify(read.value.deployment.notify.quietHours)
+    for (const hidden of ['23:00', '07:00', '23:30', '06:15', '06:45']) {
+      assert.equal(snapshotJson.includes(hidden), false, `snapshot hides window time ${hidden}`)
+    }
+    // Profile Config keeps its configured window; the save touched only the
+    // owner setting file and never rewrote Config.
+    assert.equal(effective.notify.quietHours.enabled, false)
+    assert.equal(effective.notify.quietHours.start, '23:30')
+    assert.equal(effective.notify.quietHours.end, '06:15')
+    assert.equal(effective.notify.quietHours.digestAt, '06:45')
+    assert.deepEqual(JSON.parse(await fileText(stores.quietFile) ?? 'null'), {
+      enabled: true,
+      start: '23:00',
+      end: '07:00',
+    })
   } finally {
     await rm(stores.root, { recursive: true, force: true })
   }
