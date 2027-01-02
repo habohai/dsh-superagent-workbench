@@ -103,6 +103,7 @@ export type ControllerFeishuBindingErrorCode =
   | 'profile-unconfigured'
   | 'not-main-session'
   | 'not-human-source'
+  | 'no-current-controller'
   | 'discovery-failed'
   | 'candidate-not-found'
 
@@ -823,63 +824,38 @@ export interface ControllerFeishuBindingManagement {
   unbind(input: ControllerFeishuBindingCaller): Promise<ControllerFeishuBindingUnbindResult>
 }
 
+function readConfiguredProfile(profile: string | (() => string)): string | undefined {
+  try {
+    const value = profile
+    return nonEmptyText(typeof value === 'function' ? value() : value)
+  } catch {
+    return undefined
+  }
+}
+
+async function readControllerSessionId(
+  controllerSessionId: ControllerFeishuBindingManagementOptions['controllerSessionId'] | undefined,
+): Promise<string | undefined> {
+  try {
+    const value = controllerSessionId
+    return nonEmptyText(typeof value === 'function' ? await value() : value)
+  } catch {
+    return undefined
+  }
+}
+
+/** Options shared by every binding-operation gate; no caller is named here. */
+type ControllerFeishuBindingCoreOptions = Pick<
+  ControllerFeishuBindingManagementOptions,
+  'store' | 'profile' | 'command' | 'subprocess' | 'timeoutMs' | 'cwd' | 'now'
+>
+
 /**
- * Build the controller Feishu binding-management actions.
- *
- * These are **human slash-command** actions: the command registry is the only
- * entry point and no model-facing tool exposes them.  Every action still
- * re-checks the Host-observed facts: a subagent-origin Session is refused as a
- * non-human source, and only the *current* Portfolio Controller Session (read
- * from `portfolio-controller.json` on every call) may read or write the
- * binding.  Every other Session is refused before any discovery or write.
- *
- * `bind` (or rebind) only accepts a chatId that discovery just confirmed as a
- * dedicated-bot owner p2p chat: groups, other bots and user p2p chats can never
- * be bound.  A missing lark-cli, a failed list command or an unconfigured
- * profile is a readable refusal that changes nothing.  `unbind` needs no
- * discovery: it always writes the explicit unbound marker (which a later start
- * keeps instead of re-discovering an old binding).
- * @param options - durable store, current profile / controller Session and lark-cli access.
- * @returns the status / bind / unbind operations.
+ * The shared status / bind / unbind implementation.  It performs no caller
+ * authorization: each public path (the current-controller command and the
+ * owner-settings settings route) applies its own gate before calling it.
  */
-export function createControllerFeishuBindingManagement(
-  options: ControllerFeishuBindingManagementOptions,
-): ControllerFeishuBindingManagement {
-  const readProfile = (): string | undefined => {
-    try {
-      const value = options.profile
-      return nonEmptyText(typeof value === 'function' ? value() : value)
-    } catch {
-      return undefined
-    }
-  }
-  const readController = async (): Promise<string | undefined> => {
-    try {
-      const value = options.controllerSessionId
-      return nonEmptyText(typeof value === 'function' ? await value() : value)
-    } catch {
-      return undefined
-    }
-  }
-  const authorize = async (input: ControllerFeishuBindingCaller): Promise<void> => {
-    if (input.callerOrigin === 'subagent') {
-      throw new ControllerFeishuBindingError(
-        'not-human-source',
-        'not-human-source: only a human superagent-workspace command in the current Portfolio Controller Session can '
-          + 'read or change the controller Feishu binding; a subagent Session is refused.',
-      )
-    }
-    const sessionId = nonEmptyText(input.sessionId)
-    const controller = await readController()
-    if (sessionId === undefined || controller === undefined || sessionId !== controller) {
-      throw new ControllerFeishuBindingError(
-        'not-main-session',
-        `not-main-session: Session ${JSON.stringify(sessionId ?? '')} is not the current Portfolio Controller; only a `
-          + 'human superagent-workspace command in the Portfolio Controller Session can read or change the controller '
-          + 'Feishu binding.',
-      )
-    }
-  }
+function createControllerFeishuBindingCore(options: ControllerFeishuBindingCoreOptions) {
   const discover = (profile: string | undefined): Promise<ControllerFeishuDiscoveryResult> => (
     discoverControllerFeishuP2pCandidates({
       profile: profile ?? '',
@@ -891,9 +867,8 @@ export function createControllerFeishuBindingManagement(
   )
 
   return {
-    async status(input) {
-      await authorize(input)
-      const profile = readProfile()
+    async status(): Promise<ControllerFeishuBindingStatusResult> {
+      const profile = readConfiguredProfile(options.profile)
       const state = await options.store.read()
 
       let binding: ControllerFeishuBinding | undefined
@@ -955,16 +930,15 @@ export function createControllerFeishuBindingManagement(
       }
     },
 
-    async bind(input) {
-      await authorize(input)
-      const chatId = nonEmptyText(input.chatId)
+    async bind(request: { chatId: string | undefined }): Promise<ControllerFeishuBindingBindResult> {
+      const chatId = nonEmptyText(request.chatId)
       if (chatId === undefined) {
         throw new ControllerFeishuBindingError(
           'invalid-request',
           'invalid-request: controller-feishu-binding-bind requires a non-empty chatId.',
         )
       }
-      const profile = readProfile()
+      const profile = readConfiguredProfile(options.profile)
       if (profile === undefined) {
         throw new ControllerFeishuBindingError(
           'profile-unconfigured',
@@ -1004,8 +978,7 @@ export function createControllerFeishuBindingManagement(
       }
     },
 
-    async unbind(input) {
-      await authorize(input)
+    async unbind(): Promise<ControllerFeishuBindingUnbindResult> {
       const written = await options.store.unbind(options.now === undefined ? undefined : options.now())
       return {
         action: 'controller-feishu-binding-unbind',
@@ -1015,6 +988,165 @@ export function createControllerFeishuBindingManagement(
         message: 'Controller Feishu binding unbound: the explicit unbound marker is saved and stays after a restart '
           + 'until an explicit bind.',
       }
+    },
+  }
+}
+
+/**
+ * Build the controller Feishu binding-management actions.
+ *
+ * These are **human slash-command** actions: the command registry is the only
+ * entry point and no model-facing tool exposes them.  Every action still
+ * re-checks the Host-observed facts: a subagent-origin Session is refused as a
+ * non-human source, and only the *current* Portfolio Controller Session (read
+ * from `portfolio-controller.json` on every call) may read or write the
+ * binding.  Every other Session is refused before any discovery or write.
+ *
+ * `bind` (or rebind) only accepts a chatId that discovery just confirmed as a
+ * dedicated-bot owner p2p chat: groups, other bots and user p2p chats can never
+ * be bound.  A missing lark-cli, a failed list command or an unconfigured
+ * profile is a readable refusal that changes nothing.  `unbind` needs no
+ * discovery: it always writes the explicit unbound marker (which a later start
+ * keeps instead of re-discovering an old binding).
+ * @param options - durable store, current profile / controller Session and lark-cli access.
+ * @returns the status / bind / unbind operations.
+ */
+export function createControllerFeishuBindingManagement(
+  options: ControllerFeishuBindingManagementOptions,
+): ControllerFeishuBindingManagement {
+  const core = createControllerFeishuBindingCore(options)
+  const authorize = async (input: ControllerFeishuBindingCaller): Promise<void> => {
+    if (input.callerOrigin === 'subagent') {
+      throw new ControllerFeishuBindingError(
+        'not-human-source',
+        'not-human-source: only a human superagent-workspace command in the current Portfolio Controller Session can '
+          + 'read or change the controller Feishu binding; a subagent Session is refused.',
+      )
+    }
+    const sessionId = nonEmptyText(input.sessionId)
+    const controller = await readControllerSessionId(options.controllerSessionId)
+    if (sessionId === undefined || controller === undefined || sessionId !== controller) {
+      throw new ControllerFeishuBindingError(
+        'not-main-session',
+        `not-main-session: Session ${JSON.stringify(sessionId ?? '')} is not the current Portfolio Controller; only a `
+          + 'human superagent-workspace command in the Portfolio Controller Session can read or change the controller '
+          + 'Feishu binding.',
+      )
+    }
+  }
+
+  return {
+    async status(input) {
+      await authorize(input)
+      return await core.status()
+    },
+
+    async bind(input) {
+      await authorize(input)
+      return await core.bind({ chatId: input.chatId })
+    },
+
+    async unbind(input) {
+      await authorize(input)
+      return await core.unbind()
+    },
+  }
+}
+
+/** Result of the owner-settings binding status read. */
+export interface ControllerFeishuBindingOwnerStatusResult extends ControllerFeishuBindingStatusResult {
+  /**
+   * True when a current Portfolio Controller Session is recorded in
+   * `portfolio-controller.json`.  Bind / rebind is refused while this is
+   * false; the status itself stays readable.
+   */
+  controllerAvailable: boolean
+  /** The current controller Session id, when one exists (the bind target). */
+  controllerSessionId?: string
+}
+
+/**
+ * The owner-settings binding operations used by the Host settings route.
+ * They take no caller Session: the Host settings route enforces owner
+ * authorization before calling them.
+ */
+export interface ControllerFeishuBindingOwnerSettings {
+  /** Read the persisted binding and the dedicated-bot p2p candidates. */
+  status(): Promise<ControllerFeishuBindingOwnerStatusResult>
+  /** Bind / rebind the current controller role to one verified p2p candidate. */
+  bind(input: { chatId: string }): Promise<ControllerFeishuBindingBindResult>
+  /** Persist the explicit unbound marker (works even without a current controller). */
+  unbind(): Promise<ControllerFeishuBindingUnbindResult>
+}
+
+/** Options of the owner-settings binding operations. */
+export type ControllerFeishuBindingOwnerSettingsOptions =
+  Omit<ControllerFeishuBindingManagementOptions, 'controllerSessionId'> & {
+    /**
+     * Current Portfolio Controller Session id, or a reader of
+     * `portfolio-controller.json`.  Omitted / empty means no current
+     * controller: status stays readable, bind is refused and unbind still
+     * writes the explicit unbound marker.
+     */
+    controllerSessionId?: ControllerFeishuBindingManagementOptions['controllerSessionId']
+  }
+
+/**
+ * Build the controller Feishu binding operations for the owner-facing Host
+ * settings path.
+ *
+ * Unlike `createControllerFeishuBindingManagement`, no caller Session is
+ * required: the binding still targets the **current** controller role (the
+ * session id is read fresh from `portfolio-controller.json` on every call),
+ * and owner authorization is enforced by the Host settings route that calls
+ * these operations.  The bind / rebind / unbind semantics are the same shared
+ * core as the command path: only a discovered dedicated-bot owner p2p chat can
+ * be bound, and every failure leaves the persisted binding untouched.
+ *
+ * - `status` is always readable; it reports `controllerAvailable` so the
+ *   settings UI can disable binding while no current controller exists.
+ * - `bind` is refused with `no-current-controller` when no current controller
+ *   is recorded, before any discovery or write.
+ * - `unbind` needs neither a controller nor discovery and always writes the
+ *   explicit unbound marker.
+ * @param options - durable store, current profile / controller reader and lark-cli access.
+ * @returns the owner-settings status / bind / unbind operations.
+ */
+export function createControllerFeishuBindingOwnerSettings(
+  options: ControllerFeishuBindingOwnerSettingsOptions,
+): ControllerFeishuBindingOwnerSettings {
+  const core = createControllerFeishuBindingCore(options)
+  const currentController = (): Promise<string | undefined> => readControllerSessionId(options.controllerSessionId)
+
+  return {
+    async status() {
+      const result = await core.status()
+      const controller = await currentController()
+      if (controller === undefined) {
+        return {
+          ...result,
+          controllerAvailable: false,
+          message: `${result.message} No current Portfolio Controller is recorded, so the binding cannot be changed `
+            + 'until one exists.',
+        }
+      }
+      return { ...result, controllerAvailable: true, controllerSessionId: controller }
+    },
+
+    async bind(input) {
+      const controller = await currentController()
+      if (controller === undefined) {
+        throw new ControllerFeishuBindingError(
+          'no-current-controller',
+          'no-current-controller: no current Portfolio Controller is recorded, so the controller Feishu binding '
+            + 'cannot be bound or rebound; the saved binding was not changed.',
+        )
+      }
+      return await core.bind({ chatId: input.chatId })
+    },
+
+    async unbind() {
+      return await core.unbind()
     },
   }
 }
