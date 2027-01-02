@@ -28,6 +28,14 @@
  * - `pending`: the coalescing / rate-limit / quiet-hours buffer (tickets 03
  *   and 05). Ticket 03 stores the captured event facts and a readable reason
  *   so a window or digest can be rendered after the live state has moved on.
+ * - `decisionCards`: one durable record per delivered written decision main
+ *   card that came back with a provider message id (notification-experience/14).
+ *   Each record keeps the message id and the immutable snapshot of the version
+ *   that card was rendered from, so a later version can be compared with what
+ *   was actually sent, an unanswered card can be invalidated by message id,
+ *   and a clarification-only change can refresh that same message. Whether a
+ *   card was answered is never stored here: it stays the card action's
+ *   existing `consumed` fact.
  *
  * A second, smaller plugin-data file (`notification-quiet-hours.json`) holds
  * the one global writable quiet-hours setting (`enabled` / `start` / `end`,
@@ -323,6 +331,105 @@ export interface NotificationCardActionRecord {
   consumed?: NotificationCardConsumption
 }
 
+/**
+ * One structured option captured in a delivered decision card's snapshot
+ * (notification-experience/07 supplies `options` on written requests).
+ *
+ * The label, role and optional one-line consequence are the parts a later
+ * substantive/clarification comparison needs. Unknown extra keys an option
+ * carried are preserved verbatim so the persisted snapshot never loses data a
+ * newer producer wrote.
+ */
+export interface NotificationDecisionCardOption {
+  /** Stable option id inside the decision. */
+  id: string
+  /** Short human-readable button label. */
+  label: string
+  /** Existing callback semantics the option maps to. */
+  role: NotificationCardChoice
+  /** Optional one-line consequence of choosing this option. */
+  consequence?: string
+  [key: string]: unknown
+}
+
+/**
+ * The facts of one sent version of a written decision's main card
+ * (notification-experience/14).
+ *
+ * This is a snapshot, not a live view: later edits to the decision record do
+ * not rewrite it. It carries everything a later sender needs to decide whether
+ * a newer version is a substantive change (question title, readable
+ * requirement name, options and recommendation) or only a clarification of the
+ * supporting prose (`decide` / `whyNow` / `recommendation` / `howToReply`), and
+ * to rebuild that card's visible content.
+ */
+export interface NotificationDecisionCardSnapshot {
+  /** Stable written request id (`hd-…`, `rr-…`, `hd-auth`, …). */
+  decisionId: string
+  /** Written request version the card was rendered from. */
+  decisionVersion: number
+  /** Event state version the card was delivered under. */
+  stateVersion: string
+  /** Absolute Workspace root of the feature. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Chat the main card was delivered to. */
+  chatId: string
+  /** Thread the main card was delivered to, when it had one. */
+  threadId?: string
+  /**
+   * Human-readable requirement name the card was rendered with
+   * (`event.displayTitle`), when the event carried one. Never invented from a
+   * feature slug.
+   */
+  requirementName?: string
+  /** The question heading of the card. */
+  title: string
+  /** Line 1 of the written request (what the person must decide). */
+  decide: string
+  /** Line 2 (why this needs the person now). */
+  whyNow: string
+  /** Line 3 (the recommendation as written). */
+  recommendation: string
+  /** Line 4 (how to reply). */
+  howToReply: string
+  /**
+   * Structured options the delivered version provided, when it had any.
+   * Absent for records without options; never synthesized here.
+   */
+  options?: NotificationDecisionCardOption[]
+  /** Id of the recommended option, when the delivered version named one. */
+  recommendedOptionId?: string
+}
+
+/**
+ * One delivered written decision main card (notification-experience/14).
+ *
+ * A record exists only for a delivery the transport confirmed with a non-empty
+ * provider `messageId`: a card that fell back to text or whose receipt named
+ * no message id leaves no record, so nothing ever fabricates an id to update.
+ * Sending a newer version appends another record; older records stay in place
+ * so the previous card can still be invalidated by its own message id.
+ * Refreshing the same message in place (notification-experience/16) replaces
+ * the record with the same `messageId`, so its snapshot describes what that
+ * card now shows.
+ */
+export interface NotificationDecisionCardRecord {
+  /** Provider message id of the delivered main card; always non-empty. */
+  messageId: string
+  /**
+   * The actionId of the card's action mapping in `cardActions`. A later
+   * sender checks that mapping's existing `consumed` fact to tell whether the
+   * card was answered; there is no separate answered flag on this record.
+   */
+  actionId: string
+  /** ISO time the delivery was accounted for. */
+  sentAt: string
+  /** The sent version's snapshot. */
+  snapshot: NotificationDecisionCardSnapshot
+}
+
 /** The whole notification state file. */
 export interface NotificationState {
   version: 1
@@ -340,6 +447,8 @@ export interface NotificationState {
   pending: PendingNotification[]
   /** Sent needs-human card buttons, keyed by opaque actionId. */
   cardActions: Record<string, NotificationCardActionRecord>
+  /** Delivered written decision main cards with a message id, oldest first. */
+  decisionCards: NotificationDecisionCardRecord[]
 }
 
 /**
@@ -376,6 +485,130 @@ export function findNotificationCardAction(
   actionId: string,
 ): NotificationCardActionRecord | undefined {
   return state.cardActions[actionId]
+}
+
+/**
+ * Record one delivered written decision main card (notification-experience/14).
+ *
+ * The record is written only after the transport confirmed delivery and named
+ * a non-empty message id; callers must not call this without one. A record
+ * with the same `messageId` is replaced in place: that is how a
+ * clarification-only refresh of the same card (notification-experience/16)
+ * moves its snapshot to the content the card now shows. A different
+ * `messageId` (a new version sent as a new card) is appended, leaving every
+ * earlier snapshot and message id intact for invalidating the old card.
+ * @param state - loaded state, mutated in place.
+ * @param record - delivered message id, actionId, time and sent-version snapshot.
+ * @returns the stored record.
+ */
+export function recordNotificationDecisionCard(
+  state: NotificationState,
+  record: NotificationDecisionCardRecord,
+): NotificationDecisionCardRecord {
+  const normalized = normalizeDecisionCardRecord(record)
+  const index = state.decisionCards.findIndex(entry => entry.messageId === normalized.messageId)
+  if (index === -1) {
+    state.decisionCards.push(normalized)
+    return normalized
+  }
+  state.decisionCards[index] = normalized
+  return normalized
+}
+
+/** Which delivered main cards a lookup considers. Omitted fields match anything. */
+export interface NotificationDecisionCardQuery {
+  /** Written request id. */
+  decisionId?: string
+  /** Absolute Workspace root. */
+  workspace?: string
+  /** Feature directory name. */
+  feature?: string
+  /** Target chat id. */
+  chatId?: string
+  /** Target thread id (only matched when the query names one). */
+  threadId?: string
+  /** Provider message id of one delivered card. */
+  messageId?: string
+  /** Event state version the card was sent under. */
+  stateVersion?: string
+  /** Action id of the card's mapping in `cardActions`. */
+  actionId?: string
+}
+
+/**
+ * List the delivered decision main cards matching a decision/target query,
+ * oldest first. With no query every recorded card is returned in send order.
+ * @param state - loaded state.
+ * @param query - decision identity and/or target to match.
+ * @returns the matching records, oldest first.
+ */
+export function findNotificationDecisionCards(
+  state: NotificationState,
+  query: NotificationDecisionCardQuery = {},
+): NotificationDecisionCardRecord[] {
+  return state.decisionCards.filter((record) => {
+    const snapshot = record.snapshot
+    if (query.decisionId !== undefined && snapshot.decisionId !== query.decisionId) return false
+    if (query.workspace !== undefined && snapshot.workspace !== query.workspace) return false
+    if (query.feature !== undefined && snapshot.feature !== query.feature) return false
+    if (query.chatId !== undefined && snapshot.chatId !== query.chatId) return false
+    if (query.threadId !== undefined && snapshot.threadId !== query.threadId) return false
+    if (query.messageId !== undefined && record.messageId !== query.messageId) return false
+    if (query.stateVersion !== undefined && snapshot.stateVersion !== query.stateVersion) return false
+    if (query.actionId !== undefined && record.actionId !== query.actionId) return false
+    return true
+  })
+}
+
+/**
+ * Find the most recently delivered main card of one decision/target.
+ * @param state - loaded state.
+ * @param query - decision identity and/or target to match.
+ * @returns the newest matching record, or undefined.
+ */
+export function findLatestNotificationDecisionCard(
+  state: NotificationState,
+  query: NotificationDecisionCardQuery = {},
+): NotificationDecisionCardRecord | undefined {
+  const matches = findNotificationDecisionCards(state, query)
+  return matches[matches.length - 1]
+}
+
+/**
+ * Find the card sent before the most recent one for the same decision/target.
+ *
+ * Once a newer version has been delivered as a new card, this is the older
+ * card that may still need invalidation by its own message id: its snapshot
+ * is kept untouched even though a newer record now exists. Returns undefined
+ * when only one (or no) card matches. A refreshed card (same message id,
+ * updated snapshot) is still one record, so it has no previous card.
+ * @param state - loaded state.
+ * @param query - decision identity and/or target to match.
+ * @returns the second-newest matching record, or undefined.
+ */
+export function findPreviousNotificationDecisionCard(
+  state: NotificationState,
+  query: NotificationDecisionCardQuery = {},
+): NotificationDecisionCardRecord | undefined {
+  const matches = findNotificationDecisionCards(state, query)
+  return matches.length < 2 ? undefined : matches[matches.length - 2]
+}
+
+/**
+ * Whether a delivered decision main card was already answered.
+ *
+ * The answer is never duplicated on the decision record: this only reads the
+ * existing `consumed` fact of the card action the delivered card recorded.
+ * @param state - loaded state.
+ * @param record - a recorded delivered card (or its actionId).
+ * @returns true only when that action mapping carries `consumed`.
+ */
+export function isNotificationDecisionCardAnswered(
+  state: NotificationState,
+  record: NotificationDecisionCardRecord | string,
+): boolean {
+  const actionId = typeof record === 'string' ? record : record.actionId
+  return state.cardActions[actionId]?.consumed !== undefined
 }
 
 /** Stable machine codes for notification data-layer refusals. */
@@ -418,6 +651,7 @@ export function emptyNotificationState(): NotificationState {
     bucket: {},
     pending: [],
     cardActions: {},
+    decisionCards: [],
   }
 }
 
@@ -1073,7 +1307,8 @@ function parseState(parsed: unknown, file: string): NotificationState {
   const bucket = parseBucket(record.bucket, file)
   const pending = parsePending(record.pending, file)
   const cardActions = parseCardActions(record.cardActions, file)
-  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending, cardActions }
+  const decisionCards = parseDecisionCards(record.decisionCards, file)
+  return { version: 1, subscriptions, workspaceSwitches, featureSwitches, lastSent, bucket, pending, cardActions, decisionCards }
 }
 
 function parseWorkspaceSwitches(value: unknown, file: string): NotificationWorkspaceSwitch[] {
@@ -1302,6 +1537,146 @@ function isChoiceMap(value: unknown): value is Record<NotificationCardChoice, st
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const map = value as Record<string, unknown>
   return NOTIFICATION_CARD_CHOICES.every(choice => typeof map[choice] === 'string' && (map[choice] as string).trim() !== '')
+}
+
+/**
+ * Validate and normalize one in-memory decision-card record before writing.
+ * The same rules as the on-disk parser apply, so the store never writes a
+ * shape a later read would refuse.
+ */
+function normalizeDecisionCardRecord(record: NotificationDecisionCardRecord): NotificationDecisionCardRecord {
+  return parseDecisionCardRecord(record, '<memory>', 'decisionCard')
+}
+
+/**
+ * Parse the durable delivered-decision-card list. Older state files have no
+ * `decisionCards` key and simply read as empty; existing card-action records
+ * are untouched. A malformed entry is a readable state error rather than a
+ * silent drop (which would lose the only message id able to update a card).
+ */
+function parseDecisionCards(value: unknown, file: string): NotificationDecisionCardRecord[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalidState(file, 'decisionCards must be an array')
+  const records: NotificationDecisionCardRecord[] = []
+  const seenMessageIds = new Set<string>()
+  for (const [index, entry] of value.entries()) {
+    const record = parseDecisionCardRecord(entry, file, `decisionCards[${index}]`)
+    if (seenMessageIds.has(record.messageId)) {
+      throw invalidState(file, `decisionCards[${index}].messageId duplicates another delivered card`)
+    }
+    seenMessageIds.add(record.messageId)
+    records.push(record)
+  }
+  return records
+}
+
+/** Validate one delivered main-card record and return a detached copy. */
+function parseDecisionCardRecord(entry: unknown, file: string, label: string): NotificationDecisionCardRecord {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw invalidState(file, `${label} must be an object`)
+  }
+  const record = entry as Record<string, unknown>
+  const messageId = readText(record.messageId, file, `${label}.messageId`)
+  const actionId = readText(record.actionId, file, `${label}.actionId`)
+  const sentAt = readText(record.sentAt, file, `${label}.sentAt`)
+  const snapshot = parseDecisionCardSnapshot(record.snapshot, file, `${label}.snapshot`)
+  return { messageId, actionId, sentAt, snapshot }
+}
+
+/** Validate one sent-version snapshot and return a detached copy. */
+function parseDecisionCardSnapshot(value: unknown, file: string, label: string): NotificationDecisionCardSnapshot {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidState(file, `${label} must be an object`)
+  }
+  const snapshot = value as Record<string, unknown>
+  const decisionId = readText(snapshot.decisionId, file, `${label}.decisionId`)
+  const stateVersion = readText(snapshot.stateVersion, file, `${label}.stateVersion`)
+  const workspace = readText(snapshot.workspace, file, `${label}.workspace`)
+  const feature = readText(snapshot.feature, file, `${label}.feature`)
+  const chatId = readText(snapshot.chatId, file, `${label}.chatId`)
+  const title = readText(snapshot.title, file, `${label}.title`)
+  const decide = readText(snapshot.decide, file, `${label}.decide`)
+  const whyNow = readText(snapshot.whyNow, file, `${label}.whyNow`)
+  const recommendation = readText(snapshot.recommendation, file, `${label}.recommendation`)
+  const howToReply = readText(snapshot.howToReply, file, `${label}.howToReply`)
+  if (typeof snapshot.decisionVersion !== 'number'
+    || !Number.isInteger(snapshot.decisionVersion)
+    || snapshot.decisionVersion < 1) {
+    throw invalidState(file, `${label}.decisionVersion must be a positive integer`)
+  }
+  const threadId = snapshot.threadId === undefined
+    ? undefined
+    : readText(snapshot.threadId, file, `${label}.threadId`)
+  const requirementName = snapshot.requirementName === undefined
+    ? undefined
+    : readText(snapshot.requirementName, file, `${label}.requirementName`)
+  const options = snapshot.options === undefined
+    ? undefined
+    : parseDecisionCardOptions(snapshot.options, file, `${label}.options`)
+  const recommendedOptionId = snapshot.recommendedOptionId === undefined
+    ? undefined
+    : readText(snapshot.recommendedOptionId, file, `${label}.recommendedOptionId`)
+  if (recommendedOptionId !== undefined
+    && (options === undefined || !options.some(option => option.id === recommendedOptionId))) {
+    throw invalidState(file, `${label}.recommendedOptionId must name one of the snapshot's options`)
+  }
+  return {
+    decisionId,
+    decisionVersion: snapshot.decisionVersion,
+    stateVersion,
+    workspace,
+    feature,
+    chatId,
+    ...(threadId === undefined ? {} : { threadId }),
+    ...(requirementName === undefined ? {} : { requirementName }),
+    title,
+    decide,
+    whyNow,
+    recommendation,
+    howToReply,
+    ...(options === undefined ? {} : { options }),
+    ...(recommendedOptionId === undefined ? {} : { recommendedOptionId }),
+  }
+}
+
+/**
+ * Validate the optional structured options of a sent snapshot. Options are
+ * only kept when the delivered version actually provided them; an absent
+ * field is never filled with synthesized choices. Any extra keys on an option
+ * are preserved verbatim for newer producers.
+ */
+function parseDecisionCardOptions(value: unknown, file: string, label: string): NotificationDecisionCardOption[] {
+  if (!Array.isArray(value)) throw invalidState(file, `${label} must be an array when present`)
+  if (value.length === 0 || value.length > 3) {
+    throw invalidState(file, `${label} must hold between 1 and 3 options`)
+  }
+  const options: NotificationDecisionCardOption[] = []
+  const ids = new Set<string>()
+  for (const [index, entry] of value.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw invalidState(file, `${label}[${index}] must be an object`)
+    }
+    const raw = entry as Record<string, unknown>
+    const id = readText(raw.id, file, `${label}[${index}].id`)
+    if (ids.has(id)) throw invalidState(file, `${label}[${index}].id must be unique`)
+    ids.add(id)
+    const shortLabel = readText(raw.label, file, `${label}[${index}].label`)
+    if (!NOTIFICATION_CARD_CHOICES.includes(raw.role as NotificationCardChoice)) {
+      throw invalidState(file, `${label}[${index}].role must be one of ${NOTIFICATION_CARD_CHOICES.join(', ')}`)
+    }
+    const consequence = raw.consequence === undefined
+      ? undefined
+      : readText(raw.consequence, file, `${label}[${index}].consequence`)
+    const option: NotificationDecisionCardOption = {
+      ...raw,
+      id,
+      label: shortLabel,
+      role: raw.role as NotificationCardChoice,
+      ...(consequence === undefined ? {} : { consequence }),
+    }
+    options.push(option)
+  }
+  return options
 }
 
 function invalidState(file: string, reason: string): NotificationError {

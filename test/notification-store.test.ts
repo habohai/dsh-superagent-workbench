@@ -13,8 +13,12 @@ import {
   dedupeKey,
   emptyNotificationState,
   featureSwitchEnabled,
+  findLatestNotificationDecisionCard,
   findNotificationCardAction,
+  findNotificationDecisionCards,
+  findPreviousNotificationDecisionCard,
   findSubscription,
+  isNotificationDecisionCardAnswered,
   matchingNotificationTargets,
   notificationEnabled,
   notificationMarkSent,
@@ -23,13 +27,20 @@ import {
   notificationTargets,
   parseDedupeKey,
   recordNotificationCardActions,
+  recordNotificationDecisionCard,
   setFeatureSwitch,
   setWorkspaceSwitch,
   subscribe,
   unsubscribe,
   workspaceSwitchEnabled,
 } from '../src/notification-store.js'
-import type { NotificationCardActionRecord, NotificationKey, NotificationState, PendingNotification } from '../src/notification-store.js'
+import type {
+  NotificationCardActionRecord,
+  NotificationDecisionCardRecord,
+  NotificationKey,
+  NotificationState,
+  PendingNotification,
+} from '../src/notification-store.js'
 
 const WORKSPACE = '/workspace/notify-store'
 const CHAT = 'oc_notify_store'
@@ -98,6 +109,7 @@ test('the state file lives in the plugin data directory and an empty state is de
     bucket: {},
     pending: [],
     cardActions: {},
+    decisionCards: [],
   })
   await withStateFile(async (file, store) => {
     assert.deepEqual(await store.read(), emptyNotificationState(), 'a missing file reads as the default-off state')
@@ -156,6 +168,7 @@ test('notifications.json persists every state section and two consecutive writes
     assert.deepEqual(Object.keys(first).sort(), [
       'bucket',
       'cardActions',
+      'decisionCards',
       'featureSwitches',
       'lastSent',
       'pending',
@@ -169,6 +182,7 @@ test('notifications.json persists every state section and two consecutive writes
     assert.deepEqual(first.lastSent, {})
     assert.deepEqual(first.bucket, {})
     assert.deepEqual(first.pending, [])
+    assert.deepEqual(first.decisionCards, [])
     assert.deepEqual((first.subscriptions as Array<Record<string, unknown>>)[0], {
       chatId: CHAT,
       threadId: 'om_topic',
@@ -1003,5 +1017,349 @@ test('a pending run.lifecycle milestone with its captured event survives a store
     const after = await new NotificationStore(file).read()
     assert.equal(Object.values(after.lastSent)[0], event.stateVersion)
     assert.equal(notificationNeedsSend(after, key({ eventKind: 'run.lifecycle', itemKey: event.itemKey }), event.stateVersion), false)
+  })
+})
+
+/** One delivered written-decision main-card record with a full sent snapshot. */
+function decisionRecord(overrides: Partial<NotificationDecisionCardRecord> = {}): NotificationDecisionCardRecord {
+  return {
+    messageId: 'om_decision_card_1',
+    actionId: 'nh_decision_main_1',
+    sentAt: NOW,
+    snapshot: {
+      decisionId: 'hd-aaa',
+      decisionVersion: 1,
+      stateVersion: 'needs-human:hd-aaa@v1',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      chatId: CHAT,
+      threadId: 'om_topic',
+      requirementName: '登录改造',
+      title: 'Should the write scope be widened?',
+      decide: 'Allow src/outside-scope.ts?',
+      whyNow: 'The ticket stopped because the write scope is too narrow.',
+      recommendation: 'Widen the write scope and rerun the ticket.',
+      howToReply: 'Reply in the conversation if you want another option.',
+      options: [
+        { id: 'widen', label: 'Widen this one scope', role: 'act', consequence: 'The rerun can touch that file.', sourceRef: 'scope-1' },
+        { id: 'keep', label: 'Keep the scope', role: 'hold', consequence: 'The ticket stays stopped.' },
+      ],
+      recommendedOptionId: 'widen',
+    },
+    ...overrides,
+  }
+}
+
+test('a delivered decision card persists its message id and full sent snapshot across a restart', async () => {
+  await withStateFile(async (file, store) => {
+    const record = decisionRecord()
+    await store.run((state) => {
+      assert.deepEqual(recordNotificationDecisionCard(state, record), record)
+    })
+    const persisted = JSON.parse(await readFile(file, 'utf8')) as { decisionCards: Array<Record<string, unknown>> }
+    assert.equal(persisted.decisionCards.length, 1)
+    assert.equal('answered' in persisted.decisionCards[0], false, 'no duplicate answered state is stored on the decision record')
+    assert.equal('consumed' in persisted.decisionCards[0], false, 'consumption stays on the card action record')
+
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.decisionCards, [record])
+    const stored = reloaded.decisionCards[0]
+    assert.equal(stored.messageId, 'om_decision_card_1')
+    assert.equal(stored.snapshot.decisionId, 'hd-aaa')
+    assert.equal(stored.snapshot.decisionVersion, 1)
+    assert.equal(stored.snapshot.stateVersion, 'needs-human:hd-aaa@v1')
+    assert.equal(stored.snapshot.chatId, CHAT)
+    assert.equal(stored.snapshot.threadId, 'om_topic')
+    assert.equal(stored.snapshot.requirementName, '登录改造')
+    assert.equal(stored.snapshot.title, 'Should the write scope be widened?')
+    assert.equal(stored.snapshot.decide, 'Allow src/outside-scope.ts?')
+    assert.equal(stored.snapshot.whyNow, 'The ticket stopped because the write scope is too narrow.')
+    assert.equal(stored.snapshot.recommendation, 'Widen the write scope and rerun the ticket.')
+    assert.equal(stored.snapshot.howToReply, 'Reply in the conversation if you want another option.')
+    assert.deepEqual(stored.snapshot.options?.map(option => [option.id, option.label, option.role, option.consequence]), [
+      ['widen', 'Widen this one scope', 'act', 'The rerun can touch that file.'],
+      ['keep', 'Keep the scope', 'hold', 'The ticket stays stopped.'],
+    ])
+    assert.equal(stored.snapshot.options?.[0].sourceRef, 'scope-1', 'option extras are preserved')
+    assert.equal(stored.snapshot.recommendedOptionId, 'widen')
+  })
+})
+
+test('old state files and old card records keep reading; snapshots without options stay without them', async () => {
+  await withStateFile(async (file, store) => {
+    const oldCard = cardRecord({
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-old',
+      itemLabel: 'Old question',
+      title: 'Old question',
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-old',
+        version: 1,
+        title: 'Old question',
+        whyNow: 'Old reason.',
+        recommendation: 'Old recommendation.',
+        howToReply: 'Old reply hint.',
+      },
+    })
+    // A pre-ticket state file: no decisionCards section at all, a live card action record and no new fields.
+    await writeFile(file, JSON.stringify({
+      version: 1,
+      subscriptions: [],
+      workspaceSwitches: [],
+      featureSwitches: [],
+      lastSent: {},
+      bucket: {},
+      pending: [],
+      cardActions: { [oldCard.actionId]: oldCard },
+    }), 'utf8')
+    const legacy = await store.read()
+    assert.deepEqual(legacy.decisionCards, [])
+    assert.deepEqual(legacy.cardActions[oldCard.actionId], oldCard)
+    assert.equal(isNotificationDecisionCardAnswered(legacy, oldCard.actionId), false)
+
+    // A delivered record without structured options keeps them absent rather than inventing any.
+    const plain = decisionRecord({ messageId: 'om_plain', actionId: 'nh_plain' })
+    const snapshot = { ...plain.snapshot }
+    delete snapshot.options
+    delete snapshot.recommendedOptionId
+    delete snapshot.requirementName
+    const withoutExtras = { ...plain, snapshot }
+    await store.run((state) => {
+      recordNotificationDecisionCard(state, withoutExtras)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    const stored = reloaded.decisionCards[0].snapshot
+    assert.equal('options' in stored, false, 'absent options are not fabricated')
+    assert.equal('recommendedOptionId' in stored, false, 'absent recommendation is not fabricated')
+    assert.equal('requirementName' in stored, false, 'absent readable requirement name is not invented')
+    assert.deepEqual(reloaded.cardActions[oldCard.actionId], oldCard, 'old card records are untouched')
+  })
+})
+
+test('sent versions append, the previous card and its snapshot stay usable, and targets are queried independently', async () => {
+  await withStateFile(async (file, store) => {
+    const first = decisionRecord()
+    const otherChat = decisionRecord({
+      messageId: 'om_other_chat',
+      actionId: 'nh_other_chat',
+      snapshot: { ...first.snapshot, chatId: 'oc_another_chat', stateVersion: 'needs-human:hd-aaa@v1', title: 'Another chat question' },
+    })
+    const second = decisionRecord({
+      messageId: 'om_decision_card_2',
+      actionId: 'nh_decision_main_2',
+      snapshot: {
+        ...first.snapshot,
+        decisionVersion: 2,
+        stateVersion: 'needs-human:hd-aaa@v2',
+        title: 'Should the write scope be widened now?',
+        whyNow: 'A second ticket also needs that file.',
+        options: [
+          { id: 'widen', label: 'Widen the scope', role: 'act' },
+          { id: 'stop', label: 'Leave it stopped', role: 'hold' },
+        ],
+      },
+    })
+    const unrelated = decisionRecord({
+      messageId: 'om_other_decision',
+      actionId: 'nh_other_decision',
+      snapshot: { ...first.snapshot, decisionId: 'hd-bbb', stateVersion: 'needs-human:hd-bbb@v1', title: 'Other decision' },
+    })
+    await store.run((state) => {
+      recordNotificationDecisionCard(state, first)
+      recordNotificationDecisionCard(state, otherChat)
+      recordNotificationDecisionCard(state, second)
+      recordNotificationDecisionCard(state, unrelated)
+    })
+    assert.deepEqual((await store.read()).decisionCards.map(record => record.messageId), [
+      'om_decision_card_1', 'om_other_chat', 'om_decision_card_2', 'om_other_decision',
+    ], 'a new version appends instead of overwriting the older snapshot')
+
+    const reloaded = await new NotificationStore(file).read()
+    const query = { workspace: WORKSPACE, feature: 'demo', decisionId: 'hd-aaa', chatId: CHAT, threadId: 'om_topic' }
+    assert.deepEqual(findNotificationDecisionCards(reloaded, query).map(record => record.messageId), ['om_decision_card_1', 'om_decision_card_2'])
+    assert.equal(findLatestNotificationDecisionCard(reloaded, query)?.messageId, 'om_decision_card_2')
+    const previous = findPreviousNotificationDecisionCard(reloaded, query)
+    assert.equal(previous?.messageId, 'om_decision_card_1', 'the previous card can still be updated by its own message id')
+    assert.equal(previous?.actionId, 'nh_decision_main_1')
+    assert.equal(previous?.snapshot.decisionVersion, 1, 'the old snapshot still describes what the old card showed')
+    assert.equal(previous?.snapshot.title, first.snapshot.title)
+    assert.equal(previous?.snapshot.options?.[0].label, 'Widen this one scope')
+
+    const otherChatQuery = { workspace: WORKSPACE, feature: 'demo', decisionId: 'hd-aaa', chatId: 'oc_another_chat' }
+    assert.deepEqual(findNotificationDecisionCards(reloaded, otherChatQuery).map(record => record.messageId), ['om_other_chat'])
+    assert.equal(findPreviousNotificationDecisionCard(reloaded, otherChatQuery), undefined, 'another chat has only its own card')
+    assert.equal(findLatestNotificationDecisionCard(reloaded, { decisionId: 'hd-bbb' })?.messageId, 'om_other_decision')
+    assert.equal(findPreviousNotificationDecisionCard(reloaded, { decisionId: 'hd-bbb' }), undefined)
+    assert.equal(findLatestNotificationDecisionCard(reloaded, { decisionId: 'hd-missing' }), undefined)
+    assert.equal(findNotificationDecisionCards(reloaded, { messageId: 'om_decision_card_2' })[0].snapshot.decisionVersion, 2)
+    assert.equal(findNotificationDecisionCards(reloaded, { actionId: 'nh_other_decision' }).length, 1)
+    assert.equal(findNotificationDecisionCards(reloaded, { stateVersion: 'needs-human:hd-aaa@v2' })[0].messageId, 'om_decision_card_2')
+    assert.equal(findNotificationDecisionCards(reloaded, { workspace: WORKSPACE, feature: 'other' }).length, 0)
+  })
+})
+
+test('refreshing the same message id replaces its snapshot in place and keeps one record', async () => {
+  await withStateFile(async (file, store) => {
+    const original = decisionRecord()
+    await store.run((state) => {
+      recordNotificationDecisionCard(state, original)
+      recordNotificationDecisionCard(state, decisionRecord({
+        messageId: 'om_later',
+        actionId: 'nh_later',
+        snapshot: { ...original.snapshot, decisionId: 'hd-bbb', stateVersion: 'needs-human:hd-bbb@v1' },
+      }))
+    })
+    const refreshed = decisionRecord({
+      sentAt: '2026-12-22T09:00:00.000Z',
+      snapshot: {
+        ...original.snapshot,
+        decisionVersion: 2,
+        stateVersion: 'needs-human:hd-aaa@v2',
+        decide: 'A clarified supporting line.',
+        whyNow: 'The reason now explains the smaller scope.',
+        recommendation: 'Widen only the single missing file.',
+        howToReply: 'Reply in the conversation if this is still unclear.',
+      },
+    })
+    await store.run((state) => {
+      recordNotificationDecisionCard(state, refreshed)
+    })
+    const reloaded = await new NotificationStore(file).read()
+    assert.deepEqual(reloaded.decisionCards.map(record => record.messageId), ['om_decision_card_1', 'om_later'])
+    const stored = findLatestNotificationDecisionCard(reloaded, { decisionId: 'hd-aaa' })
+    assert.deepEqual(stored, refreshed)
+    assert.equal(stored?.actionId, original.actionId, 'the refreshed card keeps the same actionId')
+    assert.equal(stored?.snapshot.decisionVersion, 2)
+    assert.equal(findPreviousNotificationDecisionCard(reloaded, { decisionId: 'hd-aaa' }), undefined,
+      'a refreshed card is still the one card of its decision')
+  })
+})
+
+test('an answered decision card is derived from the existing consumed card action, not a new record field', async () => {
+  await withStateFile(async (file, store) => {
+    const record = decisionRecord()
+    const action = cardRecord({
+      actionId: record.actionId,
+      workspace: record.snapshot.workspace,
+      feature: record.snapshot.feature,
+      stateVersion: record.snapshot.stateVersion,
+      chatId: record.snapshot.chatId,
+      threadId: record.snapshot.threadId,
+      itemKind: 'human-decision',
+      itemKey: 'decision:hd-aaa',
+      itemLabel: record.snapshot.title,
+      title: record.snapshot.title,
+      choiceLabels: { act: '按建议办', decline: '我有其他想法', hold: '先放着' },
+      detail: {
+        label: '看详情',
+        requestId: 'hd-aaa',
+        version: 1,
+        title: record.snapshot.title,
+        whyNow: record.snapshot.whyNow,
+        recommendation: record.snapshot.recommendation,
+        howToReply: record.snapshot.howToReply,
+      },
+    })
+    await store.run((state) => {
+      recordNotificationCardActions(state, [action])
+      recordNotificationDecisionCard(state, record)
+      assert.equal(isNotificationDecisionCardAnswered(state, record), false)
+    })
+    await store.run((state) => {
+      state.cardActions[action.actionId].consumed = {
+        eventId: 'evt-answer-1',
+        choice: 'act',
+        operatorId: 'ou_operator_1',
+        at: NOW,
+        injected: true,
+        cardUpdated: false,
+      }
+    })
+    const answered = await store.read()
+    assert.equal(isNotificationDecisionCardAnswered(answered, answered.decisionCards[0]), true)
+    assert.equal(isNotificationDecisionCardAnswered(answered, action.actionId), true)
+    const raw = JSON.parse(await readFile(file, 'utf8')) as { decisionCards: Array<Record<string, unknown>> }
+    assert.equal('answered' in raw.decisionCards[0], false)
+    assert.equal(raw.decisionCards[0].snapshot !== undefined, true)
+  })
+})
+
+test('a malformed decisionCards section is a readable state error, not a silent reset', async () => {
+  await withStateFile(async (file, store) => {
+    const writeState = async (decisionCards: unknown): Promise<void> => {
+      await writeFile(file, JSON.stringify({
+        version: 1,
+        subscriptions: [],
+        workspaceSwitches: [],
+        featureSwitches: [],
+        lastSent: {},
+        bucket: {},
+        pending: [],
+        cardActions: {},
+        decisionCards,
+      }), 'utf8')
+    }
+    const expectInvalid = async (pattern: RegExp): Promise<void> => {
+      await assert.rejects(async () => await new NotificationStore(file).read(), (error: unknown) => {
+        assert.equal((error as NotificationError).code, 'notify-state-invalid')
+        assert.match((error as Error).message, pattern)
+        return true
+      })
+    }
+    const valid = decisionRecord()
+    await writeState({})
+    await expectInvalid(/decisionCards must be an array/u)
+
+    const missingMessageId = { ...valid }
+    delete (missingMessageId as { messageId?: string }).messageId
+    await writeState([missingMessageId])
+    await expectInvalid(/decisionCards\[0\]\.messageId/u)
+
+    await writeState([valid, valid])
+    await expectInvalid(/duplicates another delivered card/u)
+
+    await writeState([{ ...valid, actionId: '' }])
+    await expectInvalid(/decisionCards\[0\]\.actionId/u)
+
+    await writeState([{ ...valid, snapshot: { ...valid.snapshot, decisionVersion: 0 } }])
+    await expectInvalid(/snapshot\.decisionVersion/u)
+
+    const missingTitle = { ...valid.snapshot }
+    delete (missingTitle as { title?: string }).title
+    await writeState([{ ...valid, snapshot: missingTitle }])
+    await expectInvalid(/snapshot\.title/u)
+
+    await writeState([{ ...valid, snapshot: { ...valid.snapshot, options: 'widen' } }])
+    await expectInvalid(/snapshot\.options/u)
+
+    await writeState([{
+      ...valid,
+      snapshot: {
+        ...valid.snapshot,
+        options: [{ id: 'widen', label: 'Widen', role: 'retry' }],
+      },
+    }])
+    await expectInvalid(/snapshot\.options\[0\]\.role/u)
+
+    await writeState([{
+      ...valid,
+      snapshot: {
+        ...valid.snapshot,
+        options: [
+          { id: 'same', label: 'First', role: 'act' },
+          { id: 'same', label: 'Second', role: 'hold' },
+        ],
+      },
+    }])
+    await expectInvalid(/snapshot\.options\[1\]\.id must be unique/u)
+
+    await writeState([{ ...valid, snapshot: { ...valid.snapshot, recommendedOptionId: 'missing' } }])
+    await expectInvalid(/snapshot\.recommendedOptionId/u)
+
+    // Once a valid file is back, the same store instance reads normally again.
+    await writeState([valid])
+    assert.equal((await store.read()).decisionCards.length, 1)
   })
 })
