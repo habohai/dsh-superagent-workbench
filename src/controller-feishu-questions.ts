@@ -15,8 +15,12 @@
  *     answered, and the whole answer batch is returned only after the last
  *     question);
  *   - single-select option buttons (08): clicking an option answers at once;
- *     the card is a Feishu Card 2.0 default-width card with one `width: 'fill'`
- *     button per option in original option order;
+ *     the card is a Feishu Card 2.0 default-width card with one responsive
+ *     `column_set` (`flex_mode: 'flow'`) option row: one natural-width button
+ *     per real option in original option order, wrapping at the available
+ *     width exactly like the unified written decision card
+ *     (notification-experience/10). No source-specific full-width or danger
+ *     layout exists;
  *   - multi-select: the card is a Feishu Card 2.0 `form` with one `checker`
  *     per option and a submit button. Toggling a checker is pure client
  *     state - no callback, no answer - and the submit callback carries the
@@ -27,12 +31,23 @@
  *     channel's inbound-text extension point (so the message is owned, not
  *     injected as an ordinary human message). Approval-intent questions do
  *     not accept free text; plan-review and generic questions do;
- *   - `plan-review` / `approval` presentation intents: the presentation
- *     makes approve and reject explicit (`primary` vs `danger`, an
- *     Approve:/Reject: text) while the answer is still the verbatim option
- *     label, exactly the protocol DSH expects. An approval intent's optional
- *     `display` copy is used when present. Remember-approve/-reject options
- *     stay selectable and are styled with their approve/reject meaning.
+ *   - `plan-review` / `approval` presentation intents: the presentation keeps
+ *     its intent-aware option text while the answer is still the verbatim
+ *     option label, exactly the protocol DSH expects. An approval intent's
+ *     optional localized `display` copy is used when present. Remember
+ *     approve/reject options stay selectable; every option uses the same
+ *     neutral responsive button layout as any other choice.
+ *
+ * Every question card (controller or Domain Lead) follows the unified
+ * decision-card rules of notification-experience/10: the header is the
+ * question itself (the localized intent question when one is supplied), the
+ * main body is at most two sentences (an optional first sentence naming the
+ * human requirement context, then the question's own short `detail` as the
+ * reason), and the internal decision markers used only for routing are never
+ * shown. A long `detail` is never poured into the main body: the complete
+ * text stays in a collapsed secondary-details panel. Options are only the
+ * question's real options, in the existing order, with the existing callback
+ * protocol.
  *
  * A generic question with no options can only be answered by free text; its
  * card carries the question and a hint asking the human to reply in chat.
@@ -156,9 +171,6 @@ const QUESTION_CARD_COPY: Record<HostLanguage, {
   reject: string
   rememberApprove: string
   rememberReject: string
-  planReviewTitle: string
-  approvalTitle: string
-  subject: string
   progress: (index: number, total: number) => string
 }> = {
   zh: {
@@ -175,9 +187,6 @@ const QUESTION_CARD_COPY: Record<HostLanguage, {
     reject: '拒绝',
     rememberApprove: '记住批准',
     rememberReject: '记住拒绝',
-    planReviewTitle: '计划待审',
-    approvalTitle: '待你批准',
-    subject: '对象',
     progress: (index, total) => `第 ${index} / ${total} 题`,
   },
   en: {
@@ -194,9 +203,6 @@ const QUESTION_CARD_COPY: Record<HostLanguage, {
     reject: 'Reject',
     rememberApprove: 'Always approve',
     rememberReject: 'Always reject',
-    planReviewTitle: 'Plan ready for review',
-    approvalTitle: 'Approval needed',
-    subject: 'Subject',
     progress: (index, total) => `Question ${index} of ${total}`,
   },
 }
@@ -234,6 +240,199 @@ export const DOMAIN_LEAD_DECISION_LOCALIZED_MARKERS = [
   '[Finalization decision]',
   '[Finalisation decision]',
 ] as const
+
+/**
+ * Every internal decision marker, longest first, as one case-insensitive
+ * display-sanitising pattern. The pattern is only ever applied to the copy a
+ * person sees; routing keeps reading the raw `header` through
+ * {@link isDomainLeadDecisionQuestion}.
+ */
+const INTERNAL_DECISION_MARKER_PATTERN = new RegExp(
+  [DOMAIN_LEAD_DECISION_MARKER, ...DOMAIN_LEAD_DECISION_LOCALIZED_MARKERS]
+    .slice()
+    .sort((left, right) => right.length - left.length)
+    .map(marker => marker.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'))
+    .join('|'),
+  'giu',
+)
+
+/**
+ * Longest `detail` accepted as the short second sentence of the main body.
+ * Longer, multi-line or multi-sentence details stay complete in the collapsed
+ * secondary-details panel instead of stretching the main text.
+ */
+export const QUESTION_CARD_SHORT_DETAIL_MAX_LENGTH = 160
+
+/** Collapsed secondary-details panel title for a long question `detail`. */
+const QUESTION_CARD_DETAILS_LABEL: Record<HostLanguage, string> = {
+  zh: '详情',
+  en: 'Details',
+}
+
+/** Remove every recognised internal decision marker from display copy. */
+function stripInternalDecisionMarkers(value: string): string {
+  return value.replace(INTERNAL_DECISION_MARKER_PATTERN, '')
+}
+
+/** Marker-free single-line display copy (title, name, label, description). */
+function inlineQuestionCopy(value: string): string {
+  return stripInternalDecisionMarkers(value).replace(/\s+/gu, ' ').trim()
+}
+
+/** Marker-free display copy that keeps the layout of a long Markdown detail. */
+function blockQuestionCopy(value: string): string {
+  return stripInternalDecisionMarkers(value)
+    .split('\n')
+    .map(line => line.replace(/^[ \t]+/u, '').replace(/[ \t]+$/u, ''))
+    .join('\n')
+    .trim()
+}
+
+/**
+ * Whether a marker-free header / subject value is a usable human-readable
+ * requirement or scenario name. Empty values, feature-directory-style slugs,
+ * ticket references, file paths, log-like lines and overly long strings are
+ * not names, so the card never uses them to invent a first sentence.
+ */
+function usableHumanContextName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const name = inlineQuestionCopy(value)
+  if (name === '' || name.length > 80) return undefined
+  if (/[\u0000-\u001f\u007f]/u.test(name)) return undefined
+  if (/^(?:#\s*)?\d+(?:[-_/.]\d+)*$/u.test(name)) return undefined
+  if (/^[a-z0-9_.-]+\/\d+(?:[-_/][a-z0-9_.-]+)?$/iu.test(name)) return undefined
+  if (/^\d{2,}[-_][a-z0-9]/iu.test(name)) return undefined
+  if (/[\\/]/u.test(name)) return undefined
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/u.test(name)) return undefined
+  if (/^[a-z][a-z0-9]*$/u.test(name)) return undefined
+  if (/^[a-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|jsonl|log|md|txt|ya?ml|py|go|rs)$/iu.test(name)) return undefined
+  if (/\b(?:ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\b/u.test(name)) return undefined
+  return name
+}
+
+/**
+ * The human requirement / scenario name a question already carries: the
+ * approval intent's explicit `subject.name` first, otherwise the marker-free
+ * `header`. Nothing is inferred from ids, directory names or logs.
+ */
+function questionHumanContextName(question: AskUserQuestionItem): string | undefined {
+  const subjectName = question.intent?.kind === 'approval' ? question.intent.subject?.name : undefined
+  return usableHumanContextName(subjectName) ?? usableHumanContextName(question.header)
+}
+
+/** The question text as shown: localized intent copy when present, markers gone. */
+function questionDisplayTitle(
+  question: AskUserQuestionItem,
+  language: HostLanguage,
+  fallbackTitle: string,
+): string {
+  const approvalDisplay = question.intent?.kind === 'approval' ? question.intent.display : undefined
+  const raw = localizedIntentCopy(approvalDisplay?.question, language) ?? question.question
+  return inlineQuestionCopy(raw) || fallbackTitle
+}
+
+/**
+ * The question's own `detail` (approval intent localized copy when present)
+ * without internal markers, or undefined when there is nothing to show.
+ */
+function questionDisplayDetail(
+  question: AskUserQuestionItem,
+  language: HostLanguage,
+): string | undefined {
+  const approvalDisplay = question.intent?.kind === 'approval' ? question.intent.display : undefined
+  const raw = localizedIntentCopy(approvalDisplay?.detail, language) ?? question.detail
+  if (typeof raw !== 'string') return undefined
+  const cleaned = blockQuestionCopy(raw)
+  return cleaned === '' ? undefined : cleaned
+}
+
+/**
+ * Whether a marker-free `detail` is short enough to serve as the single
+ * reason sentence of the main body: one plain line, one sentence at most and
+ * within the length limit. Everything else stays complete in secondary details.
+ */
+function isShortQuestionDetail(detail: string): boolean {
+  const trimmed = detail.trim()
+  if (trimmed === '' || /[\r\n]/u.test(trimmed)) return false
+  if (trimmed.length > QUESTION_CARD_SHORT_DETAIL_MAX_LENGTH) return false
+  if (/^(?:#{1,6}\s|[-*+]\s|>\s|```|\||\d+[.)]\s)/u.test(trimmed)) return false
+  const sentences = trimmed.match(/[。！？!?]+|\.(?=\s|$)/gu) ?? []
+  return sentences.length <= 1
+}
+
+/**
+ * Derive the unified decision-card main body and the optional long detail for
+ * one question. The body has at most two sentences: an optional first sentence
+ * naming the human requirement context (`「<name>」需要你决定。` / `You need to
+ * decide about “<name>”.`) and, when the question's own `detail` is short
+ * enough, that detail verbatim as the reason. Without a usable name the first
+ * sentence is omitted; without a short detail the second is omitted. A long
+ * detail is returned separately for the collapsed secondary-details panel.
+ */
+function questionCardCopyParts(
+  question: AskUserQuestionItem,
+  language: HostLanguage,
+  shownTitle: string,
+): { body?: string; secondaryDetail?: string } {
+  const zh = language === 'zh'
+  const rawName = questionHumanContextName(question)
+  const name = rawName !== undefined && rawName !== shownTitle ? rawName : undefined
+  const detail = questionDisplayDetail(question, language)
+  const shortReason = detail !== undefined && isShortQuestionDetail(detail) ? detail : undefined
+  const first = name === undefined
+    ? undefined
+    : zh
+      ? `「${name}」需要你决定。`
+      : `You need to decide about “${name}”.`
+  let body: string | undefined
+  if (first !== undefined && shortReason !== undefined) {
+    body = zh ? `${first}${shortReason}` : `${first} ${shortReason}`
+  } else {
+    body = first ?? shortReason
+  }
+  const secondaryDetail = detail !== undefined && shortReason === undefined ? detail : undefined
+  return {
+    ...(body === undefined ? {} : { body }),
+    ...(secondaryDetail === undefined ? {} : { secondaryDetail }),
+  }
+}
+
+/** The collapsed Card 2.0 secondary-details panel holding a complete long detail. */
+function questionSecondaryDetailsPanel(detail: string, language: HostLanguage): Record<string, unknown> {
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    header: {
+      title: { tag: 'plain_text', content: QUESTION_CARD_DETAILS_LABEL[language] },
+      vertical_align: 'center',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180,
+    },
+    elements: [{ tag: 'markdown', content: detail }],
+  }
+}
+
+/**
+ * The one responsive option row shared by every question card, following the
+ * same Card 2.0 rule as the unified written decision card
+ * (notification-experience/10): a single `column_set` with
+ * `flex_mode: 'flow'`, one `auto` column per real option and one direct
+ * natural-width (`width: 'default'`) button in each column. Feishu wraps the
+ * columns onto the next line when the available width is too narrow; there is
+ * no device, breakpoint or source branch and no full-width / danger button.
+ */
+function questionOptionFlowRow(buttons: readonly Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    tag: 'column_set',
+    flex_mode: 'flow',
+    columns: buttons.map(button => ({
+      tag: 'column',
+      width: 'auto',
+      elements: [button],
+    })),
+  }
+}
 
 /** Copy used only by the Domain Lead dual-channel card; controller copy stays untouched. */
 const DOMAIN_LEAD_CARD_COPY: typeof QUESTION_CARD_COPY = {
@@ -597,7 +796,8 @@ export function controllerFeishuQuestionFallbackText(
   question: AskUserQuestionItem,
   language: HostLanguage,
 ): string {
-  return `${QUESTION_CARD_COPY[language].fallback}\n${question.question}`
+  const title = questionDisplayTitle(question, language, QUESTION_CARD_COPY[language].title)
+  return `${QUESTION_CARD_COPY[language].fallback}\n${title}`
 }
 
 /**
@@ -624,7 +824,8 @@ export function domainLeadFeishuQuestionFallbackText(
   question: AskUserQuestionItem,
   language: HostLanguage,
 ): string {
-  return `${DOMAIN_LEAD_CARD_COPY[language].fallback}\n${question.question}`
+  const title = questionDisplayTitle(question, language, DOMAIN_LEAD_CARD_COPY[language].title)
+  return `${DOMAIN_LEAD_CARD_COPY[language].fallback}\n${title}`
 }
 
 /** The approve/reject meaning of one option of a question (presentation only). */
@@ -658,15 +859,21 @@ function localizedIntentCopy(
 }
 
 /**
- * Render one controller question as a Feishu interactive card.
+ * Render one question as a unified decision card (notification-experience/12).
  *
- * Pure: the same question, actionId, progress and language always produce
- * the same card and payload. Single-select questions (including the intents)
- * use a Card 2.0 default-width card: one `width: 'fill'` button per option in
- * option order, its callback value carrying the raw option label. A
- * multi-select question uses a Card 2.0 form with one `checker` per option
- * and a submit button. An optionless question has no controls (also a Card
- * 2.0 default-width card) and is answered by replying in the chat.
+ * Pure: the same question, actionId, progress and language always produce the
+ * same card and payload. The header is the question itself (localized intent
+ * copy when present), never the raw `header` and never an internal decision
+ * marker. The main body is at most two sentences, built by
+ * {@link questionCardCopyParts}: an optional first sentence naming the human
+ * requirement context and the question's own short `detail` as reason; a long
+ * detail stays complete in a collapsed secondary-details panel. Single-select
+ * questions (including the intents) use the same Card 2.0 default-width card
+ * and one responsive `flow` option row as the unified written decision card:
+ * one natural-width neutral button per real option in option order, its
+ * callback value carrying the raw option label. A multi-select question uses
+ * a Card 2.0 form with one `checker` per option and a submit button. An
+ * optionless question has no controls and is answered by replying in chat.
  * @param input - the question, its card actionId, the Host language and the
  *   optional position of the question inside a multi-question request.
  * @returns the Feishu card JSON and the controls it encodes.
@@ -686,19 +893,11 @@ export function renderControllerFeishuQuestionCard(input: {
   const questionIndex = input.questionIndex ?? 0
   const questionCount = input.questionCount ?? 1
   const intent = question.intent
-  const approvalDisplay = intent?.kind === 'approval' ? intent.display : undefined
-  const shownQuestion = localizedIntentCopy(approvalDisplay?.question, language) ?? question.question
-  const shownDetail = localizedIntentCopy(approvalDisplay?.detail, language) ?? question.detail
-  const headerTitle = typeof question.header === 'string' && question.header.trim() !== ''
-    ? question.header.trim()
-    : intent?.kind === 'plan-review'
-      ? copy.planReviewTitle
-      : intent?.kind === 'approval'
-        ? copy.approvalTitle
-        : copy.title
+  const shownQuestion = questionDisplayTitle(question, language, copy.title)
+  const { body: mainBody, secondaryDetail } = questionCardCopyParts(question, language, shownQuestion)
   const options = question.options ?? []
   const described = options.filter(option => (
-    typeof option.description === 'string' && option.description.trim() !== ''
+    typeof option.description === 'string' && inlineQuestionCopy(option.description) !== ''
   ))
   const progress = questionCount > 1 ? copy.progress(questionIndex + 1, questionCount) : undefined
   const hint = intent?.kind === 'plan-review'
@@ -712,25 +911,22 @@ export function renderControllerFeishuQuestionCard(input: {
           : copy.hint
   const header = {
     template: 'blue',
-    title: { tag: 'plain_text', content: headerTitle },
+    title: { tag: 'plain_text', content: shownQuestion },
   }
-  const intro: Record<string, unknown>[] = domainLead
-    ? [{ tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] }, { tag: 'markdown', content: shownQuestion }]
-    : [{ tag: 'markdown', content: shownQuestion }]
-  if (typeof shownDetail === 'string' && shownDetail.trim() !== '') {
-    intro.push({ tag: 'markdown', content: shownDetail })
-  }
+  const intro: Record<string, unknown>[] = []
+  if (domainLead) intro.push({ tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] })
+  if (mainBody !== undefined) intro.push({ tag: 'markdown', content: mainBody })
   if (progress !== undefined) intro.push({ tag: 'markdown', content: progress })
-  if (intent?.kind === 'approval' && intent.subject !== undefined && typeof intent.subject.name === 'string') {
-    intro.push({ tag: 'markdown', content: `**${copy.subject}**: ${intent.subject.name}` })
-  }
   if (described.length > 0) {
     intro.push({
       tag: 'markdown',
       content: described
-        .map(option => `**${option.label}** — ${(option.description as string).trim()}`)
+        .map(option => `**${inlineQuestionCopy(option.label)}** — ${inlineQuestionCopy(option.description as string)}`)
         .join('\n'),
     })
+  }
+  if (secondaryDetail !== undefined) {
+    intro.push(questionSecondaryDetailsPanel(secondaryDetail, language))
   }
 
   // Multi-select: a Card 2.0 form. Toggling a checker is client-side only;
@@ -746,7 +942,7 @@ export function renderControllerFeishuQuestionCard(input: {
       tag: 'checker',
       name: field.name,
       checked: false,
-      text: { tag: 'plain_text', content: field.label },
+      text: { tag: 'plain_text', content: inlineQuestionCopy(field.label) },
     }))
     formElements.push({
       tag: 'button',
@@ -776,9 +972,11 @@ export function renderControllerFeishuQuestionCard(input: {
     }
   }
 
-  // Single-select option buttons (including the intent presentations): a
-  // Card 2.0 default-width card. Each option is a body-level button in
-  // option order; `width: 'fill'` makes it span the single column.
+  // Single-select option buttons (including the intent presentations): the
+  // same Card 2.0 default-width card and responsive `flow` option row as the
+  // unified written decision card. Every option is a neutral natural-width
+  // button in its own `auto` column, in option order; the raw option label
+  // and its role keep the existing callback and display behavior.
   const buttons: ControllerFeishuQuestionCardButton[] = options.map(option => {
     const role = controllerFeishuQuestionIntentRole(question, option.label)
     return {
@@ -786,7 +984,7 @@ export function renderControllerFeishuQuestionCard(input: {
       questionId: question.id,
       actionId,
       role,
-      text: optionButtonContent(question, option.label, role, language, copy),
+      text: inlineQuestionCopy(optionButtonContent(question, option.label, role, language, copy)),
       value: {
         kind: CONTROLLER_FEISHU_QUESTION_ACTION_KIND,
         actionId,
@@ -796,14 +994,14 @@ export function renderControllerFeishuQuestionCard(input: {
     }
   })
   const elements: Record<string, unknown>[] = [...intro]
-  for (const button of buttons) {
-    elements.push({
+  if (buttons.length > 0) {
+    elements.push(questionOptionFlowRow(buttons.map(button => ({
       tag: 'button',
       text: { tag: 'plain_text', content: button.text },
-      type: optionButtonType(button.role),
-      width: 'fill',
+      type: 'default',
+      width: 'default',
       behaviors: [{ type: 'callback', value: button.value }],
-    })
+    }))))
   }
   elements.push({ tag: 'markdown', content: hint })
   return {
@@ -821,9 +1019,12 @@ export function renderControllerFeishuQuestionCard(input: {
 
 /**
  * Render the closed state of one Domain Lead decision card after either channel
- * settled the same request, or after it timed out / was cancelled. Controls
- * stay in place but are disabled, and the recorded answer (or the expiry) is
- * shown plainly. Pure: no Host or Feishu state is read.
+ * settled the same request, or after it timed out / was cancelled. It keeps the
+ * same unified title, two-sentence body and secondary-details rules as the
+ * active card. Controls stay in place but are disabled, use the same
+ * responsive `flow` option row with natural-width buttons, and the recorded
+ * answer (or the expiry) is shown plainly. Pure: no Host or Feishu state is
+ * read.
  */
 export function renderSettledDomainLeadFeishuQuestionCard(input: {
   question: AskUserQuestionItem
@@ -838,42 +1039,28 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
   const { question, actionId, language, status } = input
   const copy = DOMAIN_LEAD_CARD_COPY[language]
   const zh = language === 'zh'
-  const intent = question.intent
-  const approvalDisplay = intent?.kind === 'approval' ? intent.display : undefined
-  const shownQuestion = localizedIntentCopy(approvalDisplay?.question, language) ?? question.question
-  const shownDetail = localizedIntentCopy(approvalDisplay?.detail, language) ?? question.detail
-  const headerTitle = typeof question.header === 'string' && question.header.trim() !== ''
-    ? question.header.trim()
-    : intent?.kind === 'plan-review'
-      ? copy.planReviewTitle
-      : intent?.kind === 'approval'
-        ? copy.approvalTitle
-        : copy.title
+  const shownQuestion = questionDisplayTitle(question, language, copy.title)
+  const { body: mainBody, secondaryDetail } = questionCardCopyParts(question, language, shownQuestion)
   const options = question.options ?? []
   const described = options.filter(option => (
-    typeof option.description === 'string' && option.description.trim() !== ''
+    typeof option.description === 'string' && inlineQuestionCopy(option.description) !== ''
   ))
   const selected = new Set(status === 'answered' ? input.answer?.selected ?? [] : [])
   const custom = status === 'answered' && typeof input.answer?.custom === 'string'
     ? input.answer.custom.trim()
     : ''
-  const intro: Record<string, unknown>[] = [
-    { tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] },
-    { tag: 'markdown', content: shownQuestion },
-  ]
-  if (typeof shownDetail === 'string' && shownDetail.trim() !== '') {
-    intro.push({ tag: 'markdown', content: shownDetail })
-  }
-  if (intent?.kind === 'approval' && intent.subject !== undefined && typeof intent.subject.name === 'string') {
-    intro.push({ tag: 'markdown', content: `**${copy.subject}**: ${intent.subject.name}` })
-  }
+  const intro: Record<string, unknown>[] = [{ tag: 'markdown', content: DOMAIN_LEAD_SOURCE_LINE[language] }]
+  if (mainBody !== undefined) intro.push({ tag: 'markdown', content: mainBody })
   if (described.length > 0) {
     intro.push({
       tag: 'markdown',
       content: described
-        .map(option => `**${option.label}** — ${(option.description as string).trim()}`)
+        .map(option => `**${inlineQuestionCopy(option.label)}** — ${inlineQuestionCopy(option.description as string)}`)
         .join('\n'),
     })
+  }
+  if (secondaryDetail !== undefined) {
+    intro.push(questionSecondaryDetailsPanel(secondaryDetail, language))
   }
 
   let statusLine: string
@@ -884,7 +1071,10 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
   } else if (selected.size === 0 && custom === '') {
     statusLine = zh ? '**已跳过：** 这个问题已结算，不再接受回答。' : '**Skipped:** This question is settled and no longer accepts answers.'
   } else {
-    const parts = [...options.map(option => option.label).filter(label => selected.has(label)), ...(custom === '' ? [] : [custom])]
+    const parts = [
+      ...options.filter(option => selected.has(option.label)).map(option => inlineQuestionCopy(option.label)),
+      ...(custom === '' ? [] : [custom]),
+    ]
     const answerLine = zh ? `**已回答：** ${parts.join('、')}` : `**Answered:** ${parts.join(', ')}`
     const viaLine = input.answeredVia === 'feishu'
       ? (zh ? '已在飞书回答，DSH 中的同一问题已结算。' : 'Answered in Feishu; the same question in DSH is settled.')
@@ -892,7 +1082,7 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
     statusLine = `${answerLine}\n${viaLine}`
   }
   const shownStatus = { tag: 'markdown', content: statusLine }
-  const header = { template: 'grey', title: { tag: 'plain_text', content: headerTitle } }
+  const header = { template: 'grey', title: { tag: 'plain_text', content: shownQuestion } }
 
   if (question.multiSelect === true && options.length > 0) {
     const fields = options.map((option, index) => ({
@@ -905,7 +1095,7 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
       name: field.name,
       checked: selected.has(field.label),
       disabled: true,
-      text: { tag: 'plain_text', content: field.label },
+      text: { tag: 'plain_text', content: inlineQuestionCopy(field.label) },
     }))
     formElements.push({
       tag: 'button',
@@ -931,15 +1121,15 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
   }
 
   const elements: Record<string, unknown>[] = [...intro, shownStatus]
-  for (const option of options) {
+  const settledButtons: Record<string, unknown>[] = options.map(option => {
     const role = controllerFeishuQuestionIntentRole(question, option.label)
     const chosen = selected.has(option.label)
-    const baseText = optionButtonContent(question, option.label, role, language, copy)
-    elements.push({
+    const baseText = inlineQuestionCopy(optionButtonContent(question, option.label, role, language, copy))
+    return {
       tag: 'button',
       text: { tag: 'plain_text', content: chosen ? `✓ ${baseText}` : baseText },
-      type: chosen ? 'primary' : optionButtonType(role),
-      width: 'fill',
+      type: chosen ? 'primary' : 'default',
+      width: 'default',
       disabled: true,
       behaviors: [{
         type: 'callback',
@@ -950,8 +1140,9 @@ export function renderSettledDomainLeadFeishuQuestionCard(input: {
           label: option.label,
         },
       }],
-    })
-  }
+    }
+  })
+  if (settledButtons.length > 0) elements.push(questionOptionFlowRow(settledButtons))
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default' },
@@ -982,13 +1173,6 @@ function optionButtonContent(
   if (role === 'remember-approve') return `${copy.rememberApprove}: ${label}`
   if (role === 'remember-reject') return `${copy.rememberReject}: ${label}`
   return label
-}
-
-/** Feishu button `type` for one intent role. */
-function optionButtonType(role: ControllerFeishuQuestionIntentRole): 'default' | 'primary' | 'danger' {
-  if (role === 'approve' || role === 'remember-approve') return 'primary'
-  if (role === 'reject' || role === 'remember-reject') return 'danger'
-  return 'default'
 }
 
 /**
