@@ -6,11 +6,18 @@ import { test } from 'node:test'
 import {
   AUTHORIZATION_DECISION_SOURCE_KIND,
   AUTHORIZATION_DECISION_TASK,
+  AUTHORIZATION_DECISION_OPTION_IDS,
   AUTHORIZATION_FEATURE_LIMIT,
   AUTHORIZATION_LISTED_WORK_LIMIT,
   AUTHORIZATION_WORK_TITLE_LIMIT,
   HUMAN_DECISION_CONVERSATION_KIND,
   HUMAN_DECISION_LINE_LIMIT,
+  HUMAN_DECISION_OPTIONS_MAX,
+  HUMAN_DECISION_OPTIONS_MIN,
+  HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT,
+  HUMAN_DECISION_OPTION_ID_LIMIT,
+  HUMAN_DECISION_OPTION_LABEL_LIMIT,
+  HUMAN_DECISION_OPTION_ROLES,
   HUMAN_DECISION_TOPIC_LIMIT,
   HUMAN_DECISION_TITLE_LIMIT,
   HumanDecisionError,
@@ -23,10 +30,15 @@ import {
   humanDecisionId,
   humanDecisionStatePath,
   humanDecisionsForFeature,
+  normalizeHumanDecisionOptions,
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from '../src/human-decisions.js'
-import type { HumanDecisionState, HumanDecisionWriteInput } from '../src/human-decisions.js'
+import type {
+  HumanDecisionOption,
+  HumanDecisionState,
+  HumanDecisionWriteInput,
+} from '../src/human-decisions.js'
 import { readRepairRequestHuman, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 
@@ -561,9 +573,17 @@ test('the system-written authorization request names the concrete ready work and
       recommendation: request.recommendation,
       howToReply: request.howToReply,
     },
-    text,
+    {
+      title: text.title,
+      decide: text.decide,
+      whyNow: text.whyNow,
+      recommendation: text.recommendation,
+      howToReply: text.howToReply,
+    },
     'the record carries exactly the system-written title and four lines',
   )
+  assert.deepEqual(request.options, text.options, 'the record carries the generated structured options')
+  assert.equal(request.recommendedOptionId, text.recommendedOptionId)
   assert.equal(request.title, '“Fix the login timeout” needs a run — authorize?',
     'the title names the first ready work item')
 
@@ -603,6 +623,12 @@ test('a single ready ticket puts the first work in the title and the feature, ti
     whyNow: '需求「demo」还没有运行授权，所以我不能开始。',
     recommendation: '我的建议：授权这一次运行，让列出的就绪工作开始。',
     howToReply: '点「按建议办」= 授权这一次运行，并开始列出的就绪工作；点「我有其他想法」= 暂不授权，等你在对话里说明想怎么调整；点「先放着」= 暂不运行，保持现状；拿不准就先点「看详情」看完整清单。',
+    options: [
+      { id: 'authorize', label: '授权这次运行', role: 'act', consequence: '开始列出的就绪工作。' },
+      { id: 'decline', label: '暂不授权', role: 'decline', consequence: '先不授权，等你在对话里说明想怎么调整。' },
+      { id: 'hold', label: '先放着', role: 'hold', consequence: '暂不运行，保持现状。' },
+    ],
+    recommendedOptionId: 'authorize',
   })
 
   const en = authorizationDecisionText('en', {
@@ -615,6 +641,17 @@ test('a single ready ticket puts the first work in the title and the feature, ti
     whyNow: 'Requirement “demo” has no run authorization yet, so I cannot start.',
     recommendation: 'My recommendation: authorize this one run so the listed ready work starts.',
     howToReply: 'Tap "Act on the suggestion" to authorize this one run and start the listed ready work; tap "I have another idea" and nothing is authorized yet — I will wait for you to explain in the conversation what you want adjusted; tap "Leave it for now" and nothing runs yet, keeping the current state; if unsure, tap "See details" for the full list.',
+    options: [
+      { id: 'authorize', label: 'Authorize this run', role: 'act', consequence: 'Start the listed ready work.' },
+      {
+        id: 'decline',
+        label: "Don't authorize",
+        role: 'decline',
+        consequence: 'Nothing is authorized yet; I will wait for you to explain in the conversation what you want adjusted.',
+      },
+      { id: 'hold', label: 'Leave it for now', role: 'hold', consequence: 'Nothing runs yet; keep the current state.' },
+    ],
+    recommendedOptionId: 'authorize',
   })
 
   // The record built from the input carries the same contextual text.
@@ -1104,9 +1141,17 @@ test('the authorization write input is the one shape the Task operations store',
       recommendation: writeInput.recommendation,
       howToReply: writeInput.howToReply,
     },
-    enText,
+    {
+      title: enText.title,
+      decide: enText.decide,
+      whyNow: enText.whyNow,
+      recommendation: enText.recommendation,
+      howToReply: enText.howToReply,
+    },
     'the written request carries the contextual title and four lines',
   )
+  assert.deepEqual(writeInput.options, enText.options, 'the write input carries the generated options')
+  assert.equal(writeInput.recommendedOptionId, enText.recommendedOptionId)
   const noScope = authorizationDecisionInput({
     workspace: WORKSPACE,
     feature: FEATURE,
@@ -1115,4 +1160,407 @@ test('the authorization write input is the one shape the Task operations store',
   })
   assert.deepEqual(noScope.details, { execution: 'blocked' }, 'an empty scope adds no detail row')
   assert.equal(noScope.at, undefined, 'the caller supplies the clock')
+})
+
+/* -------------------------------------------------------------------------- */
+/* Structured options and recommendation (notification-experience/07)         */
+/* -------------------------------------------------------------------------- */
+
+/** Two concrete choices: a recommended `act` and a `decline`. */
+function choiceOptions(): HumanDecisionOption[] {
+  return [
+    { id: 'widen-scope', label: '扩大写范围', role: 'act', consequence: '允许改动 src/outside-scope.ts 后重跑。' },
+    { id: 'keep-scope', label: '保持原范围', role: 'decline', consequence: '这张票维持暂停。' },
+  ]
+}
+
+test('structured options are validated: 2–3 items, stable unique ids, short labels, unique roles, known semantics and an existing recommendation', () => {
+  const valid = choiceOptions()
+  assert.deepEqual(normalizeHumanDecisionOptions(undefined), {},
+    'a legacy-style write without options adds no fields and invents nothing')
+  assert.deepEqual(normalizeHumanDecisionOptions(undefined, undefined), {})
+  assert.deepEqual(normalizeHumanDecisionOptions(valid, undefined), {
+    options: valid,
+  }, 'a recommendation is optional when options are given')
+  assert.deepEqual(normalizeHumanDecisionOptions(valid, 'widen-scope'), {
+    options: valid,
+    recommendedOptionId: 'widen-scope',
+  })
+  assert.equal(HUMAN_DECISION_OPTIONS_MIN, 2)
+  assert.equal(HUMAN_DECISION_OPTIONS_MAX, 3)
+  assert.deepEqual([...HUMAN_DECISION_OPTION_ROLES], ['act', 'decline', 'hold'])
+
+  // Three options are legal too, and an absent consequence stays absent.
+  const three: HumanDecisionOption[] = [
+    { id: 'go', label: '同意', role: 'act' },
+    { id: 'no', label: '不同意', role: 'decline' },
+    { id: 'later', label: '先放着', role: 'hold' },
+  ]
+  assert.deepEqual(normalizeHumanDecisionOptions(three, 'go'), {
+    options: three,
+    recommendedOptionId: 'go',
+  })
+
+  // A recommendation without options would point at nothing.
+  assert.throws(
+    () => normalizeHumanDecisionOptions(undefined, 'go'),
+    (error: unknown) => error instanceof HumanDecisionError
+      && error.code === 'invalid-request'
+      && /recommendation requires options/u.test(error.message),
+  )
+  // Non-array and out-of-range counts.
+  assert.throws(
+    () => normalizeHumanDecisionOptions('go' as unknown as HumanDecisionOption[]),
+    (error: unknown) => error instanceof HumanDecisionError && /must be an array/u.test(error.message),
+  )
+  for (const count of [0, 1, 4]) {
+    const many = Array.from({ length: count }, (_, index) => ({
+      id: `option-${index}`,
+      label: `选项 ${index}`,
+      role: HUMAN_DECISION_OPTION_ROLES[index % HUMAN_DECISION_OPTION_ROLES.length]!,
+    }))
+    assert.throws(
+      () => normalizeHumanDecisionOptions(many),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'invalid-request'
+        && /between 2 and 3 options/u.test(error.message),
+      `${count} options is refused`,
+    )
+  }
+  // Duplicate id (after trimming) is refused even with distinct roles.
+  assert.throws(
+    () => normalizeHumanDecisionOptions([
+      { id: 'same', label: '甲', role: 'act' },
+      { id: '  same  ', label: '乙', role: 'decline' },
+    ]),
+    (error: unknown) => error instanceof HumanDecisionError && /cannot repeat option id/u.test(error.message),
+  )
+  // Duplicate role is refused even with distinct ids.
+  assert.throws(
+    () => normalizeHumanDecisionOptions([
+      { id: 'one', label: '甲', role: 'act' },
+      { id: 'two', label: '乙', role: 'act' },
+    ]),
+    (error: unknown) => error instanceof HumanDecisionError && /role "act" at most once/u.test(error.message),
+  )
+  // Only the three existing callback semantics are legal.
+  for (const role of ['approve', 'reject', 'detail', '', 'ACT']) {
+    assert.throws(
+      () => normalizeHumanDecisionOptions([
+        { id: 'one', label: '甲', role: role as 'act' },
+        { id: 'two', label: '乙', role: 'decline' },
+      ]),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'invalid-request'
+        && /role must be one of/u.test(error.message),
+      `role ${JSON.stringify(role)} is refused`,
+    )
+  }
+  // A recommendation must name one of the options.
+  assert.throws(
+    () => normalizeHumanDecisionOptions(valid, 'missing-option'),
+    (error: unknown) => error instanceof HumanDecisionError
+      && error.code === 'invalid-request'
+      && /not one of the request's options/u.test(error.message),
+  )
+  assert.throws(
+    () => normalizeHumanDecisionOptions(valid, '   '),
+    (error: unknown) => error instanceof HumanDecisionError && /non-empty recommendedOptionId/u.test(error.message),
+  )
+  // Each option text is a non-empty single line within its own limit.
+  const longId = 'i'.repeat(HUMAN_DECISION_OPTION_ID_LIMIT + 1)
+  const longLabel = '标'.repeat(HUMAN_DECISION_OPTION_LABEL_LIMIT + 1)
+  const longConsequence = '因'.repeat(HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT + 1)
+  for (const [label, options] of [
+    ['blank id', [{ id: '  ', label: '甲', role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['multi-line id', [{ id: 'one\ntwo', label: '甲', role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['over-long id', [{ id: longId, label: '甲', role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['blank label', [{ id: 'one', label: ' ', role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['multi-line label', [{ id: 'one', label: '甲\n乙', role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['over-long label', [{ id: 'one', label: longLabel, role: 'act' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['blank consequence', [{ id: 'one', label: '甲', role: 'act', consequence: '  ' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['multi-line consequence', [{ id: 'one', label: '甲', role: 'act', consequence: '一\n二' }, { id: 'two', label: '乙', role: 'decline' }]],
+    ['over-long consequence', [{ id: 'one', label: '甲', role: 'act', consequence: longConsequence }, { id: 'two', label: '乙', role: 'decline' }]],
+  ] as [string, HumanDecisionOption[]][]) {
+    assert.throws(
+      () => normalizeHumanDecisionOptions(options),
+      (error: unknown) => error instanceof HumanDecisionError && error.code === 'invalid-request',
+      `${label} is refused`,
+    )
+  }
+})
+
+test('a written decision stores its options and recommendation; a legacy record without them still reads without invented options', async () => {
+  await withStore(async (store) => {
+    const legacy = await store.run(state => upsertHumanDecision(state, input()))
+    assert.equal(Object.hasOwn(legacy.request, 'options'), false, 'no options are invented for a legacy-style write')
+    assert.equal(Object.hasOwn(legacy.request, 'recommendedOptionId'), false)
+    const reopenedLegacy = await new HumanDecisionStore(store.path()).read()
+    assert.equal(Object.hasOwn(reopenedLegacy.requests[legacy.request.id]!, 'options'), false)
+    assert.equal(Object.hasOwn(reopenedLegacy.requests[legacy.request.id]!, 'recommendedOptionId'), false)
+
+    const options = choiceOptions()
+    const upgraded = await store.run(state => upsertHumanDecision(state, input({
+      options,
+      recommendedOptionId: 'widen-scope',
+      at: '2026-12-29T10:30:00.000Z',
+    })))
+    assert.equal(upgraded.request.id, legacy.request.id, 'adding options keeps the request id')
+    assert.equal(upgraded.versionChanged, true, 'adding structured choices changes what the person sees')
+    assert.equal(upgraded.request.version, 2)
+    assert.deepEqual(upgraded.request.options, options)
+    assert.equal(upgraded.request.recommendedOptionId, 'widen-scope')
+    assert.equal(upgraded.request.createdAt, AT)
+    assert.equal(upgraded.request.updatedAt, '2026-12-29T10:30:00.000Z')
+
+    const reopened = await new HumanDecisionStore(store.path()).read()
+    assert.deepEqual(reopened.requests[upgraded.request.id], upgraded.request,
+      'options and the recommendation round-trip through the ledger')
+    assert.deepEqual(reopened.requests[upgraded.request.id]?.options, options)
+  })
+})
+
+test('a hand-edited ledger with invalid options is a readable state error, not silently dropped data', async () => {
+  await withStore(async (store, directory) => {
+    const record = upsertHumanDecision(emptyHumanDecisionState(), input()).request
+    const bad = join(directory, 'bad-options.json')
+    await writeFile(bad, JSON.stringify({
+      version: 1,
+      requests: {
+        [record.id]: {
+          ...record,
+          options: [
+            { id: 'one', label: '甲', role: 'act' },
+            { id: 'two', label: '乙', role: 'act' },
+          ],
+          recommendedOptionId: 'one',
+        },
+      },
+    }), 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(bad).read(),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'state-invalid'
+        && /requests\[.*\]\.options/u.test(error.message),
+    )
+    const dangling = join(directory, 'dangling-recommendation.json')
+    await writeFile(dangling, JSON.stringify({
+      version: 1,
+      requests: { [record.id]: { ...record, options: choiceOptions(), recommendedOptionId: 'nowhere' } },
+    }), 'utf8')
+    await assert.rejects(
+      () => new HumanDecisionStore(dangling).read(),
+      (error: unknown) => error instanceof HumanDecisionError
+        && error.code === 'state-invalid'
+        && /not one of the request's options/u.test(error.message),
+    )
+  })
+})
+
+test('changing an option label, role, consequence, id or the recommendation bumps the version; audit-only refreshes do not', () => {
+  const state = emptyHumanDecisionState()
+  const first = upsertHumanDecision(state, input({
+    options: choiceOptions(),
+    recommendedOptionId: 'widen-scope',
+  }))
+  assert.equal(first.request.version, 1)
+
+  const same = upsertHumanDecision(state, input({
+    options: choiceOptions(),
+    recommendedOptionId: 'widen-scope',
+    at: '2026-12-29T10:05:00.000Z',
+  }))
+  assert.equal(same.versionChanged, false)
+  assert.equal(same.changed, false)
+  assert.equal(same.request.version, 1)
+  assert.equal(same.request.updatedAt, AT, 'identical choices do not move the record')
+
+  // 1. A changed label is a new human-facing choice.
+  const relabeled = upsertHumanDecision(state, input({
+    options: [
+      { ...choiceOptions()[0]!, label: '扩大这张票的写范围' },
+      choiceOptions()[1]!,
+    ],
+    recommendedOptionId: 'widen-scope',
+    at: '2026-12-29T10:10:00.000Z',
+  }))
+  assert.equal(relabeled.versionChanged, true)
+  assert.equal(relabeled.request.version, 2)
+  assert.equal(relabeled.request.options?.[0]?.label, '扩大这张票的写范围')
+
+  // 2. A changed callback semantics (role) is a new human-facing choice.
+  const reroled = upsertHumanDecision(state, input({
+    options: [
+      choiceOptions()[0]!,
+      { id: 'keep-scope', label: '保持原范围', role: 'hold' },
+    ],
+    recommendedOptionId: 'widen-scope',
+    at: '2026-12-29T10:15:00.000Z',
+  }))
+  assert.equal(reroled.versionChanged, true)
+  assert.equal(reroled.request.version, 3)
+  assert.equal(reroled.request.options?.[1]?.role, 'hold')
+
+  // 3. Adding, then changing, a consequence is a new human-facing choice.
+  const consequenceAdded = upsertHumanDecision(state, input({
+    options: [
+      choiceOptions()[0]!,
+      { id: 'keep-scope', label: '保持原范围', role: 'hold', consequence: '这张票维持暂停。' },
+    ],
+    recommendedOptionId: 'widen-scope',
+    at: '2026-12-29T10:20:00.000Z',
+  }))
+  assert.equal(consequenceAdded.versionChanged, true)
+  assert.equal(consequenceAdded.request.version, 4)
+  const consequenceChanged = upsertHumanDecision(state, input({
+    options: [
+      choiceOptions()[0]!,
+      { id: 'keep-scope', label: '保持原范围', role: 'hold', consequence: '这张票继续暂停，不会重跑。' },
+    ],
+    recommendedOptionId: 'widen-scope',
+    at: '2026-12-29T10:25:00.000Z',
+  }))
+  assert.equal(consequenceChanged.versionChanged, true)
+  assert.equal(consequenceChanged.request.version, 5)
+  assert.equal(consequenceChanged.request.options?.[1]?.consequence, '这张票继续暂停，不会重跑。')
+
+  // 4. Moving the recommendation is a new human-facing choice.
+  const recommended = upsertHumanDecision(state, input({
+    options: [
+      choiceOptions()[0]!,
+      { id: 'keep-scope', label: '保持原范围', role: 'hold', consequence: '这张票继续暂停，不会重跑。' },
+    ],
+    recommendedOptionId: 'keep-scope',
+    at: '2026-12-29T10:30:00.000Z',
+  }))
+  assert.equal(recommended.versionChanged, true)
+  assert.equal(recommended.request.version, 6)
+  assert.equal(recommended.request.recommendedOptionId, 'keep-scope')
+
+  // 5. A renamed stable id changes the structured choice (and any recommendation pointing at it).
+  const renamed = upsertHumanDecision(state, input({
+    options: [
+      { ...choiceOptions()[0]!, id: 'widen' },
+      { id: 'keep-scope', label: '保持原范围', role: 'hold', consequence: '这张票继续暂停，不会重跑。' },
+    ],
+    recommendedOptionId: 'keep-scope',
+    at: '2026-12-29T10:35:00.000Z',
+  }))
+  assert.equal(renamed.versionChanged, true)
+  assert.equal(renamed.request.version, 7)
+  assert.equal(renamed.request.options?.[0]?.id, 'widen')
+
+  // Audit-only detail refreshes never bump the version.
+  const audit = upsertHumanDecision(state, input({
+    options: renamed.request.options,
+    recommendedOptionId: 'keep-scope',
+    details: {
+      execution: 'needs-decision',
+      lastExecution: 6,
+      lastExecutionStatus: 'needs-decision',
+      summary: 'a newer Worker report',
+      note: '补充说明只进详情',
+    },
+    at: '2026-12-29T10:40:00.000Z',
+  }))
+  assert.equal(audit.versionChanged, false)
+  assert.equal(audit.changed, true)
+  assert.equal(audit.request.version, 7, 'detail refreshes are audit data, not choices')
+
+  // A changed source title is audit data too: stored, but never a version bump.
+  const sourceTitle = upsertHumanDecision(state, input({
+    options: renamed.request.options,
+    recommendedOptionId: 'keep-scope',
+    source: { kind: 'needs-decision', task: TASK, title: 'A renamed ticket title' },
+    at: '2026-12-29T10:45:00.000Z',
+  }))
+  assert.equal(sourceTitle.versionChanged, false)
+  assert.equal(sourceTitle.changed, true)
+  assert.equal(sourceTitle.request.version, 7)
+
+  // The legacy four lines keep their own version semantics alongside options.
+  const legacyLine = upsertHumanDecision(state, input({
+    options: renamed.request.options,
+    recommendedOptionId: 'keep-scope',
+    recommendation: 'Widen the scope, then rerun this ticket.',
+    at: '2026-12-29T10:50:00.000Z',
+  }))
+  assert.equal(legacyLine.versionChanged, true)
+  assert.equal(legacyLine.request.version, 8)
+
+  // Dropping structured choices is a visible change too: version moves once,
+  // and the stored record no longer carries fields it was not given.
+  const removed = upsertHumanDecision(state, input({ at: '2026-12-29T10:55:00.000Z' }))
+  assert.equal(removed.versionChanged, true)
+  assert.equal(removed.request.version, 9)
+  assert.equal(Object.hasOwn(removed.request, 'options'), false)
+  assert.equal(Object.hasOwn(removed.request, 'recommendedOptionId'), false)
+})
+
+test('the authorization generator always emits a direct-question title, concrete options and a recommendation in the Host language', () => {
+  const readyCases = [
+    [],
+    [{ id: 'demo/01-first', title: 'Only ready work' }],
+    READY_TWO,
+    ['One', 'Two', 'Three', 'Four'].map((title, index) => ({ id: `demo/0${index + 1}`, title })),
+  ]
+  for (const language of ['zh', 'en'] as const) {
+    for (const ready of readyCases) {
+      const text = authorizationDecisionText(language, { feature: FEATURE, ready })
+      assert.match(text.title, language === 'zh' ? /是否授权？$/u : /authorize\?$/u,
+        `${language}: the title is a direct question`)
+      assert.equal(text.options.length >= HUMAN_DECISION_OPTIONS_MIN && text.options.length <= HUMAN_DECISION_OPTIONS_MAX, true)
+      assert.deepEqual(text.options.map(option => option.id), [
+        AUTHORIZATION_DECISION_OPTION_IDS.authorize,
+        AUTHORIZATION_DECISION_OPTION_IDS.decline,
+        AUTHORIZATION_DECISION_OPTION_IDS.hold,
+      ], `${language}: option ids are stable and concrete`)
+      assert.deepEqual(text.options.map(option => option.role), ['act', 'decline', 'hold'])
+      assert.equal(text.recommendedOptionId, AUTHORIZATION_DECISION_OPTION_IDS.authorize)
+      assert.equal(text.options.find(option => option.id === text.recommendedOptionId)?.role, 'act',
+        `${language}: the recommendation is the act option`)
+      assert.deepEqual(
+        normalizeHumanDecisionOptions(text.options, text.recommendedOptionId),
+        { options: text.options, recommendedOptionId: text.recommendedOptionId },
+        `${language}: the generated options pass the shared validation unchanged`,
+      )
+      const labels = text.options.map(option => option.label).join('\n')
+      if (language === 'zh') {
+        assert.match(labels, /授权这次运行/u)
+        assert.match(labels, /暂不授权/u)
+        assert.doesNotMatch(labels, /[A-Za-z]/u, 'zh labels are written in Chinese')
+      } else {
+        assert.deepEqual(text.options.map(option => option.label), [
+          'Authorize this run',
+          "Don't authorize",
+          'Leave it for now',
+        ])
+        assert.doesNotMatch(labels, /[\u4E00-\u9FFF]/u, 'en labels are written in English')
+      }
+      for (const option of text.options) {
+        assert.equal(Array.from(option.label).length <= HUMAN_DECISION_OPTION_LABEL_LIMIT, true)
+        assert.equal(option.consequence === undefined
+          || Array.from(option.consequence).length <= HUMAN_DECISION_OPTION_CONSEQUENCE_LIMIT, true)
+      }
+    }
+  }
+  // Ready-work-dependent consequences stay concrete without changing the labels.
+  assert.equal(authorizationDecisionText('zh', { feature: FEATURE, ready: [] }).options[0]?.consequence, '开始已经就绪的工作。')
+  assert.equal(authorizationDecisionText('zh', { feature: FEATURE, ready: READY_TWO }).options[0]?.consequence, '开始列出的就绪工作。')
+  assert.equal(authorizationDecisionText('en', { feature: FEATURE, ready: [] }).options[0]?.consequence, 'Start the work that is already ready.')
+  assert.equal(authorizationDecisionText('en', { feature: FEATURE, ready: READY_TWO_EN }).options[0]?.consequence, 'Start the listed ready work.')
+
+  // The generated record always carries both the options and the recommendation, even with no ready work.
+  for (const language of ['zh', 'en'] as const) {
+    const record = upsertAuthorizationDecision(emptyHumanDecisionState(), {
+      workspace: WORKSPACE,
+      feature: FEATURE,
+      language,
+      ready: [],
+      at: AT,
+    }).request
+    assert.equal(record.options?.length, 3)
+    assert.equal(record.recommendedOptionId, 'authorize')
+    assert.equal(record.options?.some(option => option.id === record.recommendedOptionId), true)
+  }
 })

@@ -15,6 +15,7 @@ import type {
   NotificationTicketViewLike,
 } from '../src/notification-events.js'
 import type { RepairRequest } from '../src/repair-requests.js'
+import type { HumanDecisionOption } from '../src/human-decisions.js'
 import { renderNotification } from '../src/notification-render.js'
 import { NOTIFY_EVENT_KINDS } from '../src/notification-store.js'
 
@@ -1274,4 +1275,109 @@ test('a display title never overwrites delivery, human decision or major repair 
   assert.equal(deliveryEvents[0]!.stateVersion, 'completed:review-3')
   // The renderer keeps rendering the written title; the display hint is additive only.
   assert.match(renderNotification(deliveryEvents[0]!, 'zh'), /交付完成/u)
+})
+
+/* ------------------------------------------------------------------------- *
+ * Structured options and recommendation pass-through (notification-experience/07)
+ * ------------------------------------------------------------------------- */
+
+/** Two concrete decision choices in the shared shape. */
+const DECISION_OPTIONS: HumanDecisionOption[] = [
+  { id: 'widen-scope', label: '扩大写范围', role: 'act', consequence: '允许改动 src/outside-scope.ts 后重跑。' },
+  { id: 'keep-scope', label: '保持原范围', role: 'hold' },
+]
+
+test('a decision event keeps the structured options and recommendation, and its state version follows the record version', () => {
+  const tickets = [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })]
+  const events = detectNotificationEvents(observation({
+    tickets,
+    humanDecisions: [decision({ options: DECISION_OPTIONS, recommendedOptionId: 'widen-scope' })],
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0]!.humanDecision?.options, DECISION_OPTIONS,
+    'options travel on the humanDecision event unchanged')
+  assert.equal(events[0]!.humanDecision?.recommendedOptionId, 'widen-scope')
+  assert.equal(events[0]!.stateVersion, 'needs-human:hd-aaa@v1')
+
+  // The model bumps the record version when an option changes; the event state
+  // version is derived from it, so the changed choice is one new notification.
+  const relabeled: HumanDecisionOption[] = [
+    { ...DECISION_OPTIONS[0]!, label: '扩大这张票的写范围' },
+    DECISION_OPTIONS[1]!,
+  ]
+  const bumped = detectNotificationEvents(observation({
+    tickets,
+    humanDecisions: [decision({ version: 2, options: relabeled, recommendedOptionId: 'widen-scope' })],
+  }))
+  assert.equal(bumped[0]!.stateVersion, 'needs-human:hd-aaa@v2')
+  assert.deepEqual(bumped[0]!.humanDecision?.options, relabeled)
+  assert.equal(bumped[0]!.itemKey, events[0]!.itemKey, 'the request keeps its dedupe slot across the bump')
+
+  // A legacy record without options keeps the exact old event shape: nothing is invented.
+  const legacy = detectNotificationEvents(observation({ tickets, humanDecisions: [decision()] }))
+  assert.equal(legacy.length, 1)
+  assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'options'), false)
+  assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'recommendedOptionId'), false)
+})
+
+test('an authorization decision event keeps its generated concrete options and recommended option', () => {
+  const options: HumanDecisionOption[] = [
+    { id: 'authorize', label: 'Authorize this run', role: 'act', consequence: 'Start the listed ready work.' },
+    { id: 'decline', label: "Don't authorize", role: 'decline', consequence: 'Nothing is authorized yet.' },
+    { id: 'hold', label: 'Leave it for now', role: 'hold', consequence: 'Nothing runs yet; keep the current state.' },
+  ]
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision({ options, recommendedOptionId: 'authorize' })],
+    authorization: { needed: true },
+  }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0]!.humanDecision?.options, options)
+  assert.equal(events[0]!.humanDecision?.recommendedOptionId, 'authorize')
+  assert.equal(events[0]!.stateVersion, 'needs-human:hd-auth@v1')
+
+  // Legacy authorization events without options keep their old shape.
+  const legacy = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    humanDecisions: [authorizationDecision()],
+    authorization: { needed: true },
+  }))
+  assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'options'), false)
+  assert.equal(Object.hasOwn(legacy[0]!.humanDecision!, 'recommendedOptionId'), false)
+})
+
+test('a repair request human block passes options and recommendedOptionId through as ticket 08 will write them', () => {
+  const options: HumanDecisionOption[] = [
+    { id: 'widen', label: '扩大授权范围', role: 'act', consequence: '允许这次修复改到原边界之外的代码。' },
+    { id: 'keep', label: '保持原边界', role: 'decline' },
+    { id: 'hold', label: '先放着', role: 'hold', consequence: '这次修复暂不继续。' },
+  ]
+  // The repair-request writer only lists the legacy title + four lines today;
+  // ticket 08 will add these two optional fields to `human`. The event adapter
+  // must already carry them instead of dropping them while re-listing old fields.
+  const human = {
+    ...majorRepair().human!,
+    options,
+    recommendedOptionId: 'widen',
+  } as unknown as RepairRequest['human']
+  const state = notificationRepairRequestState(majorRepair({ human }))
+  assert.ok(state)
+  assert.deepEqual(state.options, options)
+  assert.equal(state.recommendedOptionId, 'widen')
+  const events = detectNotificationEvents(observation({ majorRepairRequests: [state] }))
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0]!.majorRepair?.options, options)
+  assert.equal(events[0]!.majorRepair?.recommendedOptionId, 'widen')
+  assert.deepEqual(writtenHumanRequest(events[0]!)?.options, options)
+  assert.equal(writtenHumanRequest(events[0]!)?.recommendedOptionId, 'widen')
+  assert.equal(events[0]!.stateVersion, 'needs-human:repair:rr-aaa@v1')
+
+  // A repair human block without the future fields keeps the exact legacy shape.
+  const legacyState = notificationRepairRequestState(majorRepair())
+  assert.ok(legacyState)
+  assert.equal(Object.hasOwn(legacyState, 'options'), false)
+  assert.equal(Object.hasOwn(legacyState, 'recommendedOptionId'), false)
+  const legacyEvent = detectNotificationEvents(observation({ majorRepairRequests: [legacyState] }))
+  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'options'), false)
+  assert.equal(Object.hasOwn(legacyEvent[0]!.majorRepair!, 'recommendedOptionId'), false)
 })

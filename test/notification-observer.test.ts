@@ -13,7 +13,7 @@ import {
   upsertAuthorizationDecision,
   upsertHumanDecision,
 } from '../src/human-decisions.js'
-import type { HumanDecisionRequest } from '../src/human-decisions.js'
+import type { HumanDecisionOption, HumanDecisionRequest } from '../src/human-decisions.js'
 import { detectNotificationEvents } from '../src/notification-events.js'
 import type { NotificationTicketViewLike } from '../src/notification-events.js'
 import {
@@ -204,6 +204,10 @@ async function harness(): Promise<Harness> {
         whyNow: overrides.whyNow ?? 'The ticket stopped because the write scope is too narrow.',
         recommendation: overrides.recommendation ?? 'Widen the write scope and rerun the ticket.',
         howToReply: overrides.howToReply ?? 'Reply 1 to widen it / 2 to keep it / 3 to hold.',
+        ...(overrides.options === undefined ? {} : { options: overrides.options }),
+        ...(overrides.recommendedOptionId === undefined
+          ? {}
+          : { recommendedOptionId: overrides.recommendedOptionId }),
         source: { kind: 'needs-decision', task },
         details: { execution: 'needs-decision' },
         at: new Date(NOW).toISOString(),
@@ -224,6 +228,10 @@ async function harness(): Promise<Harness> {
         recommendation: overrides.recommendation
           ?? 'Open one repair ticket and keep this feature closed.',
         howToReply: overrides.howToReply ?? 'Reply 1 to open it / 2 to skip it / 3 to hold.',
+        ...(overrides.options === undefined ? {} : { options: overrides.options }),
+        ...(overrides.recommendedOptionId === undefined
+          ? {}
+          : { recommendedOptionId: overrides.recommendedOptionId }),
         source: { kind: 'conversation', topic },
         ...(overrides.details === undefined ? {} : { details: overrides.details }),
         at: new Date(NOW).toISOString(),
@@ -1255,6 +1263,15 @@ test('an unauthorized feature that needs a run sends one authorization decision 
     assert.equal(record.source.kind, 'authorization')
     assert.deepEqual(record.details?.scope, ['01-first'])
     assert.equal(record.title, '“First ticket” needs a run — authorize?')
+    assert.deepEqual(record.options?.map(option => ({ id: option.id, label: option.label, role: option.role })), [
+      { id: 'authorize', label: 'Authorize this run', role: 'act' },
+      { id: 'decline', label: "Don't authorize", role: 'decline' },
+      { id: 'hold', label: 'Leave it for now', role: 'hold' },
+    ], 'the stored authorization request carries the concrete options in the Host language')
+    assert.equal(record.recommendedOptionId, 'authorize')
+    assert.deepEqual(observed.events[0].humanDecision?.options, record.options,
+      'the observed authorization event keeps the generated options')
+    assert.equal(observed.events[0].humanDecision?.recommendedOptionId, 'authorize')
 
     // Re-observing the same need is suppressed, and observing an authorized
     // feature produces no event at all.
@@ -1900,6 +1917,78 @@ test('displayTitle is display-only: changing or removing it keeps the state vers
     assert.equal(fourth.events[0]!.stateVersion, 'completed:review-1')
     assert.equal(h.sent.length, 1, 'the title never affects dedupe across a restart')
     assert.deepEqual(h.warnings, [])
+  } finally {
+    await h.close()
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Structured options and recommendation (notification-experience/07)         */
+/* -------------------------------------------------------------------------- */
+
+test('structured options flow from the stored request to the event; a choice change is one new version, an audit refresh is silent', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    h.tickets = [ticketView({
+      execution: 'needs-decision',
+      executionEntries: [{ execution: 4, status: 'needs-decision', summary: 'the change needs src/outside-scope.ts' }],
+    })]
+    h.reviews = {}
+    h.runs = {}
+    const options: HumanDecisionOption[] = [
+      { id: 'widen-scope', label: '扩大写范围', role: 'act', consequence: '允许改动 src/outside-scope.ts 后重跑。' },
+      { id: 'keep-scope', label: '保持原范围', role: 'hold' },
+    ]
+
+    const written = await h.escalate({ options, recommendedOptionId: 'widen-scope' })
+    assert.equal(written.version, 1)
+    assert.deepEqual(written.options, options)
+    assert.equal(written.recommendedOptionId, 'widen-scope')
+
+    const first = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(first.events.map(event => event.kind), ['run.needs-human'])
+    assert.deepEqual(first.events[0]!.humanDecision?.options, options,
+      'the observer adapter keeps options and the recommendation instead of only re-listing the four lines')
+    assert.equal(first.events[0]!.humanDecision?.recommendedOptionId, 'widen-scope')
+    assert.equal(first.events[0]!.stateVersion, `needs-human:${written.id}@v1`)
+    assert.deepEqual(first.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 1)
+
+    // Re-observing the same record and version is suppressed.
+    const replay = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(replay.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1)
+
+    // Refreshing only audit detail data keeps the version and sends nothing new.
+    const audited = await h.escalate({
+      options,
+      recommendedOptionId: 'widen-scope',
+      details: { execution: 'needs-decision', note: '只进详情的补充说明' },
+    })
+    assert.equal(audited.version, 1)
+    const afterAudit = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterAudit.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 1, 'an audit-only refresh never re-notifies')
+
+    // Changing a consequence/label and moving the recommendation bumps the record
+    // version, so the event state version moves and exactly one new message is sent.
+    const revised: HumanDecisionOption[] = [
+      { ...options[0]!, label: '扩大这张票的写范围', consequence: '允许改动 src/outside-scope.ts 后重跑一次。' },
+      options[1]!,
+    ]
+    const changed = await h.escalate({ options: revised, recommendedOptionId: 'keep-scope' })
+    assert.equal(changed.version, 2)
+    const next = await h.observer.observe(h.workspace, FEATURE)
+    assert.equal(next.events[0]!.stateVersion, `needs-human:${written.id}@v2`)
+    assert.deepEqual(next.events[0]!.humanDecision?.options, revised)
+    assert.equal(next.events[0]!.humanDecision?.recommendedOptionId, 'keep-scope')
+    assert.deepEqual(next.results.map(result => result.outcome), ['sent'])
+    assert.equal(h.sent.length, 2, 'a changed choice notifies exactly once more')
+
+    const afterChange = await h.observer.observe(h.workspace, FEATURE)
+    assert.deepEqual(afterChange.results.map(result => result.outcome), ['suppressed'])
+    assert.equal(h.sent.length, 2)
   } finally {
     await h.close()
   }
